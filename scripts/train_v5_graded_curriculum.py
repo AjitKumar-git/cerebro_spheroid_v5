@@ -754,27 +754,42 @@ def _run_training(
     fixed_eval_batches = []
     if args.eval_interval and args.eval_interval > 0:
         try:
-            eval_streamer = GradedCurriculumStreamer(
-                tokenizer=tokenizer,
-                config=schedule_config,
-                seed=99999,
-                mix=args.mix,
-                search_dirs=["data"],
-                offline=args.offline,
-                rank=0,
-                world_size=1,
-            )
-            for _ in range(2):
-                ev_p, ev_t, ev_fb, _, _, _, _ = eval_streamer.get_elastic_batch(
-                    step=0,
-                    device=device,
+            if is_rectified_pretrain:
+                from src.rectified_streamer import RectifiedContiguousPretrainStreamer
+                eval_streamer = RectifiedContiguousPretrainStreamer(
+                    tokenizer=tokenizer,
                     batch_size=min(8, args.batch_size),
-                    total_window=window_budget,
-                    tail_probability=args.tail_prob,
-                    buckets=static_buckets,
+                    block_size=args.seq_len,
+                    stage=rect_stage,
+                    tokens_getter=lambda: cumulative_tokens_holder[0],
+                    target_tokens=int(getattr(args, "target_tokens", 100_000_000_000)),
                 )
-                fixed_eval_batches.append((ev_p, ev_t, ev_fb))
-            eval_streamer.close()
+                for _ in range(2):
+                    ev_p, ev_t, ev_fb = eval_streamer.get_batch(device=device)
+                    fixed_eval_batches.append((ev_p, ev_t, ev_fb))
+                eval_streamer.close()
+            else:
+                eval_streamer = GradedCurriculumStreamer(
+                    tokenizer=tokenizer,
+                    config=schedule_config,
+                    seed=99999,
+                    mix=args.mix,
+                    search_dirs=["data"],
+                    offline=args.offline,
+                    rank=0,
+                    world_size=1,
+                )
+                for _ in range(2):
+                    ev_p, ev_t, ev_fb, _, _, _, _ = eval_streamer.get_elastic_batch(
+                        step=0,
+                        device=device,
+                        batch_size=min(8, args.batch_size),
+                        total_window=window_budget,
+                        tail_probability=args.tail_prob,
+                        buckets=static_buckets,
+                    )
+                    fixed_eval_batches.append((ev_p, ev_t, ev_fb))
+                eval_streamer.close()
             if is_main:
                 print(f"✓ Prepared {len(fixed_eval_batches)} fixed held-out evaluation batches for periodic tracking")
         except Exception as e:
