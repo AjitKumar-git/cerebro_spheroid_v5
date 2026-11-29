@@ -529,7 +529,7 @@ def _run_training(
             preset_kwargs["use_shell_tap"] = True
             preset_kwargs["use_bidirectional_tracts"] = True
             preset_kwargs["use_sequential_cascade"] = False
-            preset_kwargs["use_sensory_core_coupling"] = True
+            preset_kwargs["use_sensory_core_coupling"] = False
             preset_kwargs["use_parallel_plan_scan"] = True
             preset_kwargs["top_k_resonance"] = 0
             preset_kwargs["preserve_shell_norm_clamp"] = False
@@ -542,6 +542,7 @@ def _run_training(
         config = ModelConfigV5(**preset_kwargs)
 
     config.use_sequential_cascade = False
+    config.use_sensory_core_coupling = False
     if getattr(args, "num_mtp_heads", None) is not None:
         config.num_mtp_heads = args.num_mtp_heads
     if getattr(args, "use_adaptive_thinking", None) is not None:
