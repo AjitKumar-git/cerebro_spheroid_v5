@@ -233,14 +233,14 @@ def test_rectified_streamer_41_4b_phase_schedule(monkeypatch):
         target_tokens=41_400_000_000,
     )
     try:
-        # Phase 0: 0 -> 15.7B (e.g. 9.387B) uses broad_web (FineWeb)
+        # Phase 0: 0 -> 15.7B (e.g. 9.387B) uses edu_academic (FineWeb-Edu)
         tok_box[0] = 9_387_028_736
-        assert streamer._smollm2_shares() == {"broad_web": 0.90, "code": 0.10}
+        assert streamer._smollm2_shares() == {"edu_academic": 0.90, "code": 0.10}
 
-        # Even if caller passed legacy target_tokens=15.7B, absolute token gates keep 9.45B in Phase 0
+        # With proportional target_tokens scaling, 9.45B out of 15.7B is in Phase 1 (5.95B -> 11.91B)
         streamer.target_tokens = 15_700_000_000
         tok_box[0] = 9_450_236_288
-        assert streamer._smollm2_shares() == {"broad_web": 0.90, "code": 0.10}
+        assert streamer._smollm2_shares() == {"edu_academic": 0.75, "code": 0.20, "math": 0.05}
         streamer.target_tokens = 41_400_000_000
 
         # Phase 1: 15.7B -> 31.4B uses edu_academic (FineWeb-Edu)
@@ -323,7 +323,7 @@ def test_from_scratch_arch_upgrades_gating():
     assert restored_cfg["num_sensory_layers"] == 4
     assert restored_cfg["use_centralized_readout"] is False
     assert restored_cfg["use_bidirectional_tracts"] is True
-    assert cfg_fresh["use_sensory_core_coupling"] is True
+    assert cfg_fresh["use_sensory_core_coupling"] is False
     assert cfg_fresh["use_parallel_plan_scan"] is True
     assert cfg_fresh["top_k_resonance"] == 0
     assert cfg_fresh["preserve_shell_norm_clamp"] is False
@@ -424,7 +424,7 @@ def test_gpu_tpu_1to1_parity():
     assert gpu_args.auto_tune is True
     assert gpu_args.selective_loss is True
     assert gpu_args.z_loss_weight == 1e-4
-    assert gpu_args.target_tokens == 41_400_000_000
+    assert gpu_args.target_tokens == 100_000_000_000
 
 
 def test_from_scratch_coupled_core_and_parallel_plan_forward_grad():

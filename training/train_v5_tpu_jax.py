@@ -1222,17 +1222,24 @@ def main(args=None):
         remat_choice = True
 
     # Scale micro-batch if necessary to keep micro-batch tokens bounded
-    # On 16GB accelerators (TPU v5e-1), 65,536 tokens per microbatch fits comfortably in HBM (4.5GB / 28.9%).
-    # 131,072 tokens per microbatch at seq >= 1024 causes OOM due to 32k-vocab logit tensors and optimizer states.
-    max_micro_tokens = 65536
-    if args.batch_size * args.seq_len > max_micro_tokens:
+    # At seq >= 4096, O(T^2) attention & remat buffers push 65,536 tokens (bs=16) to 21.4GB > 15.75GB HBM,
+    # so cap seq >= 4096 at 32,768 micro tokens (bs=8) while keeping 65,536 for seq <= 2048.
+    def _cap_batch_for_seq(cur_bs: int, seq_val: int) -> int:
+        max_toks = 32768 if int(seq_val) >= 4096 else 65536
+        if cur_bs * int(seq_val) <= max_toks:
+            return cur_bs
+        capped = max(1, max_toks // max(1, int(seq_val)))
+        if capped >= 16:
+            capped = (capped // 16) * 16
+        elif capped >= 8:
+            capped = (capped // 8) * 8
+        return capped
+
+    capped_bs = _cap_batch_for_seq(args.batch_size, args.seq_len)
+    if capped_bs < args.batch_size:
         old_bs = args.batch_size
-        capped_bs = max(1, max_micro_tokens // args.seq_len)
-        if capped_bs >= 16:
-            capped_bs = (capped_bs // 16) * 16
-        elif capped_bs >= 8:
-            capped_bs = (capped_bs // 8) * 8
         args.batch_size = capped_bs
+        max_micro_tokens = 32768 if int(args.seq_len) >= 4096 else 65536
         print(f"🛡️ [HBM Safety Guard] Scaling micro batch size {old_bs} -> {args.batch_size} for sequence length {args.seq_len} (caps micro tokens at {args.batch_size * args.seq_len:,} <= {max_micro_tokens:,})")
 
     # 7. Effective Batch Size & Target Token Budget Scheduling
@@ -2355,22 +2362,17 @@ def main(args=None):
                         f"\n🔄 [Window Expansion Transition (Step-Based)] Step {step:,}: Advancing to Window Stage {active_stage_idx} ({active_window} tokens)!\n"
                         f"   Active Buckets: {new_buckets}\n"
                     )
-                    if args.batch_size * active_window > 65536:
-                        new_bs = max(1, 65536 // active_window)
-                        if new_bs >= 16:
-                            new_bs = (new_bs // 16) * 16
-                        elif new_bs >= 8:
-                            new_bs = (new_bs // 8) * 8
-                        if new_bs < args.batch_size:
-                            print(f"🛡️ [Phase HBM Guard] Scaling micro batch_size {args.batch_size} -> {new_bs} for {active_window}-token phase.")
-                            args.batch_size = new_bs
-                            if local_streamer is not None and hasattr(local_streamer, "batch_size"):
-                                local_streamer.batch_size = new_bs
-                            if elastic_batcher is not None:
-                                if hasattr(elastic_batcher, "batch_size"):
-                                    elastic_batcher.batch_size = new_bs
-                                if hasattr(elastic_batcher, "batcher") and hasattr(elastic_batcher.batcher, "batch_size"):
-                                    elastic_batcher.batcher.batch_size = new_bs
+                    new_bs = _cap_batch_for_seq(args.batch_size, active_window)
+                    if new_bs < args.batch_size:
+                        print(f"🛡️ [Phase HBM Guard] Scaling micro batch_size {args.batch_size} -> {new_bs} for {active_window}-token phase.")
+                        args.batch_size = new_bs
+                        if local_streamer is not None and hasattr(local_streamer, "batch_size"):
+                            local_streamer.batch_size = new_bs
+                        if elastic_batcher is not None:
+                            if hasattr(elastic_batcher, "batch_size"):
+                                elastic_batcher.batch_size = new_bs
+                            if hasattr(elastic_batcher, "batcher") and hasattr(elastic_batcher.batcher, "batch_size"):
+                                elastic_batcher.batcher.batch_size = new_bs
                     if "_multi_tpu_queue" in locals() and _multi_tpu_queue is not None:
                         while not _multi_tpu_queue.empty():
                             try:
@@ -2478,6 +2480,7 @@ def main(args=None):
             step_executed = False
             while not step_executed:
                 prompt_b, target_b, feedback_b, weights_b = None, None, None, None
+                consumed_micro_batches: List[Tuple[Any, ...]] = []
                 try:
                     if use_multi_tpu_local_sgd:
                         q_shard, r_shard, fb_shard, wt_shard = _next_multi_tpu_round()
@@ -2569,6 +2572,12 @@ def main(args=None):
                     remat_choice = oom_handler.remat
                     oom_handler.update_streamer(elastic_batcher or local_streamer)
                     if use_multi_tpu_local_sgd:
+                        if "_multi_tpu_queue" in locals() and _multi_tpu_queue is not None:
+                            while not _multi_tpu_queue.empty():
+                                try:
+                                    _multi_tpu_queue.get_nowait()
+                                except Exception:
+                                    break
                         eff_local_steps = max(1, int(getattr(args, "local_steps", 4)) * grad_accum)
                         step_stride = eff_num_devices * eff_local_steps
                         pmap_round_fn = build_pmap_local_sgd_step_spheroid(
