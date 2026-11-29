@@ -435,8 +435,41 @@ class RectifiedContiguousPretrainStreamer:
         self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
         self.worker_thread.start()
 
+    @staticmethod
+    def compute_pretrain_phase_boundaries(target_tokens: float) -> Tuple[float, float, float]:
+        """Scale the 4-phase SmolLM2 pretraining boundaries (15.7/15.7/5.0/5.0 out of 41.4B) to target_tokens."""
+        tgt = max(1.0, float(target_tokens))
+        return (
+            tgt * (15.7 / 41.4),
+            tgt * (31.4 / 41.4),
+            tgt * (36.4 / 41.4),
+        )
+
+    @classmethod
+    def describe_pretrain_phases(cls, target_tokens: float, cur_tokens: float = 0.0) -> Tuple[str, str]:
+        """Return (phases_summary_line, active_phase_line) scaled to target_tokens."""
+        tgt = max(1.0, float(target_tokens))
+        p0_end, p1_end, p2_end = cls.compute_pretrain_phase_boundaries(tgt)
+        d0 = p0_end / 1e9
+        d1 = (p1_end - p0_end) / 1e9
+        d2 = (p2_end - p1_end) / 1e9
+        d3 = (tgt - p2_end) / 1e9
+        summary = (
+            f"90/10 FineWeb ({d0:.1f}B) -> 75/20/5 Edu ({d1:.1f}B) -> "
+            f"70/20/10 Edu ({d2:.1f}B) -> 58/24/14/4 Edu ({d3:.1f}B)"
+        )
+        if cur_tokens < p0_end:
+            active = f"Phase 0 (0-{p0_end/1e9:.1f}B: 90% FineWeb / 10% Code)"
+        elif cur_tokens < p1_end:
+            active = f"Phase 1 ({p0_end/1e9:.1f}B-{p1_end/1e9:.1f}B: 75% FineWeb-Edu / 20% Code / 5% Math)"
+        elif cur_tokens < p2_end:
+            active = f"Phase 2 ({p1_end/1e9:.1f}B-{p2_end/1e9:.1f}B: 70% FineWeb-Edu / 20% Code / 10% Math)"
+        else:
+            active = f"Phase 3 ({p2_end/1e9:.1f}B-{tgt/1e9:.1f}B: 58% FineWeb-Edu / 24% Code / 14% Math / 4% Cosmo)"
+        return summary, active
+
     def _smollm2_shares(self) -> Dict[str, float]:
-        """Return the SmolLM2 developmental mixture for cumulative training progress (strictly token-based)."""
+        """Return the SmolLM2 developmental mixture scaled proportionally to self.target_tokens."""
         if getattr(self, "stage", "pretrain") in ("deep_reasoning", "reasoning", "midtrain", "midtraining"):
             return {
                 "edu_academic": 0.40,
@@ -445,9 +478,9 @@ class RectifiedContiguousPretrainStreamer:
                 "code": 0.15,
             }
 
-        # 4-phase pretraining schedule (41.4B total: 15.7B + 15.7B + 5.0B + 5.0B)
-        # Phase 0 (0 - 15.7B): FineWeb + Code
-        # Phase 1+ (15.7B onwards): web content upgrades to FineWeb-Edu (edu_academic)
+        # 4-phase pretraining schedule scaled proportionally to self.target_tokens
+        # (baseline 41.4B = 15.7B + 15.7B + 5.0B + 5.0B)
+        # Phase 0: FineWeb + Code; Phase 1+: web content upgrades to FineWeb-Edu (edu_academic)
         cur_tokens: Optional[float] = None
         if getattr(self, "tokens_getter", None) is not None:
             try:
@@ -463,11 +496,12 @@ class RectifiedContiguousPretrainStreamer:
                 cur_tokens = 0.0
 
         if cur_tokens is not None:
-            if cur_tokens < 15_700_000_000:
+            p0_end, p1_end, p2_end = self.compute_pretrain_phase_boundaries(self.target_tokens)
+            if cur_tokens < p0_end:
                 return {"broad_web": 0.90, "code": 0.10}
-            if cur_tokens < 31_400_000_000:
+            if cur_tokens < p1_end:
                 return {"edu_academic": 0.75, "code": 0.20, "math": 0.05}
-            if cur_tokens < 36_400_000_000:
+            if cur_tokens < p2_end:
                 return {"edu_academic": 0.70, "code": 0.20, "math": 0.10}
             return {"edu_academic": 0.58, "code": 0.24, "math": 0.14, "cosmopedia": 0.04}
 

@@ -433,16 +433,11 @@ def build_data_stream(
             tgt_tok_val = float(target_tokens or 41_400_000_000)
             cur_tok_val = float(tokens_getter()) if tokens_getter is not None else 0.0
             cur_pct = min(100.0, max(0.0, (cur_tok_val / max(1.0, tgt_tok_val)) * 100.0))
-            if cur_tok_val < 15_700_000_000:
-                phase_str = "Phase 0 (0-15.7B: 90% FineWeb / 10% Code)"
-            elif cur_tok_val < 31_400_000_000:
-                phase_str = "Phase 1 (15.7B-31.4B: 75% FineWeb-Edu / 20% Code / 5% Math)"
-            elif cur_tok_val < 36_400_000_000:
-                phase_str = "Phase 2 (31.4B-36.4B: 70% FineWeb-Edu / 20% Code / 10% Math)"
-            else:
-                phase_str = "Phase 3 (36.4B-41.4B: 58% FineWeb-Edu / 24% Code / 14% Math / 4% Cosmo)"
+            phases_summary, phase_str = RectifiedContiguousPretrainStreamer.describe_pretrain_phases(
+                tgt_tok_val, cur_tok_val
+            )
             print(f"   • Data Mixture (Token-Based): 4-phase schedule ({tgt_tok_val/1e9:.2f}B token budget)")
-            print(f"     - Phases: 90/10 FineWeb (15.7B) -> 75/20/5 Edu (15.7B) -> 70/20/10 Edu (5.0B) -> 58/24/14/4 Edu (5.0B)")
+            print(f"     - Phases: {phases_summary}")
             print(f"     - Active: {phase_str} @ {cur_tok_val/1e9:.3f}B/{tgt_tok_val/1e9:.2f}B tokens ({cur_pct:.1f}%)")
         print(f"   • Input Window (Step-Based) : {total_window} tokens (contiguous unbroken next-token loss)")
         print(f"   • Global Batch              : {batch_size} sequences/step")
