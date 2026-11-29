@@ -96,7 +96,25 @@ def safe_torch_load(
         raise FileNotFoundError(f"Checkpoint not found at: {ckpt_path_or_file}")
 
     try:
-        ckpt = torch.load(ckpt_path_or_file, map_location=map_location, weights_only=weights_only)
+        if weights_only and hasattr(torch.serialization, "safe_globals"):
+            safe_classes = []
+            try:
+                from src.spheroid_v5 import ModelConfigV5 as PTModelConfigV5
+                safe_classes.append(PTModelConfigV5)
+            except Exception:
+                pass
+            try:
+                from src.jax.v5_model import ModelConfigV5 as JXModelConfigV5
+                safe_classes.append(JXModelConfigV5)
+            except Exception:
+                pass
+            if safe_classes:
+                with torch.serialization.safe_globals(safe_classes):
+                    ckpt = torch.load(ckpt_path_or_file, map_location=map_location, weights_only=weights_only)
+            else:
+                ckpt = torch.load(ckpt_path_or_file, map_location=map_location, weights_only=weights_only)
+        else:
+            ckpt = torch.load(ckpt_path_or_file, map_location=map_location, weights_only=weights_only)
     except Exception as e:
         raise ValueError(f"Safe tensor-only checkpoint loading failed for {ckpt_path_or_file}: {e}") from e
 
