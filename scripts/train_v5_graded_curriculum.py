@@ -60,12 +60,16 @@ from src.agentic_harness import ActionType, ToolActionHead
 from src.cloud_sync import (
     check_remote_manifest,
     detect_source_environment,
+    fetch_remote_token_tracker,
     notify_training_start,
     pull_checkpoint,
     push_checkpoint_async,
     push_remote_loss_history,
+    push_remote_token_tracker,
+    push_remote_token_tracker_async,
     select_highest_step_slot,
     wait_for_in_flight_uploads,
+    wait_for_telemetry_uploads,
 )
 from src.graded_curriculum import (
     CurriculumPhase,
@@ -1028,6 +1032,22 @@ def _run_training(
                     ema_loss=ema_loss,
                     final_save=False,
                 )
+                if need_cloud_sync:
+                    try:
+                        ds_stats = streamer.get_tokens_by_dataset() if hasattr(streamer, "get_tokens_by_dataset") else {}
+                        cur_tok_s = (float(tokens_processed) * world_size) / max(1.0, time.time() - start_time)
+                        push_remote_token_tracker_async(
+                            model=args.model_preset,
+                            cumulative_tokens=int(cumulative_tokens_holder[0]),
+                            target_tokens=int(getattr(args, "target_tokens", 41_400_000_000)),
+                            tokens_by_dataset=ds_stats,
+                            effective_batch_size=args.batch_size * args.grad_accum * world_size,
+                            step=step,
+                            loss=float(cur_loss),
+                            tok_per_sec=cur_tok_s,
+                        )
+                    except Exception:
+                        pass
 
         # Final Checkpoint
         final_loss_local = (float(accum_loss_t.item()) / steps_since_log) if steps_since_log > 0 else (ema_loss or last_avg_loss)
@@ -1060,6 +1080,22 @@ def _run_training(
             if args.cloud_sync:
                 print(f"[cloud_sync] Flushing final {args.model_preset} checkpoints to cloud hub...")
                 wait_for_in_flight_uploads(timeout=180.0)
+                wait_for_telemetry_uploads(timeout=10.0)
+                try:
+                    ds_stats = streamer.get_tokens_by_dataset() if hasattr(streamer, "get_tokens_by_dataset") else {}
+                    cur_tok_s = (float(tokens_processed) * world_size) / max(1.0, time.time() - start_time)
+                    push_remote_token_tracker(
+                        model=args.model_preset,
+                        cumulative_tokens=int(cumulative_tokens_holder[0]),
+                        target_tokens=int(getattr(args, "target_tokens", 41_400_000_000)),
+                        tokens_by_dataset=ds_stats,
+                        effective_batch_size=args.batch_size * args.grad_accum * world_size,
+                        step=step,
+                        loss=float(final_loss),
+                        tok_per_sec=cur_tok_s,
+                    )
+                except Exception:
+                    pass
 
         if is_distributed:
             dist.barrier()
