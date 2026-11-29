@@ -215,8 +215,8 @@ def parse_args(args_list: Optional[Sequence[str]] = None):
     parser.add_argument("--enable-aalw", action=argparse.BooleanOptionalAction, default=True, help="Enable Answer-Anchor Loss Weighting (3.5x penalty on final answer/reasoning tokens)")
     parser.add_argument("--anchor-weight", type=float, default=3.5, help="Loss multiplier for anchor and target completion tokens (default: 3.5)")
     parser.add_argument("--from-scratch", "--from_scratch", dest="from_scratch", action="store_true", default=False, help="Start clean from Step 0 without restoring local/cloud checkpoints")
-    parser.add_argument("--dataset-source", "--dataset_source", dest="dataset_source", type=str, default="graded", help="Dataset stream: 'pretrain' (41.4B 4-phase FineWeb/FineWeb-Edu/Code/Math) or 'graded' (legacy GradedCurriculumStreamer)")
-    parser.add_argument("--target-tokens", "--target_tokens", dest="target_tokens", type=int, default=41_400_000_000, help="Target loss-bearing token budget (default: 41.4B)")
+    parser.add_argument("--dataset-source", "--dataset_source", dest="dataset_source", type=str, default="pretrain", help="Dataset stream: 'pretrain' (SmolLM2 4-phase FineWeb/FineWeb-Edu/Code/Math) or 'graded' (legacy GradedCurriculumStreamer)")
+    parser.add_argument("--target-tokens", "--target_tokens", dest="target_tokens", type=int, default=100_000_000_000, help="Target loss-bearing token budget (default: 100B)")
     parser.add_argument("--auto-tune", "--auto_tune", dest="auto_tune", action=argparse.BooleanOptionalAction, default=False, help="Auto-tune micro-batch size on active CUDA GPU before training")
     parser.add_argument("--force-tune", "--force_tune", dest="force_tune", action="store_true", default=False, help="Force re-running GPU AutoTuner benchmarks")
     parser.add_argument("--max-batch-size", "--max_batch_size", dest="max_batch_size", type=int, default=None, help="Optional cap on auto-tuned GPU micro-batch size")
@@ -673,7 +673,7 @@ def _run_training(
             block_size=args.seq_len,
             stage=rect_stage,
             tokens_getter=lambda: cumulative_tokens_holder[0],
-            target_tokens=int(getattr(args, "target_tokens", 41_400_000_000)),
+            target_tokens=int(getattr(args, "target_tokens", 100_000_000_000)),
         )
     else:
         streamer = GradedCurriculumStreamer(
@@ -1039,7 +1039,7 @@ def _run_training(
                         push_remote_token_tracker_async(
                             model=args.model_preset,
                             cumulative_tokens=int(cumulative_tokens_holder[0]),
-                            target_tokens=int(getattr(args, "target_tokens", 41_400_000_000)),
+                            target_tokens=int(getattr(args, "target_tokens", 100_000_000_000)),
                             tokens_by_dataset=ds_stats,
                             effective_batch_size=args.batch_size * args.grad_accum * world_size,
                             step=step,
@@ -1087,7 +1087,7 @@ def _run_training(
                     push_remote_token_tracker(
                         model=args.model_preset,
                         cumulative_tokens=int(cumulative_tokens_holder[0]),
-                        target_tokens=int(getattr(args, "target_tokens", 41_400_000_000)),
+                        target_tokens=int(getattr(args, "target_tokens", 100_000_000_000)),
                         tokens_by_dataset=ds_stats,
                         effective_batch_size=args.batch_size * args.grad_accum * world_size,
                         step=step,
