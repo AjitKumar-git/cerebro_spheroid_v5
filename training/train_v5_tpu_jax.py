@@ -137,13 +137,14 @@ def apply_from_scratch_arch_upgrades(cfg_kwargs: Dict[str, Any], args: Any) -> D
         cfg_kwargs["use_bidirectional_tracts"] = True
         cfg_kwargs["use_sensory_core_coupling"] = True
         cfg_kwargs["use_parallel_plan_scan"] = True
+        cfg_kwargs["use_sequential_cascade"] = False
         cfg_kwargs["top_k_resonance"] = 0
         cfg_kwargs["preserve_shell_norm_clamp"] = False
     else:
         if explicit_layers is not None:
             cfg_kwargs["num_sensory_layers"] = int(explicit_layers)
         cfg_kwargs["use_bidirectional_tracts"] = bool(getattr(args, "use_bidirectional_tracts", False))
-        cfg_kwargs["use_sequential_cascade"] = True
+        cfg_kwargs["use_sequential_cascade"] = False
         cfg_kwargs.setdefault("use_sensory_core_coupling", False)
         cfg_kwargs.setdefault("use_parallel_plan_scan", False)
         cfg_kwargs.setdefault("preserve_shell_norm_clamp", True)
@@ -172,7 +173,7 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
         updated["num_sensory_layers"] = detected_layers
         changed = True
 
-    for flag in ("use_centralized_readout", "use_shell_tap", "use_bidirectional_tracts", "use_sensory_core_coupling", "use_parallel_plan_scan", "preserve_shell_norm_clamp", "use_sequential_cascade"):
+    for flag in ("use_centralized_readout", "use_shell_tap", "use_bidirectional_tracts", "use_sensory_core_coupling", "use_parallel_plan_scan", "preserve_shell_norm_clamp"):
         if flag in ckpt:
             val = bool(ckpt[flag])
             if val != updated.get(flag):

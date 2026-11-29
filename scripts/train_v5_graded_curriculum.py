@@ -528,7 +528,7 @@ def _run_training(
             preset_kwargs["use_centralized_readout"] = False
             preset_kwargs["use_shell_tap"] = True
             preset_kwargs["use_bidirectional_tracts"] = True
-            preset_kwargs["use_sequential_cascade"] = True
+            preset_kwargs["use_sequential_cascade"] = False
             preset_kwargs["use_sensory_core_coupling"] = True
             preset_kwargs["use_parallel_plan_scan"] = True
             preset_kwargs["top_k_resonance"] = 0
@@ -541,6 +541,7 @@ def _run_training(
             preset_kwargs["vocab_size"] = tokenizer.vocab_size
         config = ModelConfigV5(**preset_kwargs)
 
+    config.use_sequential_cascade = False
     if getattr(args, "num_mtp_heads", None) is not None:
         config.num_mtp_heads = args.num_mtp_heads
     if getattr(args, "use_adaptive_thinking", None) is not None:
