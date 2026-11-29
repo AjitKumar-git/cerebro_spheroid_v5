@@ -455,11 +455,11 @@ class RectifiedContiguousPretrainStreamer:
         d2 = (p2_end - p1_end) / 1e9
         d3 = (tgt - p2_end) / 1e9
         summary = (
-            f"90/10 FineWeb ({d0:.1f}B) -> 75/20/5 Edu ({d1:.1f}B) -> "
+            f"90/10 Edu ({d0:.1f}B) -> 75/20/5 Edu ({d1:.1f}B) -> "
             f"70/20/10 Edu ({d2:.1f}B) -> 58/24/14/4 Edu ({d3:.1f}B)"
         )
         if cur_tokens < p0_end:
-            active = f"Phase 0 (0-{p0_end/1e9:.1f}B: 90% FineWeb / 10% Code)"
+            active = f"Phase 0 (0-{p0_end/1e9:.1f}B: 90% FineWeb-Edu / 10% Code)"
         elif cur_tokens < p1_end:
             active = f"Phase 1 ({p0_end/1e9:.1f}B-{p1_end/1e9:.1f}B: 75% FineWeb-Edu / 20% Code / 5% Math)"
         elif cur_tokens < p2_end:
@@ -480,7 +480,7 @@ class RectifiedContiguousPretrainStreamer:
 
         # 4-phase pretraining schedule scaled proportionally to self.target_tokens
         # (baseline 41.4B = 15.7B + 15.7B + 5.0B + 5.0B)
-        # Phase 0: FineWeb + Code; Phase 1+: web content upgrades to FineWeb-Edu (edu_academic)
+        # All phases use FineWeb-Edu (edu_academic) for web content
         cur_tokens: Optional[float] = None
         if getattr(self, "tokens_getter", None) is not None:
             try:
@@ -498,7 +498,7 @@ class RectifiedContiguousPretrainStreamer:
         if cur_tokens is not None:
             p0_end, p1_end, p2_end = self.compute_pretrain_phase_boundaries(self.target_tokens)
             if cur_tokens < p0_end:
-                return {"broad_web": 0.90, "code": 0.10}
+                return {"edu_academic": 0.90, "code": 0.10}
             if cur_tokens < p1_end:
                 return {"edu_academic": 0.75, "code": 0.20, "math": 0.05}
             if cur_tokens < p2_end:
@@ -514,7 +514,7 @@ class RectifiedContiguousPretrainStreamer:
         progress = min(1.0, max(0.0, progress))
 
         if progress < 0.55:
-            return {"broad_web": 0.90, "code": 0.10}
+            return {"edu_academic": 0.90, "code": 0.10}
         if progress < 0.73:
             return {"edu_academic": 0.75, "code": 0.20, "math": 0.05}
         if progress < 0.91:
