@@ -1,0 +1,123 @@
+# CerebroSpheroid V5 - OpenCode Context
+
+## Project Overview
+CerebroSpheroid V5 is a large language model training project implementing an advanced concentric shell architecture with full backpropagation across all shells (no frozen layers). Built on JAX with elastic window mechanisms and GRPO reinforcement learning.
+
+## Current Date
+Monday, November 30, 2026
+
+## Repository Structure
+
+### Core Directories
+- `src/` - Main source code (JAX implementations, tools)
+- `training/` - Training scripts and configurations
+- `configs/` - Model architecture and training parameters
+- `scripts/` - Execution scripts for various tasks
+
+### Data Management
+- `data/tokenizer/` - Tokenizer configurations
+- `data/benchmark_cache/` - Cached benchmark results
+- `data/factual_tables/csv/` - Structured factual data tables
+- `data/consolidated/01_doty_identity/` - DOTY identity dataset
+- `data/consolidated/02_agentic_tools/` - Agentic tool datasets
+- `data/consolidated/03_complex_reasoning/` - Complex reasoning datasets
+- `data/consolidated/04_domain_knowledge/` - Domain knowledge corpora
+- `data/consolidated/05_anti_sycophancy/` - Anti-sycophancy tuning data
+- `data/consolidated/06_lexical_dictionary/` - Lexical dictionary resources
+- `data/staged_fineweb_10mb/` - Staged FineWeb dataset (small)
+- `data/staged_fineweb_100mb/` - Staged FineWeb dataset (large)
+
+### Training & Checkpoints
+- `checkpoints/tool_aligned/` - Tool-aligned checkpoints
+- `checkpoints/recovery/` - Recovery checkpoints
+- `checkpoints/fresh_scratch/` - Fresh scratch model checkpoints
+- `checkpoints/v5_small_local/` - V5 small local checkpoints
+- `checkpoints/v5_compact_local/` - V5 compact local checkpoints
+- `checkpoints/grpo_exploration/` - GRPO exploration checkpoints
+
+### Experiments
+- `experiments/` - Experiment tracking and results:
+  - `minimal_tool_mvp/` - Minimal tool MVP experiments
+  - `pilot_checkpoints/` - Pilot experiment checkpoints
+  - `smoke_test_checkpoints/` - Smoke test checkpoints
+  - `replication_checkpoints/` - Replication checkpoints
+  - `long_horizon_checkpoints/` - Long horizon checkpoints
+  - `probe_25m_checkpoints/` - 25M probe checkpoints
+
+### Evaluation
+- `eval/results/native_pretrained_900k/` - Native pretrained benchmarks
+- `eval/results/native_sft_best/` - Native SFT best results
+- `eval/results/master_diverse_sft/` - Master diverse SFT results
+- `eval/results/master_diverse_sft_2500/` - Extended SFT results
+
+### Infrastructure
+- `deploy/bioflo/sync.php` - BioFlo sync infrastructure
+- `deploy/kaggle/` - Kaggle-based dataset builders:
+  - `deepweb_builder/` - DeepWeb dataset builder
+  - `deepmath_builder/` - DeepMath dataset builder
+  - `deepcode_builder/` - DeepCode dataset builder
+  - `deepsynth_builder/` - DeepSynth dataset builder
+  - `kernel/` - Kernel datasets
+- `colab/` - Colab notebooks for training/recovery
+
+### Documentation & Configuration
+- `context/` - Research documentation:
+  - `AGENTS.md` - Agent operational directives
+  - `v5.md` - V5 architecture specification
+  - `Self-Finetuning_Model_Trainer_Design.md` - SFT trainer design
+  - `GRPO.md` - GRPO implementation details
+  - `pretraining_data_engineering_and_smollm2_curriculum_pipeline.md` - Pretraining pipeline
+  - `full_project_audit.md` - Comprehensive project audit
+  - `CerebroSpheroid_V5_TPU_and_GPU_Training_Optimization.md` - Training optimization guide
+- `benchmarks/` - Benchmark definitions
+- `metrics/` - Performance metrics tracking
+
+### Utilities
+- `autotune/` - Autotuning infrastructure:
+  - `engine.py` - Main autotuning engine
+  - `benchmark.py` - Benchmarking utilities
+  - `architecture.py`, `hardware.py`, `objectives.py` - Autotuning components
+  - `adapters/` - Adapter implementations (base, generic, v5)
+- `cerebro_autotune/` - Cerebro-specific autotuning wrapper
+- `tools/dee/` - Deep tool implementations:
+  - Rust source files (pseudoscience_filter, toxicity_auditor, geopolitical_balancer, etc.)
+  - Python wrappers and examples
+
+## Key Architectural Features
+
+### Concentric Shell Architecture
+- All shells remain fully active and trainable (no frozen layers)
+- Initial gains, SwiGLU weights, intra-norms, radial gains, and inter-shell shortcuts all participate in backpropagation
+- Zero masking of tokens during pretraining - 100% loss-bearing tokens
+
+### Pretraining Curriculum (SmolLM2 Parity)
+Four-stage developmental mixture:
+- Stage 1 (0-55%): 90% English, 10% Code
+- Stage 2 (55-73%): 75% English, 20% Code, 5% Math
+- Stage 3 (73-91%): 70% English, 20% Code, 10% Math
+- Stage 4 (91-100%): 58% English, 24% Code, 14% Math, 4% Synthetic
+
+### Optimization & Regularization
+- SCMER (Selective Cosine-Margin Embedding Regularization) enabled: λ=0.05, m=0.12
+- Active penalty on positive off-diagonal embedding correlations
+
+## Operational Directives (from AGENTS.md)
+
+1. **NO README.md**: Documentation must go in `docs/` or `context/`
+2. **ZERO GOOGLE DRIVE**: No hardcoded Google Drive paths; use local checkpoints
+3. **B16 WEIGHTS ONLY**: Remote uploads must be bare bfloat16 weights without optimizer momentum
+4. **DYNAMIC HF TOKEN**: Fetch from `https://bioflo.in/api/cerebro/sync.php?action=get_config&model=v5_small&device=backup_hf_token`
+5. **NO LOCKED SHELLS**: All shells must remain unlocked and trainable
+
+## Verification Protocol
+Run test suite after any training logic changes:
+```bash
+pytest tests/test_autonomous_smollm2_curriculum.py \
+       tests/test_act_tool_calling_boundary.py \
+       tests/test_stage_transitions_and_chunking.py \
+       tests/test_graded_curriculum.py \
+       tests/test_jax_scmer.py
+```
+
+## Recent Context Updates
+- Date updated: Monday, November 30, 2026

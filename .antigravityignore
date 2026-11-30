@@ -1,0 +1,78 @@
+# Antigravity Context Pruning & Junk Shield (.antigravityignore)
+# Prevents massive context waste on workspace scans and file indexing.
+
+# 1. Checkpoints, Model Weights & Serialized States (5+ GB)
+checkpoints/
+backups/
+experiments/*_checkpoints/
+*.pt
+*.bin
+*.onnx
+*.safetensors
+*.ckpt
+*.npz
+
+# 2. Large Datasets, Binary Tables & Archives (6+ GB)
+data/
+*.parquet
+*.arrow
+*.zip
+*.tar
+*.tar.gz
+*.csv
+*.tsv
+*.sqlite
+*.db
+
+# 3. Build Artifacts, Dependencies & Virtual Envs
+.venv/
+venv/
+ENV/
+target/
+tools/**/target/
+build/
+dist/
+node_modules/
+vendor/
+
+# 4. Lockfiles & Large Dependency Graphs
+Cargo.lock
+package-lock.json
+yarn.lock
+pnpm-lock.yaml
+poetry.lock
+uv.lock
+
+# 5. Bytecode, Pytest & Runtime Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.hf_cache/
+.kaggle_output/
+.qoder/
+.cache/
+
+# 6. Ephemeral Run Outputs, Logs & Dumps
+download.txt
+chat_logs/
+metrics/
+loss_history*.json
+loss_trajectory*.png
+*.log
+
+# 7. Media & Images
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.svg
+*.webp
+*.mp4
+*.wav
+*.mp3
+
+# 8. Scratch Files & Temporary Sandboxes
+scratch/
+private/
+backup/

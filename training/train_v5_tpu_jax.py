@@ -304,7 +304,7 @@ def parse_args(args_list=None):
     # Checkpoint & Cloud Sync
     parser.add_argument("--checkpoint-dir", "--ckpt-dir", dest="checkpoint_dir", type=str, default="/content/checkpoints" if os.path.exists("/content") else "checkpoints/tpu_jax", help="Checkpoint directory")
     parser.add_argument("--scratch_dir", type=str, default="/tmp/cerebro_v5_ckpts", help="Fast local disk for staging")
-    parser.add_argument("--save-interval", "--save-every", dest="save_interval", type=int, default=1000, help="Steps between local checkpoint saves (default: 1000)")
+    parser.add_argument("--save-interval", "--save-every", dest="save_interval", type=int, default=100, help="Steps between local checkpoint saves (default: 1000)")
     parser.add_argument("--periodic_every", type=int, default=5000, help="Steps between milestone archive saves (default: 5000)")
     parser.add_argument("--log-every", "--log_every", dest="log_every", type=int, default=50, help="Steps between console progress lines (default: 50)")
     parser.add_argument("--eval_interval", type=int, default=1000, help="Steps between held-out validation evaluations (default: 1000)")
