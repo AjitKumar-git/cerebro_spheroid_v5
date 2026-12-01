@@ -11,7 +11,7 @@ from src.spheroid_v5 import (
     load_v5_checkpoint_into_torch,
 )
 from src.jax.v5_model import ModelConfigV5 as JAXConfigV5, init_params_v5, training_rollout
-from src.jax.auto_tuner import get_hardware_info
+from autotune.auto_tuner import get_hardware_info
 import jax
 import jax.numpy as jnp
 

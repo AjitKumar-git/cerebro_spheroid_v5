@@ -242,7 +242,7 @@ def test_colab_gpu_notebook_has_valid_cli_args():
 
 def test_jax_gpu_dtype_resolution(monkeypatch):
     import jax.numpy as jnp
-    from src.jax import auto_tuner
+    from autotune import auto_tuner
 
     monkeypatch.setattr(auto_tuner, "get_hardware_info", lambda: {"is_tpu": True, "is_gpu": False, "device_kind": "TPU v5 lite"})
     dt, _ = auto_tuner.resolve_jax_compute_dtype("auto")

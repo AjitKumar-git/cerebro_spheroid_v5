@@ -42,7 +42,7 @@ from .checkpoint import (
 )
 
 from .data_streamer import LinguisticDataStreamer
-from .auto_tuner import run_auto_tuner
+from autotune.auto_tuner import run_auto_tuner
 
 __all__ = [
     "ModelConfigV5",
