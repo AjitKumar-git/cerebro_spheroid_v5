@@ -173,7 +173,12 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
         updated["num_sensory_layers"] = detected_layers
         changed = True
 
-    for flag in ("use_centralized_readout", "use_shell_tap", "use_bidirectional_tracts", "preserve_shell_norm_clamp"):
+    for flag, legacy_default in (
+        ("use_centralized_readout", True),
+        ("use_shell_tap", True),
+        ("use_bidirectional_tracts", False),
+        ("preserve_shell_norm_clamp", True),
+    ):
         if flag in ckpt:
             val = bool(ckpt[flag])
             if val != updated.get(flag):
@@ -184,6 +189,9 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
             if val != updated.get(flag):
                 updated[flag] = val
                 changed = True
+        elif detected_layers == 1 and updated.get(flag) != legacy_default:
+            updated[flag] = legacy_default
+            changed = True
 
     if "top_k_resonance" in ckpt:
         tk_val = int(ckpt["top_k_resonance"])
@@ -193,6 +201,11 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
     elif "top_k_resonance" in saved_cfg:
         tk_val = int(saved_cfg["top_k_resonance"])
         if tk_val != updated.get("top_k_resonance"):
+            updated["top_k_resonance"] = tk_val
+            changed = True
+    elif detected_layers == 1 and updated.get("top_k_resonance") != 16:
+        updated["top_k_resonance"] = 16
+        changed = True
             updated["top_k_resonance"] = tk_val
             changed = True
 
