@@ -22,194 +22,21 @@ import jax.numpy as jnp
 from jax import lax
 
 
-@dataclass
-class ModelConfigV5:
-    """Architectural hyperparameters for CerebroSpheroid V5 JAX execution."""
-    vocab_size: int = 32000
-    surface_dim: int = 768
-    radial_dim: int = 512
-    num_shells: int = 32
-    num_shortcut_tracts: int = 96
-    num_heads: int = 8
-    # New runs use a 4k output-position horizon.  RoPE carries relative
-    # position beyond this learned phase table, so this is no longer a claimed
-    # 32k capacity backed by a 1k-only clock.
-    max_phase_steps: int = 4096
-    sensory_position_steps: int = 1024
-    thinking_cycles: int = 4
-    phase_scale: float = 2.0
-    use_tied_embeddings: bool = True
-    use_swiglu: bool = True
-    use_shell_tap: bool = True
-    use_plan: bool = True
-    use_sensory_self_attn: bool = True
-    num_sensory_layers: int = 1
-    use_rope: bool = True
-    rope_theta: float = 500000.0
-    max_seq_len: int = 32768
-    top_k_resonance: int = 16
-    use_deliberation_probe: bool = True
-    use_per_token_efference: bool = False
-    use_centralized_readout: bool = True
-    use_contractive_deliberation: bool = True
-    contractive_delib_decay: float = 0.75
-    deliberation_early_halt_thresh: float = 0.025
-    use_spectral_core_readout: bool = True
-    spectral_band_splits: Optional[Tuple[int, int, int]] = None
-    use_core_inquiry: bool = True
-    use_dual_evidence_grounding: bool = True
-    sensory_evidence_core_scale: float = 0.05
-    use_core_halting: bool = True
-    deliberation_oscillation_halt: bool = True
-    use_laminar_transport: bool = True
-    use_adaptive_thinking: bool = True
-    max_thinking_cycles: int = 8
-    thinking_halt_threshold: float = 0.75
-    num_mtp_heads: int = 1
-    use_sparse_mot: bool = True
-    top_k_tracts: int = 24
-    use_energy_regularization: bool = True
-    enable_multimodal: bool = True
-    visual_dim: int = 512
-    audio_dim: int = 512
-    num_visual_patches: int = 16
-    image_patch_size: int = 16
-    tool_token_id: Optional[int] = 31
-    act_token_id: Optional[int] = 31
-    think_token_id: Optional[int] = 29
-    think_end_token_id: Optional[int] = 30
-    tool_end_token_id: Optional[int] = 32
-    act_end_token_id: Optional[int] = 32
-    router_loss_weight: float = 0.0
-    energy_reg_weight: float = 0.01
-    use_bidirectional_tracts: bool = False
-    use_sequential_cascade: bool = False
-    use_sensory_core_coupling: bool = False
-    use_parallel_plan_scan: bool = False
-    preserve_shell_norm_clamp: bool = True
-    use_selective_loss: bool = False
-    selective_focal_gamma: float = 0.5
-    selective_noise_cap: float = 8.5
-    z_loss_weight: float = 0.0
+try:
+    from ..v5_config import ModelConfigV5, PRESETS_V5
+except ImportError:
+    from src.v5_config import ModelConfigV5, PRESETS_V5
 
 
-# Register ModelConfigV5 as static PyTree node
-jax.tree_util.register_pytree_node(
-    ModelConfigV5,
-    lambda c: ((), asdict(c)),
-    lambda aux, _: ModelConfigV5(**aux),
-)
-
-
-PRESETS_V5: Dict[str, Dict[str, Any]] = {
-    "v5_small": {
-        "surface_dim": 640,
-        "radial_dim": 256,
-        "num_shells": 16,
-        "num_shortcut_tracts": 40,
-        "num_heads": 8,
-        "top_k_tracts": 16,
-        "thinking_cycles": 4,
-        "phase_scale": 2.0,
-        "use_sensory_self_attn": True,
-        "use_sparse_mot": False,
-        "use_deliberation_probe": False,
-        "use_adaptive_thinking": False,
-        "use_energy_regularization": False,
-        "use_bidirectional_tracts": True,
-    },
-    "tpu_v5e_1": {
-        "surface_dim": 640,
-        "radial_dim": 256,
-        "num_shells": 16,
-        "num_shortcut_tracts": 40,
-        "num_heads": 8,
-        "top_k_tracts": 16,
-        "thinking_cycles": 4,
-        "phase_scale": 2.0,
-        "use_sensory_self_attn": True,
-        "use_sparse_mot": False,
-        "use_deliberation_probe": False,
-        "use_adaptive_thinking": False,
-        "use_energy_regularization": False,
-    },
-    "tpu_v6e_1": {
-        "surface_dim": 640,
-        "radial_dim": 256,
-        "num_shells": 16,
-        "num_shortcut_tracts": 40,
-        "num_heads": 8,
-        "top_k_tracts": 16,
-        "thinking_cycles": 4,
-        "phase_scale": 2.0,
-        "use_sensory_self_attn": True,
-        "use_sparse_mot": False,
-        "use_deliberation_probe": False,
-        "use_adaptive_thinking": False,
-        "use_energy_regularization": False,
-    },
-    "tpu_v6e": {
-        "surface_dim": 640,
-        "radial_dim": 256,
-        "num_shells": 16,
-        "num_shortcut_tracts": 40,
-        "num_heads": 8,
-        "top_k_tracts": 16,
-        "thinking_cycles": 4,
-        "phase_scale": 2.0,
-        "use_sensory_self_attn": True,
-        "use_sparse_mot": False,
-        "use_deliberation_probe": False,
-        "use_adaptive_thinking": False,
-        "use_energy_regularization": False,
-    },
-    "v5_compact_32shells": {
-        "surface_dim": 640,
-        "radial_dim": 256,
-        "num_shells": 32,
-        "num_shortcut_tracts": 96,
-        "num_heads": 8,
-        "top_k_tracts": 24,
-        "thinking_cycles": 4,
-        "phase_scale": 2.0,
-        "use_sensory_self_attn": True,
-        "use_sparse_mot": False,
-        "use_deliberation_probe": False,
-        "use_adaptive_thinking": False,
-        "use_energy_regularization": False,
-        "use_tied_embeddings": True,
-        "use_swiglu": True,
-    },
-    "v5_compact": {
-        "surface_dim": 768,
-        "radial_dim": 512,
-        "num_shells": 32,
-        "num_shortcut_tracts": 96,
-        "num_heads": 8,
-        "thinking_cycles": 4,
-        "phase_scale": 2.0,
-    },
-    "v5_base": {
-        "surface_dim": 1024,
-        "radial_dim": 768,
-        "num_shells": 48,
-        "num_shortcut_tracts": 160,
-        "num_heads": 16,
-        "thinking_cycles": 4,
-        "phase_scale": 2.0,
-    },
-    "v5_test": {
-        "vocab_size": 2048,
-        "surface_dim": 128,
-        "radial_dim": 64,
-        "num_shells": 8,
-        "num_shortcut_tracts": 8,
-        "num_heads": 4,
-        "max_phase_steps": 128,
-        "thinking_cycles": 2,
-        "phase_scale": 2.0,
-    },
-}
+# Register ModelConfigV5 as static PyTree node (guard against duplicate registration on reload)
+try:
+    jax.tree_util.register_pytree_node(
+        ModelConfigV5,
+        lambda c: ((), asdict(c)),
+        lambda aux, _: ModelConfigV5(**aux),
+    )
+except ValueError:
+    pass
 
 
 def rms_norm(x: jnp.ndarray, weight: jnp.ndarray, eps: float = 1e-6) -> jnp.ndarray:

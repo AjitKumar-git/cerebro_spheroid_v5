@@ -324,6 +324,20 @@ def _apply_spheroid_grads(
     eff_margin = neg_cov_margin if neg_cov_margin is not None else scmer_margin
     eff_pairs = neg_cov_pair_samples if neg_cov_pair_samples is not None else scmer_pair_samples
 
+    if param_masks is not None:
+        grads = {
+            k: (g * param_masks[k] if (k in param_masks and jnp.issubdtype(g.dtype, jnp.inexact)) else g)
+            for k, g in grads.items()
+        }
+
+    # Clip task gradients first so periodic SCMER updates never attenuate shell/attention updates
+    grad_norm = jnp.sqrt(
+        sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in grads.values() if jnp.issubdtype(g.dtype, jnp.inexact))
+    )
+    is_finite = jnp.isfinite(grad_norm)
+    clip_scale = jnp.where(is_finite, jnp.minimum(1.0, grad_clip_norm / (grad_norm + 1e-6)), 0.0)
+    clipped_grads = jax.tree_util.tree_map(lambda g: g * clip_scale if jnp.issubdtype(g.dtype, jnp.inexact) else g, grads)
+
     scmer_token_ids, scmer_grad_rows, scmer_loss = _scmer_grad(
         p,
         opt_s,
@@ -333,23 +347,14 @@ def _apply_spheroid_grads(
         margin=eff_margin,
         pair_samples=eff_pairs,
     )
-    if eff_lambda > 0.0 and "sensory.embedding.weight" in grads:
-        grads = dict(grads)
+    if eff_lambda > 0.0 and "sensory.embedding.weight" in clipped_grads:
+        clipped_grads = dict(clipped_grads)
         k = "sensory.embedding.weight"
-        # Sparse scatter-add directly onto existing task gradient buffer:
-        grads[k] = grads[k].astype(jnp.float32).at[scmer_token_ids].add(scmer_grad_rows)
-    if param_masks is not None:
-        grads = {
-            k: (g * param_masks[k] if (k in param_masks and jnp.issubdtype(g.dtype, jnp.inexact)) else g)
-            for k, g in grads.items()
-        }
-
-    grad_norm = jnp.sqrt(
-        sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in grads.values() if jnp.issubdtype(g.dtype, jnp.inexact))
-    )
-    is_finite = jnp.isfinite(grad_norm)
-    clip_scale = jnp.where(is_finite, jnp.minimum(1.0, grad_clip_norm / (grad_norm + 1e-6)), 0.0)
-    clipped_grads = jax.tree_util.tree_map(lambda g: g * clip_scale if jnp.issubdtype(g.dtype, jnp.inexact) else g, grads)
+        safe_scmer_rows = jnp.where(is_finite, scmer_grad_rows, 0.0)
+        updated_emb_grad = clipped_grads[k].astype(jnp.float32).at[scmer_token_ids].add(safe_scmer_rows)
+        if param_masks is not None and k in param_masks:
+            updated_emb_grad = updated_emb_grad * param_masks[k]
+        clipped_grads[k] = updated_emb_grad
 
     def _apply_step():
         cur_step = opt_s["step"] + 1
@@ -387,7 +392,7 @@ def _apply_spheroid_grads(
                 # Recurrent manifold weights are bounded by contractive spectral clamp; exempt from weight decay
                 decay_factor = 0.0 if k in RECURRENT_KEYS else weight_decay
                 p_decayed = p_f32 * (1.0 - base_lr * decay_factor)
-                O = zeropower_via_newtonschulz5_jax(m_new, steps=2).astype(jnp.float32)
+                O = zeropower_via_newtonschulz5_jax(m_new, steps=3).astype(jnp.float32)
 
                 rows = param.shape[-2]
                 cols = param.shape[-1]
@@ -477,7 +482,7 @@ def _apply_spheroid_grads(
         u_ratio_m = jnp.sqrt(sq_diff_m / (sq_norm_m + 1e-8))
         u_ratio_v = jnp.sqrt(sq_diff_v / (sq_norm_v + 1e-8))
         u_ratio_1d = jnp.sqrt(sq_diff_1d / (sq_norm_1d + 1e-8))
-        was_clipped = jnp.where(grad_norm > 1.0, 1.0, 0.0)
+        was_clipped = jnp.where(grad_norm > grad_clip_norm, 1.0, 0.0)
         was_skipped = jnp.where(params_finite, 0.0, 1.0)
 
         step_diag = {

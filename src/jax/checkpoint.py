@@ -841,13 +841,16 @@ class AsyncCheckpointManager:
         target_slot = "best" if "best" in filename else ("step" if "step_" in filename else "latest")
         is_critical = (target_slot in ("best", "step")) or ("converged" in filename)
 
-        with self._active_lock:
-            if block_if_busy and self._active_future is not None and not self._active_future.done():
+        if block_if_busy:
+            with self._active_lock:
+                active_fut = self._active_future
+            if active_fut is not None and not active_fut.done():
                 try:
-                    self._active_future.result()
+                    active_fut.result()
                 except Exception as err:
                     print(f"⚠️ [AsyncCheckpoint] Previous write warning: {err}")
 
+        with self._active_lock:
             # Transfer device tensors to host RAM
             params_cpu = jax.device_get(params)
             buffers_cpu = jax.device_get(buffers)

@@ -221,7 +221,7 @@ def parse_args(args_list=None):
     parser.add_argument("--prompt_len", type=int, default=256, help="Prompt context length (default: 256)")
     parser.add_argument("--total_window", type=int, default=None, help="Total sequence budget for elastic sliding window (default: prompt_len + seq_len)")
     parser.add_argument("--elastic_window", action=argparse.BooleanOptionalAction, default=True, help="Enable complementary context/target buckets")
-    parser.add_argument("--context-curriculum", action=argparse.BooleanOptionalAction, default=True, help="Grow context window through 512, 1024, 2048, and 4096 token stages")
+    parser.add_argument("--context-curriculum", action=argparse.BooleanOptionalAction, default=False, help="Grow context window through curriculum stages (default: False, fixed 2048)")
     parser.add_argument("--context-stage-steps", type=int, default=100000, help="Steps per context stage (default: 100,000 steps/stage across 512, 1024, 2048, 4096)")
     parser.add_argument("--min-context-window", "--min_context_window", dest="min_context_window", type=int, default=512, help="Minimum context window stage for curriculum (default: 512, set 1024 to start at 1024)")
     parser.add_argument("--use-rope", "--use_rope", dest="use_rope", action=argparse.BooleanOptionalAction, default=True, help="Use rotary Q/K positions for new long-context training runs (default: True)")
@@ -1143,13 +1143,13 @@ def main(args=None):
     max_curriculum_window = args.total_window
     if max_curriculum_window is None:
         if getattr(args, "context_curriculum", False):
-            max_curriculum_window = 4096  # Curriculum defaults to advancing through the full 4K horizon
+            max_curriculum_window = 2048  # Fixed 2048-token horizon for optimal TPU throughput
         else:
-            max_curriculum_window = args.prompt_len + args.seq_len
+            max_curriculum_window = 2048
     if getattr(args, "target_seq_len", None) is not None:
         max_curriculum_window = max(max_curriculum_window, args.prompt_len + args.target_seq_len)
 
-    context_stages = [w for w in [512, 1024, 2048, 4096] if w >= min_curriculum_window and w <= max_curriculum_window]
+    context_stages = [w for w in [2048] if w >= min_curriculum_window and w <= max_curriculum_window]
     if not context_stages:
         context_stages = [max_curriculum_window]
 
