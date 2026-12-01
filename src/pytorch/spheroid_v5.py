@@ -3167,16 +3167,16 @@ def infer_v5_config_from_state_dict(
         # Older TPU checkpoints never applied RoPE.  New TPU runs persist this
         # explicit flag so PyTorch inference preserves their trained attention
         # geometry instead of silently disabling it.
-        cfg_kwargs["use_rope"] = bool(meta.get("use_rope", False))
-        cfg_kwargs["top_k_resonance"] = 0
+        cfg_kwargs["use_rope"] = bool(meta.get("use_rope", True))
+        cfg_kwargs["top_k_resonance"] = int(meta.get("top_k_resonance", 16))
         cfg_kwargs["use_deliberation_probe"] = bool("core.deliberation_probe.weight" in raw_state or "deliberation_probe.weight" in raw_state)
         cfg_kwargs["use_adaptive_thinking"] = bool("core.halting_gate.weight" in raw_state or "halting_gate.weight" in raw_state)
         cfg_kwargs["use_sparse_mot"] = False
         cfg_kwargs["use_energy_regularization"] = False
     elif saved_cfg is None and raw_state:
         if preset_name in ("v5_small", "tpu_v5e_1", "tpu_v6e_1"):
-            cfg_kwargs["use_rope"] = False
-            cfg_kwargs["top_k_resonance"] = 0
+            cfg_kwargs["use_rope"] = True
+            cfg_kwargs["top_k_resonance"] = 16
         if "sensory_dnn.out_self.weight" not in raw_state:
             cfg_kwargs["use_sensory_self_attn"] = False
         if "volumetric_core.tract_router.weight" not in raw_state:

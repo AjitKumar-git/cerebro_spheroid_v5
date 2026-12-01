@@ -237,8 +237,8 @@ def parse_args(args_list=None):
     parser.add_argument("--context-stage-steps", type=int, default=100000, help="Steps per context stage (default: 100,000 steps/stage across 512, 1024, 2048)")
     parser.add_argument("--min-context-window", "--min_context_window", dest="min_context_window", type=int, default=512, help="Minimum context window stage for curriculum (default: 512, set 1024 to start at 1024)")
     parser.add_argument("--use-rope", "--use_rope", dest="use_rope", action=argparse.BooleanOptionalAction, default=True, help="Use rotary Q/K positions for new long-context training runs (default: True)")
-    parser.add_argument("--max-phase-steps", "--max_phase_steps", dest="max_phase_steps", type=int, default=4096, help="Learned output phase-clock horizon for new runs (default: 4096)")
-    parser.add_argument("--sensory-position-steps", "--sensory_position_steps", dest="sensory_position_steps", type=int, default=4096, help="Learned sensory positional embedding steps (default: 4096)")
+    parser.add_argument("--max-phase-steps", "--max_phase_steps", dest="max_phase_steps", type=int, default=2048, help="Learned output phase-clock horizon for new runs (default: 2048)")
+    parser.add_argument("--sensory-position-steps", "--sensory_position_steps", dest="sensory_position_steps", type=int, default=2048, help="Learned sensory positional embedding steps (default: 2048)")
 
     # Learning Rate & Optimization
     parser.add_argument("--lr", type=float, default=2e-3, help="Peak Spheroid learning rate (default: 2e-3)")
@@ -394,8 +394,12 @@ def parse_args(args_list=None):
         arg == "--effective-batch-size" or arg == "--effective_batch_size" or arg.startswith("--effective-batch-size=") or arg.startswith("--effective_batch_size=")
         for arg in raw_args
     )
+    parsed.seq_len = min(int(parsed.seq_len), 2048)
+    parsed.max_phase_steps = min(int(parsed.max_phase_steps), 2048)
+    parsed.sensory_position_steps = min(int(parsed.sensory_position_steps), 2048)
     if parsed.total_window is None:
         parsed.total_window = parsed.prompt_len + parsed.seq_len
+    parsed.total_window = min(int(parsed.total_window), 2048)
     return parsed
 
 

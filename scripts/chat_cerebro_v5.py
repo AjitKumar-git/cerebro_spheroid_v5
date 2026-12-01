@@ -77,6 +77,7 @@ class CerebroChatSession:
         repetition_penalty: float = 1.25,
         max_new_tokens: int = 256,
         show_thinking: bool = True,
+        raw_prompt: bool = False,
     ):
         self.model = model
         self.tokenizer = tokenizer
@@ -87,6 +88,7 @@ class CerebroChatSession:
         self.repetition_penalty = repetition_penalty
         self.max_new_tokens = max_new_tokens
         self.show_thinking = show_thinking
+        self.raw_prompt = raw_prompt
         self.tri_head_mode = True
         self.history: List[Dict[str, str]] = []
 
@@ -166,6 +168,7 @@ class CerebroChatSession:
                 device=self.device,
                 strict_act=False,
                 return_parsed=True,
+                raw_prompt=self.raw_prompt,
             )
 
         # Sensory Afference ReAct Loop: Execute Action and Ground Answer
@@ -217,7 +220,7 @@ class CerebroChatSession:
         return parsed, elapsed, speed, tok_count
 
 
-def interactive_chat_loop(checkpoint_path: str, thinking_cycles: int = 4, temperature: float = 0.6):
+def interactive_chat_loop(checkpoint_path: str, thinking_cycles: int = 4, temperature: float = 0.6, raw_prompt: bool = False):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tokenizer = build_tokenizer("data/tokenizer")
 
@@ -228,6 +231,7 @@ def interactive_chat_loop(checkpoint_path: str, thinking_cycles: int = 4, temper
         device=device,
         thinking_cycles=thinking_cycles,
         temperature=temperature,
+        raw_prompt=raw_prompt,
     )
 
     print("\n" + "=" * 80)
@@ -412,9 +416,10 @@ def main():
     parser.add_argument("--checkpoint", type=str, default=default_ckpt, help="Path to checkpoint")
     parser.add_argument("--cycles", type=int, default=4, help="Subconscious deliberation cycles (1-8)")
     parser.add_argument("--temp", type=float, default=0.6, help="Sampling temperature")
+    parser.add_argument("--raw", action="store_true", help="Bypass ChatML/<think> formatting for base pretrained checkpoints")
     args = parser.parse_args()
 
-    interactive_chat_loop(args.checkpoint, thinking_cycles=args.cycles, temperature=args.temp)
+    interactive_chat_loop(args.checkpoint, thinking_cycles=args.cycles, temperature=args.temp, raw_prompt=args.raw)
 
 
 if __name__ == "__main__":
