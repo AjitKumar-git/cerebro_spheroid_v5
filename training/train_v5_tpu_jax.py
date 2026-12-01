@@ -136,7 +136,7 @@ def apply_from_scratch_arch_upgrades(cfg_kwargs: Dict[str, Any], args: Any) -> D
         cfg_kwargs["use_shell_tap"] = True
         cfg_kwargs["use_bidirectional_tracts"] = True
         cfg_kwargs["use_sensory_core_coupling"] = False
-        cfg_kwargs["use_parallel_plan_scan"] = True
+        cfg_kwargs.setdefault("use_parallel_plan_scan", False)
         cfg_kwargs["use_sequential_cascade"] = False
         cfg_kwargs["top_k_resonance"] = 0
         cfg_kwargs["preserve_shell_norm_clamp"] = False
@@ -146,7 +146,7 @@ def apply_from_scratch_arch_upgrades(cfg_kwargs: Dict[str, Any], args: Any) -> D
         cfg_kwargs["use_bidirectional_tracts"] = bool(getattr(args, "use_bidirectional_tracts", False))
         cfg_kwargs["use_sequential_cascade"] = False
         cfg_kwargs["use_sensory_core_coupling"] = False
-        cfg_kwargs["use_parallel_plan_scan"] = True
+        cfg_kwargs.setdefault("use_parallel_plan_scan", False)
         cfg_kwargs.setdefault("preserve_shell_norm_clamp", True)
     return cfg_kwargs
 
@@ -177,6 +177,7 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
         ("use_centralized_readout", True),
         ("use_shell_tap", True),
         ("use_bidirectional_tracts", False),
+        ("use_parallel_plan_scan", False),
         ("preserve_shell_norm_clamp", True),
     ):
         if flag in ckpt:

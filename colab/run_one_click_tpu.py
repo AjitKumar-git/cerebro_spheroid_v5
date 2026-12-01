@@ -111,10 +111,10 @@ def main():
         elastic_window=False,                  # Pure contiguous 100% loss-bearing sequences (zero prompt masking)
         thinking_cycles=4,                     # Matches v5_compact preset deliberation depth
         min_context_window=512,                # Stage 0: 512 tokens
-        context_stage_steps=100_000,           # Curriculum stages: 512, 1024, 2048, 4096 (100k steps/stage)
-        total_window=4096,                     # Max horizon
-        sensory_position_steps=4096,           # Learned position step horizon
-        max_phase_steps=4096,                  # Learned phase clock horizon
+        context_stage_steps=100_000,           # Curriculum stages: 512, 1024, 2048 (100k steps/stage)
+        total_window=2048,                     # Max horizon
+        sensory_position_steps=2048,           # Learned position step horizon
+        max_phase_steps=2048,                  # Learned phase clock horizon
         checkpoint_dir=ckpt_dir,               # Checkpoint destination
         cloud_sync=True,                       # Bioflo.in bi-directional live sync
         cloud_weights_only=True,               # Option A: ~229 MB lightweight fast uploads (2.9s)
