@@ -146,7 +146,7 @@ def apply_from_scratch_arch_upgrades(cfg_kwargs: Dict[str, Any], args: Any) -> D
         cfg_kwargs["use_bidirectional_tracts"] = bool(getattr(args, "use_bidirectional_tracts", False))
         cfg_kwargs["use_sequential_cascade"] = False
         cfg_kwargs["use_sensory_core_coupling"] = False
-        cfg_kwargs.setdefault("use_parallel_plan_scan", False)
+        cfg_kwargs["use_parallel_plan_scan"] = True
         cfg_kwargs.setdefault("preserve_shell_norm_clamp", True)
     return cfg_kwargs
 
@@ -173,7 +173,7 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
         updated["num_sensory_layers"] = detected_layers
         changed = True
 
-    for flag in ("use_centralized_readout", "use_shell_tap", "use_bidirectional_tracts", "use_parallel_plan_scan", "preserve_shell_norm_clamp"):
+    for flag in ("use_centralized_readout", "use_shell_tap", "use_bidirectional_tracts", "preserve_shell_norm_clamp"):
         if flag in ckpt:
             val = bool(ckpt[flag])
             if val != updated.get(flag):
