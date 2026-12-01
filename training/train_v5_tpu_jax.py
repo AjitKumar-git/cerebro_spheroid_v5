@@ -206,8 +206,6 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
     elif detected_layers == 1 and updated.get("top_k_resonance") != 16:
         updated["top_k_resonance"] = 16
         changed = True
-            updated["top_k_resonance"] = tk_val
-            changed = True
 
     return updated, changed
 
