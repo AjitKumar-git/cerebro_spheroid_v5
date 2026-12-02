@@ -350,10 +350,16 @@ def test_jax_to_torch_state_dict_bidirectional_adaptation():
 
 
 def test_context_curriculum_stages_and_step_progression():
-    """Verifies that 512 context is preserved as Stage 0 and stages advance every 100k steps."""
+    """Verifies that default horizon is fixed at 2048 from step 0 and explicit curriculum stages advance every 100k steps."""
     from training.train_v5_tpu_jax import parse_args
 
-    args = parse_args([])
+    default_args = parse_args([])
+    assert default_args.seq_len == 2048
+    assert default_args.total_window == 2048
+    assert default_args.min_context_window == 2048
+    assert default_args.context_curriculum is False
+
+    args = parse_args(["--min-context-window", "512"])
     assert args.min_context_window == 512
     assert args.context_stage_steps == 100000
 

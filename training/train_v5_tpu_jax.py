@@ -140,6 +140,7 @@ def apply_from_scratch_arch_upgrades(cfg_kwargs: Dict[str, Any], args: Any) -> D
         cfg_kwargs["use_sequential_cascade"] = False
         cfg_kwargs["top_k_resonance"] = 0
         cfg_kwargs["preserve_shell_norm_clamp"] = False
+        cfg_kwargs["use_core_halting"] = False
     else:
         if explicit_layers is not None:
             cfg_kwargs["num_sensory_layers"] = int(explicit_layers)
@@ -182,29 +183,29 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
     ):
         if flag in ckpt:
             val = bool(ckpt[flag])
-            if val != updated.get(flag):
+            if val != updated.get(flag, legacy_default):
                 updated[flag] = val
                 changed = True
         elif flag in saved_cfg:
             val = bool(saved_cfg[flag])
-            if val != updated.get(flag):
+            if val != updated.get(flag, legacy_default):
                 updated[flag] = val
                 changed = True
-        elif detected_layers == 1 and updated.get(flag) != legacy_default:
+        elif detected_layers == 1 and updated.get(flag, legacy_default) != legacy_default:
             updated[flag] = legacy_default
             changed = True
 
     if "top_k_resonance" in ckpt:
         tk_val = int(ckpt["top_k_resonance"])
-        if tk_val != updated.get("top_k_resonance"):
+        if tk_val != updated.get("top_k_resonance", 16):
             updated["top_k_resonance"] = tk_val
             changed = True
     elif "top_k_resonance" in saved_cfg:
         tk_val = int(saved_cfg["top_k_resonance"])
-        if tk_val != updated.get("top_k_resonance"):
+        if tk_val != updated.get("top_k_resonance", 16):
             updated["top_k_resonance"] = tk_val
             changed = True
-    elif detected_layers == 1 and updated.get("top_k_resonance") != 16:
+    elif detected_layers == 1 and updated.get("top_k_resonance", 16) != 16:
         updated["top_k_resonance"] = 16
         changed = True
 
@@ -226,16 +227,16 @@ def parse_args(args_list=None):
     parser.add_argument("--max-batch-size", "--max_batch_size", dest="max_batch_size", type=int, default=None, help="Optional cap on auto-tuned per-TPU batch size (e.g., 64)")
     parser.add_argument("--grad-accum", "--grad_accum", dest="grad_accum", type=int, default=1, help="Gradient accumulation micro-steps per optimizer update")
     parser.add_argument("--multi-tpu", "--multi_tpu", dest="multi_tpu", type=str, default="auto", choices=["auto", "local_sgd", "single"], help="Multi-TPU execution mode ('auto'/'local_sgd' uses all TPUs with 1 step per TPU)")
-    parser.add_argument("--local-steps", "--local_steps", dest="local_steps", type=int, default=4, help="Sequential local optimizer steps per TPU before pmean parameter merge (default: 4)")
-    parser.add_argument("--seq-len", "--target_len", dest="seq_len", type=int, default=512, help="Target response sequence length (default: 512 for deep reasoning)")
-    parser.add_argument("--target-seq-len", "--target_seq_len", dest="target_seq_len", type=int, default=None, help="Target sequence length to transition toward (e.g. 512 or 1024)")
+    parser.add_argument("--local-steps", "--local_steps", dest="local_steps", type=int, default=2, help="Sequential local optimizer steps per TPU before pmean parameter merge (default: 2)")
+    parser.add_argument("--seq-len", "--target_len", dest="seq_len", type=int, default=2048, help="Target response sequence length (default: 2048)")
+    parser.add_argument("--target-seq-len", "--target_seq_len", dest="target_seq_len", type=int, default=None, help="Target sequence length to transition toward (e.g. 2048)")
     parser.add_argument("--seq-transition-steps", "--seq_transition_steps", dest="seq_transition_steps", type=int, default=0, help="Steps over which to transition sequence length (0 = immediate transition to target_seq_len)")
     parser.add_argument("--prompt_len", type=int, default=256, help="Prompt context length (default: 256)")
-    parser.add_argument("--total_window", type=int, default=None, help="Total sequence budget for elastic sliding window (default: prompt_len + seq_len)")
+    parser.add_argument("--total_window", type=int, default=2048, help="Total sequence budget (default: 2048 from step 0)")
     parser.add_argument("--elastic_window", action=argparse.BooleanOptionalAction, default=True, help="Enable complementary context/target buckets")
-    parser.add_argument("--context-curriculum", action=argparse.BooleanOptionalAction, default=False, help="Grow context window through curriculum stages (default: False, fixed 2048)")
-    parser.add_argument("--context-stage-steps", type=int, default=100000, help="Steps per context stage (default: 100,000 steps/stage across 512, 1024, 2048)")
-    parser.add_argument("--min-context-window", "--min_context_window", dest="min_context_window", type=int, default=512, help="Minimum context window stage for curriculum (default: 512, set 1024 to start at 1024)")
+    parser.add_argument("--context-curriculum", action=argparse.BooleanOptionalAction, default=False, help="Grow context window through curriculum stages (default: False, fixed 2048 from step 0)")
+    parser.add_argument("--context-stage-steps", type=int, default=100000, help="Steps per context stage (default: 100,000 steps/stage)")
+    parser.add_argument("--min-context-window", "--min_context_window", dest="min_context_window", type=int, default=2048, help="Minimum context window stage for curriculum (default: 2048)")
     parser.add_argument("--use-rope", "--use_rope", dest="use_rope", action=argparse.BooleanOptionalAction, default=True, help="Use rotary Q/K positions for new long-context training runs (default: True)")
     parser.add_argument("--max-phase-steps", "--max_phase_steps", dest="max_phase_steps", type=int, default=2048, help="Learned output phase-clock horizon for new runs (default: 2048)")
     parser.add_argument("--sensory-position-steps", "--sensory_position_steps", dest="sensory_position_steps", type=int, default=2048, help="Learned sensory positional embedding steps (default: 2048)")
@@ -263,7 +264,7 @@ def parse_args(args_list=None):
     parser.add_argument("--neg-cov-interval", "--neg_cov_interval", dest="neg_cov_interval", type=int, default=None, help="Alias for --scmer-interval")
 
     # Model & Precision
-    parser.add_argument("--preset", type=str, default="auto", choices=["auto", "v5_small", "v5_compact_32shells", "v5_compact", "v5_base", "v5_test", "tpu_v5e_1", "tpu_v6e_1", "tpu_v6e"], help="Model preset (default: auto -> auto-detects tpu_v6e_1 / tpu_v5e_1)")
+    parser.add_argument("--preset", type=str, default="auto", choices=["auto", "v5_small", "v5_compact", "v5_base", "v5_test", "tpu_v5e_1", "tpu_v6e_1", "tpu_v6e"], help="Model preset (default: auto -> auto-detects tpu_v6e_1 / tpu_v5e_1)")
     parser.add_argument("--vocab-size", "--vocab_size", dest="vocab_size", type=int, default=None, help="Optional model vocabulary size override (default: preset vocab_size)")
     parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="Matrix execution precision ('auto' selects bf16 on TPU)")
     parser.add_argument("--remat", type=str, default="true", choices=["true", "false", "auto"], help="Activation remat scan to minimize HBM footprint (default: true)")
@@ -284,7 +285,7 @@ def parse_args(args_list=None):
     parser.add_argument("--schedule_steps", type=int, default=0, help="Steps to anneal from teacher-forcing down to min_sampling_p (default: 0)")
     parser.add_argument("--min_sampling_p", type=float, default=1.0, help="Minimum teacher sampling floor (default: 1.0 for teacher-forcing)")
     parser.add_argument("--pitfall_prob", type=float, default=0.15, help="Probability of exploring counterfactual/pitfall thoughts during deliberation (default: 0.15)")
-    parser.add_argument("--loss_window_governor", action=argparse.BooleanOptionalAction, default=True, help="Automatically clamp deliberation and float sampling_p back to 1.0 if loss climbs above window ceiling")
+    parser.add_argument("--loss_window_governor", action=argparse.BooleanOptionalAction, default=False, help="Automatically clamp deliberation and float sampling_p back to 1.0 if loss climbs above window ceiling (default: False)")
     parser.add_argument("--loss_ceiling", type=float, default=3.25, help="Upper loss boundary: if smoothed loss exceeds this, restore full (100%%) teacher forcing to prevent loss climb (default: 3.25)")
     parser.add_argument("--loss_floor", type=float, default=2.80, help="Lower loss boundary: if smoothed loss is at/below this, permit full deliberation at min_sampling_p (default: 2.80)")
     parser.add_argument("--loss_lr_damping", action=argparse.BooleanOptionalAction, default=True, help="Damp learning rate when loss is climbing towards ceiling to prevent optimizer overshoot")
@@ -352,12 +353,7 @@ def parse_args(args_list=None):
     parser.add_argument("--reset_best", action="store_true", default=False, help="Reset best validation loss tracker")
     parser.add_argument("--from-scratch", "--from_scratch", dest="from_scratch", action="store_true", default=False, help="Start clean from Step 0 without loading any checkpoint")
     parser.add_argument("--effective-batch-size", "--effective_batch_size", dest="effective_batch_size", type=int, default=256, help="Target global effective batch size (default: 256 for TPU v5e-1, supports 128 / 126; automatically computes grad_accum)")
-    parser.add_argument("--target-tokens", "--target_tokens", dest="target_tokens", type=int, default=200_000_000_000, help="Target token ingestion budget for campaign (default: 200,000,000,000 tokens)")
-    parser.add_argument("--auto-reasoning-transition", "--auto_reasoning_transition", dest="auto_reasoning_transition", action=argparse.BooleanOptionalAction, default=True, help="Automatically transition from pretraining to deep reasoning curriculum after reaching milestone tokens (default: True)")
-    parser.add_argument("--reasoning-transition-tokens", "--reasoning_transition_tokens", dest="reasoning_transition_tokens", type=int, default=41_400_000_000, help="Cumulative token milestone to trigger automatic transition to deep reasoning (default: 41,400,000,000 tokens)")
-    parser.add_argument("--final-campaign-tokens", "--final_campaign_tokens", dest="final_campaign_tokens", type=int, default=50_000_000_000, help="Extended token budget target for deep reasoning campaign (default: 50,000,000,000 tokens)")
-    parser.add_argument("--reasoning-max-lr", "--reasoning_max_lr", dest="reasoning_max_lr", type=float, default=2e-4, help="Conservative peak learning rate during Deep Reasoning Stage 2 to prevent forgetting Stage 1 foundations (default: 2e-4)")
-    parser.add_argument("--reasoning-min-lr", "--reasoning_min_lr", dest="reasoning_min_lr", type=float, default=3e-5, help="Annealed learning rate floor during Deep Reasoning Stage 2 (default: 3e-5)")
+    parser.add_argument("--target-tokens", "--target_tokens", dest="target_tokens", type=int, default=41_400_000_000, help="Target token ingestion budget for campaign (default: 41,400,000,000 tokens)")
     parser.add_argument("--init_from_checkpoint", "--init-from-checkpoint", dest="init_from_checkpoint", type=str, default=None, help="Base foundation checkpoint to load weights from (e.g. step900k)")
     parser.add_argument("--reset_step_counter", "--reset-step-counter", dest="reset_step_counter", action="store_true", default=False, help="Reset step counter to 0 after loading base weights to start new campaign from scratch")
     parser.add_argument("--target-eval-loss", "--target_eval_loss", dest="target_eval_loss", type=float, default=1.60, help="Target held-out evaluation loss for convergence early stopping (default: 1.60)")
@@ -1039,21 +1035,24 @@ def main(args=None):
             # Only if no active preset checkpoint exists, check for explicit foundation checkpoint
             candidate_init = getattr(args, "init_from_checkpoint", None)
             if candidate_init:
+                repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                parent_dir = os.path.dirname(repo_root)
+                archive_dir = os.path.join(parent_dir, "cerebro_checkpoints_archive")
                 candidate_paths = [
                     candidate_init,
                     os.path.join(args.checkpoint_dir, candidate_init),
                     os.path.join(args.checkpoint_dir, f"{candidate_init}.pt"),
                     os.path.join("checkpoints", candidate_init),
                     os.path.join("checkpoints", f"{candidate_init}.pt"),
-                    os.path.join("/home/ajit/Documents/Startup/Active_Development/cerebro_checkpoints_archive", candidate_init),
-                    os.path.join("/home/ajit/Documents/Startup/Active_Development/cerebro_checkpoints_archive", f"{candidate_init}.pt"),
-                    os.path.join("/home/ajit/Documents/Startup/Active_Development/cerebro_checkpoints_archive/archived_v5_small_runs", candidate_init),
-                    os.path.join("/home/ajit/Documents/Startup/Active_Development/cerebro_checkpoints_archive/archived_v5_small_runs", f"{candidate_init}.pt"),
-                    "/home/ajit/Documents/Startup/Active_Development/cerebro_checkpoints_archive/archived_v5_small_runs/v5_small_latest_step900k.pt"
+                    os.path.join(repo_root, "checkpoints", candidate_init),
+                    os.path.join(repo_root, "checkpoints", f"{candidate_init}.pt"),
+                    os.path.join(archive_dir, candidate_init),
+                    os.path.join(archive_dir, f"{candidate_init}.pt"),
+                    os.path.join(archive_dir, "archived_v5_small_runs", candidate_init),
+                    os.path.join(archive_dir, "archived_v5_small_runs", f"{candidate_init}.pt"),
+                    os.path.join(archive_dir, "archived_v5_small_runs", "v5_small_latest_step900k.pt")
                     if ("900" in str(candidate_init)) else None,
-                    "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_latest_step900k.pt"
-                    if ("900" in str(candidate_init)) else None,
-                    "/home/ajit/Documents/Startup/Active_Development/reasoning_agent/checkpoints/v5_small_latest_step900k.pt"
+                    os.path.join(repo_root, "checkpoints", "v5_small_latest_step900k.pt")
                     if ("900" in str(candidate_init)) else None,
                 ]
                 for p in candidate_paths:
@@ -1154,16 +1153,11 @@ def main(args=None):
         last_eval_loss = float("inf")
         print("🔄 [Benchmark Recalibration] Reset best_eval_loss tracker baseline.")
 
-    # 5. Context Stage Curriculum & Horizon Sizing
-    min_curriculum_window = int(getattr(args, "min_context_window", 512) or 512)
-    max_curriculum_window = args.total_window
-    if max_curriculum_window is None:
-        if getattr(args, "context_curriculum", False):
-            max_curriculum_window = 2048  # Fixed 2048-token horizon for optimal TPU throughput
-        else:
-            max_curriculum_window = 2048
+    # 5. Context Stage Curriculum & Horizon Sizing (Fixed 2048 from Step 0 by default)
+    min_curriculum_window = min(2048, int(getattr(args, "min_context_window", 2048) or 2048))
+    max_curriculum_window = min(2048, int(args.total_window or 2048))
     if getattr(args, "target_seq_len", None) is not None:
-        max_curriculum_window = max(max_curriculum_window, args.prompt_len + args.target_seq_len)
+        max_curriculum_window = min(2048, max(max_curriculum_window, args.prompt_len + args.target_seq_len))
 
     context_stages = [w for w in [2048] if w >= min_curriculum_window and w <= max_curriculum_window]
     if not context_stages:
@@ -1180,7 +1174,7 @@ def main(args=None):
     else:
         context_stage_steps = max(1, args.total_steps)
         active_stage_idx = 0
-        args.total_window = max(min_curriculum_window, args.total_window or min_curriculum_window)
+        args.total_window = max(min_curriculum_window, min(2048, args.total_window or 2048))
 
     is_pretrain_source = args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain")
     if is_pretrain_source:
@@ -1818,7 +1812,7 @@ def main(args=None):
                 else:
                     cur_tok = float(cumulative_tokens_holder[0]) if "cumulative_tokens_holder" in locals() and cumulative_tokens_holder else 0.0
                     if cur_tok < 15_700_000_000:
-                        weights_req = {"broad_web": 0.90, "code": 0.10}
+                        weights_req = {"edu_academic": 0.90, "code": 0.10}
                     elif cur_tok < 31_400_000_000:
                         weights_req = {"edu_academic": 0.75, "code": 0.20, "math": 0.05}
                     elif cur_tok < 36_400_000_000:
@@ -2190,11 +2184,6 @@ def main(args=None):
     last_successful_step = step
     training_error: Optional[Exception] = None
     target_token_budget = getattr(args, "target_tokens", None)
-    in_deep_reasoning_phase = False
-    reasoning_transition_step = None
-    auto_reasoning_trans = getattr(args, "auto_reasoning_transition", True)
-    reasoning_trans_tokens = getattr(args, "reasoning_transition_tokens", 41_400_000_000)
-    final_campaign_budget = getattr(args, "final_campaign_tokens", 50_000_000_000)
 
     # Recalibrate total_steps schedule on resumption if remote/checkpoint token counter was updated
     if not getattr(args, "total_steps_explicit", False) and target_token_budget is not None and target_token_budget > 0:
@@ -2218,42 +2207,6 @@ def main(args=None):
                 f"(+{recal_steps:,} remaining steps) to ingest {rem_budget/1e9:.2f}B remaining tokens."
             )
 
-    # Check if resumed checkpoint already passed the 15.7B milestone
-    if auto_reasoning_trans and cumulative_tokens >= reasoning_trans_tokens:
-        in_deep_reasoning_phase = True
-        reasoning_transition_step = step
-        print("\n" + "=" * 80)
-        print(f"🧠 [Deep Reasoning Active on Resumption] Cumulative tokens ({cumulative_tokens:,}) >= {reasoning_trans_tokens/1e9:.2f}B.")
-        print(f"   Activating High-Density Reasoning Mixture (35% Math, 35% Cosmopedia v2, 20% Code, 10% Edu Academic).")
-        print(f"   Applying Conservative Stage 2 Learning Rate ({args.reasoning_max_lr:g} -> {args.reasoning_min_lr:g}) to protect Stage 1 foundations.")
-        print("=" * 80 + "\n", flush=True)
-        if target_token_budget is not None and target_token_budget <= reasoning_trans_tokens:
-            target_token_budget = final_campaign_budget
-            args.target_tokens = final_campaign_budget
-            if not getattr(args, "total_steps_explicit", False):
-                args.total_steps = calibrate_curriculum_total_steps(
-                    step=step,
-                    start_step=start_step,
-                    cumulative_tokens=cumulative_tokens,
-                    resumed_cum_tokens=resumed_cum_tokens if "resumed_cum_tokens" in locals() else cumulative_tokens,
-                    target_token_budget=target_token_budget,
-                    eff_batch_size=eff_batch_size,
-                    base_prompt_len=real_prompt_slots,
-                    base_seq_len=real_target_slots,
-                    context_curriculum=getattr(args, "context_curriculum", False),
-                    context_stages=context_stages if "context_stages" in locals() else None,
-                    context_stage_steps=getattr(args, "context_stage_steps", 100_000),
-                )
-        if local_streamer is not None and hasattr(local_streamer, "transition_to_deep_reasoning"):
-            local_streamer.transition_to_deep_reasoning()
-        elif batcher is not None and hasattr(batcher, "transition_to_deep_reasoning"):
-            batcher.transition_to_deep_reasoning()
-        generate_held_out_split("deep_reasoning", args.total_window if is_pretrain_source else args.seq_len)
-        if smart_mixture_controller is not None:
-            reasoning_priors = {"math": 0.35, "cosmopedia": 0.35, "code": 0.20, "edu_academic": 0.10}
-            smart_mixture_controller.prior_shares = dict(reasoning_priors)
-            smart_mixture_controller.current_shares = dict(reasoning_priors)
-
     budget_active = (target_token_budget is not None and not getattr(args, "total_steps_explicit", False))
     try:
         while not shutdown_requested:
@@ -2267,90 +2220,6 @@ def main(args=None):
             else:
                 if step >= args.total_steps:
                     break
-            # ──────────────────────────────────────────────────────────────────
-            # Automatic Deep Reasoning Transition Check (Milestone: 15.7B Tokens)
-            # ──────────────────────────────────────────────────────────────────
-            if auto_reasoning_trans and not in_deep_reasoning_phase and cumulative_tokens >= reasoning_trans_tokens:
-                in_deep_reasoning_phase = True
-                reasoning_transition_step = step
-                best_eval_loss = float("inf")
-                print("\n" + "=" * 80)
-                print("🧠 [AUTOMATIC CURRICULUM TRANSITION: PRETRAIN -> DEEP REASONING]")
-                print("=" * 80)
-                print(f"🎯 Milestone Reached   : {cumulative_tokens:,} tokens ingested (>= {reasoning_trans_tokens/1e9:.2f}B token threshold)")
-                print(f"🌊 Phase Transition    : PRETRAIN (Broad Web) -> DEEP REASONING (High-Density Formal Reasoning)")
-                print(f"📚 Data Mixture Shift   : 35% Math (FineMath-4+) | 35% Cosmopedia v2 | 20% Python Code | 10% Edu Academic")
-                print(f"⚡ Context Horizon      : Full 4096 tokens contiguous reasoning trajectory")
-                print(f"🛡️ Learning Rate Guard  : Conservative Stage 2 Schedule ({args.reasoning_max_lr:g} -> {args.reasoning_min_lr:g}) active to prevent catastrophic forgetting.")
-                print("=" * 80 + "\n", flush=True)
-
-                # Extend target token budget so training continues smoothly
-                if target_token_budget is not None and target_token_budget <= reasoning_trans_tokens:
-                    target_token_budget = final_campaign_budget
-                    args.target_tokens = final_campaign_budget
-                    if not getattr(args, "total_steps_explicit", False):
-                        args.total_steps = calibrate_curriculum_total_steps(
-                            step=step,
-                            start_step=start_step,
-                            cumulative_tokens=cumulative_tokens,
-                            resumed_cum_tokens=resumed_cum_tokens if "resumed_cum_tokens" in locals() else cumulative_tokens,
-                            target_token_budget=target_token_budget,
-                            eff_batch_size=eff_batch_size,
-                            base_prompt_len=real_prompt_slots,
-                            base_seq_len=real_target_slots,
-                            context_curriculum=getattr(args, "context_curriculum", False),
-                            context_stages=context_stages if "context_stages" in locals() else None,
-                            context_stage_steps=getattr(args, "context_stage_steps", 100_000),
-                        )
-                    print(f"📈 [Extended Target Budget] Target token budget extended to {final_campaign_budget/1e9:.2f}B tokens for Deep Reasoning.")
-
-                # Switch active streamer to deep reasoning mixture
-                if local_streamer is not None and hasattr(local_streamer, "transition_to_deep_reasoning"):
-                    local_streamer.transition_to_deep_reasoning()
-                elif batcher is not None and hasattr(batcher, "transition_to_deep_reasoning"):
-                    batcher.transition_to_deep_reasoning()
-
-                # Rebuild held-out evaluation split for Stage 2 (Deep Reasoning)
-                generate_held_out_split("deep_reasoning", args.total_window if is_pretrain_source else args.seq_len)
-                if smart_mixture_controller is not None:
-                    reasoning_priors = {"math": 0.35, "cosmopedia": 0.35, "code": 0.20, "edu_academic": 0.10}
-                    smart_mixture_controller.prior_shares = dict(reasoning_priors)
-                    smart_mixture_controller.current_shares = dict(reasoning_priors)
-
-                # Archive milestone checkpoint locally and to bioflo.in cloud
-                try:
-                    milestone_ckpt_name = f"{config_preset}_pretrain_15b_complete.pt"
-                    milestone_dest = os.path.join(args.checkpoint_dir, milestone_ckpt_name)
-                    curr_eval = last_eval_loss if last_eval_loss != float("inf") else (initial_ema_loss or 2.70)
-                    save_jax_to_torch_pt(
-                        params,
-                        buffers,
-                        milestone_dest,
-                        meta={
-                            "step": step,
-                            "eval_loss": curr_eval,
-                            "cumulative_tokens": cumulative_tokens,
-                            "phase": "pretrain_15b_complete",
-                            "preset": config_preset,
-                            "config": dataclasses.asdict(config) if dataclasses.is_dataclass(config) else None,
-                        },
-                        opt_state=opt_state if args.save_optimizer_state else None,
-                        bare_bf16=not args.save_optimizer_state,
-                    )
-                    print(f"💾 [Milestone Checkpoint] Archived 15.7B pretraining completion snapshot: {milestone_dest}")
-                    if args.cloud_sync:
-                        push_checkpoint_async(
-                            milestone_dest,
-                            step,
-                            curr_eval,
-                            target_type="milestone",
-                            model=config_preset,
-                            url=args.cloud_url,
-                            token=args.cloud_token,
-                        )
-                except Exception as e_ms:
-                    print(f"ℹ️ [Milestone Archive Notice] {e_ms}")
-
             if target_token_budget is not None and cumulative_tokens >= target_token_budget:
                 print(
                     f"\n🎯 [Budget Target Reached] Cumulative tokens ({cumulative_tokens:,}) "
@@ -2403,7 +2272,7 @@ def main(args=None):
                             b_target.update_buckets(new_buckets, new_total_window=active_window)
                         elif hasattr(b_target, "batcher") and hasattr(b_target.batcher, "update_buckets"):
                             b_target.batcher.update_buckets(new_buckets, new_total_window=active_window)
-                    generate_held_out_split("deep_reasoning" if in_deep_reasoning_phase else "pretrain", active_window)
+                    generate_held_out_split("pretrain", active_window)
                     steps_since_shape_change = 0
 
             # Dynamic Sequence Length Transition Check (if seq_transition_steps > 0)
@@ -2423,28 +2292,15 @@ def main(args=None):
                     if elastic_batcher is not None and hasattr(elastic_batcher, "update_target_len"):
                         elastic_batcher.update_target_len(args.seq_len)
                     generate_held_out_split(
-                        "deep_reasoning" if in_deep_reasoning_phase else "pretrain",
+                        "pretrain",
                         args.total_window if is_pretrain_source else args.seq_len,
                     )
 
-            if in_deep_reasoning_phase and reasoning_transition_step is not None:
-                # Conservative Stage 2 Learning Rate: guards against catastrophic forgetting of Stage 1
-                r_peak = getattr(args, "reasoning_max_lr", 2e-4)
-                r_min = getattr(args, "reasoning_min_lr", 3e-5)
-                if budget_active and target_token_budget is not None and target_token_budget > reasoning_trans_tokens:
-                    r_ratio = min(1.0, max(0.0, float(cumulative_tokens - reasoning_trans_tokens) / float(max(1.0, target_token_budget - reasoning_trans_tokens))))
-                else:
-                    r_total_steps = max(1, args.total_steps - reasoning_transition_step)
-                    r_elapsed = max(0, step - reasoning_transition_step)
-                    r_ratio = min(1.0, float(r_elapsed) / float(r_total_steps))
-                r_coeff = 0.5 * (1.0 + math.cos(math.pi * r_ratio))
-                cur_lr = float(r_min + (r_peak - r_min) * r_coeff)
-            else:
-                cur_lr = get_learning_rate(
-                    step, args.total_steps, args.lr, args.min_lr, args.warmup_steps,
-                    cur_tokens=cumulative_tokens if budget_active else None,
-                    target_toks=target_token_budget if budget_active else None,
-                )
+            cur_lr = get_learning_rate(
+                step, args.total_steps, args.lr, args.min_lr, args.warmup_steps,
+                cur_tokens=cumulative_tokens if budget_active else None,
+                target_toks=target_token_budget if budget_active else None,
+            )
 
             # Smooth resumption warmup: prevents cold-optimizer momentum shock on resume
             resume_warm_steps = int(getattr(args, "resume_warmup_steps", 100))
@@ -2786,26 +2642,13 @@ def main(args=None):
                 window_step_count = 0
                 window_clipped_count = 0
 
-            # Held-Out Validation Evaluation
+            # Held-Out Validation Evaluation (fixed anchor split across curriculum stages)
             crossed_eval = bool(eval_batches) and ((step // max(1, args.eval_interval)) > (prev_step // max(1, args.eval_interval)))
             if crossed_eval:
                 expected_eval_len = args.total_window if is_pretrain_source else args.seq_len
-                cur_stage_name = "deep_reasoning" if in_deep_reasoning_phase else ("midtrain" if getattr(args, "dataset_source", "") in ("midtrain", "midtraining") else "pretrain")
-                curriculum_shifted = False
-                if is_pretrain_source:
-                    try:
-                        from src.smart_mixture import map_domain_label_to_tag
-                        cur_eval_map = {map_domain_label_to_tag(d): w for d, w in zip(eval_domains, eval_weights)} if (eval_domains and eval_weights and len(eval_domains) == len(eval_weights)) else {}
-                    except Exception:
-                        cur_eval_map = {}
-                    if local_streamer is not None and hasattr(local_streamer, "shares") and local_streamer.shares:
-                        target_shares = dict(local_streamer.shares)
-                        if set(cur_eval_map.keys()) != set(target_shares.keys()) or any(abs(cur_eval_map.get(k, 0.0) - float(target_shares[k])) > 0.01 for k in target_shares):
-                            curriculum_shifted = True
-                    elif in_deep_reasoning_phase and set(cur_eval_map.keys()) != {"math", "cosmopedia", "code", "edu_academic"}:
-                        curriculum_shifted = True
+                cur_stage_name = "midtrain" if getattr(args, "dataset_source", "") in ("midtrain", "midtraining") else "pretrain"
 
-                if (eval_batches and eval_batches[0][1].shape[1] != expected_eval_len) or curriculum_shifted:
+                if eval_batches and eval_batches[0][1].shape[1] != expected_eval_len:
                     if is_pretrain_source:
                         generate_held_out_split(cur_stage_name, expected_eval_len)
                     if eval_batches and eval_batches[0][1].shape[1] > expected_eval_len:
@@ -3164,6 +3007,12 @@ def run_training(**kwargs):
             args.total_steps_explicit = True
         elif k == "remat":
             setattr(args, "remat", str(v).lower())
+    args.seq_len = min(int(args.seq_len), 2048)
+    args.max_phase_steps = min(int(args.max_phase_steps), 2048)
+    args.sensory_position_steps = min(int(args.sensory_position_steps), 2048)
+    if args.total_window is None:
+        args.total_window = args.prompt_len + args.seq_len
+    args.total_window = min(int(args.total_window), 2048)
     return main(args)
 
 

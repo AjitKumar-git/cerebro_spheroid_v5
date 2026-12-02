@@ -110,8 +110,8 @@ def main():
         dataset_source=os.environ.get("DATASET_SOURCE", "pretrain"),  # Pure Contiguous Pretraining (SmolLM2 4-stage curriculum: 90/10 -> 75/20/5 -> 70/20/10 -> 58/24/14/4)
         elastic_window=False,                  # Pure contiguous 100% loss-bearing sequences (zero prompt masking)
         thinking_cycles=4,                     # Matches v5_compact preset deliberation depth
-        min_context_window=512,                # Stage 0: 512 tokens
-        context_stage_steps=100_000,           # Curriculum stages: 512, 1024, 2048 (100k steps/stage)
+        min_context_window=2048,               # Fixed 2048-token horizon from Step 0
+        context_curriculum=False,              # Fixed 2048-token horizon (no window ramp)
         total_window=2048,                     # Max horizon
         sensory_position_steps=2048,           # Learned position step horizon
         max_phase_steps=2048,                  # Learned phase clock horizon

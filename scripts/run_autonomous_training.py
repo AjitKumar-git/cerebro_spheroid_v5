@@ -76,8 +76,8 @@ def parse_args():
         "--seq_len",
         dest="seq_len",
         type=int,
-        default=512,
-        help="Target sequence generation length (default: 512 tokens)",
+        default=2048,
+        help="Target sequence generation length (default: 2048 tokens)",
     )
     parser.add_argument(
         "--elastic-window",
@@ -285,7 +285,7 @@ def main():
         os.environ["HF_HOME"] = "/tmp/hf_cache"
     os.makedirs(os.environ["HF_HOME"], exist_ok=True)
 
-    total_window = args.prompt_len + args.seq_len
+    total_window = min(2048, args.prompt_len + args.seq_len)
 
     print("=" * 84)
     print("🧠 CEREBROSPHEROID V5: AUTONOMOUS TRAINING & REASONING ENGINE")

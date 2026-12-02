@@ -196,15 +196,13 @@ def test_rectified_streamer_deep_reasoning_transition(monkeypatch):
 
 
 def test_train_v5_auto_reasoning_transition_args():
-    """Verifies that train_v5_tpu_jax exposes auto_reasoning_transition, 41.4B defaults, and conservative Stage 2 LR guards."""
+    """Verifies that legacy auto_reasoning_transition has been removed from train_v5_tpu_jax."""
     from training.train_v5_tpu_jax import parse_args
 
     args = parse_args([])
-    assert args.auto_reasoning_transition is True
-    assert args.reasoning_transition_tokens == 41_400_000_000
-    assert args.final_campaign_tokens == 50_000_000_000
-    assert args.reasoning_max_lr == 2e-4
-    assert args.reasoning_min_lr == 3e-5
+    assert not hasattr(args, "auto_reasoning_transition")
+    assert not hasattr(args, "reasoning_transition_tokens")
+    assert not hasattr(args, "final_campaign_tokens")
 
 
 def test_rectified_streamer_41_4b_phase_schedule(monkeypatch):
@@ -324,7 +322,7 @@ def test_from_scratch_arch_upgrades_gating():
     assert restored_cfg["use_centralized_readout"] is False
     assert restored_cfg["use_bidirectional_tracts"] is True
     assert cfg_fresh["use_sensory_core_coupling"] is False
-    assert cfg_fresh["use_parallel_plan_scan"] is True
+    assert cfg_fresh["use_parallel_plan_scan"] is False
     assert cfg_fresh["top_k_resonance"] == 0
     assert cfg_fresh["preserve_shell_norm_clamp"] is False
     assert cfg_resume["use_sensory_core_coupling"] is False
