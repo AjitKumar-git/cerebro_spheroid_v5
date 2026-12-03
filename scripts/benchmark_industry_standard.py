@@ -794,7 +794,7 @@ def main():
     parser.add_argument("--full", action="store_true", help="Evaluate full official dataset splits (thousands of questions)")
     parser.add_argument("--protocol", type=str, choices=["auto", "stim_act", "raw"], default="auto", help="Prompt formatting protocol")
     parser.add_argument("--device", type=str, default=None, help="Execution device (cuda/cpu)")
-    parser.add_argument("--export-json", type=str, default="benchmarks/academic_benchmark_results.json", help="Path to export full JSON results")
+    parser.add_argument("--export-json", type=str, default="eval/results/academic_benchmark_results.json", help="Path to export full JSON results")
 
     args = parser.parse_args()
 

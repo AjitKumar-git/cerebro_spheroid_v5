@@ -128,32 +128,23 @@ from autotune import (
 
 
 def apply_from_scratch_arch_upgrades(cfg_kwargs: Dict[str, Any], args: Any) -> Dict[str, Any]:
-    """Activates V5.1 architectural upgrades (multi-layer sensory, full-mantle readout, bidirectional tracts, sensory-core coupling, parallel plan scan) ONLY on from-scratch runs."""
+    """Activates V5.1 architectural configuration (4 sensory layers, full-mantle readout, bidirectional tracts) unconditionally without legacy V5 fallback."""
     explicit_layers = getattr(args, "num_sensory_layers", None)
-    if getattr(args, "from_scratch", False):
-        cfg_kwargs["num_sensory_layers"] = int(explicit_layers) if explicit_layers is not None else 4
-        cfg_kwargs["use_centralized_readout"] = False
-        cfg_kwargs["use_shell_tap"] = True
-        cfg_kwargs["use_bidirectional_tracts"] = True
-        cfg_kwargs["use_sensory_core_coupling"] = False
-        cfg_kwargs.setdefault("use_parallel_plan_scan", False)
-        cfg_kwargs["use_sequential_cascade"] = False
-        cfg_kwargs["top_k_resonance"] = 0
-        cfg_kwargs["preserve_shell_norm_clamp"] = False
-        cfg_kwargs["use_core_halting"] = False
-    else:
-        if explicit_layers is not None:
-            cfg_kwargs["num_sensory_layers"] = int(explicit_layers)
-        cfg_kwargs["use_bidirectional_tracts"] = bool(getattr(args, "use_bidirectional_tracts", False))
-        cfg_kwargs["use_sequential_cascade"] = False
-        cfg_kwargs["use_sensory_core_coupling"] = False
-        cfg_kwargs.setdefault("use_parallel_plan_scan", False)
-        cfg_kwargs.setdefault("preserve_shell_norm_clamp", True)
+    cfg_kwargs["num_sensory_layers"] = int(explicit_layers) if explicit_layers is not None else 4
+    cfg_kwargs["use_centralized_readout"] = False
+    cfg_kwargs["use_shell_tap"] = True
+    cfg_kwargs["use_bidirectional_tracts"] = True
+    cfg_kwargs["use_sensory_core_coupling"] = False
+    cfg_kwargs.setdefault("use_parallel_plan_scan", False)
+    cfg_kwargs["use_sequential_cascade"] = False
+    cfg_kwargs["top_k_resonance"] = 0
+    cfg_kwargs["preserve_shell_norm_clamp"] = False
+    cfg_kwargs["use_core_halting"] = False
     return cfg_kwargs
 
 
 def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str, Any]) -> Tuple[Dict[str, Any], bool]:
-    """Preserves V5.1 architecture flags when resuming a checkpoint created from scratch, leaving legacy runs untouched."""
+    """Resolves V5.1 architecture flags from checkpoint metadata, defaulting missing flags to V5.1 (no legacy V5 fallback)."""
     updated = dict(cfg_kwargs)
     changed = False
     raw_state = ckpt.get("model_state") or ckpt.get("params") or ckpt.get("state_dict") or {}
@@ -169,44 +160,44 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
                         extra_idx = idx
                 except (IndexError, ValueError):
                     pass
-    detected_layers = (extra_idx + 2) if extra_idx >= 0 else int(ckpt.get("num_sensory_layers", saved_cfg.get("num_sensory_layers", updated.get("num_sensory_layers", 1))))
-    if detected_layers != updated.get("num_sensory_layers", 1):
+    detected_layers = (extra_idx + 2) if extra_idx >= 0 else int(ckpt.get("num_sensory_layers", saved_cfg.get("num_sensory_layers", updated.get("num_sensory_layers", 4))))
+    if detected_layers != updated.get("num_sensory_layers", 4):
         updated["num_sensory_layers"] = detected_layers
         changed = True
 
-    for flag, legacy_default in (
-        ("use_centralized_readout", True),
+    for flag, v51_default in (
+        ("use_centralized_readout", False),
         ("use_shell_tap", True),
-        ("use_bidirectional_tracts", False),
+        ("use_bidirectional_tracts", True),
         ("use_parallel_plan_scan", False),
-        ("preserve_shell_norm_clamp", True),
+        ("preserve_shell_norm_clamp", False),
     ):
         if flag in ckpt:
             val = bool(ckpt[flag])
-            if val != updated.get(flag, legacy_default):
+            if val != updated.get(flag, v51_default):
                 updated[flag] = val
                 changed = True
         elif flag in saved_cfg:
             val = bool(saved_cfg[flag])
-            if val != updated.get(flag, legacy_default):
+            if val != updated.get(flag, v51_default):
                 updated[flag] = val
                 changed = True
-        elif detected_layers == 1 and updated.get(flag, legacy_default) != legacy_default:
-            updated[flag] = legacy_default
+        elif updated.get(flag, v51_default) != v51_default:
+            updated[flag] = v51_default
             changed = True
 
     if "top_k_resonance" in ckpt:
         tk_val = int(ckpt["top_k_resonance"])
-        if tk_val != updated.get("top_k_resonance", 16):
+        if tk_val != updated.get("top_k_resonance", 0):
             updated["top_k_resonance"] = tk_val
             changed = True
     elif "top_k_resonance" in saved_cfg:
         tk_val = int(saved_cfg["top_k_resonance"])
-        if tk_val != updated.get("top_k_resonance", 16):
+        if tk_val != updated.get("top_k_resonance", 0):
             updated["top_k_resonance"] = tk_val
             changed = True
-    elif detected_layers == 1 and updated.get("top_k_resonance", 16) != 16:
-        updated["top_k_resonance"] = 16
+    elif updated.get("top_k_resonance", 0) != 0:
+        updated["top_k_resonance"] = 0
         changed = True
 
     return updated, changed

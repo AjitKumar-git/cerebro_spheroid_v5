@@ -73,8 +73,6 @@ def evaluate_checkpoint_on_openhermes(ckpt_path: str, questions: list, device: t
 
     # 1. Load Tokenizer
     tok_dir = os.path.join(REPO_ROOT, "data", "tokenizer")
-    if not os.path.exists(os.path.join(tok_dir, "tokenizer.json")):
-        tok_dir = "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/data/tokenizer"
     tokenizer = AutoTokenizer.from_pretrained(tok_dir)
     print(f"🔤 Tokenizer: {tok_dir} (Vocab: {len(tokenizer):,})")
 

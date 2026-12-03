@@ -279,27 +279,39 @@ def test_stage2_conservative_lr_schedule():
 
 
 def test_from_scratch_arch_upgrades_gating():
-    """Verifies V5.1 arch upgrades (4 sensory layers, full-mantle readout, bidirectional tracts) activate ONLY on --from_scratch."""
+    """Verifies V5.1 arch defaults (4 sensory layers, full-mantle readout, bidirectional tracts) apply without legacy V5 fallback."""
     from src.jax.v5_model import PRESETS_V5
+    from src.v5_config import LEGACY_V5_CONFIG_ARCHIVE, ModelConfigV5
     from training.train_v5_tpu_jax import (
         apply_from_scratch_arch_upgrades,
         parse_args,
         resolve_checkpoint_arch_overrides,
     )
 
-    # 1. Resume mode (from_scratch=False) preserves legacy v5_small architecture
+    # Archived legacy V5 defaults are preserved separately from active ModelConfigV5
+    assert LEGACY_V5_CONFIG_ARCHIVE["use_centralized_readout"] is True
+    assert LEGACY_V5_CONFIG_ARCHIVE["num_sensory_layers"] == 1
+    base_cfg = ModelConfigV5()
+    assert base_cfg.num_sensory_layers == 4
+    assert base_cfg.use_centralized_readout is False
+    assert base_cfg.use_bidirectional_tracts is True
+    assert base_cfg.preserve_shell_norm_clamp is False
+
+    # 1. Resume mode (from_scratch=False) stays on V5.1 defaults (no fallback to old V5)
     args_resume = parse_args([])
     args_resume.from_scratch = False
     cfg_resume = apply_from_scratch_arch_upgrades(PRESETS_V5["v5_small"].copy(), args_resume)
-    assert cfg_resume.get("num_sensory_layers", 1) == 1
-    assert cfg_resume.get("use_centralized_readout", True) is True
-    assert cfg_resume.get("use_bidirectional_tracts", False) is False
+    assert cfg_resume["num_sensory_layers"] == 4
+    assert cfg_resume["use_centralized_readout"] is False
+    assert cfg_resume["use_bidirectional_tracts"] is True
+    assert cfg_resume["preserve_shell_norm_clamp"] is False
 
-    # Legacy checkpoint resume leaves everything unchanged
-    legacy_ckpt = {"model_state": {"sensory.embedding.weight": None}, "step": 266000}
-    resumed_cfg, changed_legacy = resolve_checkpoint_arch_overrides(legacy_ckpt, cfg_resume)
-    assert changed_legacy is False
-    assert resumed_cfg.get("num_sensory_layers", 1) == 1
+    # Checkpoint missing saved flags does not fall back to legacy V5
+    minimal_ckpt = {"model_state": {"sensory.embedding.weight": None}, "step": 266000}
+    resumed_cfg, changed_minimal = resolve_checkpoint_arch_overrides(minimal_ckpt, cfg_resume)
+    assert changed_minimal is False
+    assert resumed_cfg["num_sensory_layers"] == 4
+    assert resumed_cfg["use_centralized_readout"] is False
 
     # 2. Fresh from_scratch=True activates V5.1 upgrades
     args_fresh = parse_args(["--from_scratch"])
@@ -308,8 +320,12 @@ def test_from_scratch_arch_upgrades_gating():
     assert cfg_fresh["use_centralized_readout"] is False
     assert cfg_fresh["use_shell_tap"] is True
     assert cfg_fresh["use_bidirectional_tracts"] is True
+    assert cfg_fresh["use_sensory_core_coupling"] is False
+    assert cfg_fresh["use_parallel_plan_scan"] is False
+    assert cfg_fresh["top_k_resonance"] == 0
+    assert cfg_fresh["preserve_shell_norm_clamp"] is False
 
-    # 3. Resuming a V5.1 checkpoint later with from_scratch=False preserves V5.1 flags
+    # 3. Resuming a V5.1 checkpoint preserves V5.1 flags
     v51_ckpt = {
         "model_state": {"sensory_dnn.extra_layers.2.q_proj.weight": None},
         "use_centralized_readout": False,
@@ -317,17 +333,10 @@ def test_from_scratch_arch_upgrades_gating():
         "use_bidirectional_tracts": True,
     }
     restored_cfg, changed_v51 = resolve_checkpoint_arch_overrides(v51_ckpt, cfg_resume)
-    assert changed_v51 is True
+    assert changed_v51 is False
     assert restored_cfg["num_sensory_layers"] == 4
     assert restored_cfg["use_centralized_readout"] is False
     assert restored_cfg["use_bidirectional_tracts"] is True
-    assert cfg_fresh["use_sensory_core_coupling"] is False
-    assert cfg_fresh["use_parallel_plan_scan"] is False
-    assert cfg_fresh["top_k_resonance"] == 0
-    assert cfg_fresh["preserve_shell_norm_clamp"] is False
-    assert cfg_resume["use_sensory_core_coupling"] is False
-    assert cfg_resume["use_parallel_plan_scan"] is False
-    assert cfg_resume["preserve_shell_norm_clamp"] is True
 
 
 def test_cached_sensory_step_matches_causal_encode():
@@ -402,7 +411,7 @@ def test_gpu_tpu_1to1_parity():
     t_cfg = TorchCfg(vocab_size=64, num_shells=4, surface_dim=32, radial_dim=16, num_heads=4, max_phase_steps=32)
     assert t_cfg.use_sensory_core_coupling is False
     assert t_cfg.use_parallel_plan_scan is False
-    assert t_cfg.preserve_shell_norm_clamp is True
+    assert t_cfg.preserve_shell_norm_clamp is False
 
     res = benchmark_v5_model(
         preset="v5_small",

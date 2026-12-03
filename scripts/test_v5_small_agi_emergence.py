@@ -431,7 +431,7 @@ def run_full_emergence_audit(checkpoints_to_test: List[Tuple[str, str]], export_
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Test CerebroSpheroid V5 for AGI Emergence.")
-    parser.add_argument("--export-json", type=str, default="benchmarks/results_agi_emergence_audit.json")
+    parser.add_argument("--export-json", type=str, default="eval/results/results_agi_emergence_audit.json")
     args = parser.parse_args()
 
     checkpoints = [

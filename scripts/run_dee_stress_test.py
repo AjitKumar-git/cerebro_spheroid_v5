@@ -169,7 +169,7 @@ def main():
     print("================================================================================")
 
     # Save JSON report
-    report_path = Path("data/stress_test_evaluation_report.json")
+    report_path = Path("eval/results/stress_test_evaluation_report.json")
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump({
             "total_cases": total,

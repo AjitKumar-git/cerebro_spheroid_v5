@@ -1,0 +1,10 @@
+version: "1.0.0"
+frame_dim: 640
+transform: "dct2"
+dtype: "float64"
+
+structural_bands:
+  dc: [0, 1]
+  low: [1, 80]
+  mid: [80, 320]
+  high: [320, 640]

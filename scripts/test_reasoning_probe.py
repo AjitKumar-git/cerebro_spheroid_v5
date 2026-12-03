@@ -91,5 +91,6 @@ def test_checkpoint(checkpoint_path: str, preset: str = "tpu_v5e_1"):
         print("-" * 70)
 
 if __name__ == "__main__":
-    ckpt = sys.argv[1] if len(sys.argv) > 1 else "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_latest_step593k.pt"
+    _repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    ckpt = sys.argv[1] if len(sys.argv) > 1 else os.path.join(_repo_root, "checkpoints", "v5_small_latest_step593k.pt")
     test_checkpoint(ckpt)

@@ -439,6 +439,7 @@ class VolumetricSpheroidCoreV5(nn.Module):
         use_laminar_transport: bool = True,
         use_sequential_cascade: bool = False,
         use_bidirectional_tracts: bool = False,
+        use_sync_inward_cascade: bool = False,
     ):
         super().__init__()
         self.num_shells = num_shells
@@ -449,6 +450,7 @@ class VolumetricSpheroidCoreV5(nn.Module):
         self.top_k_tracts = min(top_k_tracts, num_shortcut_tracts)
         self.use_laminar_transport = use_laminar_transport
         self.use_sequential_cascade = use_sequential_cascade
+        self.use_sync_inward_cascade = use_sync_inward_cascade
 
         # Mixture-of-Axonal-Tracts (MoT) dynamic routing gate
         if use_sparse_mot:
@@ -497,6 +499,22 @@ class VolumetricSpheroidCoreV5(nn.Module):
         # Efference copy projection from motor area back into subcortical core (Shell 0)
         self.efference_gate = nn.Linear(surface_dim, surface_dim, bias=False)
         self.dropout = nn.Dropout(dropout)
+
+        # Synchronous inward cascade connectors: M_k(x) = alpha_k * [beta_k * x + (1 - beta_k) * Phi_k(RMSNorm(x))]
+        # Direct surface_dim -> surface_dim SwiGLU (no bottleneck), 15 adjacent interfaces (K-1 -> 0)
+        if self.use_sync_inward_cascade and num_shells >= 2:
+            self.sync_inward_norm = RMSNorm(surface_dim)
+            self.sync_inward_phi = nn.ModuleList([
+                SwiGLU(surface_dim, hidden_features=surface_dim, out_features=surface_dim)
+                for _ in range(num_shells - 1)
+            ])
+            self.sync_inward_alpha = nn.Parameter(torch.full((num_shells - 1,), 2.0, dtype=torch.float32))
+            self.sync_inward_beta = nn.Parameter(torch.full((num_shells - 1,), 1.5, dtype=torch.float32))
+        else:
+            self.sync_inward_norm = None
+            self.sync_inward_phi = None
+            self.sync_inward_alpha = None
+            self.sync_inward_beta = None
 
     @staticmethod
     def _generate_small_world_tracts(num_shells: int, num_tracts: int, bidirectional: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -579,7 +597,34 @@ class VolumetricSpheroidCoreV5(nn.Module):
             tau_in = 2.0 * torch.sigmoid(self.laminar_in_gate).view(1, K - 1, 1).to(state.dtype) * rad_scale
             tau_out = 2.0 * torch.sigmoid(self.laminar_out_gate).view(1, K - 1, 1).to(state.dtype) * rad_scale
 
-        if getattr(self, "use_sequential_cascade", False):
+        if getattr(self, "use_sync_inward_cascade", False) and self.sync_inward_phi is not None:
+            # Full K-1 -> 0 inward cascade within a single thinking cycle, followed by axonal shortcut links:
+            # M_k(x) = alpha_k * [beta_k * x + (1 - beta_k) * Phi_k(RMSNorm(x))]
+            alphas = torch.sigmoid(self.sync_inward_alpha).to(state.dtype)
+            betas = torch.sigmoid(self.sync_inward_beta).to(state.dtype)
+
+            cascaded: List[Optional[torch.Tensor]] = [None] * K
+            # Outermost shell K-1 processes its intra-shell SwiGLU first
+            s_top = state[:, K - 1, :]
+            h_top = self.intra_norms[K - 1](s_top)
+            u_top = self.intra_shell_swiglu[K - 1](h_top) * self.shell_gains[K - 1]
+            cascaded[K - 1] = s_top + self.dropout(u_top)
+
+            # Cascade inward from K-2 down to 0 through all adjacent interfaces
+            for k in range(K - 2, -1, -1):
+                x_kp1 = cascaded[k + 1]
+                assert x_kp1 is not None
+                normed_kp1 = self.sync_inward_norm(x_kp1)
+                phi_k = self.sync_inward_phi[k](normed_kp1)
+                msg_k = alphas[k] * (betas[k] * x_kp1 + (1.0 - betas[k]) * phi_k)
+                s_k = state[:, k, :] + msg_k
+                h_k = self.intra_norms[k](s_k)
+                u_k = self.intra_shell_swiglu[k](h_k) * self.shell_gains[k]
+                cascaded[k] = s_k + self.dropout(u_k)
+
+            state_radial = torch.stack([s for s in cascaded if s is not None], dim=1)
+            h_comm = self.radial_norm(state_radial)
+        elif getattr(self, "use_sequential_cascade", False):
             # Sequential K-1 -> 0 Transformer-like shell cascade with identity residual highway
             shells_out: List[Optional[torch.Tensor]] = [None] * K
             for k in range(K - 1, -1, -1):
@@ -1560,6 +1605,7 @@ class CerebroSpheroidV5(nn.Module):
             use_laminar_transport=getattr(self.config, "use_laminar_transport", True),
             use_sequential_cascade=getattr(self.config, "use_sequential_cascade", False),
             use_bidirectional_tracts=getattr(self.config, "use_bidirectional_tracts", False),
+            use_sync_inward_cascade=getattr(self.config, "use_sync_inward_cascade", False),
         )
 
         # 3. Premotor Motor Decoder with Affine-Tied Head
@@ -1738,6 +1784,46 @@ class CerebroSpheroidV5(nn.Module):
             state_mantle = state[:, -1:, :] + 0.1 * ret_normed.unsqueeze(1)
             return torch.cat([state[:, :-1, :], state_mantle], dim=1)
 
+    def _check_deliberation_early_halt(
+        self,
+        state: torch.Tensor,
+        next_state: torch.Tensor,
+        init_scale: torch.Tensor,
+        prev_delta: Optional[torch.Tensor],
+        cycle: int,
+    ) -> Tuple[bool, torch.Tensor]:
+        """Checks full-mantle (or Shell-0-only if centralized) innovation convergence and oscillation halting."""
+        use_full_mantle = (not getattr(self.config, "use_core_halting", True)) or (
+            not getattr(self.config, "use_centralized_readout", True)
+        )
+        if use_full_mantle:
+            cur_delta = (next_state - state).reshape(state.shape[0], -1)
+            scale_ref = init_scale.reshape(state.shape[0], -1).norm(p=2, dim=-1).clamp(min=1e-8)
+        else:
+            cur_delta = next_state[:, 0, :] - state[:, 0, :]
+            scale_ref = init_scale[:, 0, 0].clamp(min=1e-8)
+
+        if cycle == 0:
+            return False, cur_delta
+
+        rel_innov = cur_delta.norm(p=2, dim=-1) / scale_ref
+        thresh = getattr(self.config, "deliberation_early_halt_thresh", 0.025)
+        converged = rel_innov < thresh
+
+        if (
+            getattr(self.config, "deliberation_oscillation_halt", True)
+            and not converged.all()
+            and cycle >= 2
+            and prev_delta is not None
+        ):
+            dot = (cur_delta * prev_delta).sum(dim=-1)
+            denom = cur_delta.norm(p=2, dim=-1) * prev_delta.norm(p=2, dim=-1) + 1e-8
+            cos_sim = dot / denom
+            oscillating = (rel_innov < 2.5 * thresh) & (cos_sim < -0.3)
+            converged = converged | oscillating
+
+        return bool(converged.all().item()), cur_delta
+
     def forward(
         self,
         prompts: torch.Tensor,
@@ -1879,11 +1965,12 @@ class CerebroSpheroidV5(nn.Module):
         state = (prompt_centroid.unsqueeze(1).repeat(1, self.config.num_shells, 1).float() * radial_profile).to(prompt_centroid.dtype)
 
         # 3. Subconscious Deliberation Cycles with Memory Probing, Contractive State Estimation & Adaptive Halting
-        use_adapt = self.config.use_adaptive_thinking and self.halting_gate is not None
-        cycles = self.config.max_thinking_cycles if use_adapt else self.config.thinking_cycles
+        use_sync_cascade = bool(getattr(self.config, "use_sync_inward_cascade", False))
+        use_adapt = (not use_sync_cascade) and self.config.use_adaptive_thinking and self.halting_gate is not None
+        cycles = self.config.thinking_cycles if use_sync_cascade else (self.config.max_thinking_cycles if use_adapt else self.config.thinking_cycles)
         energy_loss = torch.tensor(0.0, device=dev)
         halt_loss = torch.tensor(0.0, device=dev)
-        use_contract = getattr(self.config, "use_contractive_deliberation", True)
+        use_contract = (not use_sync_cascade) and getattr(self.config, "use_contractive_deliberation", True)
         delib_decay = getattr(self.config, "contractive_delib_decay", 0.75)
         init_scale = state.norm(p=2, dim=-1, keepdim=True) + 1e-8
         target_scale = init_scale if getattr(self.config, "preserve_shell_norm_clamp", True) else init_scale.mean(dim=1, keepdim=True)
@@ -1923,27 +2010,11 @@ class CerebroSpheroidV5(nn.Module):
                     state = next_state
                     break
 
-            if not self.training and use_contract and cycle >= 1:
-                cur_delta = next_state[:, 0, :] - state[:, 0, :]
-                delta_core = cur_delta.norm(p=2, dim=-1)
-                scale_core = init_scale[:, 0, 0]
-                rel_innov = delta_core / scale_core
-                thresh = getattr(self.config, "deliberation_early_halt_thresh", 0.025)
-                converged = (rel_innov < thresh)
-
-                if getattr(self.config, "deliberation_oscillation_halt", True) and not converged.all() and cycle >= 2 and prev_delta is not None:
-                    dot = (cur_delta * prev_delta).sum(dim=-1)
-                    denom = cur_delta.norm(p=2, dim=-1) * prev_delta.norm(p=2, dim=-1) + 1e-8
-                    cos_sim = dot / denom
-                    oscillating = (rel_innov < 2.5 * thresh) & (cos_sim < -0.3)
-                    converged = converged | oscillating
-
-                prev_delta = cur_delta
-                if converged.all():
+            if not self.training and use_contract:
+                should_halt, prev_delta = self._check_deliberation_early_halt(state, next_state, init_scale, prev_delta, cycle)
+                if should_halt:
                     state = next_state
                     break
-            elif not self.training and use_contract and cycle == 0:
-                prev_delta = next_state[:, 0, :] - state[:, 0, :]
 
             state = next_state
 
@@ -2327,27 +2398,11 @@ class CerebroSpheroidV5(nn.Module):
                     state = next_state
                     break
 
-            if use_contract and cycle >= 1:
-                cur_delta = next_state[:, 0, :] - state[:, 0, :]
-                delta_core = cur_delta.norm(p=2, dim=-1)
-                scale_core = init_scale[:, 0, 0]
-                rel_innov = delta_core / scale_core
-                thresh = getattr(self.config, "deliberation_early_halt_thresh", 0.025)
-                converged = (rel_innov < thresh)
-
-                if getattr(self.config, "deliberation_oscillation_halt", True) and not converged.all() and cycle >= 2 and prev_delta is not None:
-                    dot = (cur_delta * prev_delta).sum(dim=-1)
-                    denom = cur_delta.norm(p=2, dim=-1) * prev_delta.norm(p=2, dim=-1) + 1e-8
-                    cos_sim = dot / denom
-                    oscillating = (rel_innov < 2.5 * thresh) & (cos_sim < -0.3)
-                    converged = converged | oscillating
-
-                prev_delta = cur_delta
-                if converged.all():
+            if use_contract:
+                should_halt, prev_delta = self._check_deliberation_early_halt(state, next_state, init_scale, prev_delta, cycle)
+                if should_halt:
                     state = next_state
                     break
-            elif use_contract and cycle == 0:
-                prev_delta = next_state[:, 0, :] - state[:, 0, :]
 
             state = next_state
 
@@ -2506,20 +2561,11 @@ class CerebroSpheroidV5(nn.Module):
                 if (torch.sigmoid(self.halting_gate(core_state)) > self.config.thinking_halt_threshold).all():
                     state = next_state
                     break
-            if use_contract and cycle >= 1:
-                cur_delta = next_state[:, 0, :] - state[:, 0, :]
-                rel_innov = cur_delta.norm(p=2, dim=-1) / init_scale[:, 0, 0]
-                thresh = getattr(self.config, "deliberation_early_halt_thresh", 0.025)
-                converged = rel_innov < thresh
-                if getattr(self.config, "deliberation_oscillation_halt", True) and not converged.all() and cycle >= 2 and prev_delta is not None:
-                    cos_sim = (cur_delta * prev_delta).sum(dim=-1) / (cur_delta.norm(p=2, dim=-1) * prev_delta.norm(p=2, dim=-1) + 1e-8)
-                    converged = converged | ((rel_innov < 2.5 * thresh) & (cos_sim < -0.3))
-                prev_delta = cur_delta
-                if converged.all():
+            if use_contract:
+                should_halt, prev_delta = self._check_deliberation_early_halt(state, next_state, init_scale, prev_delta, cycle)
+                if should_halt:
                     state = next_state
                     break
-            elif use_contract and cycle == 0:
-                prev_delta = next_state[:, 0, :] - state[:, 0, :]
             state = next_state
 
         plan = self.motor_decoder.init_plan(B, dev, persona_id=persona_id) if self.config.use_plan else None
@@ -3171,6 +3217,7 @@ def infer_v5_config_from_state_dict(
         cfg_kwargs["top_k_resonance"] = int(meta.get("top_k_resonance", 16))
         cfg_kwargs["use_deliberation_probe"] = bool("core.deliberation_probe.weight" in raw_state or "deliberation_probe.weight" in raw_state)
         cfg_kwargs["use_adaptive_thinking"] = bool("core.halting_gate.weight" in raw_state or "halting_gate.weight" in raw_state)
+        cfg_kwargs["use_sync_inward_cascade"] = bool("volumetric_core.sync_inward_alpha" in raw_state or "core.sync_inward_alpha" in raw_state)
         cfg_kwargs["use_sparse_mot"] = False
         cfg_kwargs["use_energy_regularization"] = False
     elif saved_cfg is None and raw_state:
@@ -3207,6 +3254,23 @@ def infer_v5_config_from_state_dict(
     pos_embed = raw_state.get("sensory_dnn.pos_embed.weight", raw_state.get("sensory.pos_embed.weight"))
     if pos_embed is not None and hasattr(pos_embed, "shape") and len(pos_embed.shape) == 2:
         cfg_kwargs["sensory_position_steps"] = int(pos_embed.shape[0])
+
+    # Infer num_sensory_layers from extra_layers.<idx> keys so checkpoints trained with
+    # num_sensory_layers=1 do not silently instantiate uninitialized extra_layers.
+    extra_layer_indices = []
+    for k in raw_state.keys():
+        for prefix in ("sensory_dnn.extra_layers.", "sensory.extra_layers."):
+            if k.startswith(prefix):
+                rest = k[len(prefix):]
+                idx_str = rest.split(".", 1)[0]
+                if idx_str.isdigit():
+                    extra_layer_indices.append(int(idx_str))
+    if extra_layer_indices:
+        cfg_kwargs["num_sensory_layers"] = max(extra_layer_indices) + 2
+    elif raw_state and (
+        "sensory.out_self.weight" in raw_state or "sensory_dnn.out_self.weight" in raw_state
+    ) and (not isinstance(saved_cfg, dict) or "num_sensory_layers" not in saved_cfg):
+        cfg_kwargs["num_sensory_layers"] = 1
 
     shell_gains = raw_state.get("volumetric_core.shell_gains", raw_state.get("core.shell_gains"))
     if shell_gains is not None and hasattr(shell_gains, "shape"):

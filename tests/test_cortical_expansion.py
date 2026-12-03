@@ -19,6 +19,26 @@ from src.jax.spheroid_optimizer import build_spheroid_train_engine, init_spheroi
 from src.jax.v5_model import ModelConfigV5, PRESETS_V5, init_params_v5
 
 
+def _make_expanded_32shell_config() -> ModelConfigV5:
+    return ModelConfigV5(
+        surface_dim=640,
+        radial_dim=256,
+        num_shells=32,
+        num_shortcut_tracts=96,
+        num_heads=8,
+        top_k_tracts=24,
+        thinking_cycles=4,
+        phase_scale=2.0,
+        use_sensory_self_attn=True,
+        use_sparse_mot=False,
+        use_deliberation_probe=False,
+        use_adaptive_thinking=False,
+        use_energy_regularization=False,
+        use_tied_embeddings=True,
+        use_swiglu=True,
+    )
+
+
 def test_directive_7_default_unlocked_all_shells():
     """Directive #7: Default cortical expansion must have 100% unlocked shells (all mask values = 1.0)."""
     cfg = ModelConfigV5(**PRESETS_V5["v5_test"])
@@ -32,7 +52,7 @@ def test_directive_7_default_unlocked_all_shells():
 
 
 def test_cortical_expansion_masks_structure():
-    cfg = ModelConfigV5(**PRESETS_V5["v5_compact_32shells"])
+    cfg = _make_expanded_32shell_config()
     params, buffers = init_params_v5(jax.random.PRNGKey(0), cfg)
     masks = build_cortical_expansion_masks(params, num_frozen_shells=16, num_frozen_tracts=40)
 
@@ -59,7 +79,7 @@ def test_cortical_expansion_masks_structure():
 
 
 def test_cortical_expansion_parameter_breakdown():
-    cfg = ModelConfigV5(**PRESETS_V5["v5_compact_32shells"])
+    cfg = _make_expanded_32shell_config()
     params, buffers = init_params_v5(jax.random.PRNGKey(0), cfg)
     masks = build_cortical_expansion_masks(params, num_frozen_shells=16, num_frozen_tracts=40)
     stats = count_cortical_expansion_params(params, masks)
@@ -128,7 +148,7 @@ def test_preserved_tract_wiring():
 def test_net2net_initialization_properties():
     from src.cortical_expansion import apply_net2net_cortical_init
 
-    cfg = ModelConfigV5(**PRESETS_V5["v5_compact_32shells"])
+    cfg = _make_expanded_32shell_config()
     params, buffers = init_params_v5(jax.random.PRNGKey(0), cfg)
     apply_net2net_cortical_init(params, num_frozen_shells=16, num_frozen_tracts=40)
 
@@ -161,7 +181,7 @@ def test_zero_regression_step_0_equivalence():
     params16, bufs16 = init_params_v5(jax.random.PRNGKey(42), cfg16)
     adapt_and_load_checkpoint_weights(ckpt, params16, jnp.float32, cfg16)
 
-    cfg32 = ModelConfigV5(**PRESETS_V5["v5_compact_32shells"])
+    cfg32 = _make_expanded_32shell_config()
     cfg32.use_centralized_readout = False
     params32, bufs32 = init_params_v5(jax.random.PRNGKey(42), cfg32)
     restored, bufs32 = adapt_and_load_checkpoint_weights(ckpt, params32, jnp.float32, cfg32, buffers=bufs32)

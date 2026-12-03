@@ -18,9 +18,13 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
-from experiments.minimal_tool_mvp.dataset_generator import ToolTrace, TraceDatasetGenerator
-from experiments.minimal_tool_mvp.model import MinimalModelConfig, MinimalToolModel
-from experiments.minimal_tool_mvp.tokenizer import MinimalTokenizer
+import os
+import sys
+# Add parent directory to path for relative imports
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from minimal_tool_mvp.dataset_generator import ToolTrace, TraceDatasetGenerator
+from minimal_tool_mvp.model import MinimalModelConfig, MinimalToolModel
+from minimal_tool_mvp.tokenizer import MinimalTokenizer
 
 
 class TraceDataset(Dataset):

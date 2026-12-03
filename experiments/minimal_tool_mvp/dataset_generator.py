@@ -16,12 +16,23 @@ import random
 from dataclasses import asdict, dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-from experiments.minimal_tool_mvp.schema_validator import (
-    LOOKUP_TABLES,
-    DeterministicToolExecutor,
-    validate_tool_call,
-    validate_tool_result,
-)
+try:
+    from .schema_validator import (
+        LOOKUP_TABLES,
+        DeterministicToolExecutor,
+        validate_tool_call,
+        validate_tool_result,
+    )
+except ImportError:
+    import os
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from schema_validator import (
+        LOOKUP_TABLES,
+        DeterministicToolExecutor,
+        validate_tool_call,
+        validate_tool_result,
+    )
 
 
 @dataclass

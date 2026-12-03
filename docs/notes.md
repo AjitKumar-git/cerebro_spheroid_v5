@@ -98,3 +98,20 @@ Without adding a second forward pass, the activations ($T \times K \times D$) an
 - Memory-efficient AMP BF16 training on local RTX 3050 (< 1.2 GB VRAM, ~0.5s/step).
 - Bare BF16 serialization purging all optimizer momentum fluff from checkpoints.
 
+
+---
+
+## Checkpoint Inference & Long-Context Diagnostics (`v5_small` Step 350152)
+*Added: 2026-12-01*
+
+### 1. Common Bring-Up Pitfalls Confirmed
+- **Cross-framework config mismatch**: `infer_v5_config_from_state_dict` in `src/pytorch/spheroid_v5.py` must preserve `use_rope=True` and `top_k_resonance=16` from checkpoint metadata (disabling them causes ~18.55 loss / gibberish even when all parameter shapes match).
+- **Prompt template mismatch on base checkpoints**: Wrapping inputs in ChatML + `<think>` tags (`raw_prompt=False`) pushes a pre-SFT base checkpoint out-of-distribution; base pretraining checkpoints require `raw_prompt=True`.
+
+### 2. Empirical Findings (`checkpoints/v5_small_step350152_bf16.pt` vs. `_pt.pt`)
+- **`v5_small_step350152_pt.pt` conversion defect**: Measured `7.1708` cross-entropy loss (with `BOS`) and emitted subword gibberish (`iapolishtening...`, `otezone juliusative...`) on both short and 305-token prompts, despite `0.0` diff on `embedding`, `pos_embed`, and `phase_embed`.
+- **JAX `PRESETS_V5['v5_small']` config mismatch**: Default preset uses `sensory_position_steps=1024` and `use_adaptive_thinking=False`, whereas `v5_small_step350152_bf16.pt` was trained with `sensory_position_steps=4096` (`(4096, 640)` `pos_embed`) and `use_adaptive_thinking=True` (`core.halting_gate.weight` present). Running JAX with the default preset produced `7.9051` eval loss and gibberish.
+- **Direct PyTorch load of `v5_small_step350152_bf16.pt`** (`use_rope=True`, `top_k_resonance=16`, `sensory_position_steps=4096`, `use_adaptive_thinking=True`):
+  - Measured **`5.0015` loss** on the biology passage (`4.9730` on `checkpoints/v5_small_bioflo_latest.pt`).
+  - **13-token cold-start prompt** (`raw_prompt=True`): starts on-topic briefly, then drifts into unrelated philosophy/history.
+  - **305-token long-context prompt** (`raw_prompt=True`): stays in the cellular/virology/synthesis register much longer before trailing off—consistent with a 103M-parameter base model mid-pretraining (`loss=3.1386`, `eval_loss=3.2559`) prior to LR cooldown and SFT.

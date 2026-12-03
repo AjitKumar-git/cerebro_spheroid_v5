@@ -77,12 +77,14 @@ def main():
     parser.add_argument("--subset", type=str, default="finemath-4plus", help="Dataset subset or config name")
     parser.add_argument("--split", type=str, default="train", help="Dataset split")
     parser.add_argument("--max-documents", type=int, default=0, help="Maximum documents to ingest (0 = stream until disk threshold or end)")
+    parser.add_argument("--skip-docs", type=int, default=0, help="Number of matching source documents to skip before ingesting")
+    parser.add_argument("--start-chunk-index", type=int, default=-1, help="Starting shard index (-1 = auto-detect max existing shard + 1 on HF)")
     parser.add_argument("--chunk-size", type=int, default=5000, help="Chunk size for DEE batch processing")
     parser.add_argument("--output-dir", type=Path, default=Path("/kaggle/working/deepmath" if Path("/kaggle/working").exists() else "deepmath_output"), help="Output directory")
     parser.add_argument("--hf-repo", type=str, default="", help="Destination Hugging Face repository (e.g. AjitKumar-Bio/DeepMath)")
     parser.add_argument("--upload-to-hf", action="store_true", default=True, help="Directly upload shards to Hugging Face")
     parser.add_argument("--delete-uploaded-local", action="store_true", default=True, help="Delete local Parquet after upload to preserve disk space")
-    parser.add_argument("--disk-limit-gb", type=float, default=18.5, help="Maximum used disk space in GB before graceful halt")
+    parser.add_argument("--disk-limit-gb", type=float, default=18.5, help="Maximum used disk space in GB before graceful halt (0 = disable)")
     parser.add_argument("--min-free-gb", type=float, default=1.5, help="Minimum free disk space in GB before graceful halt")
     parser.add_argument("--dee-binary", type=Path, default=Path("./dee"), help="Path to compiled DEE binary")
     args = parser.parse_args()
@@ -136,6 +138,22 @@ def main():
             print(f"Warning: Hugging Face setup issue: {e}")
             hf_api = None
 
+    # Auto-detect highest existing shard index on HF if --start-chunk-index < 0
+    chunk_index = args.start_chunk_index
+    if chunk_index < 0:
+        chunk_index = 0
+        if hf_api and hf_repo_id:
+            try:
+                import re
+                existing_files = hf_api.list_repo_files(repo_id=hf_repo_id, repo_type="dataset")
+                for fn in existing_files:
+                    m = re.search(r"math_shard_(\d+)\.parquet$", fn)
+                    if m:
+                        chunk_index = max(chunk_index, int(m.group(1)))
+                print(f"Auto-resuming shard index after existing max shard: {chunk_index:05d} (next={chunk_index + 1:05d})")
+            except Exception as e:
+                print(f"Warning: Could not auto-detect existing shards ({e}); starting at 00001")
+
     # 3. Stream from Hugging Face
     try:
         from datasets import load_dataset
@@ -148,67 +166,83 @@ def main():
 
     import csv
     doc_count = 0
-    chunk_index = 0
+    skipped_count = 0
     current_chunk = []
     
     stage_doc_totals = {k: 0 for k in stage_dirs.keys()}
     total_clean_docs = 0
     uploaded_shards_count = 0
 
+    def _process_and_upload_chunk(chunk_rows: list, idx: int) -> int:
+        """Runs DEE on a chunk, converts stage CSVs to Parquet, and commits them atomically to HF."""
+        nonlocal total_clean_docs, uploaded_shards_count
+        chunk_csv = temp_dir / f"math_chunk_{idx:05d}.csv"
+        chunk_out_dir = temp_dir / f"out_chunk_{idx:05d}"
+        chunk_out_dir.mkdir(parents=True, exist_ok=True)
+
+        with open(chunk_csv, "w", newline="", encoding="utf-8") as f:
+            wtr = csv.writer(f)
+            wtr.writerow(["id", "text"])
+            for cid, ctext in chunk_rows:
+                wtr.writerow([cid, ctext])
+
+        run_dee_pipeline(dee_bin, chunk_csv, chunk_out_dir)
+
+        commit_ops = []
+        local_parquets = []
+        chunk_clean = 0
+        for stage_key, sdir in stage_dirs.items():
+            stage_csv = chunk_out_dir / f"{stage_key}.csv"
+            if stage_csv.exists() and stage_csv.stat().st_size > 0:
+                try:
+                    df = pd.read_csv(stage_csv, header=None, names=["id", "text"], on_bad_lines="skip")
+                    if not df.empty:
+                        parquet_path = sdir / f"math_shard_{idx:05d}.parquet"
+                        df.to_parquet(parquet_path, compression="snappy", index=False)
+                        stage_doc_totals[stage_key] += len(df)
+                        total_clean_docs += len(df)
+                        chunk_clean += len(df)
+                        local_parquets.append(parquet_path)
+
+                        if args.upload_to_hf and hf_api and hf_repo_id:
+                            from huggingface_hub import CommitOperationAdd
+                            repo_path = f"data/{stage_key}/math_shard_{idx:05d}.parquet"
+                            commit_ops.append(CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(parquet_path)))
+                except Exception as e:
+                    print(f"Warning processing {stage_csv.name}: {e}")
+
+        if commit_ops and hf_api and hf_repo_id:
+            hf_api.create_commit(
+                repo_id=hf_repo_id,
+                repo_type="dataset",
+                operations=commit_ops,
+                commit_message=f"Upload math shard {idx:05d} ({len(commit_ops)} stages, {chunk_clean} docs)",
+            )
+            uploaded_shards_count += len(commit_ops)
+            if args.delete_uploaded_local:
+                for p in local_parquets:
+                    p.unlink(missing_ok=True)
+
+        shutil.rmtree(chunk_out_dir, ignore_errors=True)
+        chunk_csv.unlink(missing_ok=True)
+        return chunk_clean
+
     target_desc = f"{args.max_documents} docs" if args.max_documents > 0 else "Continuous until disk limit"
-    print(f"Beginning DeepMath Ingestion: Target={target_desc}, Chunk Size={args.chunk_size}...")
+    print(f"Beginning DeepMath Ingestion: Target={target_desc}, Skip={args.skip_docs:,d}, StartShard={chunk_index + 1:05d}, Chunk Size={args.chunk_size}...")
     start_all = time.time()
 
     for item in ds:
         text = item.get("text", "") or item.get("content", "")
         if text and len(text.split()) >= 15 and has_mathematical_content(text):
+            if skipped_count < args.skip_docs:
+                skipped_count += 1
+                continue
             current_chunk.append((item.get("id", f"math_{doc_count}"), text))
             doc_count += 1
 
             if len(current_chunk) >= args.chunk_size:
                 chunk_index += 1
-                chunk_csv = temp_dir / f"math_chunk_{chunk_index:05d}.csv"
-                chunk_out_dir = temp_dir / f"out_chunk_{chunk_index:05d}"
-                chunk_out_dir.mkdir(parents=True, exist_ok=True)
-
-                with open(chunk_csv, "w", newline="", encoding="utf-8") as f:
-                    wtr = csv.writer(f)
-                    wtr.writerow(["id", "text"])
-                    for cid, ctext in current_chunk:
-                        wtr.writerow([cid, ctext])
-
-                # Process chunk through multi-threaded DEE with math & formula verification
-                run_dee_pipeline(dee_bin, chunk_csv, chunk_out_dir)
-                
-                # Convert each stage CSV to compressed Parquet and upload to HF directly
-                for stage_key, sdir in stage_dirs.items():
-                    stage_csv = chunk_out_dir / f"{stage_key}.csv"
-                    if stage_csv.exists() and stage_csv.stat().st_size > 0:
-                        try:
-                            df = pd.read_csv(stage_csv, header=None, names=["id", "text"], on_bad_lines="skip")
-                            if not df.empty:
-                                parquet_path = sdir / f"math_shard_{chunk_index:05d}.parquet"
-                                df.to_parquet(parquet_path, compression="snappy", index=False)
-                                stage_doc_totals[stage_key] += len(df)
-                                total_clean_docs += len(df)
-
-                                if args.upload_to_hf and hf_api and hf_repo_id:
-                                    repo_path = f"data/{stage_key}/math_shard_{chunk_index:05d}.parquet"
-                                    hf_api.upload_file(
-                                        path_or_fileobj=str(parquet_path),
-                                        path_in_repo=repo_path,
-                                        repo_id=hf_repo_id,
-                                        repo_type="dataset",
-                                        commit_message=f"Upload {stage_key} math shard {chunk_index:05d} ({len(df)} docs)"
-                                    )
-                                    uploaded_shards_count += 1
-                                    if args.delete_uploaded_local:
-                                        parquet_path.unlink(missing_ok=True)
-                        except Exception as e:
-                            print(f"Warning processing {stage_csv.name}: {e}")
-
-                shutil.rmtree(chunk_out_dir, ignore_errors=True)
-                chunk_csv.unlink(missing_ok=True)
+                _process_and_upload_chunk(current_chunk, chunk_index)
                 current_chunk.clear()
 
                 total_gb, used_gb, free_gb = get_disk_status_gb(args.output_dir)
@@ -216,7 +250,7 @@ def main():
                 upload_status = f" | HF Uploads: {uploaded_shards_count} shards" if hf_api else ""
                 print(f"DeepMath Chunk {chunk_index:04d} Done | Math Docs: {doc_count:,d} | Clean: {total_clean_docs:,d} | Speed: {doc_count / max(elapsed, 0.001):.1f} d/s{upload_status} | Disk: {used_gb:.2f}GB used, {free_gb:.2f}GB free")
 
-                if free_gb <= args.min_free_gb or used_gb >= args.disk_limit_gb:
+                if free_gb <= args.min_free_gb or (args.disk_limit_gb > 0 and used_gb >= args.disk_limit_gb):
                     print(f"\n[ALERT] Disk space safety limit reached! (Used: {used_gb:.2f}GB, Free: {free_gb:.2f}GB). Gracefully halting...")
                     break
 
@@ -227,46 +261,7 @@ def main():
     # Process remaining documents
     if current_chunk:
         chunk_index += 1
-        chunk_csv = temp_dir / f"math_chunk_{chunk_index:05d}.csv"
-        chunk_out_dir = temp_dir / f"out_chunk_{chunk_index:05d}"
-        chunk_out_dir.mkdir(parents=True, exist_ok=True)
-
-        with open(chunk_csv, "w", newline="", encoding="utf-8") as f:
-            wtr = csv.writer(f)
-            wtr.writerow(["id", "text"])
-            for cid, ctext in current_chunk:
-                wtr.writerow([cid, ctext])
-
-        run_dee_pipeline(dee_bin, chunk_csv, chunk_out_dir)
-
-        for stage_key, sdir in stage_dirs.items():
-            stage_csv = chunk_out_dir / f"{stage_key}.csv"
-            if stage_csv.exists() and stage_csv.stat().st_size > 0:
-                try:
-                    df = pd.read_csv(stage_csv, header=None, names=["id", "text"], on_bad_lines="skip")
-                    if not df.empty:
-                        parquet_path = sdir / f"math_shard_{chunk_index:05d}.parquet"
-                        df.to_parquet(parquet_path, compression="snappy", index=False)
-                        stage_doc_totals[stage_key] += len(df)
-                        total_clean_docs += len(df)
-
-                        if args.upload_to_hf and hf_api and hf_repo_id:
-                            repo_path = f"data/{stage_key}/math_shard_{chunk_index:05d}.parquet"
-                            hf_api.upload_file(
-                                path_or_fileobj=str(parquet_path),
-                                path_in_repo=repo_path,
-                                repo_id=hf_repo_id,
-                                repo_type="dataset",
-                                commit_message=f"Upload {stage_key} math shard {chunk_index:05d} ({len(df)} docs)"
-                            )
-                            uploaded_shards_count += 1
-                            if args.delete_uploaded_local:
-                                parquet_path.unlink(missing_ok=True)
-                except Exception as e:
-                    print(f"Warning processing {stage_csv.name}: {e}")
-
-        shutil.rmtree(chunk_out_dir, ignore_errors=True)
-        chunk_csv.unlink(missing_ok=True)
+        _process_and_upload_chunk(current_chunk, chunk_index)
 
     shutil.rmtree(temp_dir, ignore_errors=True)
 

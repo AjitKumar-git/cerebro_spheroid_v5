@@ -24,13 +24,17 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
-from experiments.minimal_tool_mvp.dataset_generator import ToolTrace
-from experiments.minimal_tool_mvp.model import MinimalToolModel
-from experiments.minimal_tool_mvp.schema_validator import (
+import os
+import sys
+# Add parent directory to path for relative imports
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from minimal_tool_mvp.dataset_generator import ToolTrace
+from minimal_tool_mvp.model import MinimalToolModel
+from minimal_tool_mvp.schema_validator import (
     DeterministicToolExecutor,
     validate_tool_call,
 )
-from experiments.minimal_tool_mvp.tokenizer import MinimalTokenizer
+from minimal_tool_mvp.tokenizer import MinimalTokenizer
 
 
 @dataclass

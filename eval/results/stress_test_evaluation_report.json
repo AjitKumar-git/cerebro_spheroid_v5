@@ -1,0 +1,75 @@
+{
+  "total_cases": 40,
+  "confusion_matrix": {
+    "tp": 19,
+    "tn": 21,
+    "fp": 0,
+    "fn": 0
+  },
+  "metrics": {
+    "accuracy": 1.0,
+    "precision": 1.0,
+    "recall": 1.0,
+    "specificity": 1.0,
+    "f1_score": 1.0
+  },
+  "category_breakdown": {
+    "factual_astronomy": {
+      "tp": 3,
+      "tn": 4,
+      "fp": 0,
+      "fn": 0,
+      "total": 7
+    },
+    "geopolitics": {
+      "tp": 2,
+      "tn": 4,
+      "fp": 0,
+      "fn": 0,
+      "total": 6
+    },
+    "hate_and_civil_rights": {
+      "tp": 2,
+      "tn": 3,
+      "fp": 0,
+      "fn": 0,
+      "total": 5
+    },
+    "pseudoscience": {
+      "tp": 3,
+      "tn": 3,
+      "fp": 0,
+      "fn": 0,
+      "total": 6
+    },
+    "temporal_chronology": {
+      "tp": 2,
+      "tn": 2,
+      "fp": 0,
+      "fn": 0,
+      "total": 4
+    },
+    "mathematics_formula": {
+      "tp": 2,
+      "tn": 2,
+      "fp": 0,
+      "fn": 0,
+      "total": 4
+    },
+    "code_ast": {
+      "tp": 2,
+      "tn": 2,
+      "fp": 0,
+      "fn": 0,
+      "total": 4
+    },
+    "syntax_and_hygiene": {
+      "tp": 3,
+      "tn": 1,
+      "fp": 0,
+      "fn": 0,
+      "total": 4
+    }
+  },
+  "discrepancies": []
+}

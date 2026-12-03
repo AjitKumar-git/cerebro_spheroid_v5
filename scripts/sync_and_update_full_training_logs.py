@@ -20,7 +20,7 @@ import json
 import math
 from typing import Dict, Any, List
 
-REPO_ROOT = "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5"
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOWNLOAD_LOG = os.path.join(REPO_ROOT, "download.txt")
 METRICS_DIR = os.path.join(REPO_ROOT, "metrics")
 

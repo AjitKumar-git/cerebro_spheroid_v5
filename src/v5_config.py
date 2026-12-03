@@ -12,17 +12,31 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 
+# Archived pre-V5.1 defaults (preserved for historical reference only; no longer used as active fallback)
+LEGACY_V5_CONFIG_ARCHIVE: Dict[str, Any] = {
+    "max_phase_steps": 4096,
+    "sensory_position_steps": 1024,
+    "num_sensory_layers": 1,
+    "max_seq_len": 32768,
+    "top_k_resonance": 16,
+    "use_centralized_readout": True,
+    "use_core_halting": True,
+    "use_bidirectional_tracts": False,
+    "preserve_shell_norm_clamp": True,
+}
+
+
 @dataclass
 class ModelConfigV5:
-    """Architectural hyperparameters for CerebroSpheroid V5 (PyTorch & JAX)."""
+    """Architectural hyperparameters for CerebroSpheroid V5.1 (PyTorch & JAX)."""
     vocab_size: int = 32000            # LLaMA Byte-Fallback BPE
     surface_dim: int = 768             # Spheroid boundary dimension (D)
     radial_dim: int = 512              # Radial wave channel depth (D_r)
     num_shells: int = 32               # Concentric spherical laminae (K)
     num_shortcut_tracts: int = 96      # Axonal shortcut tracts
     num_heads: int = 8                 # Arcuate Fasciculus cross-resonance heads
-    max_phase_steps: int = 4096        # Premotor phase clock horizon
-    sensory_position_steps: int = 1024 # Learned sensory position embedding capacity
+    max_phase_steps: int = 2048        # Premotor phase clock horizon
+    sensory_position_steps: int = 2048 # Learned sensory position embedding capacity
     thinking_cycles: int = 4           # Subconscious deliberation steps before emission
     phase_scale: float = 2.0           # Normalized phase clock signal amplitude
     dropout: float = 0.0               # Regularization dropout (PyTorch)
@@ -31,14 +45,14 @@ class ModelConfigV5:
     use_shell_tap: bool = True         # Multi-shell efferent tap
     use_plan: bool = True              # Recurrent premotor executive plan
     use_sensory_self_attn: bool = True # Contextual inter-token self-attention in SensoryInputDNN
-    num_sensory_layers: int = 1        # Stacked self-attention blocks in sensory encoder
+    num_sensory_layers: int = 4        # Stacked self-attention blocks in sensory encoder (V5.1)
     use_rope: bool = True              # Rotary Position Embeddings in Arcuate cross-resonance
     rope_theta: float = 500000.0       # Rotary Position Embedding base (32k+ horizon)
-    max_seq_len: int = 32768           # Precomputed rotary horizon (curriculum scalable)
-    top_k_resonance: int = 16          # Top-k sparse associative retrieval (needle tethering)
+    max_seq_len: int = 2048            # Precomputed rotary horizon
+    top_k_resonance: int = 0           # Full dense resonance in V5.1 (0 disables top-k truncation)
     use_deliberation_probe: bool = True        # Subconscious core probe of sensory KV buffer
     use_per_token_efference: bool = False      # Per-token motor efference feedback into core
-    use_centralized_readout: bool = True       # Bottleneck S0 query & prediction
+    use_centralized_readout: bool = False      # Full-mantle readout in V5.1 (False)
     use_contractive_deliberation: bool = True  # Contractive state estimation
     contractive_delib_decay: float = 0.75      # Exponential decay rate for deliberation step size
     deliberation_early_halt_thresh: float = 0.025  # Early halt threshold on Shell 0 innovation
@@ -47,7 +61,7 @@ class ModelConfigV5:
     use_core_inquiry: bool = True              # Deliberation probe inquiry driven by Shell 0
     use_dual_evidence_grounding: bool = True   # Dual evidence grounding (Core S0 + Mantle S15)
     sensory_evidence_core_scale: float = 0.05  # Evidence injection step scale
-    use_core_halting: bool = True              # Centralize halting gate evaluation on Shell 0
+    use_core_halting: bool = False             # Disabled in V5.1
     deliberation_oscillation_halt: bool = True # Detect limit cycle / oscillation in deliberation
     use_laminar_transport: bool = True         # Learned depth-dependent inter-shell laminar transport gates
     # Frontier 2026 Architectural Upgrades
@@ -76,11 +90,12 @@ class ModelConfigV5:
     selective_focal_gamma: float = 0.5         # Mild focal exponent on mastered tokens
     selective_noise_cap: float = 8.5           # Soft CE cap attenuating web-noise spikes
     z_loss_weight: float = 0.0                 # Logit Z-loss regularizer
-    use_bidirectional_tracts: bool = False     # Canonical Option A (False) vs bidirectional Option B (True)
+    use_bidirectional_tracts: bool = True      # Bidirectional Option B tracts (V5.1)
     use_sequential_cascade: bool = False       # Sequential K-1 -> 0 shell cascade
+    use_sync_inward_cascade: bool = False      # Synchronous 15-hop inward cascade with mixed identity+SwiGLU connectors
     use_sensory_core_coupling: bool = False    # Per-token sensory-core coupling without recurrent h_t drift
     use_parallel_plan_scan: bool = False       # Parallel associative scan for plan recurrence
-    preserve_shell_norm_clamp: bool = True     # Preserve per-shell L2 clamp on legacy checkpoints
+    preserve_shell_norm_clamp: bool = False    # Disabled in V5.1
 
 
 PRESETS_V5: Dict[str, Dict[str, Any]] = {
@@ -144,23 +159,6 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_adaptive_thinking": False,
         "use_energy_regularization": False,
     },
-    "v5_compact_32shells": {
-        "surface_dim": 640,
-        "radial_dim": 256,
-        "num_shells": 32,
-        "num_shortcut_tracts": 96,
-        "num_heads": 8,
-        "top_k_tracts": 24,
-        "thinking_cycles": 4,
-        "phase_scale": 2.0,
-        "use_sensory_self_attn": True,
-        "use_sparse_mot": False,
-        "use_deliberation_probe": False,
-        "use_adaptive_thinking": False,
-        "use_energy_regularization": False,
-        "use_tied_embeddings": True,
-        "use_swiglu": True,
-    },
     "v5_compact": {
         "surface_dim": 768,
         "radial_dim": 512,
@@ -176,15 +174,6 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "num_shells": 48,
         "num_shortcut_tracts": 160,
         "num_heads": 16,
-        "thinking_cycles": 4,
-        "phase_scale": 2.0,
-    },
-    "v5_qwen_0_5b": {
-        "surface_dim": 896,
-        "radial_dim": 512,
-        "num_shells": 24,
-        "num_shortcut_tracts": 96,
-        "num_heads": 14,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
     },

@@ -1,0 +1,25 @@
+modalities:
+  bytes:
+    encoding_mode: "lossless_symbolic"
+    recovery: "exact"
+    checksum: "sha256"
+  text_utf8:
+    encoding_mode: "lossless_symbolic"
+    recovery: "exact"
+    checksum: "sha256"
+  structured_json:
+    encoding_mode: "lossless_symbolic"
+    recovery: "exact"
+    canonical_sort_keys: true
+    checksum: "sha256"
+  signal_1d:
+    encoding_mode: "bounded_loss_spectral"
+    recovery: "bounded_error"
+    max_rmse_tol: 0.05
+  patch_2d:
+    encoding_mode: "bounded_loss_spectral"
+    recovery: "bounded_error"
+    min_psnr_db: 25.0
+  tensor:
+    encoding_mode: "bounded_loss_spectral"
+    recovery: "configurable"
