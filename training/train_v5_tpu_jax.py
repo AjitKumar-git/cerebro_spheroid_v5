@@ -1813,6 +1813,7 @@ def main(args=None):
                 pct_str = ", ".join(f"{d} {w*100:.0f}%" for d, w in weights_req.items())
                 desc = f"Pretrain Token-Based Mixture ({pct_str})"
             domains_req = list(weights_req.keys())
+            eval_num_batches = max(1, int(grad_accum) if "grad_accum" in locals() else max(1, int(getattr(args, "effective_batch_size", args.batch_size) // max(1, args.batch_size))))
             new_batches, new_domains, new_weights = build_pretrain_eval_split(
                 tokenizer=tokenizer,
                 batch_size=args.batch_size,
@@ -1823,6 +1824,7 @@ def main(args=None):
                 return_weights=True,
                 domains=domains_req,
                 domain_weights=weights_req,
+                num_batches=eval_num_batches,
             )
             if new_batches:
                 eval_batches = new_batches
@@ -2639,19 +2641,32 @@ def main(args=None):
                 expected_eval_len = args.total_window if is_pretrain_source else args.seq_len
                 cur_stage_name = "midtrain" if getattr(args, "dataset_source", "") in ("midtrain", "midtraining") else "pretrain"
 
-                if eval_batches and eval_batches[0][1].shape[1] != expected_eval_len:
-                    if is_pretrain_source:
-                        generate_held_out_split(cur_stage_name, expected_eval_len)
-                    if eval_batches and eval_batches[0][1].shape[1] > expected_eval_len:
-                        eval_batches = [
-                            (b[0], b[1][:, :expected_eval_len], b[2][:, :expected_eval_len] if len(b) > 2 and b[2] is not None else None)
-                            for b in eval_batches
-                        ]
+                if eval_batches:
+                    first_mb = eval_batches[0][0] if isinstance(eval_batches[0], list) else eval_batches[0]
+                    if first_mb[1].shape[1] != expected_eval_len:
+                        if is_pretrain_source:
+                            generate_held_out_split(cur_stage_name, expected_eval_len)
+                        first_mb = eval_batches[0][0] if isinstance(eval_batches[0], list) else eval_batches[0]
+                        if eval_batches and first_mb[1].shape[1] > expected_eval_len:
+                            def _slice_mb(mb):
+                                return (mb[0], mb[1][:, :expected_eval_len], mb[2][:, :expected_eval_len] if len(mb) > 2 and mb[2] is not None else None)
+                            eval_batches = [
+                                [_slice_mb(mb) for mb in b] if isinstance(b, list) else _slice_mb(b)
+                                for b in eval_batches
+                            ]
                 eval_p = jax.device_put(_get_host_params(), devices[0]) if use_multi_tpu_local_sgd else params
-                val_losses = [
-                    float(eval_step_loss(eval_p, b[0], b[1], b[2] if len(b) > 2 else None, enc_alpha=enc_alpha))
-                    for b in eval_batches
-                ]
+                val_losses = []
+                for b in eval_batches:
+                    if isinstance(b, list):
+                        mb_losses = [
+                            float(eval_step_loss(eval_p, mb[0], mb[1], mb[2] if len(mb) > 2 else None, enc_alpha=enc_alpha))
+                            for mb in b
+                        ]
+                        val_losses.append(float(np.mean(mb_losses)) if mb_losses else float("inf"))
+                    else:
+                        val_losses.append(
+                            float(eval_step_loss(eval_p, b[0], b[1], b[2] if len(b) > 2 else None, enc_alpha=enc_alpha))
+                        )
                 if eval_weights and len(eval_weights) == len(val_losses):
                     eval_loss = float(sum(w * l for w, l in zip(eval_weights, val_losses)) / sum(eval_weights))
                 else:

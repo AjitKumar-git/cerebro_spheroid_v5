@@ -2009,6 +2009,7 @@ def build_pretrain_eval_split(
     domains: Optional[List[str]] = None,
     stage: Optional[str] = None,
     domain_weights: Optional[Dict[str, float]] = None,
+    num_batches: int = 1,
 ):
     """
     Constructs a multi-domain canonical held-out evaluation split aligned 1:1 with
@@ -2174,9 +2175,10 @@ def build_pretrain_eval_split(
     if bos_id is None:
         bos_id = 1
 
+    num_batches = max(1, int(num_batches))
     is_pure_pretrain = (prompt_len <= 1)
     seq_total = target_len if is_pure_pretrain else (prompt_len + target_len)
-    target_tokens_needed = batch_size * seq_total
+    target_tokens_needed = batch_size * num_batches * seq_total
 
     eval_batches = []
     domain_labels = []
@@ -2198,7 +2200,7 @@ def build_pretrain_eval_split(
                     text = row
                 if text and len(text.strip()) >= 200:
                     collected_texts.append(text.strip())
-                if len(collected_texts) >= max(batch_size, 64) or scan_count >= max(batch_size * 2, 200):
+                if len(collected_texts) >= max(batch_size * num_batches, 64) or scan_count >= max(batch_size * num_batches * 2, 200):
                     break
         except Exception:
             pass
@@ -2260,41 +2262,45 @@ def build_pretrain_eval_split(
         while len(token_stream) < target_tokens_needed:
             token_stream.extend(token_stream[: max(1, target_tokens_needed - len(token_stream))])
 
-        prompts_batch = []
-        targets_batch = []
-        for i in range(batch_size):
-            start_idx = i * seq_total
-            chunk = token_stream[start_idx : start_idx + seq_total]
-            if is_pure_pretrain:
-                q_ids = [bos_id]
-                r_ids = chunk[:target_len]
-            else:
-                q_ids = chunk[:prompt_len]
-                r_ids = chunk[prompt_len : prompt_len + target_len]
+        def _build_one_batch(batch_offset: int):
+            prompts_batch = []
+            targets_batch = []
+            for i in range(batch_size):
+                start_idx = (batch_offset * batch_size + i) * seq_total
+                chunk = token_stream[start_idx : start_idx + seq_total]
+                if is_pure_pretrain:
+                    q_ids = [bos_id]
+                    r_ids = chunk[:target_len]
+                else:
+                    q_ids = chunk[:prompt_len]
+                    r_ids = chunk[prompt_len : prompt_len + target_len]
 
-            if len(q_ids) < prompt_len:
-                q_ids = q_ids + [pad_id] * (prompt_len - len(q_ids))
+                if len(q_ids) < prompt_len:
+                    q_ids = q_ids + [pad_id] * (prompt_len - len(q_ids))
+                eff_target_pad = target_pad_id if target_pad_id is not None else pad_id
+                if len(r_ids) < target_len:
+                    r_ids = r_ids + [eff_target_pad] * (target_len - len(r_ids))
+
+                prompts_batch.append(q_ids)
+                targets_batch.append(r_ids)
+
+            q_arr = np.asarray(prompts_batch, dtype=np.int32)
+            r_arr = np.asarray(targets_batch, dtype=np.int32)
+
+            # Strictly causal teacher-forcing feedback: shifted by 1 with initial position masked (-100)
+            init_fb = -100
+            fb_arr = np.full(r_arr.shape, init_fb, dtype=np.int32)
+            if r_arr.shape[1] > 1:
+                fb_arr[:, 1:] = r_arr[:, :-1]
             eff_target_pad = target_pad_id if target_pad_id is not None else pad_id
-            if len(r_ids) < target_len:
-                r_ids = r_ids + [eff_target_pad] * (target_len - len(r_ids))
+            if eff_target_pad < 0:
+                fb_arr = np.where(r_arr == eff_target_pad, eff_target_pad, fb_arr)
+            return (q_arr, r_arr, fb_arr)
 
-            prompts_batch.append(q_ids)
-            targets_batch.append(r_ids)
-
-        q_arr = np.asarray(prompts_batch, dtype=np.int32)
-        r_arr = np.asarray(targets_batch, dtype=np.int32)
-
-        # Strictly causal teacher-forcing feedback: shifted by 1 with initial position masked (-100)
-        # Position 0 has no prior target token and is attended via prompt_k (BOS at pos 0).
-        init_fb = -100
-        fb_arr = np.full(r_arr.shape, init_fb, dtype=np.int32)
-        if r_arr.shape[1] > 1:
-            fb_arr[:, 1:] = r_arr[:, :-1]
-        eff_target_pad = target_pad_id if target_pad_id is not None else pad_id
-        if eff_target_pad < 0:
-            fb_arr = np.where(r_arr == eff_target_pad, eff_target_pad, fb_arr)
-
-        eval_batches.append((q_arr, r_arr, fb_arr))
+        if num_batches == 1:
+            eval_batches.append(_build_one_batch(0))
+        else:
+            eval_batches.append([_build_one_batch(b_idx) for b_idx in range(num_batches)])
         domain_labels.append(name)
         eval_weights_out.append(weight)
 
