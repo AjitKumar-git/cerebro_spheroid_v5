@@ -112,6 +112,7 @@ class SandboxedToolExecutor:
             res = subprocess.run(
                 clean_cmd,
                 shell=True,
+                check=False,
                 cwd=self.workspace_root,
                 env=self._sanitized_env(),
                 capture_output=True,
@@ -136,6 +137,7 @@ class SandboxedToolExecutor:
         try:
             res = subprocess.run(
                 [sys.executable, "-c", clean_code],
+                check=False,
                 cwd=self.workspace_root,
                 env=self._sanitized_env(),
                 capture_output=True,

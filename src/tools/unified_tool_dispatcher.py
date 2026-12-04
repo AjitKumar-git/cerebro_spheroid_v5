@@ -119,6 +119,7 @@ class UnifiedToolDispatcher:
         try:
             res = subprocess.run(
                 [sys.executable, "-c", clean_code],
+                check=False,
                 cwd=self.workspace_root,
                 env=safe_env,
                 capture_output=True,

@@ -181,7 +181,7 @@ class SpheroidOptimizer(Optimizer):
         spectral_clamp: Optional[float] = 1.0,
         half_precision_moments: bool = False,
         orthogonal_embeddings: bool = False,
-        neg_cov_enabled: bool = False,
+        neg_cov_enabled: bool = True,
         neg_cov_mode: str = "cosine_asymmetric",
         neg_cov_lambda: float = 0.05,
         neg_cov_margin: float = 0.12,
@@ -345,7 +345,7 @@ class SpheroidOptimizer(Optimizer):
                     work_g = grad.float() if (need_master or grad.dtype != work_p.dtype) else grad
 
                     # Negative Covariance Regularization for vocabulary embeddings
-                    neg_cov_enabled = group.get("neg_cov_enabled", False)
+                    neg_cov_enabled = group.get("neg_cov_enabled", True)
                     neg_cov_interval = group.get("neg_cov_interval", 8)
                     if is_vocab and neg_cov_enabled and (step % neg_cov_interval == 0):
                         ptr = p.data_ptr()
@@ -354,12 +354,12 @@ class SpheroidOptimizer(Optimizer):
                             idx, g_rows, cov_loss = self._compute_negative_covariance_grad(
                                 work_p,
                                 subsample=group.get("neg_cov_subsample", 512),
-                                margin=group.get("neg_cov_margin", 0.10),
+                                margin=group.get("neg_cov_margin", 0.12),
                                 center_mode=group.get("neg_cov_center", "global"),
                                 normalize=group.get("neg_cov_normalize", True),
                             )
                             if idx.numel() > 0:
-                                neg_cov_lambda = group.get("neg_cov_lambda", 0.001)
+                                neg_cov_lambda = group.get("neg_cov_lambda", 0.05)
                                 if work_g is grad:
                                     work_g = work_g.clone()
                                 work_g[idx].add_(g_rows.to(work_g.dtype), alpha=neg_cov_lambda)
@@ -454,7 +454,7 @@ def create_spheroid_param_groups(
     spectral_clamp: float = 1.0,
     half_precision_moments: bool = False,
     orthogonal_embeddings: bool = False,
-    neg_cov_enabled: bool = False,
+    neg_cov_enabled: bool = True,
     neg_cov_mode: str = "cosine_asymmetric",
     neg_cov_lambda: float = 0.05,
     neg_cov_margin: float = 0.12,

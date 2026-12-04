@@ -328,6 +328,18 @@ def build_mmlu_samples(sample_limit: int = 5000) -> List[Dict[str, Any]]:
 # 3. GENERATOR: LEVEL 3 AGENTIC TOOL EXECUTION SAMPLES (<think> + <act> + answer)
 # ==============================================================================
 
+def _safe_binary_arithmetic(a: int, b: int, op: str) -> int:
+    if op == "+":
+        return a + b
+    if op == "-":
+        return a - b
+    if op == "*":
+        return a * b
+    if op == "//":
+        return a // b
+    raise ValueError(f"Unsupported arithmetic operator: {op}")
+
+
 def build_agentic_tool_samples(num_samples: int = 2500) -> List[Dict[str, Any]]:
     """Generates rich agentic multi-tool invocations with explicit <act> bounds."""
     templates = [
@@ -336,7 +348,7 @@ def build_agentic_tool_samples(num_samples: int = 2500) -> List[Dict[str, Any]]:
             "prompt": "Calculate {expr}",
             "tool": "calc",
             "make_call": lambda a, b, op: f"calc({a} {op} {b})",
-            "execute": lambda a, b, op: str(eval(f"{a} {op} {b}")),
+            "execute": lambda a, b, op: str(_safe_binary_arithmetic(a, b, op)),
             "plan": "Large integer/floating-point arithmetic requires high precision. Invoking calculator.",
         },
         # Python Execution Tool
@@ -376,7 +388,7 @@ def build_agentic_tool_samples(num_samples: int = 2500) -> List[Dict[str, Any]]:
         b = random.randint(11, 999)
         op = random.choice(["+", "-", "*", "//"])
         expr = f"{a} {op} {b}"
-        res = eval(expr)
+        res = _safe_binary_arithmetic(a, b, op)
         p = f"Calculate the exact result of {expr}."
         th = f"To determine the precise value of {expr}, I will call the mathematical evaluation tool."
         act = f"calc({expr})"

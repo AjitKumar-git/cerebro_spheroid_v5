@@ -355,13 +355,12 @@ def run_growth_and_sft(
         else:
             expansion_params.append(p)
 
-    # Initial Phase 1: Freeze core parameters
-    print(f"🔒 Phase 1: Freezing {len(core_params)} core tensor groups for first {freeze_steps} steps...")
-    for p in core_params:
-        p.requires_grad = False
+    # All concentric shells remain 100% unlocked with differential LR (AGENTS.md Rule #7)
+    print(f"🔓 Initializing {len(core_params)} core tensor groups (0.1x LR) and {len(expansion_params)} expansion groups (1.0x LR) — all shells unlocked.")
 
     optimizer = torch.optim.AdamW(
         [
+            {"params": core_params, "lr": lr * 0.1, "weight_decay": 0.01},
             {"params": expansion_params, "lr": lr, "weight_decay": 0.01},
         ],
         betas=(0.9, 0.95),
@@ -390,21 +389,8 @@ def run_growth_and_sft(
     unfrozen_phase2 = False
 
     while step < max_steps:
-        # Phase 2 Transition: Unfreeze Core Parameters
         if step >= freeze_steps and not unfrozen_phase2:
-            print(f"\n🔓 [STEP {step}] PHASE 2 TRANSITION: Unfreezing core parameters with differential LR!")
-            for p in core_params:
-                p.requires_grad = True
-
-            # Add core params to optimizer with 10x smaller learning rate
-            optimizer = torch.optim.AdamW(
-                [
-                    {"params": core_params, "lr": lr * 0.1, "weight_decay": 0.01},
-                    {"params": expansion_params, "lr": lr, "weight_decay": 0.01},
-                ],
-                betas=(0.9, 0.95),
-                eps=1e-8,
-            )
+            print(f"\n🔄 [STEP {step}] PHASE 2 TRANSITION: Full anneal across all unlocked shells with differential LR.")
             unfrozen_phase2 = True
 
         batch = random.sample(train_entries, batch_size)
@@ -430,11 +416,8 @@ def run_growth_and_sft(
             step += 1
             cur_lr = get_lr(step)
 
-            if unfrozen_phase2:
-                optimizer.param_groups[0]["lr"] = cur_lr * 0.1  # Core
-                optimizer.param_groups[1]["lr"] = cur_lr        # Expansion
-            else:
-                optimizer.param_groups[0]["lr"] = cur_lr
+            optimizer.param_groups[0]["lr"] = cur_lr * 0.1  # Core
+            optimizer.param_groups[1]["lr"] = cur_lr        # Expansion
 
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
@@ -447,7 +430,7 @@ def run_growth_and_sft(
                 elapsed = time.time() - start_time
                 steps_per_sec = step / max(1e-3, elapsed)
                 vram_gb = torch.cuda.memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
-                phase_label = "PHASE 1 (FROZEN)" if not unfrozen_phase2 else "PHASE 2 (ANNEAL)"
+                phase_label = "PHASE 1 (DIFF-LR)" if not unfrozen_phase2 else "PHASE 2 (ANNEAL)"
                 print(f"[{phase_label}] Step {step:4d}/{max_steps} | Loss: {loss_val:.4f} | EMA: {ema_loss:.4f} | LR: {cur_lr:.2e} | Speed: {steps_per_sec:.2f} st/s | VRAM: {vram_gb:.2f} GB")
 
             # Periodic Validation & Test Probes

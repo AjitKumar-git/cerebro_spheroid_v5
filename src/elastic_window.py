@@ -2262,12 +2262,12 @@ def build_pretrain_eval_split(
         while len(token_stream) < target_tokens_needed:
             token_stream.extend(token_stream[: max(1, target_tokens_needed - len(token_stream))])
 
-        def _build_one_batch(batch_offset: int):
+        def _build_one_batch(batch_offset: int, _token_stream=token_stream):
             prompts_batch = []
             targets_batch = []
             for i in range(batch_size):
                 start_idx = (batch_offset * batch_size + i) * seq_total
-                chunk = token_stream[start_idx : start_idx + seq_total]
+                chunk = _token_stream[start_idx : start_idx + seq_total]
                 if is_pure_pretrain:
                     q_ids = [bos_id]
                     r_ids = chunk[:target_len]

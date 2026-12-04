@@ -1301,8 +1301,8 @@ def main(args=None):
             print(
                 f"🎯 [Target Token Budget Resumption] Target: {target_budget/1e9:.2f}B Tokens | "
                 f"Already Ingested: {resumed_cum_tokens/1e9:.2f}B Tokens | "
-                f"Remaining: {remaining_budget/1e9:.2f}B Tokens -> Scheduled for {calculated_steps:,} additional Steps "
-                f"(Campaign Ends at Step {args.total_steps:,} at ~{tokens_per_opt_step:,} tok/step)"
+                f"Remaining: {remaining_budget/1e9:.2f}B Tokens -> Initial Estimate: {calculated_steps:,} additional Steps "
+                f"(Est. Campaign End: Step {args.total_steps:,} at ~{tokens_per_opt_step:,} tok/step; pending telemetry sync)"
             )
         else:
             args.total_steps = calculated_steps
@@ -2166,6 +2166,7 @@ def main(args=None):
     cumulative_skips = 0
     window_clipped_count = 0
     window_step_count = 0
+    last_scmer_loss = 0.0
 
     # Restore per-dataset token attribution if present
     if not getattr(args, "reset_step_counter", False):
@@ -2537,6 +2538,9 @@ def main(args=None):
                 was_clip = cur_diag.get("was_clipped", 0.0)
                 if was_clip > 0.0:
                     window_clipped_count += 1
+                scmer_val = cur_diag.get("scmer_loss", 0.0)
+                if scmer_val > 0.0:
+                    last_scmer_loss = scmer_val
             window_step_count += step_stride
 
             # Step & token throughput accounting
@@ -2559,6 +2563,7 @@ def main(args=None):
                 # Dynamic Step Schedule Calibration: project remaining tokens across curriculum stages
                 # using empirical token density rather than extrapolating Stage-0 tokens/step linearly.
                 if budget_active and not getattr(args, "total_steps_explicit", False) and step > start_step:
+                    prev_total_steps = args.total_steps
                     args.total_steps = calibrate_curriculum_total_steps(
                         step=step,
                         start_step=start_step,
@@ -2572,6 +2577,11 @@ def main(args=None):
                         context_stages=context_stages if "context_stages" in locals() else None,
                         context_stage_steps=getattr(args, "context_stage_steps", 100_000),
                     )
+                    if prev_total_steps > 0 and abs(args.total_steps - prev_total_steps) / float(prev_total_steps) > 0.01:
+                        print(
+                            f"📐 [Schedule Calibration @ Step {step:,}] Adjusted campaign target "
+                            f"{prev_total_steps:,} -> {args.total_steps:,} based on empirical token density."
+                        )
 
                 gov_str = f" | Gov: {alpha_gov:.2f}" if getattr(args, "loss_window_governor", True) and alpha_gov > 0.01 else ""
 
@@ -2603,9 +2613,17 @@ def main(args=None):
                     u_1d = cur_diag.get("u_ratio_1d", 0.0)
                     drift = cur_diag.get("replica_drift", 0.0)
                     drift_str = f" | Drift: {drift:.2e}" if use_multi_tpu_local_sgd else ""
+                    scmer_updates = step // max(1, eff_scmer_interval)
+                    scmer_disp = cur_diag.get("scmer_loss", 0.0) or last_scmer_loss
+                    scmer_str = (
+                        f" | SCMER: {scmer_disp:.4f} (λ={eff_scmer_lambda}, m={eff_scmer_margin}, "
+                        f"every {eff_scmer_interval} st, updates: {scmer_updates:,})"
+                        if eff_scmer_lambda > 0.0
+                        else " | SCMER: OFF"
+                    )
                     diag_info = (
                         f"\n       ↳ [Optimizer Diag] GradNorm: {gn:5.2f} (Clip: {clip_pct:4.1f}%) | "
-                        f"Skips: {cumulative_skips} | U/W [M: {u_m:.2e}, Vocab: {u_v:.2e}, 1D: {u_1d:.2e}]{drift_str}"
+                        f"Skips: {cumulative_skips} | U/W [M: {u_m:.2e}, Vocab: {u_v:.2e}, 1D: {u_1d:.2e}]{drift_str}{scmer_str}"
                     )
 
                 rss_gb = get_current_rss_gb()
@@ -2643,13 +2661,21 @@ def main(args=None):
 
                 if eval_batches:
                     first_mb = eval_batches[0][0] if isinstance(eval_batches[0], list) else eval_batches[0]
-                    if first_mb[1].shape[1] != expected_eval_len:
+                    shares_drifted = False
+                    if is_pretrain_source and local_streamer is not None and hasattr(local_streamer, "shares") and local_streamer.shares:
+                        active_shares = dict(local_streamer.shares)
+                        if len(eval_domains) != len(active_shares) or any(
+                            abs(float(w) - float(active_shares.get(d, -1.0))) > 0.01
+                            for d, w in zip(eval_domains, eval_weights)
+                        ):
+                            shares_drifted = True
+                    if first_mb[1].shape[1] != expected_eval_len or shares_drifted:
                         if is_pretrain_source:
                             generate_held_out_split(cur_stage_name, expected_eval_len)
                         first_mb = eval_batches[0][0] if isinstance(eval_batches[0], list) else eval_batches[0]
                         if eval_batches and first_mb[1].shape[1] > expected_eval_len:
-                            def _slice_mb(mb):
-                                return (mb[0], mb[1][:, :expected_eval_len], mb[2][:, :expected_eval_len] if len(mb) > 2 and mb[2] is not None else None)
+                            def _slice_mb(mb, _len=expected_eval_len):
+                                return (mb[0], mb[1][:, :_len], mb[2][:, :_len] if len(mb) > 2 and mb[2] is not None else None)
                             eval_batches = [
                                 [_slice_mb(mb) for mb in b] if isinstance(b, list) else _slice_mb(b)
                                 for b in eval_batches

@@ -583,7 +583,7 @@ def push_checkpoint(
     model = normalize_model_name(model)
     slot_key = f"{model}_{target_type}" if model else target_type
 
-    global _IN_FLIGHT_UPLOADS, _IN_FLIGHT_UPLOAD_TIMES, _LAST_BEST_UPLOAD_TIME
+    global _LAST_BEST_UPLOAD_TIME
 
     def _discard_staged_upload() -> None:
         if ".upload." in file_path and os.path.exists(file_path):

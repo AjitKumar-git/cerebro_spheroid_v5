@@ -482,37 +482,32 @@ def run_pretraining(
 
     print(f"📊 Parameter Partition: Core {len(core_params)} groups | Expansion {len(expansion_params)} groups")
 
-    # 4. Learning Rate Function with Periodic Cyclical Annealing
-    # Steps 0 -> 900: Core Frozen. Expansion trains at base_lr
-    # Steps 900 -> 1000: Anneal Phase. Core unfreezes. Both anneal smoothly down to min_lr
+    # 4. Learning Rate Function with Periodic Cyclical Annealing (100% Unlocked Shells)
+    # All concentric shells remain active and trainable across every step (AGENTS.md Rule #7).
+    # Steps 0 -> 900: Accumulation Phase with differential LR (core 0.1 * base_lr, expansion base_lr).
+    # Steps 900 -> 1000: Anneal Phase. Both anneal smoothly down to min_lr.
     def get_phase_and_lrs(step_idx: int) -> Tuple[bool, float, float]:
         step_in_cycle = step_idx % cycle_length
         is_annealing = step_in_cycle >= (cycle_length - anneal_steps)
 
         if not is_annealing:
-            # Accumulation phase: expansion active, core frozen
-            return False, 0.0, base_lr
+            return False, base_lr * 0.1, base_lr
         else:
-            # Anneal phase (last 100 steps of every 1000 steps)
             anneal_progress = (step_in_cycle - (cycle_length - anneal_steps)) / max(1, anneal_steps)
             anneal_factor = 0.5 * (1.0 + math.cos(math.pi * anneal_progress))
             exp_lr = min_lr + (base_lr - min_lr) * anneal_factor
             core_lr = min_lr + (base_lr * 0.1 - min_lr) * anneal_factor
             return True, core_lr, exp_lr
 
-    # Initialize optimizer with expansion params active
+    # Initialize optimizer with all core and expansion params unlocked and active
     optimizer = torch.optim.AdamW(
         [
-            {"params": core_params, "lr": 0.0, "weight_decay": 0.01},
+            {"params": core_params, "lr": base_lr * 0.1, "weight_decay": 0.01},
             {"params": expansion_params, "lr": base_lr, "weight_decay": 0.01},
         ],
         betas=(0.9, 0.95),
         eps=1e-8,
     )
-
-    # Set initial freeze status
-    for p in core_params:
-        p.requires_grad = False
 
     test_prompts = [
         "In the human brain, cortical layers",
@@ -530,19 +525,15 @@ def run_pretraining(
     currently_annealing = False
 
     while step < total_steps:
-        # Check Cyclical Annealing Status
+        # Check Cyclical Annealing Status (all shells remain unlocked)
         is_anneal, core_lr, exp_lr = get_phase_and_lrs(step)
 
         if is_anneal and not currently_annealing:
-            print(f"\n🔓 [STEP {step:,}] ➔ ENTERING 100-STEP CONSOLIDATION ANNEAL (Core Unfrozen, Cosine Decay Active)")
-            for p in core_params:
-                p.requires_grad = True
+            print(f"\n🔓 [STEP {step:,}] ➔ ENTERING 100-STEP CONSOLIDATION ANNEAL (Cosine Decay Active)")
             currently_annealing = True
 
         elif not is_anneal and currently_annealing:
-            print(f"\n🔒 [STEP {step:,}] ➔ EXITING ANNEAL: RE-FREEZING CORE FOR NEXT 900-STEP ACCUMULATION BLOCK")
-            for p in core_params:
-                p.requires_grad = False
+            print(f"\n🔄 [STEP {step:,}] ➔ EXITING ANNEAL: DIFFERENTIAL LR ACCUMULATION BLOCK (All Shells Unlocked)")
             currently_annealing = False
 
         # Fetch Pretraining Batch with Dynamic Next-Token Weights
@@ -589,7 +580,7 @@ def run_pretraining(
                 elapsed = time.time() - start_time
                 steps_per_sec = (step - start_step) / max(1e-3, elapsed)
                 vram_gb = torch.cuda.memory_allocated() / 1e9 if torch.cuda.is_available() else 0.0
-                phase_tag = "ANNEAL (UNFROZEN)" if is_anneal else "ACCUM (FROZEN)"
+                phase_tag = "ANNEAL (UNLOCKED)" if is_anneal else "ACCUM (UNLOCKED)"
                 w_mean = w_t.mean().item()
                 w_max = w_t.max().item()
                 w_min = w_t.min().item()
