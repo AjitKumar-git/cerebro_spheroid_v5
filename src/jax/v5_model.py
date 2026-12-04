@@ -1027,16 +1027,17 @@ def emit_step(
 
     # 4. Gated Deep Motor Integration via SwiGLU (per-source learnable importance gating)
     use_plan = getattr(config, "use_plan", True)
+    use_par_plan = bool(getattr(config, "use_parallel_plan_scan", False)) and (not bool(getattr(config, "use_per_token_efference", False)))
     ig = jnp.clip(params.get("motor.input_gate", jnp.ones(5, dtype=jnp.float32)), -5.0, 5.0).astype(st_dtype)
     fused_in = jnp.concatenate([
         ig[0] * motor_surface,
         ig[1] * eff_core,
         ig[2] * resonance,
         ig[3] * shell_pool,
-        ig[4] * (plan if use_plan else jnp.zeros_like(plan)),
+        jnp.zeros_like(plan) if use_par_plan else (ig[4] * (plan if use_plan else jnp.zeros_like(plan))),
     ], axis=-1)
     fused = rms_norm(fused_in, params["motor.fused_norm.weight"])
-    h = rms_norm(
+    h_pre = rms_norm(
         swiglu(
             fused,
             params["motor.swiglu.fc_gate.weight"],
@@ -1050,7 +1051,7 @@ def emit_step(
     # 5. Premotor Recurrent Executive Plan Update
     if use_plan:
         phase_batch = jnp.repeat(p_scaled[None, :], B, axis=0)
-        plan_input = jnp.concatenate([h, phase_batch], axis=-1)
+        plan_input = jnp.concatenate([h_pre, phase_batch], axis=-1)
         p_gate = jax.nn.sigmoid(
             jnp.matmul(plan_input, params["motor.plan_gate.weight"].T) + params["motor.plan_gate.bias"].astype(st_dtype)
         )
@@ -1062,8 +1063,10 @@ def emit_step(
             -50.0,
             50.0,
         ).astype(st_dtype)
+        h = rms_norm(h_pre + ig[4] * plan, params["motor.norm_mid.weight"]) if use_par_plan else h_pre
     else:
         next_plan = plan
+        h = h_pre
 
     # 6. Affine-Tied (or Untied) Dictionary Projection (W_motor = gamma * W_sensory or W_motor)
     # Memory-optimal: Scale hidden vector [B, D] instead of vocabulary matrix [V, D]
@@ -2105,6 +2108,8 @@ def _encode_sensory_cached_step(
     if num_sens_layers > 1:
         for idx in range(num_sens_layers - 1):
             pfx = f"sensory_dnn.extra_layers.{idx}."
+            if f"{pfx}norm1.weight" not in params:
+                pfx = f"sensory.extra_layers.{idx}."
             if f"{pfx}norm1.weight" in params:
                 h_l = rms_norm(flux, params[f"{pfx}norm1.weight"])
                 q_l = jnp.swapaxes(jnp.matmul(h_l, params[f"{pfx}q_proj.weight"].T).reshape(B, 1, num_heads, head_dim), 1, 2)
@@ -2155,12 +2160,10 @@ def generate_causal_prefill_jax(
     num_sens_layers = max(1, int(getattr(config, "num_sensory_layers", 1)))
     sens_k_buf = jnp.zeros((num_sens_layers, B, num_heads, total_len, head_dim), dtype=dtype)
     sens_v_buf = jnp.zeros((num_sens_layers, B, num_heads, total_len, head_dim), dtype=dtype)
-    init_sens_mask = jnp.zeros((B, 1, 1, total_len), dtype=bool).at[:, :, :, 0].set(True)
+    sens_valid_buf = jnp.zeros((B, 1, 1, total_len), dtype=bool)
 
     bos = prompt_ids[:, :1]
-    s_flux, (pk, pv), sens_k_buf, sens_v_buf = _encode_sensory_cached_step(
-        params, bos, jnp.array(0, dtype=jnp.int32), sens_k_buf, sens_v_buf, init_sens_mask, config=config
-    )
+    s_flux, (pk, pv) = encode_sensory(params, bos, config=config, pos_offset=0)
     radial_profile = (jnp.arange(1, config.num_shells + 1, dtype=jnp.float32) / float(config.num_shells))[None, :, None]
     state = (jnp.broadcast_to(s_flux[:, 0:1, :], (B, config.num_shells, config.surface_dim)).astype(jnp.float32) * radial_profile).astype(dtype)
     state, _, _ = deliberate_cycles_jax(
@@ -2173,15 +2176,18 @@ def generate_causal_prefill_jax(
 
     plan = jnp.zeros((B, config.surface_dim), dtype=dtype)
     trace = jnp.zeros((B, config.vocab_size), dtype=dtype)
-    aff = params["motor.affine_scale"][None, :].astype(dtype)
+    aff_base = params["motor.affine_scale"]
     if "motor.affine_answer" in params:
-        aff = aff * params["motor.affine_answer"][None, :].astype(dtype)
+        aff_base = aff_base * params["motor.affine_answer"]
+    aff = aff_base[None, :].astype(dtype)
 
     p_flat = prompt_ids[0]
     gen_key = key if key is not None else jax.random.PRNGKey(42)
 
+    keep_base_state = bool(getattr(config, "use_sensory_core_coupling", False)) and (not bool(getattr(config, "use_per_token_efference", False)))
+
     def _step(carry, t):
-        st, tr, pl, th, kb, vb, valb, skb, svb = carry
+        st, tr, pl, th, kb, vb, valb, skb, svb, svalb = carry
         feed = jnp.where(t == 0, jnp.zeros_like(th), th)
         mask = valb & (jnp.arange(total_len)[None, None, None, :] <= t)
         logits, n_st, n_tr, n_pl = emit_step(
@@ -2197,17 +2203,19 @@ def generate_causal_prefill_jax(
         next_tok = jnp.where(t < L - 1, p_flat[jnp.minimum(t + 1, L - 1)][None], pred)
         slot = jnp.minimum(t + 1, total_len - 1)
         n_valb = valb.at[:, :, :, slot].set(True)
-        sens_mask = n_valb & (jnp.arange(total_len)[None, None, None, :] <= (t + 1))
+        n_svalb = svalb.at[:, :, :, slot].set(True)
+        sens_mask = n_svalb & (jnp.arange(total_len)[None, None, None, :] <= (t + 1))
         t_flux, (tk, tv), n_skb, n_svb = _encode_sensory_cached_step(
             params, next_tok[:, None], t + 1, skb, svb, sens_mask, config=config
         )
         n_kb = lax.dynamic_update_slice(kb, tk.astype(dtype), (0, 0, slot, 0))
         n_vb = lax.dynamic_update_slice(vb, tv.astype(dtype), (0, 0, slot, 0))
-        return (n_st.astype(dtype), n_tr, n_pl.astype(dtype), t_flux[:, 0, :].astype(dtype), n_kb, n_vb, n_valb, n_skb, n_svb), pred
+        next_st = st if keep_base_state else n_st.astype(dtype)
+        return (next_st, n_tr, n_pl.astype(dtype), t_flux[:, 0, :].astype(dtype), n_kb, n_vb, n_valb, n_skb, n_svb, n_svalb), pred
 
     _, preds = jax.lax.scan(
         _step,
-        (state, trace, plan, jnp.zeros((B, config.surface_dim), dtype=dtype), k_buf, v_buf, valid_buf, sens_k_buf, sens_v_buf),
+        (state, trace, plan, jnp.zeros((B, config.surface_dim), dtype=dtype), k_buf, v_buf, valid_buf, sens_k_buf, sens_v_buf, sens_valid_buf),
         jnp.arange(L - 1 + max_new_tokens, dtype=jnp.int32),
     )
     return [int(preds[i, 0]) for i in range(L - 1, L - 1 + max_new_tokens)]
