@@ -288,6 +288,17 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
     params["core.intra_swiglu.w_val"] = jax.random.normal(keys[25], (K, s_dim, s_dim * 2)) * (1.0 / math.sqrt(s_dim))
     params["core.intra_swiglu.w_down"] = jax.random.normal(keys[26], (K, s_dim * 2, s_dim)) * (1.0 / math.sqrt(s_dim * 2))
 
+    # Synchronous inward cascade connectors (K-1 -> 0): M_k(x) = alpha_k * [beta_k * x + (1 - beta_k) * Phi_k(RMSNorm(x))]
+    if getattr(config, "use_sync_inward_cascade", False) and K >= 2:
+        sync_key = jax.random.fold_in(key, 1001)
+        sk_g, sk_v, sk_d = jax.random.split(sync_key, 3)
+        params["core.sync_inward_norm.weight"] = jnp.ones(s_dim, dtype=jnp.float32)
+        params["core.sync_inward_phi.w_gate"] = jax.random.normal(sk_g, (K - 1, s_dim, s_dim)) * (1.0 / math.sqrt(s_dim))
+        params["core.sync_inward_phi.w_val"] = jax.random.normal(sk_v, (K - 1, s_dim, s_dim)) * (1.0 / math.sqrt(s_dim))
+        params["core.sync_inward_phi.w_down"] = jax.random.normal(sk_d, (K - 1, s_dim, s_dim)) * (1.0 / math.sqrt(s_dim))
+        params["core.sync_inward_alpha"] = jnp.full((K - 1,), 2.0, dtype=jnp.float32)
+        params["core.sync_inward_beta"] = jnp.full((K - 1,), 1.5, dtype=jnp.float32)
+
     # Optional Subconscious Deliberation Memory Probe
     if getattr(config, "use_deliberation_probe", False):
         probe_key = jax.random.fold_in(key, 999)
@@ -602,6 +613,57 @@ def deliberate_step(
     src_idx, dst_idx = buffers
     st_dtype = state.dtype
 
+    if getattr(config, "use_sync_inward_cascade", False) and ("core.sync_inward_alpha" in params):
+        # Full K-1 -> 0 inward cascade within a single thinking cycle, followed by axonal shortcut links:
+        # M_k(x) = alpha_k * [beta_k * x + (1 - beta_k) * Phi_k(RMSNorm(x))]
+        alphas = jax.nn.sigmoid(params["core.sync_inward_alpha"]).astype(st_dtype)
+        betas = jax.nn.sigmoid(params["core.sync_inward_beta"]).astype(st_dtype)
+        s_mix = jnp.clip(params.get("core.shortcut_mix_scale", jnp.array(0.05, dtype=jnp.float32)), 0.005, 1.0).astype(st_dtype)
+
+        work = state
+        s_top = work[:, K - 1, :]
+        s_top_f32 = s_top.astype(jnp.float32)
+        v_top = jnp.mean(jnp.square(s_top_f32), axis=-1, keepdims=True)
+        h_top = (s_top_f32 * jax.lax.rsqrt(v_top + 1e-6) * params["core.intra_norms.weight"][K - 1][None, :].astype(jnp.float32)).astype(st_dtype)
+        g_top = jax.nn.silu(jnp.matmul(h_top, params["core.intra_swiglu.w_gate"][K - 1]))
+        if getattr(config, "use_swiglu", True):
+            val_top = jnp.matmul(h_top, params["core.intra_swiglu.w_val"][K - 1])
+            down_top = jnp.matmul(g_top * val_top, params["core.intra_swiglu.w_down"][K - 1])
+        else:
+            down_top = jnp.matmul(g_top, params["core.intra_swiglu.w_down"][K - 1])
+        work = work.at[:, K - 1, :].set(s_top + down_top * params["core.shell_gains"][K - 1].astype(st_dtype))
+
+        for k in range(K - 2, -1, -1):
+            x_kp1 = work[:, k + 1, :]
+            normed_kp1 = rms_norm(x_kp1, params["core.sync_inward_norm.weight"])
+            phi_g = jax.nn.silu(jnp.matmul(normed_kp1, params["core.sync_inward_phi.w_gate"][k]))
+            phi_v = jnp.matmul(normed_kp1, params["core.sync_inward_phi.w_val"][k])
+            phi_k = jnp.matmul(phi_g * phi_v, params["core.sync_inward_phi.w_down"][k])
+            msg_k = alphas[k] * (betas[k] * x_kp1 + (1.0 - betas[k]) * phi_k)
+            s_k = work[:, k, :] + msg_k
+
+            s_f32 = s_k.astype(jnp.float32)
+            v_k = jnp.mean(jnp.square(s_f32), axis=-1, keepdims=True)
+            h_k = (s_f32 * jax.lax.rsqrt(v_k + 1e-6) * params["core.intra_norms.weight"][k][None, :].astype(jnp.float32)).astype(st_dtype)
+            g_k = jax.nn.silu(jnp.matmul(h_k, params["core.intra_swiglu.w_gate"][k]))
+            if getattr(config, "use_swiglu", True):
+                val_k = jnp.matmul(h_k, params["core.intra_swiglu.w_val"][k])
+                down_k = jnp.matmul(g_k * val_k, params["core.intra_swiglu.w_down"][k])
+            else:
+                down_k = jnp.matmul(g_k, params["core.intra_swiglu.w_down"][k])
+            work = work.at[:, k, :].set(s_k + down_k * params["core.shell_gains"][k].astype(st_dtype))
+
+        h_rad = rms_norm(work, params["core.radial_norm.weight"])
+        conductances = jax.nn.sigmoid(params["core.shortcut_gate"]).astype(st_dtype)
+        if config is not None and getattr(config, "use_sparse_mot", False):
+            k_val = min(int(getattr(config, "top_k_tracts", 8)), conductances.shape[0])
+            _, top_idx = lax.top_k(conductances, k_val)
+            sparse_mask = jnp.zeros_like(conductances).at[top_idx].set(1.0)
+            conductances = conductances * sparse_mask
+        src_acts = h_rad[:, src_idx, :]
+        shortcut_flux = jnp.einsum("btd,tde->bte", src_acts, params["core.shortcut_weight"]) * conductances[None, :, None]
+        return work.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
+
     if getattr(config, "use_sequential_cascade", False):
         # Sequential K-1 -> 0 Transformer-like shell cascade: each shell feeds directly into the next inward shell
         # in the same pass so all K shells receive direct O(1) gradient, followed by vectorized outward/shortcut flux.
@@ -732,13 +794,14 @@ def deliberate_cycles_jax(
     init_scale = jnp.sqrt(jnp.sum(jnp.square(state.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(state.dtype)
     preserve_shell_clamp = bool(getattr(config, "preserve_shell_norm_clamp", True)) if config is not None else True
     target_scale = init_scale if preserve_shell_clamp else jnp.mean(init_scale, axis=1, keepdims=True)
-    use_contract = bool(getattr(config, "use_contractive_deliberation", True)) if config is not None else False
+    use_sync_cascade = bool(getattr(config, "use_sync_inward_cascade", False)) if config is not None else False
+    use_contract = (not use_sync_cascade) and (bool(getattr(config, "use_contractive_deliberation", True)) if config is not None else False)
     delib_decay = float(getattr(config, "contractive_delib_decay", 0.75)) if config is not None else 0.75
     if config is None:
         use_adapt = False
         cycles = 4
     else:
-        use_adapt = bool(getattr(config, "use_adaptive_thinking", False)) and ("core.halting_gate.weight" in params)
+        use_adapt = (not use_sync_cascade) and bool(getattr(config, "use_adaptive_thinking", False)) and ("core.halting_gate.weight" in params)
         cycles = int(getattr(config, "max_thinking_cycles", getattr(config, "thinking_cycles", 4))) if use_adapt else int(getattr(config, "thinking_cycles", 4))
 
     def _apply_probe(curr_s, step_idx):

@@ -304,6 +304,25 @@ def adapt_and_load_checkpoint_weights(
             target_params["core.intra_norms.weight"] = jnp.asarray(np.stack(norms, axis=0), dtype=target_dtype)
             restored_keys.add("core.intra_norms.weight")
 
+    if "core.sync_inward_phi.w_gate" in target_params and "core.sync_inward_phi.w_gate" not in raw_state and K >= 2:
+        s_gates, s_vals, s_downs = [], [], []
+        for k in range(K - 1):
+            for pfx in ["volumetric_core.sync_inward_phi", "core.sync_inward_phi"]:
+                g_key = f"{pfx}.{k}.fc_gate.weight"
+                if g_key in raw_state:
+                    g = _to_numpy(raw_state[g_key])
+                    v = _to_numpy(raw_state[f"{pfx}.{k}.fc_val.weight"])
+                    d = _to_numpy(raw_state[f"{pfx}.{k}.fc_down.weight"])
+                    s_gates.append(g.T if g.shape == (s_dim, s_dim) else g)
+                    s_vals.append(v.T if v.shape == (s_dim, s_dim) else v)
+                    s_downs.append(d.T if d.shape == (s_dim, s_dim) else d)
+                    break
+        if len(s_gates) == K - 1:
+            target_params["core.sync_inward_phi.w_gate"] = jnp.asarray(np.stack(s_gates, axis=0), dtype=target_dtype)
+            target_params["core.sync_inward_phi.w_val"] = jnp.asarray(np.stack(s_vals, axis=0), dtype=target_dtype)
+            target_params["core.sync_inward_phi.w_down"] = jnp.asarray(np.stack(s_downs, axis=0), dtype=target_dtype)
+            restored_keys.update(["core.sync_inward_phi.w_gate", "core.sync_inward_phi.w_val", "core.sync_inward_phi.w_down"])
+
     # 2. General prefix and name translations (ordered from most specific to general)
     key_translations = [
         # Multimodal perceptual projector mappings (PyTorch -> JAX)
@@ -544,6 +563,15 @@ def adapt_jax_to_torch_state_dict(
         norms = _safe_torch_tensor(raw_state["core.intra_norms.weight"])
         for k in range(K):
             new_state[f"volumetric_core.intra_norms.{k}.weight"] = norms[k]
+
+    if "core.sync_inward_phi.w_gate" in raw_state and K >= 2:
+        sg = _safe_torch_tensor(raw_state["core.sync_inward_phi.w_gate"])
+        sv = _safe_torch_tensor(raw_state["core.sync_inward_phi.w_val"])
+        sd = _safe_torch_tensor(raw_state["core.sync_inward_phi.w_down"])
+        for k in range(K - 1):
+            new_state[f"volumetric_core.sync_inward_phi.{k}.fc_gate.weight"] = sg[k].t()
+            new_state[f"volumetric_core.sync_inward_phi.{k}.fc_val.weight"] = sv[k].t()
+            new_state[f"volumetric_core.sync_inward_phi.{k}.fc_down.weight"] = sd[k].t()
 
     # 2. Module prefix & name translations
     pfx_map = [

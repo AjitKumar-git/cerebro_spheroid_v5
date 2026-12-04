@@ -128,18 +128,19 @@ from autotune import (
 
 
 def apply_from_scratch_arch_upgrades(cfg_kwargs: Dict[str, Any], args: Any) -> Dict[str, Any]:
-    """Activates V5.1 architectural configuration (4 sensory layers, full-mantle readout, bidirectional tracts) unconditionally without legacy V5 fallback."""
+    """Activates V5.1 architectural configuration (4 sensory layers, full-mantle readout, bidirectional tracts, inward cascade)."""
     explicit_layers = getattr(args, "num_sensory_layers", None)
     cfg_kwargs["num_sensory_layers"] = int(explicit_layers) if explicit_layers is not None else 4
     cfg_kwargs["use_centralized_readout"] = False
     cfg_kwargs["use_shell_tap"] = True
     cfg_kwargs["use_bidirectional_tracts"] = True
-    cfg_kwargs["use_sensory_core_coupling"] = False
-    cfg_kwargs.setdefault("use_parallel_plan_scan", False)
-    cfg_kwargs["use_sequential_cascade"] = False
+    cfg_kwargs["use_sensory_core_coupling"] = True
+    cfg_kwargs["use_parallel_plan_scan"] = True
+    cfg_kwargs["use_sequential_cascade"] = True
+    cfg_kwargs["use_sync_inward_cascade"] = True
     cfg_kwargs["top_k_resonance"] = 0
-    cfg_kwargs["preserve_shell_norm_clamp"] = False
-    cfg_kwargs["use_core_halting"] = False
+    cfg_kwargs["preserve_shell_norm_clamp"] = True
+    cfg_kwargs["use_core_halting"] = True
     return cfg_kwargs
 
 
@@ -169,8 +170,12 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
         ("use_centralized_readout", False),
         ("use_shell_tap", True),
         ("use_bidirectional_tracts", True),
-        ("use_parallel_plan_scan", False),
-        ("preserve_shell_norm_clamp", False),
+        ("use_parallel_plan_scan", True),
+        ("use_sensory_core_coupling", True),
+        ("use_sequential_cascade", True),
+        ("use_sync_inward_cascade", bool(isinstance(raw_state, dict) and ("volumetric_core.sync_inward_alpha" in raw_state or "core.sync_inward_alpha" in raw_state))),
+        ("preserve_shell_norm_clamp", True),
+        ("use_core_halting", True),
     ):
         if flag in ckpt:
             val = bool(ckpt[flag])
@@ -255,7 +260,7 @@ def parse_args(args_list=None):
     parser.add_argument("--neg-cov-interval", "--neg_cov_interval", dest="neg_cov_interval", type=int, default=None, help="Alias for --scmer-interval")
 
     # Model & Precision
-    parser.add_argument("--preset", type=str, default="auto", choices=["auto", "v5_small", "v5_compact", "v5_base", "v5_test", "tpu_v5e_1", "tpu_v6e_1", "tpu_v6e"], help="Model preset (default: auto -> auto-detects tpu_v6e_1 / tpu_v5e_1)")
+    parser.add_argument("--preset", type=str, default="auto", choices=["auto", "v5_micro", "v5_small", "v5_compact", "v5_base", "v5_test", "tpu_v5e_1", "tpu_v6e_1", "tpu_v6e"], help="Model preset (default: auto -> auto-detects tpu_v6e_1 / tpu_v5e_1)")
     parser.add_argument("--vocab-size", "--vocab_size", dest="vocab_size", type=int, default=None, help="Optional model vocabulary size override (default: preset vocab_size)")
     parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="Matrix execution precision ('auto' selects bf16 on TPU)")
     parser.add_argument("--remat", type=str, default="true", choices=["true", "false", "auto"], help="Activation remat scan to minimize HBM footprint (default: true)")
@@ -308,7 +313,7 @@ def parse_args(args_list=None):
     # Checkpoint & Cloud Sync
     parser.add_argument("--checkpoint-dir", "--ckpt-dir", dest="checkpoint_dir", type=str, default="/content/checkpoints" if os.path.exists("/content") else "checkpoints/tpu_jax", help="Checkpoint directory")
     parser.add_argument("--scratch_dir", type=str, default="/tmp/cerebro_v5_ckpts", help="Fast local disk for staging")
-    parser.add_argument("--save-interval", "--save-every", dest="save_interval", type=int, default=100, help="Steps between local checkpoint saves (default: 1000)")
+    parser.add_argument("--save-interval", "--save-every", dest="save_interval", type=int, default=250, help="Steps between local checkpoint saves (default: 250)")
     parser.add_argument("--periodic_every", type=int, default=5000, help="Steps between milestone archive saves (default: 5000)")
     parser.add_argument("--log-every", "--log_every", dest="log_every", type=int, default=50, help="Steps between console progress lines (default: 50)")
     parser.add_argument("--eval_interval", type=int, default=1000, help="Steps between held-out validation evaluations (default: 1000)")
@@ -420,7 +425,8 @@ def build_data_stream(
         pass
 
     # 100% Loss-Bearing Rectified Contiguous Pretraining Streamer
-    if dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain", "midtrain", "midtraining", "deep_reasoning"):
+    is_deepweb_only = dataset_source.lower() in ("deepweb", "ajitkumar-bio/deepweb")
+    if is_deepweb_only or dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain", "midtrain", "midtraining", "deep_reasoning"):
         if not HAS_DATASETS:
             raise RuntimeError(
                 f"❌ [DataStreamer Fatal] 'datasets' library is required for online pretraining dataset '{dataset_source}', "
@@ -431,7 +437,9 @@ def build_data_stream(
         is_mid = dataset_source in ("midtrain", "midtraining", "deep_reasoning")
         stage_name = "midtrain" if is_mid else "pretrain"
         print(f"\n📦 Initializing 100% Loss-Bearing Rectified Contiguous Streamer [{dataset_source.upper()}]...")
-        if is_mid:
+        if is_deepweb_only:
+            print("   • Data Mixture (Static)     : 100% AjitKumar-Bio/DeepWeb [Contiguous Pretraining]")
+        elif is_mid:
             print(f"   • Data Mixture (Static)     : 40% FineWeb-Edu (>=3.5) | 30% FineMath | 15% Cosmopedia v2 | 15% Code [ZERO SFT]")
         else:
             tgt_tok_val = float(target_tokens or 41_400_000_000)
@@ -450,6 +458,7 @@ def build_data_stream(
             batch_size=batch_size,
             block_size=total_window,
             stage=stage_name,
+            target_shares={"edu_academic": 1.0} if is_deepweb_only else None,
             queue_size=max(16, int(prefetch_queue_size)),
             progress_getter=step_getter,
             total_steps=total_steps,
@@ -1167,7 +1176,7 @@ def main(args=None):
         active_stage_idx = 0
         args.total_window = max(min_curriculum_window, min(2048, args.total_window or 2048))
 
-    is_pretrain_source = args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain")
+    is_pretrain_source = args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain") or args.dataset_source.lower() in ("deepweb", "ajitkumar-bio/deepweb")
     if is_pretrain_source:
         args.seq_len = args.total_window
 
@@ -1775,7 +1784,7 @@ def main(args=None):
     eval_batches = []
     eval_domains = []
     eval_weights = []
-    is_pretrain_source = args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain")
+    is_pretrain_source = args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain") or args.dataset_source.lower() in ("deepweb", "ajitkumar-bio/deepweb")
 
     def generate_held_out_split(stage_name: str, target_length: int):
         nonlocal eval_batches, eval_domains, eval_weights
@@ -1784,9 +1793,13 @@ def main(args=None):
         try:
             from src.elastic_window import build_pretrain_eval_split
             eval_prompt_len = 1
+            is_deepweb_eval = getattr(args, "dataset_source", "").lower() in ("deepweb", "ajitkumar-bio/deepweb")
             is_mid = stage_name in ("midtrain", "midtraining") or getattr(args, "dataset_source", "") in ("midtrain", "midtraining")
             is_reasoning = stage_name in ("deep_reasoning", "reasoning", "stage2", "stage_2")
-            if is_reasoning:
+            if is_deepweb_eval:
+                weights_req = {"edu_academic": 1.0}
+                desc = "DeepWeb 100% (AjitKumar-Bio/DeepWeb)"
+            elif is_reasoning:
                 weights_req = {"math": 0.35, "cosmopedia": 0.35, "code": 0.20, "edu_academic": 0.10}
                 desc = "Stage 2: Deep Reasoning (Math 35%, Cosmopedia 35%, Code 20%, Edu 10%)"
             elif is_mid:
@@ -2789,7 +2802,10 @@ def main(args=None):
                         "use_bidirectional_tracts": config.use_bidirectional_tracts,
                         "use_sensory_core_coupling": config.use_sensory_core_coupling,
                         "use_parallel_plan_scan": config.use_parallel_plan_scan,
+                        "use_sequential_cascade": config.use_sequential_cascade,
+                        "use_sync_inward_cascade": config.use_sync_inward_cascade,
                         "preserve_shell_norm_clamp": config.preserve_shell_norm_clamp,
+                        "use_core_halting": config.use_core_halting,
                         "top_k_resonance": config.top_k_resonance,
                         "sync_model": sync_model_name,
                         "cumulative_tokens": cumulative_tokens,
@@ -2860,7 +2876,10 @@ def main(args=None):
                     "use_bidirectional_tracts": config.use_bidirectional_tracts,
                     "use_sensory_core_coupling": config.use_sensory_core_coupling,
                     "use_parallel_plan_scan": config.use_parallel_plan_scan,
+                    "use_sequential_cascade": config.use_sequential_cascade,
+                    "use_sync_inward_cascade": config.use_sync_inward_cascade,
                     "preserve_shell_norm_clamp": config.preserve_shell_norm_clamp,
+                    "use_core_halting": config.use_core_halting,
                     "top_k_resonance": config.top_k_resonance,
                     "sync_model": sync_model_name,
                     "cumulative_tokens": cumulative_tokens,

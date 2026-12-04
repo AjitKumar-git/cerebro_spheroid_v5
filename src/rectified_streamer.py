@@ -570,151 +570,162 @@ class RectifiedContiguousPretrainStreamer:
             idx += 1
 
     def _open_fineweb_stream(self) -> Iterator[str]:
-        """Streams broad clean web text from HuggingFaceFW/fineweb. Cleanly stops on failure (no mock fallback)."""
-        max_retries = 3
-        err_msg = "Unknown error"
-        for attempt in range(max_retries):
-            try:
-                from datasets import load_dataset
-                from src.hf_utils import get_hf_token
-                hf_tok = get_hf_token()
-                kw = {"name": "sample-10BT", "split": "train", "streaming": True}
-                # Use token on first attempt; if it fails (e.g. 401 Unauthorized), retry anonymously
-                if hf_tok and attempt == 0:
-                    kw["token"] = hf_tok
-                print("🌐 [Streamer] Connecting to HuggingFaceFW/fineweb (sample-10BT)...")
-                ds = load_dataset("HuggingFaceFW/fineweb", **kw)
-                for row in ds:
-                    text = row.get("text", "")
-                    if text and len(text) > 200:
-                        yield text
-                return
-            except Exception as e:
-                err_msg = str(e)
-                wait_t = 1.0 * (2 ** attempt)
-                if attempt < max_retries - 1:
-                    print(f"⚠️ [Streamer] FineWeb attempt {attempt + 1}/{max_retries} failed ({e}). Retrying in {wait_t:.1f}s...")
-                    time.sleep(wait_t)
-
-        raise RuntimeError(
-            f"❌ [Streamer Fatal] 'broad_web' online stream (HuggingFaceFW/fineweb) failed after {max_retries} attempts: {err_msg}. "
-            f"Cleanly stopping training without falling back to mock data."
-        )
-
-    def _open_edu_stream(self) -> Iterator[str]:
-        """Streams academic and educational text from FineWeb-Edu. Cleanly stops on failure (no mock fallback)."""
-        max_retries = 3
-        err_msg = "Unknown error"
-        for attempt in range(max_retries):
-            try:
-                from datasets import load_dataset
-                from src.hf_utils import get_hf_token
-                hf_tok = get_hf_token()
-                kw = {"name": "sample-10BT", "split": "train", "streaming": True}
-                if hf_tok and attempt == 0:
-                    kw["token"] = hf_tok
-                print(f"📚 [Streamer] Connecting to HuggingFaceFW/fineweb-edu (sample-10BT, score > {self.min_edu_score})...")
-                ds = load_dataset("HuggingFaceFW/fineweb-edu", **kw)
-                for row in ds:
-                    score = float(row.get("score", 0.0) or 0.0)
-                    if score > self.min_edu_score:
-                        text = row.get("text", "")
-                        if text and len(text) > 200:
-                            yield text
-                return
-            except Exception as e:
-                err_msg = str(e)
-                wait_t = 1.0 * (2 ** attempt)
-                if attempt < max_retries - 1:
-                    print(f"⚠️ [Streamer] FineWeb-Edu attempt {attempt + 1}/{max_retries} failed ({e}). Retrying in {wait_t:.1f}s...")
-                    time.sleep(wait_t)
-
-        raise RuntimeError(
-            f"❌ [Streamer Fatal] 'edu_academic' online stream (HuggingFaceFW/fineweb-edu) failed after {max_retries} attempts: {err_msg}. "
-            f"Cleanly stopping training without falling back to mock data."
-        )
-
-    def _open_code_stream(self) -> Iterator[str]:
-        """Streams algorithmic and software Python code. Cleanly stops on failure (no mock fallback)."""
-        # First priority: authenticated code stream
-        err_msg = "Unknown error"
-        try:
-            from datasets import load_dataset
-            from src.hf_utils import get_hf_token
-            hf_tok = get_hf_token()
-            if hf_tok:
-                print("💻 [Streamer] Connecting to clean code stream (bigcode/the-stack-dedup)...")
-                kw = {"data_dir": "data/python", "split": "train", "streaming": True, "token": hf_tok}
-                ds = load_dataset("bigcode/the-stack-dedup", **kw)
-                for row in ds:
-                    c = row.get("content", "")
-                    if c and len(c) > 100:
-                        yield c
-                return
-        except Exception as e:
-            err_msg = str(e)
-            print(f"⚠️ [Streamer] the-stack-dedup code stream notice: {e}. Trying open-access Python stream...")
-
-        # Second priority: public open-access Python stream (no token / anonymous friendly)
-        try:
-            from datasets import load_dataset
-            print("💻 [Streamer] Connecting to open-access Python code stream (ajibawa-2023/Python-Code-Large)...")
-            ds = load_dataset("ajibawa-2023/Python-Code-Large", split="train", streaming=True)
-            for row in ds:
-                c = (
-                    row.get("text", "")
-                    or row.get("content", "")
-                    or row.get("code", "")
-                    or row.get("python", "")
-                )
-                if c and len(c) > 100:
-                    yield c
-            return
-        except Exception as e:
-            err_msg = str(e)
-
-        raise RuntimeError(
-            f"❌ [Streamer Fatal] 'code' online stream (the-stack-dedup / Python-Code-Large) failed: {err_msg}. "
-            f"Cleanly stopping training without falling back to mock data."
-        )
-
-    def _open_math_stream(self) -> Iterator[str]:
-        """Streams mathematical web text and proofs (FineMath). Cleanly stops on failure (no mock fallback)."""
-        max_retries = 2
-        err_msg = "Unknown error"
-        for attempt in range(max_retries):
-            try:
-                from datasets import load_dataset
-                from src.hf_utils import get_hf_token
-                hf_tok = get_hf_token()
-                kw = {"name": "finemath-4plus", "split": "train", "streaming": True}
-                if hf_tok and attempt == 0:
-                    kw["token"] = hf_tok
-                print("📐 [Streamer] Connecting to HuggingFaceTB/finemath...")
-                ds = load_dataset("HuggingFaceTB/finemath", **kw)
-                for row in ds:
-                    t = row.get("text", "")
-                    if t and len(t) > 150:
-                        yield t
-                return
-            except Exception as e:
-                err_msg = str(e)
-                wait_t = 1.0 * (2 ** attempt)
-                if attempt < max_retries - 1:
-                    print(f"⚠️ [Streamer] FineMath attempt {attempt + 1}/{max_retries} failed ({e}). Retrying in {wait_t:.1f}s...")
-                    time.sleep(wait_t)
-
-        raise RuntimeError(
-            f"❌ [Streamer Fatal] 'math' online stream (HuggingFaceTB/finemath) failed after {max_retries} attempts: {err_msg}. "
-            f"Cleanly stopping training without falling back to mock data."
-        )
-
-    def _open_cosmopedia_stream(self) -> Iterator[str]:
-        """Streams Cosmopedia v2 synthetic textbook and explanatory text."""
+        """Streams broad clean web text from AjitKumar-Bio/DeepWeb (fallback: HuggingFaceFW/fineweb)."""
         from datasets import load_dataset
         from src.hf_utils import get_hf_token
 
         candidates = [
+            ("AjitKumar-Bio/DeepWeb", None),
+            ("HuggingFaceFW/fineweb", "sample-10BT"),
+        ]
+        err_msg = "Unknown error"
+        for repo, config in candidates:
+            for attempt in range(2):
+                try:
+                    hf_tok = get_hf_token()
+                    kw = {"split": "train", "streaming": True}
+                    if config:
+                        kw["name"] = config
+                    if hf_tok and attempt == 0:
+                        kw["token"] = hf_tok
+                    print(f"🌐 [Streamer] Connecting to {repo}...")
+                    ds = load_dataset(repo, **kw)
+                    for row in ds:
+                        text = row.get("text", "")
+                        if text and len(text) > 200:
+                            yield text
+                    return
+                except Exception as e:
+                    err_msg = str(e)
+                    if attempt == 0:
+                        time.sleep(1.0)
+
+        raise RuntimeError(
+            f"❌ [Streamer Fatal] 'broad_web' online stream failed: {err_msg}. "
+            f"Cleanly stopping training without falling back to mock data."
+        )
+
+    def _open_edu_stream(self) -> Iterator[str]:
+        """Streams academic/web text from AjitKumar-Bio/DeepWeb (fallback: HuggingFaceFW/fineweb-edu)."""
+        from datasets import load_dataset
+        from src.hf_utils import get_hf_token
+
+        candidates = [
+            ("AjitKumar-Bio/DeepWeb", None, False),
+            ("HuggingFaceFW/fineweb-edu", "sample-10BT", True),
+        ]
+        err_msg = "Unknown error"
+        for repo, config, filter_score in candidates:
+            for attempt in range(2):
+                try:
+                    hf_tok = get_hf_token()
+                    kw = {"split": "train", "streaming": True}
+                    if config:
+                        kw["name"] = config
+                    if hf_tok and attempt == 0:
+                        kw["token"] = hf_tok
+                    print(f"📚 [Streamer] Connecting to {repo}...")
+                    ds = load_dataset(repo, **kw)
+                    for row in ds:
+                        if filter_score:
+                            score = float(row.get("score", 0.0) or 0.0)
+                            if score <= self.min_edu_score:
+                                continue
+                        text = row.get("text", "")
+                        if text and len(text) > 200:
+                            yield text
+                    return
+                except Exception as e:
+                    err_msg = str(e)
+                    if attempt == 0:
+                        time.sleep(1.0)
+
+        raise RuntimeError(
+            f"❌ [Streamer Fatal] 'edu_academic' online stream failed: {err_msg}. "
+            f"Cleanly stopping training without falling back to mock data."
+        )
+
+    def _open_code_stream(self) -> Iterator[str]:
+        """Streams code from AjitKumar-Bio/DeepCode (fallback: the-stack-dedup / Python-Code-Large)."""
+        from datasets import load_dataset
+        from src.hf_utils import get_hf_token
+
+        err_msg = "Unknown error"
+        hf_tok = get_hf_token()
+        candidates = [
+            ("AjitKumar-Bio/DeepCode", {}),
+            ("bigcode/the-stack-dedup", {"data_dir": "data/python"}),
+            ("ajibawa-2023/Python-Code-Large", {}),
+        ]
+        for repo, extra_kw in candidates:
+            try:
+                kw = {"split": "train", "streaming": True, **extra_kw}
+                if hf_tok:
+                    kw["token"] = hf_tok
+                print(f"💻 [Streamer] Connecting to {repo}...")
+                ds = load_dataset(repo, **kw)
+                for row in ds:
+                    c = (
+                        row.get("text", "")
+                        or row.get("content", "")
+                        or row.get("code", "")
+                        or row.get("python", "")
+                    )
+                    if c and len(c) > 100:
+                        yield c
+                return
+            except Exception as e:
+                err_msg = str(e)
+                print(f"⚠️ [Streamer] {repo} code stream notice: {e}.")
+
+        raise RuntimeError(
+            f"❌ [Streamer Fatal] 'code' online stream failed: {err_msg}. "
+            f"Cleanly stopping training without falling back to mock data."
+        )
+
+    def _open_math_stream(self) -> Iterator[str]:
+        """Streams mathematical text from AjitKumar-Bio/DeepMath (fallback: HuggingFaceTB/finemath)."""
+        from datasets import load_dataset
+        from src.hf_utils import get_hf_token
+
+        candidates = [
+            ("AjitKumar-Bio/DeepMath", None),
+            ("HuggingFaceTB/finemath", "finemath-4plus"),
+        ]
+        err_msg = "Unknown error"
+        for repo, config in candidates:
+            for attempt in range(2):
+                try:
+                    hf_tok = get_hf_token()
+                    kw = {"split": "train", "streaming": True}
+                    if config:
+                        kw["name"] = config
+                    if hf_tok and attempt == 0:
+                        kw["token"] = hf_tok
+                    print(f"📐 [Streamer] Connecting to {repo}...")
+                    ds = load_dataset(repo, **kw)
+                    for row in ds:
+                        t = row.get("text", "")
+                        if t and len(t) > 150:
+                            yield t
+                    return
+                except Exception as e:
+                    err_msg = str(e)
+                    if attempt == 0:
+                        time.sleep(1.0)
+
+        raise RuntimeError(
+            f"❌ [Streamer Fatal] 'math' online stream failed: {err_msg}. "
+            f"Cleanly stopping training without falling back to mock data."
+        )
+
+    def _open_cosmopedia_stream(self) -> Iterator[str]:
+        """Streams synthetic textbook text from AjitKumar-Bio/DeepSynth (fallback: cosmopedia-v2)."""
+        from datasets import load_dataset
+        from src.hf_utils import get_hf_token
+
+        candidates = [
+            ("AjitKumar-Bio/DeepSynth", None),
             ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2"),
             ("HuggingFaceTB/cosmopedia-v2", "cosmopedia-v2"),
         ]

@@ -295,7 +295,7 @@ def test_from_scratch_arch_upgrades_gating():
     assert base_cfg.num_sensory_layers == 4
     assert base_cfg.use_centralized_readout is False
     assert base_cfg.use_bidirectional_tracts is True
-    assert base_cfg.preserve_shell_norm_clamp is False
+    assert base_cfg.preserve_shell_norm_clamp is True
 
     # 1. Resume mode (from_scratch=False) stays on V5.1 defaults (no fallback to old V5)
     args_resume = parse_args([])
@@ -304,12 +304,13 @@ def test_from_scratch_arch_upgrades_gating():
     assert cfg_resume["num_sensory_layers"] == 4
     assert cfg_resume["use_centralized_readout"] is False
     assert cfg_resume["use_bidirectional_tracts"] is True
-    assert cfg_resume["preserve_shell_norm_clamp"] is False
+    assert cfg_resume["preserve_shell_norm_clamp"] is True
 
-    # Checkpoint missing saved flags does not fall back to legacy V5
+    # Checkpoint missing saved flags disables sync_inward_cascade if its weights are absent
     minimal_ckpt = {"model_state": {"sensory.embedding.weight": None}, "step": 266000}
     resumed_cfg, changed_minimal = resolve_checkpoint_arch_overrides(minimal_ckpt, cfg_resume)
-    assert changed_minimal is False
+    assert changed_minimal is True
+    assert resumed_cfg["use_sync_inward_cascade"] is False
     assert resumed_cfg["num_sensory_layers"] == 4
     assert resumed_cfg["use_centralized_readout"] is False
 
@@ -320,14 +321,17 @@ def test_from_scratch_arch_upgrades_gating():
     assert cfg_fresh["use_centralized_readout"] is False
     assert cfg_fresh["use_shell_tap"] is True
     assert cfg_fresh["use_bidirectional_tracts"] is True
-    assert cfg_fresh["use_sensory_core_coupling"] is False
-    assert cfg_fresh["use_parallel_plan_scan"] is False
+    assert cfg_fresh["use_sensory_core_coupling"] is True
+    assert cfg_fresh["use_parallel_plan_scan"] is True
+    assert cfg_fresh["use_sequential_cascade"] is True
+    assert cfg_fresh["use_sync_inward_cascade"] is True
     assert cfg_fresh["top_k_resonance"] == 0
-    assert cfg_fresh["preserve_shell_norm_clamp"] is False
+    assert cfg_fresh["preserve_shell_norm_clamp"] is True
+    assert cfg_fresh["use_core_halting"] is True
 
     # 3. Resuming a V5.1 checkpoint preserves V5.1 flags
     v51_ckpt = {
-        "model_state": {"sensory_dnn.extra_layers.2.q_proj.weight": None},
+        "model_state": {"sensory_dnn.extra_layers.2.q_proj.weight": None, "core.sync_inward_alpha": None},
         "use_centralized_readout": False,
         "use_shell_tap": True,
         "use_bidirectional_tracts": True,
@@ -409,9 +413,12 @@ def test_gpu_tpu_1to1_parity():
     from src.spheroid_v5 import ModelConfigV5 as TorchCfg
 
     t_cfg = TorchCfg(vocab_size=64, num_shells=4, surface_dim=32, radial_dim=16, num_heads=4, max_phase_steps=32)
-    assert t_cfg.use_sensory_core_coupling is False
-    assert t_cfg.use_parallel_plan_scan is False
-    assert t_cfg.preserve_shell_norm_clamp is False
+    assert t_cfg.use_sensory_core_coupling is True
+    assert t_cfg.use_parallel_plan_scan is True
+    assert t_cfg.use_sync_inward_cascade is True
+    assert t_cfg.use_sequential_cascade is True
+    assert t_cfg.preserve_shell_norm_clamp is True
+    assert t_cfg.use_core_halting is True
 
     res = benchmark_v5_model(
         preset="v5_small",
@@ -441,8 +448,9 @@ def test_from_scratch_coupled_core_and_parallel_plan_forward_grad():
     from src.jax.v5_model import ModelConfigV5, init_params_v5, training_rollout
 
     cfg_default = ModelConfigV5(vocab_size=64, num_shells=4, surface_dim=32, radial_dim=16, num_heads=4, max_phase_steps=32)
-    assert cfg_default.use_sensory_core_coupling is False
-    assert cfg_default.use_parallel_plan_scan is False
+    assert cfg_default.use_sensory_core_coupling is True
+    assert cfg_default.use_parallel_plan_scan is True
+    assert cfg_default.use_sync_inward_cascade is True
 
     cfg_new = ModelConfigV5(
         vocab_size=64,
@@ -471,3 +479,5 @@ def test_from_scratch_coupled_core_and_parallel_plan_forward_grad():
     assert jnp.isfinite(loss_val)
     assert float(jnp.linalg.norm(grads["core.intra_swiglu.w_gate"])) > 0.0
     assert float(jnp.linalg.norm(grads["motor.plan_update.weight"])) > 0.0
+    assert float(jnp.linalg.norm(grads["core.sync_inward_phi.w_gate"])) > 0.0
+    assert float(jnp.linalg.norm(grads["core.sync_inward_alpha"])) > 0.0
