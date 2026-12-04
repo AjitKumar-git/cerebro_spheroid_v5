@@ -622,8 +622,23 @@ class VolumetricSpheroidCoreV5(nn.Module):
                 u_k = self.intra_shell_swiglu[k](h_k) * self.shell_gains[k]
                 cascaded[k] = s_k + self.dropout(u_k)
 
-            state_radial = torch.stack([s for s in cascaded if s is not None], dim=1)
-            h_comm = self.radial_norm(state_radial)
+            work_cascaded = torch.stack([s for s in cascaded if s is not None], dim=1)
+            h_comm = self.radial_norm(work_cascaded)
+            # Auxiliary bi-directional radial wave propagation at lower strength than the inward cascade (0.25 * rad_scale)
+            aux_rad = rad_scale * 0.25
+            rad_in = self.radial_in_proj(h_comm[:, 1:, :])
+            in_flux = torch.einsum("bkd,kde->bke", rad_in, self.w_radial_in)
+            in_up = self.radial_up(in_flux)
+            rad_out = self.radial_out_proj(h_comm[:, :-1, :])
+            out_flux = torch.einsum("bkd,kde->bke", rad_out, self.w_radial_out)
+            out_up = self.radial_up_out(out_flux)
+            if use_laminar:
+                delta_in = F.pad(0.25 * tau_in * in_up, (0, 0, 0, 1))
+                delta_out = F.pad(0.25 * tau_out * out_up, (0, 0, 1, 0))
+            else:
+                delta_in = F.pad(aux_rad * in_up, (0, 0, 0, 1))
+                delta_out = F.pad(aux_rad * out_up, (0, 0, 1, 0))
+            state_radial = work_cascaded + delta_in + delta_out
         elif getattr(self, "use_sequential_cascade", False):
             # Sequential K-1 -> 0 Transformer-like shell cascade with identity residual highway
             shells_out: List[Optional[torch.Tensor]] = [None] * K

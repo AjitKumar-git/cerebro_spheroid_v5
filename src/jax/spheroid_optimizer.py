@@ -353,6 +353,10 @@ def _apply_spheroid_grads(
         k = "sensory.embedding.weight"
         safe_scmer_rows = jnp.where(is_finite, scmer_grad_rows, 0.0)
         updated_emb_grad = clipped_grads[k].astype(jnp.float32).at[scmer_token_ids].add(safe_scmer_rows)
+        # Anchor global vocabulary centroid mu_V -> 0 so uncentered tied logits don't collapse onto a common cone
+        emb_table = opt_s.get("master_p", {}).get(k, p[k]).astype(jnp.float32)
+        mu_v = jnp.mean(emb_table, axis=0, keepdims=True)
+        updated_emb_grad = updated_emb_grad + jnp.where(is_finite, eff_lambda * mu_v, 0.0)
         if param_masks is not None and k in param_masks:
             updated_emb_grad = updated_emb_grad * param_masks[k]
         clipped_grads[k] = updated_emb_grad

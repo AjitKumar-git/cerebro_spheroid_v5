@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-DeepCode Dataset Builder (The Stack v2 & StarCoder Ingestion Engine).
-Streams high-quality educational source code (bigcode/the-stack-v2-train-smollm,
-starcoderdata), applies the Discrete Evidence Engine (DEE) for Code AST validation,
-syntax integrity, balanced brackets, and comment density filtering, and streams
-compressed Parquet shards DIRECTLY to Hugging Face (AjitKumar-Bio/DeepCode)
-partitioned into the SmolLM2 developmental stages.
+DeepCode Dataset Builder (Enriched Multi-Source Code & Logic Ingestion Engine).
+Streams high-quality educational & production source code (smollm-corpus/starcoder,
+the-stack-v2-train-smollm, Python-Code-Large, Evol-Instruct-Code, the-stack-dedup),
+applies the Discrete Evidence Engine (DEE) for Code AST validation, syntax integrity,
+balanced brackets, and comment density filtering, buffers into 100MB+ Parquet shards,
+and commits them atomically to Hugging Face (AjitKumar-Bio/DeepCode).
 """
 
 import os
 import sys
+import re
+import csv
 import json
 import time
 import shutil
@@ -18,6 +20,16 @@ import subprocess
 import urllib.request
 from pathlib import Path
 import pandas as pd
+
+
+DEFAULT_ENRICHED_SOURCES = [
+    ("HuggingFaceTB/smollm-corpus", "starcoder", "train"),
+    ("bigcode/the-stack-v2-train-smollm", "default", "train"),
+    ("ajibawa-2023/Python-Code-Large", "default", "train"),
+    ("nickrosh/Evol-Instruct-Code-80k-v1", "default", "train"),
+    ("bigcode/the-stack-dedup", "default", "train"),
+]
+
 
 def fetch_hf_token_from_website() -> str:
     """Fetches HF authentication token dynamically from centralized website vault."""
@@ -32,8 +44,8 @@ def fetch_hf_token_from_website() -> str:
             url,
             headers={
                 "Authorization": f"Bearer {sync_token}",
-                "User-Agent": "DeepCode-Dataset-Builder/1.0"
-            }
+                "User-Agent": "DeepCode-Dataset-Builder/2.0",
+            },
         )
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
@@ -43,6 +55,7 @@ def fetch_hf_token_from_website() -> str:
     except Exception as e:
         print(f"Warning: Website token fetch error: {e}")
     return ""
+
 
 def run_dee_pipeline(dee_bin: Path, input_csv: Path, output_dir: Path) -> dict:
     """Executes multi-threaded DEE pipeline on a chunk CSV."""
@@ -55,10 +68,12 @@ def run_dee_pipeline(dee_bin: Path, input_csv: Path, output_dir: Path) -> dict:
         raise RuntimeError(f"DEE execution failed: {res.stderr}")
     return {"elapsed": elapsed, "stdout": res.stdout}
 
+
 def get_disk_status_gb(path: Path) -> tuple[float, float, float]:
     """Returns (total_gb, used_gb, free_gb) for the filesystem holding path."""
     stat = shutil.disk_usage(path)
     return stat.total / (1024 ** 3), stat.used / (1024 ** 3), stat.free / (1024 ** 3)
+
 
 def has_substantive_code(text: str) -> bool:
     """Heuristic filter rejecting minified assets or non-code trivialities."""
@@ -67,20 +82,50 @@ def has_substantive_code(text: str) -> bool:
         return False
     if any(len(line) > 1500 for line in lines):
         return False
-    code_keywords = ["def ", "class ", "import ", "fn ", "struct ", "impl ", "return", "for ", "while ", "let ", "const ", "var "]
+    code_keywords = ["def ", "class ", "import ", "fn ", "struct ", "impl ", "return", "for ", "while ", "let ", "const ", "var ", "function "]
     return any(kw in text for kw in code_keywords)
 
+
+def extract_code_text(item: dict) -> str:
+    """Extracts code or code-instruction text from heterogeneous HF schemas."""
+    text = item.get("content", "") or item.get("text", "")
+    if text:
+        return text
+    if "instruction" in item and "output" in item:
+        return f"# Instruction:\n# {item['instruction']}\n\n{item['output']}"
+    return ""
+
+
+def parse_sources(sources_arg: str, dataset_arg: str, subset_arg: str, split_arg: str) -> list[tuple[str, str, str]]:
+    """Parses --sources into a list of (repo, config, split) tuples."""
+    if dataset_arg and dataset_arg != "enriched":
+        return [(dataset_arg, subset_arg, split_arg)]
+    if not sources_arg or sources_arg.strip().lower() == "enriched":
+        return list(DEFAULT_ENRICHED_SOURCES)
+    parsed = []
+    for entry in sources_arg.split(","):
+        parts = [p.strip() for p in entry.strip().split("|")]
+        if parts and parts[0]:
+            repo = parts[0]
+            cfg = parts[1] if len(parts) > 1 and parts[1] else "default"
+            spl = parts[2] if len(parts) > 2 and parts[2] else "train"
+            parsed.append((repo, cfg, spl))
+    return parsed or list(DEFAULT_ENRICHED_SOURCES)
+
+
 def main():
-    parser = argparse.ArgumentParser(description="DeepCode Dataset Builder - Code & Logic Curation Engine")
-    parser.add_argument("--dataset", type=str, default="bigcode/the-stack-dedup", help="Source Hugging Face code dataset")
+    parser = argparse.ArgumentParser(description="DeepCode Dataset Builder - Enriched Code & Logic Curation Engine")
+    parser.add_argument("--dataset", type=str, default="enriched", help="Single source HF dataset override (default: 'enriched' multi-source)")
     parser.add_argument("--subset", type=str, default="default", help="Dataset subset or language config")
-    parser.add_argument("--languages", type=str, default="python,javascript,typescript,c,cpp,rust,go,java", help="Comma-separated code languages to ingest")
+    parser.add_argument("--sources", type=str, default="enriched", help="Comma-separated repo|config|split list or 'enriched'")
+    parser.add_argument("--languages", type=str, default="python,javascript,typescript,c,cpp,rust,go,java", help="Comma-separated code languages for the-stack")
     parser.add_argument("--data-dir", type=str, default="", help="Optional specific data_dir in dataset")
     parser.add_argument("--split", type=str, default="train", help="Dataset split")
     parser.add_argument("--max-documents", type=int, default=0, help="Maximum documents to ingest (0 = stream until disk threshold or end)")
     parser.add_argument("--skip-docs", type=int, default=0, help="Number of matching source documents to skip before ingesting")
     parser.add_argument("--start-chunk-index", type=int, default=-1, help="Starting shard index (-1 = auto-detect max existing shard + 1 on HF)")
-    parser.add_argument("--chunk-size", type=int, default=5000, help="Chunk size for DEE batch processing")
+    parser.add_argument("--chunk-size", type=int, default=10000, help="Chunk size for DEE batch processing")
+    parser.add_argument("--target-shard-mb", type=float, default=120.0, help="Target uncompressed text buffer MB per stage before writing Parquet shard")
     parser.add_argument("--output-dir", type=Path, default=Path("/kaggle/working/deepcode" if Path("/kaggle/working").exists() else "deepcode_output"), help="Output directory")
     parser.add_argument("--hf-repo", type=str, default="", help="Destination Hugging Face repository (e.g. AjitKumar-Bio/DeepCode)")
     parser.add_argument("--upload-to-hf", action="store_true", default=True, help="Directly upload shards to Hugging Face")
@@ -93,7 +138,7 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
     temp_dir = args.output_dir / "temp_scratch"
     temp_dir.mkdir(parents=True, exist_ok=True)
-    
+
     parquet_root = args.output_dir / "parquet_shards"
     stage_dirs = {
         "stage1_fundamental": parquet_root / "stage1_fundamental",
@@ -139,21 +184,25 @@ def main():
             print(f"Warning: Hugging Face setup issue: {e}")
             hf_api = None
 
-    # Auto-detect highest existing shard index on HF if --start-chunk-index < 0
-    chunk_index = args.start_chunk_index
-    if chunk_index < 0:
-        chunk_index = 0
-        if hf_api and hf_repo_id:
-            try:
-                import re
-                existing_files = hf_api.list_repo_files(repo_id=hf_repo_id, repo_type="dataset")
-                for fn in existing_files:
-                    m = re.search(r"code_shard_(\d+)\.parquet$", fn)
-                    if m:
-                        chunk_index = max(chunk_index, int(m.group(1)))
-                print(f"Auto-resuming shard index after existing max shard: {chunk_index:05d} (next={chunk_index + 1:05d})")
-            except Exception as e:
-                print(f"Warning: Could not auto-detect existing shards ({e}); starting at 00001")
+    shard_indices = {k: max(0, args.start_chunk_index) for k in stage_dirs}
+    if args.start_chunk_index < 0 and hf_api and hf_repo_id:
+        try:
+            max_global = 0
+            existing_files = hf_api.list_repo_files(repo_id=hf_repo_id, repo_type="dataset")
+            for fn in existing_files:
+                m = re.search(r"code_shard_(\d+)\.parquet$", fn)
+                if m:
+                    idx_val = int(m.group(1))
+                    max_global = max(max_global, idx_val)
+                    for st in stage_dirs:
+                        if f"/{st}/" in fn:
+                            shard_indices[st] = max(shard_indices[st], idx_val)
+            for st in stage_dirs:
+                if shard_indices[st] == 0:
+                    shard_indices[st] = max_global
+            print(f"Auto-resuming shard indices: {shard_indices}")
+        except Exception as e:
+            print(f"Warning: Could not auto-detect existing shards ({e}); starting at 00001")
 
     # 3. Stream from Hugging Face
     try:
@@ -162,133 +211,187 @@ def main():
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "datasets", "pyarrow", "pandas", "huggingface_hub"], check=True)
         from datasets import load_dataset
 
+    sources = parse_sources(args.sources, args.dataset, args.subset, args.split)
+    print(f"Configured {len(sources)} code source streams: {sources}")
+
     def stream_code_items():
         if args.data_dir:
-            print(f"Connecting to {args.dataset} (data_dir={args.data_dir}, split={args.split}) in streaming mode...")
-            ds = load_dataset(args.dataset, data_dir=args.data_dir, split=args.split, streaming=True, token=hf_token or None)
+            repo, _, spl = sources[0]
+            print(f"Connecting to {repo} (data_dir={args.data_dir}, split={spl}) in streaming mode...")
+            ds = load_dataset(repo, data_dir=args.data_dir, split=spl, streaming=True, token=hf_token or None)
             for itm in ds:
-                yield itm
-        elif "the-stack" in args.dataset:
-            langs = [l.strip() for l in args.languages.split(",") if l.strip()]
-            for lang in langs:
-                lang_data_dir = f"data/{lang}"
-                print(f"Connecting to {args.dataset} ({lang_data_dir}, split={args.split}) in streaming mode...")
-                try:
-                    ds = load_dataset(args.dataset, data_dir=lang_data_dir, split=args.split, streaming=True, token=hf_token or None)
-                    for itm in ds:
-                        yield itm
-                except Exception as e:
-                    print(f"Warning: Failed streaming language {lang}: {e}")
-        else:
-            print(f"Connecting to {args.dataset} ({args.subset}, split={args.split}) in streaming mode...")
-            ds = load_dataset(args.dataset, name=args.subset if args.subset != "default" else None, split=args.split, streaming=True, token=hf_token or None)
-            for itm in ds:
-                yield itm
+                yield repo, itm
+            return
 
-    import csv
+        for repo, cfg, spl in sources:
+            if "the-stack-dedup" in repo:
+                langs = [l.strip() for l in args.languages.split(",") if l.strip()]
+                for lang in langs:
+                    lang_data_dir = f"data/{lang}"
+                    print(f"Connecting to {repo} ({lang_data_dir}, split={spl}) in streaming mode...")
+                    try:
+                        ds = load_dataset(repo, data_dir=lang_data_dir, split=spl, streaming=True, token=hf_token or None)
+                        for itm in ds:
+                            itm.setdefault("lang", lang)
+                            yield repo, itm
+                    except Exception as e:
+                        print(f"Warning: Failed streaming {repo} language {lang}: {e}")
+            else:
+                print(f"Connecting to {repo} (config={cfg}, split={spl}) in streaming mode...")
+                try:
+                    ds = load_dataset(
+                        repo,
+                        name=cfg if cfg not in ("default", "") else None,
+                        split=spl,
+                        streaming=True,
+                        token=hf_token or None,
+                    )
+                    for itm in ds:
+                        yield repo, itm
+                except Exception as e:
+                    print(f"Warning: Failed streaming {repo} ({cfg}): {e}")
+
     doc_count = 0
     skipped_count = 0
     current_chunk = []
-    
-    stage_doc_totals = {k: 0 for k in stage_dirs.keys()}
+    stage_buffers: dict[str, list[dict]] = {k: [] for k in stage_dirs}
+    stage_buffer_bytes: dict[str, int] = {k: 0 for k in stage_dirs}
+    target_bytes = int(args.target_shard_mb * 1024 * 1024)
+
+    stage_doc_totals = {k: 0 for k in stage_dirs}
     total_clean_docs = 0
     uploaded_shards_count = 0
+    dee_batch_idx = 0
 
-    def _process_and_upload_chunk(chunk_rows: list, idx: int) -> int:
-        """Runs DEE on a chunk, converts stage CSVs to Parquet, and commits them atomically to HF."""
-        nonlocal total_clean_docs, uploaded_shards_count
-        chunk_csv = temp_dir / f"code_chunk_{idx:05d}.csv"
-        chunk_out_dir = temp_dir / f"out_chunk_{idx:05d}"
-        chunk_out_dir.mkdir(parents=True, exist_ok=True)
-
-        with open(chunk_csv, "w", newline="", encoding="utf-8") as f:
-            wtr = csv.writer(f)
-            wtr.writerow(["id", "text"])
-            for cid, ctext in chunk_rows:
-                wtr.writerow([cid, ctext])
-
-        run_dee_pipeline(dee_bin, chunk_csv, chunk_out_dir)
-
+    def _flush_stage_buffers(force: bool = False) -> int:
+        nonlocal uploaded_shards_count
         commit_ops = []
         local_parquets = []
-        chunk_clean = 0
-        for stage_key, sdir in stage_dirs.items():
-            stage_csv = chunk_out_dir / f"{stage_key}.csv"
-            if stage_csv.exists() and stage_csv.stat().st_size > 0:
-                try:
-                    df = pd.read_csv(stage_csv, header=None, names=["id", "text"], on_bad_lines="skip")
-                    if not df.empty:
-                        parquet_path = sdir / f"code_shard_{idx:05d}.parquet"
-                        df.to_parquet(parquet_path, compression="snappy", index=False)
-                        stage_doc_totals[stage_key] += len(df)
-                        total_clean_docs += len(df)
-                        chunk_clean += len(df)
-                        local_parquets.append(parquet_path)
+        flushed_docs = 0
 
-                        if args.upload_to_hf and hf_api and hf_repo_id:
-                            from huggingface_hub import CommitOperationAdd
-                            repo_path = f"data/{stage_key}/code_shard_{idx:05d}.parquet"
-                            commit_ops.append(CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(parquet_path)))
-                except Exception as e:
-                    print(f"Warning processing {stage_csv.name}: {e}")
+        for stage_key, sdir in stage_dirs.items():
+            buf = stage_buffers[stage_key]
+            if not buf:
+                continue
+            if not force and stage_buffer_bytes[stage_key] < target_bytes:
+                continue
+
+            shard_indices[stage_key] += 1
+            s_idx = shard_indices[stage_key]
+            df = pd.DataFrame(buf)
+            parquet_path = sdir / f"code_shard_{s_idx:05d}.parquet"
+            df.to_parquet(parquet_path, compression="snappy", index=False)
+            flushed_docs += len(df)
+            local_parquets.append(parquet_path)
+
+            if args.upload_to_hf and hf_api and hf_repo_id:
+                from huggingface_hub import CommitOperationAdd
+                repo_path = f"data/{stage_key}/code_shard_{s_idx:05d}.parquet"
+                commit_ops.append(CommitOperationAdd(path_in_repo=repo_path, path_or_fileobj=str(parquet_path)))
+
+            stage_buffers[stage_key].clear()
+            stage_buffer_bytes[stage_key] = 0
 
         if commit_ops and hf_api and hf_repo_id:
             hf_api.create_commit(
                 repo_id=hf_repo_id,
                 repo_type="dataset",
                 operations=commit_ops,
-                commit_message=f"Upload code shard {idx:05d} ({len(commit_ops)} stages, {chunk_clean} docs)",
+                commit_message=f"Upload buffered DeepCode shards ({len(commit_ops)} files, {flushed_docs} docs)",
             )
             uploaded_shards_count += len(commit_ops)
             if args.delete_uploaded_local:
                 for p in local_parquets:
                     p.unlink(missing_ok=True)
+        return flushed_docs
+
+    def _process_chunk(chunk_rows: list[tuple[str, str, str, str]], idx: int) -> int:
+        nonlocal total_clean_docs
+        chunk_csv = temp_dir / f"code_chunk_{idx:05d}.csv"
+        chunk_out_dir = temp_dir / f"out_chunk_{idx:05d}"
+        chunk_out_dir.mkdir(parents=True, exist_ok=True)
+
+        meta_map = {cid: (src, lang) for cid, _, src, lang in chunk_rows}
+        with open(chunk_csv, "w", newline="", encoding="utf-8") as f:
+            wtr = csv.writer(f)
+            wtr.writerow(["id", "text"])
+            for cid, ctext, _, _ in chunk_rows:
+                wtr.writerow([cid, ctext])
+
+        run_dee_pipeline(dee_bin, chunk_csv, chunk_out_dir)
+
+        chunk_clean = 0
+        for stage_key in stage_dirs:
+            stage_csv = chunk_out_dir / f"{stage_key}.csv"
+            if stage_csv.exists() and stage_csv.stat().st_size > 0:
+                try:
+                    df = pd.read_csv(stage_csv, header=None, names=["id", "text"], on_bad_lines="skip")
+                    if not df.empty:
+                        for row_id, row_text in zip(df["id"].astype(str), df["text"].astype(str)):
+                            src, lang = meta_map.get(row_id, ("unknown", "unknown"))
+                            stage_buffers[stage_key].append({
+                                "id": row_id,
+                                "text": row_text,
+                                "source": src,
+                                "language": lang,
+                                "word_count": len(row_text.split()),
+                            })
+                            stage_buffer_bytes[stage_key] += len(row_text.encode("utf-8", errors="ignore"))
+                        stage_doc_totals[stage_key] += len(df)
+                        total_clean_docs += len(df)
+                        chunk_clean += len(df)
+                except Exception as e:
+                    print(f"Warning processing {stage_csv.name}: {e}")
 
         shutil.rmtree(chunk_out_dir, ignore_errors=True)
         chunk_csv.unlink(missing_ok=True)
+        _flush_stage_buffers(force=False)
         return chunk_clean
 
     target_desc = f"{args.max_documents} docs" if args.max_documents > 0 else "Continuous until disk limit"
-    print(f"Beginning DeepCode Ingestion: Target={target_desc}, Skip={args.skip_docs:,d}, StartShard={chunk_index + 1:05d}, Chunk Size={args.chunk_size}...")
+    print(f"Beginning Enriched DeepCode Ingestion: Target={target_desc}, Skip={args.skip_docs:,d}, TargetShard={args.target_shard_mb:.0f}MB, ChunkSize={args.chunk_size}...")
     start_all = time.time()
 
-    for item in stream_code_items():
-        text = item.get("content", "") or item.get("text", "")
+    for src_repo, item in stream_code_items():
+        text = extract_code_text(item)
         if text and len(text.split()) >= 15 and has_substantive_code(text):
             if skipped_count < args.skip_docs:
                 skipped_count += 1
                 continue
-            current_chunk.append((item.get("id", f"code_{doc_count}"), text))
+            cid = str(item.get("id", f"code_{doc_count}"))
+            lang = str(item.get("lang") or item.get("language") or "unknown")
+            current_chunk.append((cid, text, src_repo, lang))
             doc_count += 1
 
             if len(current_chunk) >= args.chunk_size:
-                chunk_index += 1
-                _process_and_upload_chunk(current_chunk, chunk_index)
+                dee_batch_idx += 1
+                _process_chunk(current_chunk, dee_batch_idx)
                 current_chunk.clear()
 
                 total_gb, used_gb, free_gb = get_disk_status_gb(args.output_dir)
                 elapsed = time.time() - start_all
+                buf_mb = sum(stage_buffer_bytes.values()) / (1024 * 1024)
                 upload_status = f" | HF Uploads: {uploaded_shards_count} shards" if hf_api else ""
-                print(f"DeepCode Chunk {chunk_index:04d} Done | Code Docs: {doc_count:,d} | Clean: {total_clean_docs:,d} | Speed: {doc_count / max(elapsed, 0.001):.1f} d/s{upload_status} | Disk: {used_gb:.2f}GB used, {free_gb:.2f}GB free")
+                print(f"DeepCode Batch {dee_batch_idx:04d} Done | Docs: {doc_count:,d} | Clean: {total_clean_docs:,d} | Buf: {buf_mb:.1f}MB | Speed: {doc_count / max(elapsed, 0.001):.1f} d/s{upload_status} | Disk: {used_gb:.2f}GB used, {free_gb:.2f}GB free")
 
                 if free_gb <= args.min_free_gb or (args.disk_limit_gb > 0 and used_gb >= args.disk_limit_gb):
-                    print(f"\n[ALERT] Disk space safety limit reached! (Used: {used_gb:.2f}GB, Free: {free_gb:.2f}GB). Gracefully halting...")
+                    print(f"\n[ALERT] Disk space safety limit reached! (Used: {used_gb:.2f}GB, Free: {free_gb:.2f}GB). Flushing buffers & halting...")
                     break
 
         if args.max_documents > 0 and doc_count >= args.max_documents:
             print(f"\nTarget document limit ({args.max_documents:,d}) reached.")
             break
 
-    # Process remaining documents
     if current_chunk:
-        chunk_index += 1
-        _process_and_upload_chunk(current_chunk, chunk_index)
+        dee_batch_idx += 1
+        _process_chunk(current_chunk, dee_batch_idx)
 
+    _flush_stage_buffers(force=True)
     shutil.rmtree(temp_dir, ignore_errors=True)
 
     total_time = time.time() - start_all
     print("\n" + "=" * 80)
-    print("DEEPCODE PARQUET DIRECT HUGGING FACE STREAMING COMPLETE")
+    print("DEEPCODE ENRICHED PARQUET STREAMING COMPLETE")
     print(f"Total Evaluated Code Documents:  {doc_count:,d}")
     print(f"Total Clean Kept:                {total_clean_docs:,d} ({total_clean_docs/max(doc_count,1)*100:.1f}%)")
     print(f"Total Execution Time:            {total_time:.2f} seconds ({doc_count / max(total_time, 0.001):.1f} docs/sec)")
@@ -296,6 +399,7 @@ def main():
         print(f"Live Hugging Face Dataset:       https://huggingface.co/datasets/{hf_repo_id}")
         print(f"Total Uploaded Shards:           {uploaded_shards_count} parquet shards")
     print("=" * 80)
+
 
 if __name__ == "__main__":
     main()

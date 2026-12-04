@@ -654,6 +654,23 @@ def deliberate_step(
             work = work.at[:, k, :].set(s_k + down_k * params["core.shell_gains"][k].astype(st_dtype))
 
         h_rad = rms_norm(work, params["core.radial_norm.weight"])
+
+        # Auxiliary bi-directional radial wave propagation at lower strength than the inward cascade (0.25 * r_mix)
+        r_mix = jnp.clip(params.get("core.radial_mix_scale", jnp.array(0.1, dtype=jnp.float32)), 0.01, 1.0).astype(st_dtype) * 0.25
+        w_up_out = params.get("core.radial_up_out.weight", params["core.radial_up.weight"])
+        rad_in = jnp.matmul(h_rad[:, 1:, :], params["core.radial_in_proj.weight"].T)
+        in_flux = jnp.einsum("bkd,kde->bke", rad_in, params["core.w_radial_in"])
+        in_up = jnp.matmul(in_flux, params["core.radial_up.weight"].T)
+        rad_out = jnp.matmul(h_rad[:, :-1, :], params["core.radial_out_proj.weight"].T)
+        out_flux = jnp.einsum("bkd,kde->bke", rad_out, params["core.w_radial_out"])
+        out_up = jnp.matmul(out_flux, w_up_out.T)
+        if getattr(config, "use_laminar_transport", True) and "core.laminar_in_gate" in params:
+            tau_in = 2.0 * jax.nn.sigmoid(params["core.laminar_in_gate"])[None, :, None].astype(st_dtype) * r_mix
+            tau_out = 2.0 * jax.nn.sigmoid(params["core.laminar_out_gate"])[None, :, None].astype(st_dtype) * r_mix
+            state_radial = work.at[:, :-1, :].add(tau_in * in_up).at[:, 1:, :].add(tau_out * out_up)
+        else:
+            state_radial = work.at[:, :-1, :].add(r_mix * in_up).at[:, 1:, :].add(r_mix * out_up)
+
         conductances = jax.nn.sigmoid(params["core.shortcut_gate"]).astype(st_dtype)
         if config is not None and getattr(config, "use_sparse_mot", False):
             k_val = min(int(getattr(config, "top_k_tracts", 8)), conductances.shape[0])
@@ -662,7 +679,7 @@ def deliberate_step(
             conductances = conductances * sparse_mask
         src_acts = h_rad[:, src_idx, :]
         shortcut_flux = jnp.einsum("btd,tde->bte", src_acts, params["core.shortcut_weight"]) * conductances[None, :, None]
-        return work.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
+        return state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
 
     if getattr(config, "use_sequential_cascade", False):
         # Sequential K-1 -> 0 Transformer-like shell cascade: each shell feeds directly into the next inward shell
@@ -1623,8 +1640,8 @@ def training_rollout(
             tf_flat = tf_flux.astype(target_dtype).reshape(B * T, surface_dim)
             base_s_flat = jnp.broadcast_to(state[:, None, :, :], (B, T, num_shells, surface_dim)).reshape(B * T, num_shells, surface_dim)
             tot_bt = B * T
-            c_chunk = tot_bt if tot_bt <= 256 else next(
-                (c for c in (256, 128, 64, 32, 16, 8, 4, 2, 1) if tot_bt % c == 0),
+            c_chunk = tot_bt if tot_bt <= 2048 else next(
+                (c for c in (2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1) if tot_bt % c == 0),
                 tot_bt,
             )
 

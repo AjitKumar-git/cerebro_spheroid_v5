@@ -249,9 +249,9 @@ def parse_args(args_list=None):
     parser.add_argument("--repetition_penalty", type=float, default=1.25, help="Two-tier refractory repetition penalty multiplier")
     parser.add_argument("--scmer-lambda", "--scmer_lambda", dest="scmer_lambda", type=float, default=0.05, help="Selective Cosine-Margin Embedding Regularization strength (0 disables it, default: 0.05)")
     parser.add_argument("--scmer-margin", "--scmer_margin", dest="scmer_margin", type=float, default=0.12, help="Cosine margin threshold m above which positive similarity is penalized (default: 0.12)")
-    parser.add_argument("--scmer-subsample", "--scmer_subsample", dest="scmer_subsample", type=int, default=512, help="Number of token embedding rows sampled per regularizer event")
+    parser.add_argument("--scmer-subsample", "--scmer_subsample", dest="scmer_subsample", type=int, default=1024, help="Number of token embedding rows sampled per regularizer event (default: 1024)")
     parser.add_argument("--scmer-pair-samples", "--scmer_pair_samples", dest="scmer_pair_samples", type=int, default=8192, help="Number of unique unordered token pairs sampled without replacement")
-    parser.add_argument("--scmer-interval", "--scmer_interval", dest="scmer_interval", type=int, default=16, help="Apply SCMER regularization every N optimizer updates (default: 16)")
+    parser.add_argument("--scmer-interval", "--scmer_interval", dest="scmer_interval", type=int, default=4, help="Apply SCMER regularization every N optimizer updates (default: 4)")
 
     # Backward compatibility aliases for SCMER
     parser.add_argument("--neg-cov-lambda", "--neg_cov_lambda", dest="neg_cov_lambda", type=float, default=None, help="Alias for --scmer-lambda")
