@@ -452,7 +452,7 @@ def run_recovery(
 
     if os.path.exists(candidate_path):
         import torch
-        ckpt = torch.load(candidate_path, map_location="cpu", weights_only=False)
+        ckpt = torch.load(candidate_path, map_location="cpu", weights_only=True)
         achieved_loss = float(ckpt.get("eval_loss", ckpt.get("loss", float("inf"))))
         step = int(ckpt.get("step", 0))
 

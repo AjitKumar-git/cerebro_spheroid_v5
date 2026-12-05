@@ -174,7 +174,7 @@ def test_zero_regression_step_0_equivalence():
         else:
             pytest.skip(f"Checkpoint {ckpt_path} not available for zero-regression integration test.")
 
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
 
     cfg16 = ModelConfigV5(**PRESETS_V5["v5_small"])
     cfg16.use_centralized_readout = False

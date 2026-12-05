@@ -58,7 +58,7 @@ TARGET_RADIAL_KEYS = [
 ]
 
 def load_foundation():
-    ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=False)
+    ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=True)
     ms = ckpt["model_state"]
     cfg = ModelConfigV5(
         surface_dim=640,

@@ -62,7 +62,7 @@ def compute_sha256(filepath: str) -> str:
 def load_baseline():
     print(f"Loading checkpoint {CHECKPOINT_PATH}...")
     sha256_hash = compute_sha256(CHECKPOINT_PATH)
-    ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=False)
+    ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=True)
     step = ckpt.get("step", -1)
     loss = float(ckpt.get("loss", -1.0))
     eval_loss = float(ckpt.get("eval_loss", -1.0))

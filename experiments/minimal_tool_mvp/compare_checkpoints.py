@@ -17,9 +17,10 @@ from minimal_tool_mvp.tokenizer import MinimalTokenizer
 from minimal_tool_mvp.evaluate import evaluate_system, clean_text_for_comparison
 
 def main():
-    # Load checkpoint path configuration
-    checkpoints_dir = "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints"
-    test_traces_path = "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/data/test_traces.json"
+    # Load checkpoint path configuration (repo-relative with optional env overrides)
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    checkpoints_dir = os.environ.get("CEREBRO_CHECKPOINTS_DIR", os.path.join(repo_root, "checkpoints"))
+    test_traces_path = os.environ.get("CEREBRO_TEST_TRACES_PATH", os.path.join(repo_root, "data", "test_traces.json"))
     
     # Get list of available checkpoints
     checkpoint_files = [f for f in os.listdir(checkpoints_dir) if f.endswith('.pt')]

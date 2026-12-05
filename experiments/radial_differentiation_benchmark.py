@@ -47,7 +47,7 @@ CHECKPOINT_PATH = "checkpoints/v5_small_latest.pt"
 
 def load_foundation():
     print(f"Loading foundation checkpoint: {CHECKPOINT_PATH} (read-only)...")
-    ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=False)
+    ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=True)
     ms = ckpt["model_state"]
     cfg = ModelConfigV5(
         surface_dim=640,

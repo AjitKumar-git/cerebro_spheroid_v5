@@ -35,8 +35,24 @@ def setup_colab_environment():
     print("⚡ CEREBROSPHEROID V5: PURE JAX HIGH-THROUGHPUT CLOUD TPU RUNNER")
     print("=" * 80)
 
-    # 1. Enable Linux Transparent Hugepages
-    os.system("sudo sh -c 'echo always > /sys/kernel/mm/transparent_hugepage/enabled' 2>/dev/null || true")
+    # 1. Enable Linux Transparent Hugepages (without shell invocation)
+    thp_path = "/sys/kernel/mm/transparent_hugepage/enabled"
+    if os.path.exists(thp_path):
+        try:
+            with open(thp_path, "w", encoding="utf-8") as _thp_file:
+                _thp_file.write("always\n")
+        except OSError:
+            try:
+                subprocess.run(
+                    ["sudo", "-n", "tee", thp_path],
+                    input="always\n",
+                    text=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            except OSError:
+                pass
 
     # 2. Verify JAX and TPU acceleration
     try:

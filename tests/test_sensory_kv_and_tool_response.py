@@ -54,7 +54,7 @@ def tool_aligned_model(small_config):
     model = CerebroSpheroidV5(small_config)
     ckpt_path = os.path.join(WORKSPACE_ROOT, "checkpoints", "tool_aligned", "v5_small_tool_aligned_step_100.pt")
     if os.path.exists(ckpt_path):
-        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
         state = ckpt.get("model_state", ckpt.get("model", ckpt))
         if any(k.startswith(("sensory.", "core.", "motor.")) for k in state.keys()):
             state = adapt_jax_to_torch_state_dict(state, small_config)

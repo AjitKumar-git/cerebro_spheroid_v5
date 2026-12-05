@@ -47,7 +47,7 @@ def test_checkpoint_payload_persists_ema_loss():
 
         latest_path = os.path.join(tmpdir, "v5_small_latest.pt")
         assert os.path.exists(latest_path)
-        loaded = torch.load(latest_path, map_location="cpu", weights_only=False)
+        loaded = torch.load(latest_path, map_location="cpu", weights_only=True)
         assert "ema_loss" in loaded
         assert abs(loaded["ema_loss"] - 2.85) < 1e-4
         assert abs(loaded["loss"] - 2.75) < 1e-4

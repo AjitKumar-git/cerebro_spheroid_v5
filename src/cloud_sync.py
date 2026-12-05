@@ -86,15 +86,125 @@ def _safe_urlopen(req: urllib.request.Request, timeout: int = 30):
 DEFAULT_SYNC_TOKEN = os.environ.get("BIOFLO_SYNC_TOKEN", os.environ.get("CEREBRO_SYNC_TOKEN", ""))
 
 
+_MISSING_TOKEN_WARNED = False
+
+
+def _warn_missing_sync_token_once() -> None:
+    global _MISSING_TOKEN_WARNED
+    if not _MISSING_TOKEN_WARNED:
+        _MISSING_TOKEN_WARNED = True
+        print(
+            "ℹ️ [cloud_sync] No sync token configured (BIOFLO_SYNC_TOKEN / .env / ~/.bioflo_token); "
+            "skipping remote sync and continuing local training."
+        )
+
+
+def _read_token_from_dotenv(env_path: str) -> str:
+    if not os.path.isfile(env_path):
+        return ""
+    try:
+        with open(env_path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                if key in ("BIOFLO_SYNC_TOKEN", "CEREBRO_SYNC_TOKEN"):
+                    cleaned = val.strip().strip('"').strip("'")
+                    if cleaned:
+                        return cleaned
+    except Exception:
+        pass
+    return ""
+
+
+def bootstrap_tokens_from_website(
+    pair_code: Optional[str] = None,
+    url: Optional[str] = None,
+    persist_local: bool = True,
+) -> Dict[str, str]:
+    """
+    Exchanges a single-use short-lived pairing code minted by bioflo.in
+    for a revocable session sync token and (if vaulted) Hugging Face token.
+    Binds returned tokens into process environment variables automatically.
+    """
+    code = (pair_code or os.environ.get("BIOFLO_PAIR_CODE") or "").strip()
+    if not code:
+        return {}
+    endpoint = url or os.environ.get("BIOFLO_SYNC_URL", "https://bioflo.in/api/cerebro/sync.php")
+    parsed = urllib.parse.urlparse(endpoint)
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        return {}
+
+    body = json.dumps({"action": "exchange_pair_code", "code": code}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{endpoint}?action=exchange_pair_code",
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "User-Agent": DEFAULT_USER_AGENT,
+        },
+        method="POST",
+    )
+    try:
+        with _safe_urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        print(f"⚠️ [cloud_sync] Website token pairing failed: {e}")
+        return {}
+
+    if not isinstance(data, dict) or not data.get("success"):
+        return {}
+
+    result: Dict[str, str] = {}
+    sync_tok = str(data.get("sync_token") or "").strip()
+    hf_tok = str(data.get("hf_token") or "").strip()
+    if sync_tok:
+        os.environ["BIOFLO_SYNC_TOKEN"] = sync_tok
+        os.environ["CEREBRO_SYNC_TOKEN"] = sync_tok
+        os.environ.pop("BIOFLO_PAIR_CODE", None)
+        result["sync_token"] = sync_tok
+        if persist_local:
+            try:
+                tok_path = os.path.expanduser("~/.bioflo_token")
+                fd = os.open(tok_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(sync_tok + "\n")
+            except Exception:
+                pass
+    if hf_tok:
+        os.environ["HF_TOKEN"] = hf_tok
+        os.environ["HUGGINGFACE_HUB_TOKEN"] = hf_tok
+        os.environ["HUGGING_FACE_HUB_TOKEN"] = hf_tok
+        result["hf_token"] = hf_tok
+    return result
+
+
 def get_sync_token(token: Optional[str] = None, fail_closed: bool = False) -> str:
-    """Retrieves sync token from argument, environment variables, or local secret store (never hardcoded)."""
+    """Retrieves sync token from argument, env vars, website pairing code, local .env, or ~/.bioflo_token."""
     if token:
         return token
     tok = os.environ.get("BIOFLO_SYNC_TOKEN") or os.environ.get("CEREBRO_SYNC_TOKEN") or ""
     if tok:
         return tok
+
+    # Exchange single-use website pairing code if provided
+    pair_code = os.environ.get("BIOFLO_PAIR_CODE", "").strip()
+    if pair_code:
+        boot = bootstrap_tokens_from_website(pair_code=pair_code)
+        if boot.get("sync_token"):
+            return boot["sync_token"]
+
+    # Check gitignored .env in repo root or current working directory
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    for env_candidate in (os.path.join(repo_root, ".env"), os.path.join(os.getcwd(), ".env")):
+        tok = _read_token_from_dotenv(env_candidate)
+        if tok:
+            return tok
+
     for p in (os.path.expanduser("~/.bioflo_token"), os.path.expanduser("~/.cerebro_token")):
-        if os.path.exists(p):
+        if os.path.isfile(p):
             try:
                 with open(p, "r", encoding="utf-8") as f:
                     t = f.read().strip()
@@ -102,8 +212,9 @@ def get_sync_token(token: Optional[str] = None, fail_closed: bool = False) -> st
                         return t
             except Exception:
                 pass
+
     if fail_closed:
-        raise ValueError("Missing sync token: neither BIOFLO_SYNC_TOKEN, CEREBRO_SYNC_TOKEN, nor token file found.")
+        raise ValueError("Missing sync token: set BIOFLO_SYNC_TOKEN, BIOFLO_PAIR_CODE, .env, or ~/.bioflo_token.")
     return ""
 
 
@@ -164,6 +275,9 @@ def check_remote_manifest(
     model = normalize_model_name(model)
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
+    if not sync_token:
+        _warn_missing_sync_token_once()
+        return {"status": "offline", "has_latest": False, "has_best": False, "manifest": {}}
 
     req_url = f"{sync_url}?action=status"
     if model:
@@ -259,6 +373,9 @@ def pull_checkpoint(
     """
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
+    if not sync_token:
+        _warn_missing_sync_token_once()
+        return False
     model = normalize_model_name(model)
 
     os.makedirs(os.path.dirname(os.path.abspath(local_dest)), exist_ok=True)
@@ -628,6 +745,14 @@ def push_checkpoint(
 
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
+    if not sync_token:
+        _warn_missing_sync_token_once()
+        with _UPLOAD_LOCK:
+            if _IN_FLIGHT_UPLOADS.get(slot_key) == step:
+                _IN_FLIGHT_UPLOADS.pop(slot_key, None)
+                _IN_FLIGHT_UPLOAD_TIMES.pop(slot_key, None)
+        _discard_staged_upload()
+        return False
     model = normalize_model_name(model)
     node_name = source_node or detect_source_environment()
 
@@ -751,6 +876,9 @@ def notify_training_start(
     """Notifies the central hub on bioflo.in that training has started."""
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
+    if not sync_token:
+        _warn_missing_sync_token_once()
+        return False
     model = normalize_model_name(model)
     node_name = source_node or detect_source_environment()
     model_name = model or "v5_small"
@@ -792,6 +920,9 @@ def fetch_remote_hardware_config(
     """Retrieves cached optimal batch size, remat, and throughput config for hardware from bioflo.in."""
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
+    if not sync_token:
+        _warn_missing_sync_token_once()
+        return None
     clean_model = normalize_model_name(model) or model
 
     req_url = (
@@ -824,6 +955,9 @@ def push_remote_hardware_config(
     """Uploads benchmarked optimal hyperparameters to bioflo.in for zero-delay reuse."""
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
+    if not sync_token:
+        _warn_missing_sync_token_once()
+        return False
     clean_model = normalize_model_name(model) or model
     source = source_node or detect_source_environment()
 
@@ -871,6 +1005,9 @@ def push_remote_loss_history(
     """Uploads/syncs loss records over time to bioflo.in website data repository."""
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
+    if not sync_token:
+        _warn_missing_sync_token_once()
+        return False
     clean_model = normalize_model_name(model) or model
 
     serialized = []
@@ -914,6 +1051,9 @@ def fetch_remote_loss_history(
     """Retrieves recorded training loss progression over time from bioflo.in website data repository."""
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
+    if not sync_token:
+        _warn_missing_sync_token_once()
+        return None
     clean_model = normalize_model_name(model) or model
 
     req_url = f"{sync_url}?action=get_loss_history&model={urllib.parse.quote(str(clean_model))}"
@@ -952,6 +1092,9 @@ def push_remote_token_tracker(
     clean_model = normalize_model_name(model) or model
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
+    if not sync_token:
+        _warn_missing_sync_token_once()
+        return False
 
     payload = {
         "action": "save_tokens",
@@ -1082,6 +1225,9 @@ def clear_remote_tokens(
     clean_model = normalize_model_name(model) if model else ""
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
+    if not sync_token:
+        _warn_missing_sync_token_once()
+        return {"success": False, "error": "Missing sync token"}
 
     params: Dict[str, str] = {"action": "clear"}
     if clean_model:

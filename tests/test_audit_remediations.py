@@ -284,7 +284,7 @@ class TestAuditRemediations(unittest.TestCase):
             def mock_push(file_path, **kwargs):
                 self.assertTrue(os.path.exists(file_path))
                 # Check contents of staged upload file
-                ckpt = torch.load(file_path, map_location="cpu", weights_only=False)
+                ckpt = torch.load(file_path, map_location="cpu", weights_only=True)
                 # Cloud upload must NOT contain bloated opt_state when cloud_weights_only=True
                 self.assertNotIn("opt_state", ckpt, "Cloud upload should be weights-only under Option A!")
                 self.assertIn("model_state", ckpt)
@@ -323,7 +323,7 @@ class TestAuditRemediations(unittest.TestCase):
             # Local checkpoint MUST have preserved opt_state
             local_ckpt_path = os.path.join(local_dir, "test_latest.pt")
             self.assertTrue(os.path.exists(local_ckpt_path))
-            local_ckpt = torch.load(local_ckpt_path, map_location="cpu", weights_only=False)
+            local_ckpt = torch.load(local_ckpt_path, map_location="cpu", weights_only=True)
             self.assertIn("opt_state", local_ckpt, "Local checkpoint should preserve opt_state!")
             self.assertEqual(len(uploaded_files), 1)
 

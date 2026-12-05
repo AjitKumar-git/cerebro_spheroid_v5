@@ -140,7 +140,7 @@ def test_real_step_1000_checkpoint_loads_into_pytorch_if_present():
     ckpt_path = os.path.join(os.path.dirname(__file__), "..", "checkpoints", "v5_tpu_step_1000.pt")
     if not os.path.exists(ckpt_path):
         return
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     cfg = infer_v5_config_from_state_dict(ckpt)
     assert cfg.surface_dim == 640 and cfg.num_shells == 16 and cfg.use_tied_embeddings is True
     model = CerebroSpheroidV5(cfg)
@@ -895,7 +895,7 @@ def test_graded_curriculum_eval_tracking_and_checkpoint_eval_loss(tmp_path):
 
     best_ckpt_path = os.path.join(ckpt_dir, "v5_small_best.pt")
     assert os.path.exists(best_ckpt_path)
-    best_ckpt = torch.load(best_ckpt_path, map_location="cpu", weights_only=False)
+    best_ckpt = torch.load(best_ckpt_path, map_location="cpu", weights_only=True)
     assert "eval_loss" in best_ckpt
     assert math.isfinite(best_ckpt["eval_loss"]) and best_ckpt["eval_loss"] > 0.0
 
@@ -1061,7 +1061,7 @@ def test_gpu_checkpoint_save_and_cloud_sync_converts_to_bfloat16(tmp_path):
     assert os.path.exists(saved_latest)
     assert os.path.exists(saved_step)
 
-    data_latest = torch.load(saved_latest, map_location="cpu", weights_only=False)
+    data_latest = torch.load(saved_latest, map_location="cpu", weights_only=True)
     for k, v in data_latest["model_state"].items():
         if isinstance(v, torch.Tensor) and v.is_floating_point():
             assert v.dtype == torch.bfloat16, f"Saved tensor {k} should be bfloat16, got {v.dtype}"
@@ -1082,7 +1082,7 @@ def test_gpu_checkpoint_save_and_cloud_sync_converts_to_bfloat16(tmp_path):
     bf16_sz = os.path.getsize(legacy_fp32_file)
     assert bf16_sz < fp32_sz, f"bfloat16 size ({bf16_sz}) should be strictly smaller than fp32 ({fp32_sz})"
 
-    converted_data = torch.load(legacy_fp32_file, map_location="cpu", weights_only=False)
+    converted_data = torch.load(legacy_fp32_file, map_location="cpu", weights_only=True)
     for k, v in converted_data["model_state"].items():
         if isinstance(v, torch.Tensor) and v.is_floating_point():
             assert v.dtype == torch.bfloat16

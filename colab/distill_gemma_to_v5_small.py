@@ -43,6 +43,7 @@ import json
 import math
 import os
 import random
+import subprocess
 import sys
 import time
 import urllib.request
@@ -71,8 +72,23 @@ def setup_colab_environment() -> Tuple[str, str, torch.device, torch.device, tor
     print("=" * 80)
 
     # 1. Enable Linux Transparent Hugepages (in Google Colab environments)
-    if os.path.exists("/content"):
-        os.system("echo always | sudo -n tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null 2>&1 || true")
+    thp_path = "/sys/kernel/mm/transparent_hugepage/enabled"
+    if os.path.exists("/content") and os.path.exists(thp_path):
+        try:
+            with open(thp_path, "w", encoding="utf-8") as _thp_file:
+                _thp_file.write("always\n")
+        except OSError:
+            try:
+                subprocess.run(
+                    ["sudo", "-n", "tee", thp_path],
+                    input="always\n",
+                    text=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            except OSError:
+                pass
 
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -163,6 +179,7 @@ def load_gemma_teacher(
     device: torch.device = torch.device("cpu"),
     dtype: torch.dtype = torch.float32,
     load_in_4bit: bool = True,
+    trust_remote_code: bool = False,
 ) -> Tuple[Any, Any]:
     """Loads Google Gemma 4 E4B (or Gemma 2) teacher model in 4-bit (or bfloat16) and freezes its parameters."""
     print(f"\n🎓 Initializing Google Gemma 4 E4B Teacher Model: [{model_id}]...")
@@ -180,12 +197,12 @@ def load_gemma_teacher(
 
     for candidate in candidate_models:
         try:
-            tok = AutoTokenizer.from_pretrained(candidate, trust_remote_code=True)
+            tok = AutoTokenizer.from_pretrained(candidate, trust_remote_code=trust_remote_code)
             if tok.pad_token is None:
                 tok.pad_token = tok.eos_token
 
             kwargs: Dict[str, Any] = {
-                "trust_remote_code": True,
+                "trust_remote_code": trust_remote_code,
                 "attn_implementation": "eager",
             }
 
@@ -253,7 +270,7 @@ def load_v5_small_student(
     start_step = 0
     if resume_path and os.path.exists(resume_path):
         try:
-            ckpt = torch.load(resume_path, map_location="cpu", weights_only=False)
+            ckpt = torch.load(resume_path, map_location="cpu", weights_only=True)
             state = ckpt.get("model_state", ckpt)
             student.load_state_dict(state, strict=False)
             start_step = ckpt.get("step", 0)
@@ -289,7 +306,7 @@ def get_or_compute_gemma_to_cerebro_map(
 
     if os.path.exists(target_path):
         try:
-            mapping = torch.load(target_path, map_location=device, weights_only=False)
+            mapping = torch.load(target_path, map_location=device, weights_only=True)
             if mapping.shape[0] == teacher_tok.vocab_size:
                 print(f"   ⚡ Loaded Precomputed Gemma4 -> Cerebro32k Map from '{target_path}' (262,144 tokens mapped)")
                 return mapping.to(device=device)
@@ -555,6 +572,7 @@ def run_distillation(
     resume_path: Optional[str] = None,
     teacher_device: Optional[torch.device] = None,
     student_device: Optional[torch.device] = None,
+    trust_remote_code: bool = False,
 ):
     """
     Main distillation orchestrator for Google Colab and Kaggle.
@@ -580,6 +598,7 @@ def run_distillation(
             device=t_dev,
             dtype=dtype,
             load_in_4bit=load_in_4bit,
+            trust_remote_code=trust_remote_code,
         )
 
     # 3. Setup Cross-Tokenizer Projection Map (on teacher GPU)
@@ -909,6 +928,7 @@ def parse_args():
     parser.add_argument("--teacher-device", dest="teacher_device", type=str, default=None, help="Dedicated GPU device for teacher (e.g. cuda:0)")
     parser.add_argument("--student-device", dest="student_device", type=str, default=None, help="Dedicated GPU device for student (e.g. cuda:1)")
     parser.add_argument("--resume", dest="resume_path", type=str, default=None, help="Path to student checkpoint to resume from")
+    parser.add_argument("--trust-remote-code", dest="trust_remote_code", action="store_true", default=False, help="Allow custom remote code execution when loading Hugging Face teacher models")
     return parser.parse_args()
 
 
@@ -936,6 +956,7 @@ def main():
         resume_path=args.resume_path,
         teacher_device=t_dev,
         student_device=s_dev,
+        trust_remote_code=args.trust_remote_code,
     )
 
 

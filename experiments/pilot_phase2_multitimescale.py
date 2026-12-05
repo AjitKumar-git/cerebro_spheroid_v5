@@ -278,7 +278,7 @@ def train_single_arm(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     state = ckpt.get("model", ckpt.get("model_state", ckpt))
     cfg = infer_v5_config_from_state_dict(state, default_preset="v5_small")
     cfg.use_sensory_self_attn = True
@@ -372,7 +372,7 @@ def eval_all_arms(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     state = ckpt.get("model", ckpt.get("model_state", ckpt))
     cfg = infer_v5_config_from_state_dict(state, default_preset="v5_small")
     cfg.use_sensory_self_attn = True

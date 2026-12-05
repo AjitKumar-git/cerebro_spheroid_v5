@@ -113,10 +113,12 @@ class DatasetDistillationPipeline:
         hf_token: Optional[str] = None,
         shard_size: int = 2500,
         device: str = "auto",
+        trust_remote_code: bool = False,
     ):
         self.model_id = model_id
         self.output_dir = os.path.abspath(output_dir)
         self.shard_size = max(100, shard_size)
+        self.trust_remote_code = bool(trust_remote_code)
         os.makedirs(self.output_dir, exist_ok=True)
 
         self.hf_token = setup_hf_token(hf_token, verbose=True)
@@ -151,14 +153,14 @@ class DatasetDistillationPipeline:
             self.tokenizer = AutoTokenizer.from_pretrained(
                 self.model_id,
                 token=self.hf_token,
-                trust_remote_code=True,
+                trust_remote_code=self.trust_remote_code,
             )
             self.model = AutoModelForCausalLM.from_pretrained(
                 self.model_id,
                 torch_dtype=dtype,
                 device_map="auto" if self.device != "cpu" else None,
                 token=self.hf_token,
-                trust_remote_code=True,
+                trust_remote_code=self.trust_remote_code,
             )
             self.model.eval()
             print(f"✓ Teacher loaded successfully on {self.model.device} ({dtype}).")
@@ -409,6 +411,7 @@ def main():
     parser.add_argument("--shard-size", type=int, default=250, help="Number of trajectories per Parquet shard")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="Compute device for teacher inference")
     parser.add_argument("--no-upload", dest="upload_to_hf", action="store_false", default=True, help="Disable autonomous Hugging Face upload")
+    parser.add_argument("--trust-remote-code", dest="trust_remote_code", action="store_true", default=False, help="Allow custom remote code execution when loading Hugging Face teacher models")
     args = parser.parse_args()
 
     pipeline = DatasetDistillationPipeline(
@@ -418,6 +421,7 @@ def main():
         hf_token=args.hf_token,
         shard_size=args.shard_size,
         device=args.device,
+        trust_remote_code=args.trust_remote_code,
     )
     pipeline.load_teacher()
     pipeline.generate_and_publish_dataset(

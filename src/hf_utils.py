@@ -62,6 +62,10 @@ def fetch_hf_token_from_website(url: Optional[str] = None, sync_token: Optional[
         token = get_sync_token(sync_token)
         if not token:
             return None
+        if sync_token is None:
+            bootstrapped_hf = _clean_token(os.environ.get("HF_TOKEN"))
+            if bootstrapped_hf:
+                return bootstrapped_hf
         req_url = f"{endpoint}?action=get_config&model=v5_small&device=backup_hf_token"
         req = urllib.request.Request(
             req_url,

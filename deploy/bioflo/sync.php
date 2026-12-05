@@ -17,6 +17,12 @@ $SECRET_TOKEN = getenv('CEREBRO_SYNC_TOKEN');
 if ($SECRET_TOKEN === false || trim($SECRET_TOKEN) === '') {
     $SECRET_TOKEN = getenv('BIOFLO_SYNC_TOKEN');
 }
+if (($SECRET_TOKEN === false || trim($SECRET_TOKEN) === '') && is_file(__DIR__ . '/data/.sync_token')) {
+    $file_tok = @file_get_contents(__DIR__ . '/data/.sync_token');
+    if ($file_tok !== false && trim($file_tok) !== '') {
+        $SECRET_TOKEN = trim($file_tok);
+    }
+}
 if ($SECRET_TOKEN === false || trim($SECRET_TOKEN) === '') {
     http_response_code(503);
     header('Content-Type: application/json');
@@ -24,45 +30,7 @@ if ($SECRET_TOKEN === false || trim($SECRET_TOKEN) === '') {
     exit;
 }
 
-// 1. Authorization Check
-$auth_header = '';
-if (isset($_SERVER['HTTP_AUTHORIZATION'])) {
-    $auth_header = trim($_SERVER['HTTP_AUTHORIZATION']);
-} elseif (isset($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) {
-    $auth_header = trim($_SERVER['REDIRECT_HTTP_AUTHORIZATION']);
-} elseif (function_exists('apache_request_headers')) {
-    $requestHeaders = apache_request_headers();
-    $requestHeaders = array_combine(array_map('ucwords', array_keys($requestHeaders)), array_values($requestHeaders));
-    if (isset($requestHeaders['Authorization'])) {
-        $auth_header = trim($requestHeaders['Authorization']);
-    }
-}
-
-$token_provided = '';
-if (preg_match('/Bearer\s+(.*)$/i', $auth_header, $matches)) {
-    $token_provided = trim($matches[1]);
-}
-
-$action = isset($_REQUEST['action']) ? $_REQUEST['action'] : 'status';
-$public_actions = ['dashboard', 'tracker', 'view', 'get_tokens', 'tokens'];
-$mutating_actions = ['save_config', 'save_tokens', 'record_tokens', 'save_loss_history', 'notify', 'start', 'training_start', 'upload_chunk', 'clear', 'reset'];
-
-if (!in_array($action, $public_actions, true) && (!is_string($token_provided) || $token_provided === '' || !hash_equals($SECRET_TOKEN, $token_provided))) {
-    http_response_code(401);
-    header('Content-Type: application/json');
-    echo json_encode(['error' => 'Unauthorized: Invalid or missing Bearer sync token']);
-    exit;
-}
-
-if (in_array($action, $mutating_actions, true) && strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
-    http_response_code(405);
-    header('Allow: POST');
-    header('Content-Type: application/json');
-    echo json_encode(['error' => 'Method Not Allowed: POST required for mutating action']);
-    exit;
-}
-
-// 2. Storage Setup
+// 1. Storage Setup (needed before auth for revocable session tokens)
 $storage_dir = __DIR__ . '/data';
 if (!is_dir($storage_dir)) {
     mkdir($storage_dir, 0755, true);
@@ -90,6 +58,91 @@ function write_json_atomic($filepath, $data) {
     return true;
 }
 
+function load_json_list_pruned($filepath) {
+    if (!is_file($filepath) || filesize($filepath) <= 2) {
+        return [];
+    }
+    $raw = @file_get_contents($filepath);
+    $decoded = $raw !== false ? json_decode($raw, true) : [];
+    if (!is_array($decoded)) {
+        return [];
+    }
+    $now = time();
+    $active = [];
+    foreach ($decoded as $entry) {
+        if (is_array($entry) && isset($entry['hash'], $entry['expires_at']) && intval($entry['expires_at']) > $now) {
+            $active[] = $entry;
+        }
+    }
+    return $active;
+}
+
+function is_valid_session_token($token_provided, $storage_dir) {
+    if (!is_string($token_provided) || $token_provided === '') {
+        return false;
+    }
+    $sessions = load_json_list_pruned($storage_dir . '/session_tokens.json');
+    if (empty($sessions)) {
+        return false;
+    }
+    $candidate_hash = hash('sha256', $token_provided);
+    foreach ($sessions as $entry) {
+        if (is_string($entry['hash']) && hash_equals($entry['hash'], $candidate_hash)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 2. Authorization Check
+$auth_header = '';
+if (isset($_SERVER['HTTP_AUTHORIZATION'])) {
+    $auth_header = trim($_SERVER['HTTP_AUTHORIZATION']);
+} elseif (isset($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) {
+    $auth_header = trim($_SERVER['REDIRECT_HTTP_AUTHORIZATION']);
+} elseif (function_exists('apache_request_headers')) {
+    $requestHeaders = apache_request_headers();
+    $requestHeaders = array_combine(array_map('ucwords', array_keys($requestHeaders)), array_values($requestHeaders));
+    if (isset($requestHeaders['Authorization'])) {
+        $auth_header = trim($requestHeaders['Authorization']);
+    }
+}
+
+$token_provided = '';
+if (preg_match('/Bearer\s+(.*)$/i', $auth_header, $matches)) {
+    $token_provided = trim($matches[1]);
+}
+
+$action = isset($_REQUEST['action']) ? $_REQUEST['action'] : 'status';
+$public_actions = ['dashboard', 'tracker', 'view', 'get_tokens', 'tokens', 'exchange_pair_code'];
+$master_only_actions = ['issue_pair_code'];
+$mutating_actions = ['save_config', 'save_tokens', 'record_tokens', 'save_loss_history', 'notify', 'start', 'training_start', 'upload_chunk', 'clear', 'reset', 'issue_pair_code', 'exchange_pair_code'];
+
+$is_master_auth = is_string($token_provided) && $token_provided !== '' && hash_equals($SECRET_TOKEN, $token_provided);
+$is_session_auth = !$is_master_auth && is_valid_session_token($token_provided, $storage_dir);
+
+if (in_array($action, $master_only_actions, true) && !$is_master_auth) {
+    http_response_code(401);
+    header('Content-Type: application/json');
+    echo json_encode(['error' => 'Unauthorized: Master Bearer sync token required']);
+    exit;
+}
+
+if (!in_array($action, $public_actions, true) && !$is_master_auth && !$is_session_auth) {
+    http_response_code(401);
+    header('Content-Type: application/json');
+    echo json_encode(['error' => 'Unauthorized: Invalid or missing Bearer sync token']);
+    exit;
+}
+
+if (in_array($action, $mutating_actions, true) && strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+    http_response_code(405);
+    header('Allow: POST');
+    header('Content-Type: application/json');
+    echo json_encode(['error' => 'Method Not Allowed: POST required for mutating action']);
+    exit;
+}
+
 function normalize_model_name($model) {
     if (empty($model)) return '';
     $clean = preg_replace('/[^a-zA-Z0-9_\-]/', '', strtolower($model));
@@ -112,7 +165,110 @@ function get_model_filename($model, $type) {
     return $clean_type . '.pt';
 }
 
-$action = isset($_REQUEST['action']) ? $_REQUEST['action'] : 'status';
+// --------------------------------------------------------------------------------------------
+// Action: ISSUE_PAIR_CODE (Master-auth only; generates single-use short-lived pairing code)
+// --------------------------------------------------------------------------------------------
+if ($action === 'issue_pair_code') {
+    header('Content-Type: application/json');
+    $raw_body = file_get_contents('php://input');
+    $payload = json_decode($raw_body, true);
+    if (!is_array($payload)) {
+        $payload = $_POST;
+    }
+    $ttl = isset($payload['ttl']) ? max(60, min(3600, intval($payload['ttl']))) : 900;
+    $session_ttl = isset($payload['session_ttl']) ? max(300, min(604800, intval($payload['session_ttl']))) : 86400;
+
+    $pair_code = bin2hex(random_bytes(8));
+    $pair_file = $storage_dir . '/pair_codes.json';
+    $codes = load_json_list_pruned($pair_file);
+    $codes[] = [
+        'hash' => hash('sha256', $pair_code),
+        'expires_at' => time() + $ttl,
+        'session_ttl' => $session_ttl,
+        'created_at' => date('c'),
+    ];
+    write_json_atomic($pair_file, array_slice($codes, -32));
+
+    echo json_encode([
+        'success' => true,
+        'pair_code' => $pair_code,
+        'expires_in' => $ttl,
+        'session_ttl' => $session_ttl,
+    ]);
+    exit;
+}
+
+// --------------------------------------------------------------------------------------------
+// Action: EXCHANGE_PAIR_CODE (Single-use POST exchange for revocable session + HF vault token)
+// --------------------------------------------------------------------------------------------
+if ($action === 'exchange_pair_code') {
+    header('Content-Type: application/json');
+    $raw_body = file_get_contents('php://input');
+    $payload = json_decode($raw_body, true);
+    if (!is_array($payload)) {
+        $payload = $_POST;
+    }
+    $code = isset($payload['code']) ? trim((string)$payload['code']) : '';
+    if ($code === '' || strlen($code) > 128) {
+        http_response_code(400);
+        echo json_encode(['success' => false, 'error' => 'Missing or invalid pairing code']);
+        exit;
+    }
+
+    $pair_file = $storage_dir . '/pair_codes.json';
+    $codes = load_json_list_pruned($pair_file);
+    $code_hash = hash('sha256', $code);
+    $matched_entry = null;
+    $remaining = [];
+    foreach ($codes as $entry) {
+        if ($matched_entry === null && is_string($entry['hash']) && hash_equals($entry['hash'], $code_hash)) {
+            $matched_entry = $entry;
+        } else {
+            $remaining[] = $entry;
+        }
+    }
+
+    if ($matched_entry === null) {
+        http_response_code(401);
+        echo json_encode(['success' => false, 'error' => 'Invalid or expired pairing code']);
+        exit;
+    }
+
+    // Consume single-use code immediately
+    write_json_atomic($pair_file, $remaining);
+
+    $session_ttl = isset($matched_entry['session_ttl']) ? max(300, min(604800, intval($matched_entry['session_ttl']))) : 86400;
+    $session_token = 'cs5_' . bin2hex(random_bytes(24));
+    $session_expires_at = time() + $session_ttl;
+
+    $sessions_file = $storage_dir . '/session_tokens.json';
+    $sessions = load_json_list_pruned($sessions_file);
+    $sessions[] = [
+        'hash' => hash('sha256', $session_token),
+        'expires_at' => $session_expires_at,
+        'created_at' => date('c'),
+    ];
+    write_json_atomic($sessions_file, array_slice($sessions, -64));
+
+    // Also return HF vault token if stored on website
+    $hf_token = '';
+    $configs_file = $storage_dir . '/hardware_configs.json';
+    if (is_file($configs_file) && filesize($configs_file) > 2) {
+        $configs = json_decode(@file_get_contents($configs_file), true);
+        if (is_array($configs) && isset($configs['v5_small']['backup_hf_token']['dtype'])) {
+            $hf_token = trim((string)$configs['v5_small']['backup_hf_token']['dtype']);
+        }
+    }
+
+    echo json_encode([
+        'success' => true,
+        'sync_token' => $session_token,
+        'hf_token' => $hf_token,
+        'expires_at' => $session_expires_at,
+        'expires_in' => $session_ttl,
+    ]);
+    exit;
+}
 
 // --------------------------------------------------------------------------------------------
 // Action: STATUS

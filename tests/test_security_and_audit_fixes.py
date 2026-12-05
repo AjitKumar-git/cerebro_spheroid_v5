@@ -233,6 +233,12 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         # Assembly lock cleanup invariant preserved
         self.assertNotIn("if (file_exists($final_file))", php)
         self.assertIn("@unlink($assembly_lock);", php)
+        # Website pairing code & revocable session token invariants
+        self.assertIn("$master_only_actions = ['issue_pair_code']", php)
+        self.assertIn("function is_valid_session_token", php)
+        self.assertIn("hash('sha256',", php)
+        self.assertIn("exchange_pair_code", php)
+        self.assertIn("/data/.sync_token", php)
 
     def test_09_rust_dee_zero_unsafe_and_no_readme_invariant(self):
         """Verifies Rust minhash_lsh has zero unsafe blocks and repository obeys AGENTS.md no-README rule."""
@@ -338,25 +344,25 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
                 _validate_ntfy_topic(bad_topic)
 
     def test_15_zero_weights_only_false_and_zero_hardcoded_dev_paths(self):
-        """Verifies production Python files use weights_only=True and contain zero /home/ajit paths."""
+        """Verifies all repository Python files and notebooks use weights_only=True and contain zero /home/ajit paths."""
         unsafe_torch = []
         dev_paths = []
-        for sub in ("src", "training", "eval", "scripts"):
-            sub_dir = os.path.join(REPO_ROOT, sub)
-            if not os.path.isdir(sub_dir):
-                continue
-            for root, dirs, files in os.walk(sub_dir):
-                dirs[:] = [d for d in dirs if d != "__pycache__"]
-                for fname in files:
-                    if not fname.endswith(".py"):
-                        continue
-                    fpath = os.path.join(root, fname)
-                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
-                        content = f.read()
-                    if "weights_only=False" in content:
-                        unsafe_torch.append(os.path.relpath(fpath, REPO_ROOT))
-                    if "/home/ajit" in content:
-                        dev_paths.append(os.path.relpath(fpath, REPO_ROOT))
+        unsafe_torch_re = re.compile(r"torch\.load\s*\([^)]*weights_only\s*=\s*False")
+        for root, dirs, files in os.walk(REPO_ROOT):
+            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "target", "node_modules")]
+            for fname in files:
+                if not fname.endswith((".py", ".ipynb")):
+                    continue
+                fpath = os.path.join(root, fname)
+                rel = os.path.relpath(fpath, REPO_ROOT)
+                if rel == os.path.join("tests", "test_security_and_audit_fixes.py"):
+                    continue
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                    content = f.read()
+                if unsafe_torch_re.search(content):
+                    unsafe_torch.append(rel)
+                if "/home/ajit" in content:
+                    dev_paths.append(rel)
         self.assertEqual(unsafe_torch, [], f"Unsafe torch.load(weights_only=False) in: {unsafe_torch}")
         self.assertEqual(dev_paths, [], f"Hardcoded /home/ajit paths in: {dev_paths}")
 
@@ -405,6 +411,113 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
             pp_rs = f.read()
         self.assertNotIn(".lock().unwrap()", pp_rs)
         self.assertNotIn(".into_inner().unwrap()", pp_rs)
+
+    def test_17_colab_experiments_and_distillation_hardening(self):
+        """Verifies zero unconditional trust_remote_code=True, zero os.system() calls, and preserved CLI opt-in compatibility."""
+        trc_re = re.compile(r"trust_remote_code['\"]?\s*[:=]\s*True\b")
+        os_sys_re = re.compile(r"\bos\.system\s*\(")
+        trc_hits = []
+        os_sys_hits = []
+        for root, dirs, files in os.walk(REPO_ROOT):
+            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "target", "node_modules")]
+            for fname in files:
+                if not fname.endswith((".py", ".ipynb")):
+                    continue
+                fpath = os.path.join(root, fname)
+                rel = os.path.relpath(fpath, REPO_ROOT)
+                if rel == os.path.join("tests", "test_security_and_audit_fixes.py"):
+                    continue
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                    for idx, line in enumerate(f, 1):
+                        stripped = line.strip()
+                        if stripped.startswith("#"):
+                            continue
+                        if trc_re.search(line):
+                            trc_hits.append(f"{rel}:{idx}")
+                        if fname.endswith(".py") and os_sys_re.search(line):
+                            os_sys_hits.append(f"{rel}:{idx}")
+        self.assertEqual(trc_hits, [], f"Unconditional trust_remote_code=True in: {trc_hits}")
+        self.assertEqual(os_sys_hits, [], f"os.system() calls in: {os_sys_hits}")
+
+        # Verify distillation scripts preserve opt-in --trust-remote-code CLI flag and default False
+        for script_rel in (
+            os.path.join("colab", "distill_gemma_to_v5_small.py"),
+            os.path.join("scripts", "distill_gemma_to_stream_dataset.py"),
+        ):
+            with open(os.path.join(REPO_ROOT, script_rel), "r", encoding="utf-8") as f:
+                src = f.read()
+            self.assertIn("trust_remote_code: bool = False", src, f"Missing safe default in {script_rel}")
+            self.assertIn("--trust-remote-code", src, f"Missing CLI opt-in flag in {script_rel}")
+
+    def test_18_cloud_sync_graceful_without_token_and_dotenv_fallback(self):
+        """Verifies training never stalls or crashes when sync token is absent, and .env file fallback works."""
+        import tempfile
+        from unittest import mock
+        from src import cloud_sync
+
+        # 1. With no token set, authenticated cloud_sync helpers skip cleanly without network calls
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("BIOFLO_SYNC_TOKEN", "CEREBRO_SYNC_TOKEN")}
+        with mock.patch.dict(os.environ, clean_env, clear=True), \
+             mock.patch.object(cloud_sync, "get_sync_token", return_value=""), \
+             mock.patch.object(cloud_sync, "_safe_urlopen", side_effect=AssertionError("Must not hit network without token")):
+            status = cloud_sync.check_remote_manifest(model="v5_small")
+            self.assertEqual(status.get("status"), "offline")
+            self.assertFalse(cloud_sync.pull_checkpoint("/tmp/unused_cerebro_ckpt.pt", model="v5_small"))
+            self.assertFalse(cloud_sync.notify_training_start(model="v5_small"))
+            self.assertIsNone(cloud_sync.fetch_remote_hardware_config("v5_small", "cpu"))
+            self.assertFalse(cloud_sync.push_remote_token_tracker("v5_small", cumulative_tokens=100))
+
+        # 2. _read_token_from_dotenv parses BIOFLO_SYNC_TOKEN cleanly from a gitignored .env file
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env_file = os.path.join(tmpdir, ".env")
+            with open(env_file, "w", encoding="utf-8") as f:
+                f.write('# comment\nBIOFLO_SYNC_TOKEN="dotenv-secret-token-99"\n')
+            self.assertEqual(cloud_sync._read_token_from_dotenv(env_file), "dotenv-secret-token-99")
+
+        # 3. Website single-use pairing code exchanges for revocable session + HF_TOKEN
+        import json as _json
+
+        class _FakeResp:
+            def __init__(self, payload):
+                self._raw = _json.dumps(payload).encode("utf-8")
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        captured_reqs = []
+        def _fake_urlopen(req, timeout=15):
+            captured_reqs.append(req)
+            return _FakeResp({
+                "success": True,
+                "sync_token": "cs5_session_token_abc",
+                "hf_token": "hf_vaulted_token_xyz",
+                "expires_in": 86400,
+            })
+
+        with tempfile.TemporaryDirectory() as home_tmp:
+            def _fake_expanduser(p):
+                return os.path.join(home_tmp, p[2:]) if p.startswith("~/") else p
+
+            with mock.patch.dict(os.environ, {"BIOFLO_PAIR_CODE": "pair1234abcd5678"}, clear=True), \
+                 mock.patch.object(cloud_sync, "_safe_urlopen", side_effect=_fake_urlopen), \
+                 mock.patch("os.path.expanduser", side_effect=_fake_expanduser), \
+                 mock.patch("os.path.isfile", return_value=False):
+                tok = cloud_sync.get_sync_token()
+                self.assertEqual(tok, "cs5_session_token_abc")
+                self.assertEqual(os.environ.get("BIOFLO_SYNC_TOKEN"), "cs5_session_token_abc")
+                self.assertEqual(os.environ.get("CEREBRO_SYNC_TOKEN"), "cs5_session_token_abc")
+                self.assertEqual(os.environ.get("HF_TOKEN"), "hf_vaulted_token_xyz")
+                self.assertEqual(os.environ.get("HUGGINGFACE_HUB_TOKEN"), "hf_vaulted_token_xyz")
+                self.assertNotIn("BIOFLO_PAIR_CODE", os.environ)
+                self.assertEqual(len(captured_reqs), 1)
+                self.assertEqual(captured_reqs[0].get_method(), "POST")
+                self.assertIn("action=exchange_pair_code", captured_reqs[0].full_url)
+                saved_tok_file = os.path.join(home_tmp, ".bioflo_token")
+                self.assertTrue(os.path.exists(saved_tok_file))
+                self.assertEqual(os.stat(saved_tok_file).st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":

@@ -420,7 +420,7 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device} | Checkpoint: {args.checkpoint}")
 
-    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+    ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     raw_state = ckpt.get("model", ckpt.get("model_state", ckpt))
     cfg = infer_v5_config_from_state_dict(raw_state, default_preset="v5_small")
     pt_state = adapt_jax_to_torch_state_dict(raw_state, cfg)
