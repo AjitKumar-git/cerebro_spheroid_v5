@@ -455,17 +455,21 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         from unittest import mock
         from src import cloud_sync
 
-        # 1. With no token set, authenticated cloud_sync helpers skip cleanly without network calls
+        # 1. With no token set, authenticated cloud_sync helpers still attempt sync cleanly and degrade gracefully if offline
         clean_env = {k: v for k, v in os.environ.items() if k not in ("BIOFLO_SYNC_TOKEN", "CEREBRO_SYNC_TOKEN")}
         with mock.patch.dict(os.environ, clean_env, clear=True), \
              mock.patch.object(cloud_sync, "get_sync_token", return_value=""), \
-             mock.patch.object(cloud_sync, "_safe_urlopen", side_effect=AssertionError("Must not hit network without token")):
+             mock.patch.object(cloud_sync, "_safe_urlopen", side_effect=OSError("offline")) as mock_open:
             status = cloud_sync.check_remote_manifest(model="v5_small")
             self.assertEqual(status.get("status"), "offline")
             self.assertFalse(cloud_sync.pull_checkpoint("/tmp/unused_cerebro_ckpt.pt", model="v5_small"))
             self.assertFalse(cloud_sync.notify_training_start(model="v5_small"))
             self.assertIsNone(cloud_sync.fetch_remote_hardware_config("v5_small", "cpu"))
             self.assertFalse(cloud_sync.push_remote_token_tracker("v5_small", cumulative_tokens=100))
+            self.assertTrue(mock_open.called)
+            for call_args in mock_open.call_args_list:
+                req = call_args[0][0]
+                self.assertNotIn("Authorization", req.headers)
 
         # 2. _read_token_from_dotenv parses BIOFLO_SYNC_TOKEN cleanly from a gitignored .env file
         with tempfile.TemporaryDirectory() as tmpdir:

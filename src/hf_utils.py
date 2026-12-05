@@ -167,7 +167,8 @@ def setup_hf_token(explicit_token: Optional[str] = None, verbose: bool = True) -
     """
     token = get_hf_token(explicit_token)
 
-    # Ensure standardized cache directory
+    # Ensure standardized cache directory and resilient download timeout
+    os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
     if "HF_HOME" not in os.environ:
         user_hf = os.path.expanduser("~/.hf_cache")
         os.makedirs(user_hf, exist_ok=True)

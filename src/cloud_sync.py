@@ -305,6 +305,15 @@ def wait_for_in_flight_uploads(timeout: float = 60.0):
         _ACTIVE_UPLOAD_THREADS = [t for t in _ACTIVE_UPLOAD_THREADS if t.is_alive()]
 
 
+def _build_sync_headers(sync_token: str, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    headers = {"User-Agent": DEFAULT_USER_AGENT}
+    if sync_token:
+        headers["Authorization"] = f"Bearer {sync_token}"
+    if extra:
+        headers.update(extra)
+    return headers
+
+
 def check_remote_manifest(
     model: Optional[str] = None,
     url: Optional[str] = None,
@@ -314,9 +323,6 @@ def check_remote_manifest(
     model = normalize_model_name(model)
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
-    if not sync_token:
-        _warn_missing_sync_token_once()
-        return {"status": "offline", "has_latest": False, "has_best": False, "manifest": {}}
 
     req_url = f"{sync_url}?action=status"
     if model:
@@ -324,7 +330,7 @@ def check_remote_manifest(
 
     req = urllib.request.Request(
         req_url,
-        headers={"Authorization": f"Bearer {sync_token}", "User-Agent": DEFAULT_USER_AGENT}
+        headers=_build_sync_headers(sync_token),
     )
     try:
         with _safe_urlopen(req, timeout=15) as resp:
@@ -375,11 +381,7 @@ def select_highest_step_slot(
 
 
 def _download_range_chunk(url: str, token: str, start: int, end: int, fd: int, chunk_idx: int) -> int:
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Range": f"bytes={start}-{end}",
-        "User-Agent": DEFAULT_USER_AGENT,
-    }
+    headers = _build_sync_headers(token, {"Range": f"bytes={start}-{end}"})
     req = urllib.request.Request(url, headers=headers)
     for attempt in range(8):
         try:
@@ -412,9 +414,6 @@ def pull_checkpoint(
     """
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
-    if not sync_token:
-        _warn_missing_sync_token_once()
-        return False
     model = normalize_model_name(model)
 
     os.makedirs(os.path.dirname(os.path.abspath(local_dest)), exist_ok=True)
@@ -433,7 +432,7 @@ def pull_checkpoint(
         try:
             probe_req = urllib.request.Request(
                 download_url,
-                headers={"Authorization": f"Bearer {sync_token}", "User-Agent": DEFAULT_USER_AGENT, "Range": "bytes=0-0"}
+                headers=_build_sync_headers(sync_token, {"Range": "bytes=0-0"})
             )
             with _safe_urlopen(probe_req, timeout=15) as p_resp:
                 cr = p_resp.headers.get("Content-Range", "")
@@ -476,7 +475,7 @@ def pull_checkpoint(
 
         if not threaded_success:
             downloaded = 0
-            req = urllib.request.Request(download_url, headers={"Authorization": f"Bearer {sync_token}", "User-Agent": DEFAULT_USER_AGENT})
+            req = urllib.request.Request(download_url, headers=_build_sync_headers(sync_token))
             with _safe_urlopen(req, timeout=120) as resp, open(tmp_dest, "wb") as f:
                 if total_bytes == 0:
                     total_bytes = int(resp.headers.get("Content-Length", 0))
@@ -672,11 +671,7 @@ def _upload_single_chunk(
     req = urllib.request.Request(
         upload_url,
         data=payload,
-        headers={
-            "Authorization": f"Bearer {sync_token}",
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "User-Agent": DEFAULT_USER_AGENT,
-        },
+        headers=_build_sync_headers(sync_token, {"Content-Type": f"multipart/form-data; boundary={boundary}"}),
         method="POST",
     )
 
@@ -784,14 +779,6 @@ def push_checkpoint(
 
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
-    if not sync_token:
-        _warn_missing_sync_token_once()
-        with _UPLOAD_LOCK:
-            if _IN_FLIGHT_UPLOADS.get(slot_key) == step:
-                _IN_FLIGHT_UPLOADS.pop(slot_key, None)
-                _IN_FLIGHT_UPLOAD_TIMES.pop(slot_key, None)
-        _discard_staged_upload()
-        return False
     model = normalize_model_name(model)
     node_name = source_node or detect_source_environment()
 
@@ -915,9 +902,6 @@ def notify_training_start(
     """Notifies the central hub on bioflo.in that training has started."""
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
-    if not sync_token:
-        _warn_missing_sync_token_once()
-        return False
     model = normalize_model_name(model)
     node_name = source_node or detect_source_environment()
     model_name = model or "v5_small"
@@ -934,11 +918,7 @@ def notify_training_start(
     req = urllib.request.Request(
         f"{sync_url}?action=notify",
         data=form_body,
-        headers={
-            "Authorization": f"Bearer {sync_token}",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "User-Agent": DEFAULT_USER_AGENT,
-        },
+        headers=_build_sync_headers(sync_token, {"Content-Type": "application/x-www-form-urlencoded"}),
         method="POST",
     )
     try:
@@ -959,9 +939,6 @@ def fetch_remote_hardware_config(
     """Retrieves cached optimal batch size, remat, and throughput config for hardware from bioflo.in."""
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
-    if not sync_token:
-        _warn_missing_sync_token_once()
-        return None
     clean_model = normalize_model_name(model) or model
 
     req_url = (
@@ -971,7 +948,7 @@ def fetch_remote_hardware_config(
     )
     req = urllib.request.Request(
         req_url,
-        headers={"Authorization": f"Bearer {sync_token}", "User-Agent": DEFAULT_USER_AGENT}
+        headers=_build_sync_headers(sync_token),
     )
     try:
         with _safe_urlopen(req, timeout=10) as resp:
@@ -994,9 +971,6 @@ def push_remote_hardware_config(
     """Uploads benchmarked optimal hyperparameters to bioflo.in for zero-delay reuse."""
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
-    if not sync_token:
-        _warn_missing_sync_token_once()
-        return False
     clean_model = normalize_model_name(model) or model
     source = source_node or detect_source_environment()
 
@@ -1020,11 +994,7 @@ def push_remote_hardware_config(
         req = urllib.request.Request(
             f"{sync_url}?action=save_config",
             data=req_data,
-            headers={
-                "Authorization": f"Bearer {sync_token}",
-                "Content-Type": "application/json",
-                "User-Agent": DEFAULT_USER_AGENT,
-            },
+            headers=_build_sync_headers(sync_token, {"Content-Type": "application/json"}),
             method="POST",
         )
         with _safe_urlopen(req, timeout=15) as resp:
@@ -1044,9 +1014,6 @@ def push_remote_loss_history(
     """Uploads/syncs loss records over time to bioflo.in website data repository."""
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
-    if not sync_token:
-        _warn_missing_sync_token_once()
-        return False
     clean_model = normalize_model_name(model) or model
 
     serialized = []
@@ -1067,11 +1034,7 @@ def push_remote_loss_history(
         req = urllib.request.Request(
             f"{sync_url}?action=save_loss_history",
             data=req_data,
-            headers={
-                "Authorization": f"Bearer {sync_token}",
-                "Content-Type": "application/json",
-                "User-Agent": DEFAULT_USER_AGENT,
-            },
+            headers=_build_sync_headers(sync_token, {"Content-Type": "application/json"}),
             method="POST",
         )
         with _safe_urlopen(req, timeout=15) as resp:
@@ -1090,15 +1053,12 @@ def fetch_remote_loss_history(
     """Retrieves recorded training loss progression over time from bioflo.in website data repository."""
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
-    if not sync_token:
-        _warn_missing_sync_token_once()
-        return None
     clean_model = normalize_model_name(model) or model
 
     req_url = f"{sync_url}?action=get_loss_history&model={urllib.parse.quote(str(clean_model))}"
     req = urllib.request.Request(
         req_url,
-        headers={"Authorization": f"Bearer {sync_token}", "User-Agent": DEFAULT_USER_AGENT}
+        headers=_build_sync_headers(sync_token),
     )
     try:
         with _safe_urlopen(req, timeout=15) as resp:
@@ -1131,9 +1091,6 @@ def push_remote_token_tracker(
     clean_model = normalize_model_name(model) or model
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
-    if not sync_token:
-        _warn_missing_sync_token_once()
-        return False
 
     payload = {
         "action": "save_tokens",
@@ -1156,11 +1113,7 @@ def push_remote_token_tracker(
         req = urllib.request.Request(
             f"{sync_url}?action=save_tokens",
             data=req_data,
-            headers={
-                "Authorization": f"Bearer {sync_token}",
-                "Content-Type": "application/json",
-                "User-Agent": DEFAULT_USER_AGENT,
-            },
+            headers=_build_sync_headers(sync_token, {"Content-Type": "application/json"}),
             method="POST",
         )
         with _safe_urlopen(req, timeout=10) as resp:
@@ -1243,7 +1196,7 @@ def fetch_remote_token_tracker(
         req_url += f"&run_id={urllib.parse.quote(str(run_id))}"
     req = urllib.request.Request(
         req_url,
-        headers={"Authorization": f"Bearer {sync_token}", "User-Agent": DEFAULT_USER_AGENT},
+        headers=_build_sync_headers(sync_token),
     )
     try:
         with _safe_urlopen(req, timeout=10) as resp:
@@ -1264,9 +1217,6 @@ def clear_remote_tokens(
     clean_model = normalize_model_name(model) if model else ""
     sync_url = url or DEFAULT_URL
     sync_token = get_sync_token(token)
-    if not sync_token:
-        _warn_missing_sync_token_once()
-        return {"success": False, "error": "Missing sync token"}
 
     params: Dict[str, str] = {"action": "clear"}
     if clean_model:
@@ -1281,11 +1231,7 @@ def clear_remote_tokens(
     req = urllib.request.Request(
         f"{sync_url}?action=clear",
         data=urllib.parse.urlencode(params).encode("utf-8"),
-        headers={
-            "Authorization": f"Bearer {sync_token}",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "User-Agent": DEFAULT_USER_AGENT,
-        },
+        headers=_build_sync_headers(sync_token, {"Content-Type": "application/x-www-form-urlencoded"}),
         method="POST",
     )
     try:
