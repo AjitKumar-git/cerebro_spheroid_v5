@@ -145,15 +145,19 @@ class JAXCerebroEngine:
     def count_parameters(self) -> Dict[str, Any]:
         return count_jax_parameters(self.params)
 
-    def _get_fast_generator(self):
-        if self._fast_gen_fn is None:
-            self._fast_gen_fn = build_fast_generate_fn(
+    def _get_fast_generator(self, pad_id: int = 0, repetition_penalty: float = 1.2):
+        key = (int(pad_id), round(float(repetition_penalty), 4))
+        if not isinstance(self._fast_gen_fn, dict):
+            self._fast_gen_fn = {}
+        if key not in self._fast_gen_fn:
+            self._fast_gen_fn[key] = build_fast_generate_fn(
                 config=self.config,
                 buffers=self.buffers,
                 mesh=self.mesh,
-                sample_params=self.params if self.mesh is not None else None,
+                pad_id=int(pad_id),
+                repetition_penalty=float(repetition_penalty),
             )
-        return self._fast_gen_fn
+        return self._fast_gen_fn[key]
 
     def generate_ids(
         self,
@@ -174,29 +178,28 @@ class JAXCerebroEngine:
             cfg_copy.thinking_cycles = int(thinking_cycles)
             gen_ids = generate_causal_prefill_jax(
                 params=self.params,
-                prompts=jnp.asarray(arr, dtype=jnp.int32),
+                prompt_ids=jnp.asarray(arr, dtype=jnp.int32),
+                max_new_tokens=int(max_new_tokens),
                 buffers=self.buffers,
                 config=cfg_copy,
-                max_new_tokens=int(max_new_tokens),
                 temperature=float(temperature),
                 repetition_penalty=float(repetition_penalty),
-                rng_key=sub_key,
-                pad_id=int(pad_id),
+                key=sub_key,
                 mesh=self.mesh,
             )
-            return np.asarray(jax.device_get(gen_ids), dtype=np.int32)
+            out_arr = np.asarray(jax.device_get(gen_ids), dtype=np.int32)
+            return out_arr[None, :] if out_arr.ndim == 1 else out_arr
 
-        gen_fn = self._get_fast_generator()
+        gen_fn = self._get_fast_generator(pad_id=pad_id, repetition_penalty=repetition_penalty)
         gen_ids = gen_fn(
             self.params,
             arr,
-            max_new_tokens=int(max_new_tokens),
             temperature=float(temperature),
-            repetition_penalty=float(repetition_penalty),
-            rng_key=sub_key,
-            pad_id=int(pad_id),
+            key=sub_key,
+            gen_tokens=int(max_new_tokens),
         )
-        return np.asarray(jax.device_get(gen_ids), dtype=np.int32)
+        out_arr = np.asarray(jax.device_get(gen_ids), dtype=np.int32)
+        return out_arr[None, :] if out_arr.ndim == 1 else out_arr
 
     def generate_text(
         self,

@@ -21,6 +21,8 @@ import json
 import os
 import sys
 
+import numpy as np
+
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
@@ -70,8 +72,18 @@ def export_checkpoint(
             "loss": f"{loss:.6f}",
             "config_json": json.dumps(cfg_dict, sort_keys=True),
         }
-        st_dtype = {"bf16": "bfloat16", "fp16": "float16", "fp32": "float32"}[dtype]
-        raw_bytes = encode_safetensors_bytes(torch_state, metadata=meta, float_dtype=st_dtype)
+        if dtype in ("fp16", "fp32"):
+            target_np = np.float16 if dtype == "fp16" else np.float32
+            converted = {}
+            for k, v in torch_state.items():
+                if hasattr(v, "dtype"):
+                    arr = np.asarray(v)
+                    if np.issubdtype(arr.dtype, np.floating) or "bfloat16" in str(arr.dtype):
+                        converted[k] = arr.astype(target_np)
+                        continue
+                converted[k] = v
+            torch_state = converted
+        raw_bytes = encode_safetensors_bytes(torch_state, metadata=meta, force_bf16=(dtype == "bf16"))
         with open(output_path, "wb") as f:
             f.write(raw_bytes)
         size_mb = os.path.getsize(output_path) / (1024 * 1024)

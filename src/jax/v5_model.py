@@ -1305,10 +1305,17 @@ def training_rollout(
             images=images,
             audio=audio,
             perceptual_inputs=perceptual_inputs,
+            seed_token_id=seed_token_id,
+            interleave_stride=interleave_stride,
+            predictive_gain=predictive_gain,
             anchor_token_id=anchor_token_id,
             anchor_weight=anchor_weight,
             use_anchor_loss=use_anchor_loss,
             encephalization_alpha=encephalization_alpha,
+            target_weights=target_weights,
+            temperature=temperature,
+            key=key,
+            mesh=mesh,
         )
         loss_delib = training_rollout(
             params=params,
@@ -1327,12 +1334,20 @@ def training_rollout(
             feedback_is_shifted=feedback_is_shifted,
             pure_teacher_forcing=False,
             deliberation_mode="scheduled",
+            seed_token_id=seed_token_id,
+            interleave_stride=interleave_stride,
+            predictive_gain=predictive_gain,
             images=images,
             audio=audio,
             perceptual_inputs=perceptual_inputs,
             anchor_token_id=anchor_token_id,
             anchor_weight=anchor_weight,
             use_anchor_loss=use_anchor_loss,
+            encephalization_alpha=encephalization_alpha,
+            target_weights=target_weights,
+            temperature=temperature,
+            key=key,
+            mesh=mesh,
         )
         return 0.5 * loss_tf + 0.5 * loss_delib
 
@@ -2376,10 +2391,12 @@ def generate_causal_prefill_jax(
     rope_theta_gen = config.rope_theta if config is not None else 500000.0
     sens_k_buf = jnp.zeros((num_sens_layers, B, num_heads, total_len, head_dim), dtype=dtype)
     sens_v_buf = jnp.zeros((num_sens_layers, B, num_heads, total_len, head_dim), dtype=dtype)
-    sens_valid_buf = jnp.zeros((B, 1, 1, total_len), dtype=bool)
+    sens_valid_buf = jnp.zeros((B, 1, 1, total_len), dtype=bool).at[:, :, :, 0].set(True)
 
     bos = prompt_ids[:, :1]
-    s_flux, (pk, pv) = encode_sensory(params, bos, config=config, pos_offset=0, mesh=mesh)
+    s_flux, (pk, pv), sens_k_buf, sens_v_buf = _encode_sensory_cached_step(
+        params, bos, 0, sens_k_buf, sens_v_buf, sens_valid_buf, config=config, cache_slot=0
+    )
     radial_profile = (jnp.arange(1, config.num_shells + 1, dtype=jnp.float32) / float(config.num_shells))[None, :, None]
     state = (jnp.broadcast_to(s_flux[:, 0:1, :], (B, config.num_shells, config.surface_dim)).astype(jnp.float32) * radial_profile).astype(dtype)
     state, _, _ = deliberate_cycles_jax(

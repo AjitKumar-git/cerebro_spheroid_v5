@@ -501,14 +501,16 @@ def pull_checkpoint(
                     os.remove(tmp_dest)
                 return False
 
-            if not zipfile.is_zipfile(tmp_dest):
-                z_diag = ""
-                try:
-                    with zipfile.ZipFile(tmp_dest) as z_check:
-                        z_check.testzip()
-                except Exception as z_ex:
-                    z_diag = f" ({z_ex})"
-                print(f"\n⚠️ [cloud_sync] Checkpoint failed zip archive check{z_diag}. Discarding.")
+            # Always verify ZIP CRC integrity (not only when is_zipfile() returns False)
+            try:
+                if not zipfile.is_zipfile(tmp_dest):
+                    raise zipfile.BadZipFile("Not a valid ZIP archive")
+                with zipfile.ZipFile(tmp_dest, "r") as z_check:
+                    bad_member = z_check.testzip()
+                    if bad_member is not None:
+                        raise zipfile.BadZipFile(f"Corrupted member CRC: {bad_member}")
+            except Exception as z_ex:
+                print(f"\n⚠️ [cloud_sync] Checkpoint failed ZIP CRC integrity check ({z_ex}). Discarding.")
                 os.remove(tmp_dest)
                 return False
 

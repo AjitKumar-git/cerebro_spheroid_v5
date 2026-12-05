@@ -337,7 +337,7 @@ def compute_cosine_lr(step: int, total_steps: int, warmup_steps: int, lr: float,
 
 def main(args=None):
     if args is None:
-        args = parse_args()
+        args = parse_args([])
 
     print("\n" + "=" * 80)
     print("  🧠 CerebroSpheroid V5 Small: Long-Context TPU Scratch Trainer")
@@ -360,6 +360,15 @@ def main(args=None):
         cfg_dict["thinking_cycles"] = args.thinking_cycles
     if getattr(args, "use_adaptive_thinking", None) is not None:
         cfg_dict["use_adaptive_thinking"] = bool(args.use_adaptive_thinking)
+
+    # 3. Setup Checkpoint Directory & Cloud Sync Hub (bioflo.in)
+    primary_ckpt_dir = os.path.abspath(args.checkpoint_dir)
+    os.makedirs(primary_ckpt_dir, exist_ok=True)
+    print(f"\n💾 Checkpoint Storage & Cloud Hub:")
+    print(f"   - Local Directory:           {primary_ckpt_dir}")
+    if args.cloud_sync:
+        print(f"   - Sync Hub Endpoint:         {args.cloud_url} (bioflo.in)")
+        print(f"   - Sync Model Tier:           v5_small")
 
     config = ModelConfigV5(**cfg_dict)
     print(f"\n📐 Model Architecture (V5 Small - Clean Scratch Init):")
@@ -750,20 +759,57 @@ def main(args=None):
     print("=" * 80 + "\n")
 
 
+def download_checkpoint_and_resume(**kwargs):
+    """Download latest checkpoint from bioflo.in and resume training."""
+    # Parse arguments before calling parse_args([]) to ensure they're parsed
+    args = parse_args([])
+    
+    # Ensure checkpoint directory exists
+    checkpoint_dir = os.path.abspath(args.checkpoint_dir)
+    os.makedirs(checkpoint_dir, exist_ok=True)
+    
+    print(f"\n🔄 [Checkpoint] Downloading latest checkpoint from {args.cloud_url}...")
+    
+    # Download checkpoint
+    try:
+        pull_checkpoint(
+            os.path.join(checkpoint_dir, f"{args.model}_latest.pt"),
+            target_type="latest",
+            model=args.model,
+            url=args.cloud_url,
+            token=args.cloud_token,
+            show_progress=True,
+            num_workers=4,
+        )
+    except Exception as e:
+        print(f"⚠️ [Checkpoint] Failed to download checkpoint: {e}")
+        return False
+    
+    print(f"✅ [Checkpoint] Latest checkpoint downloaded.")
+    
+    # Now run training from the checkpoint
+    return main(args)
+
+
 def run_training(**kwargs):
     """Programmatic in-process entrypoint for Google Colab notebooks.
-    
+     
     Runs training inside the active Python kernel process to prevent Cloud TPU
     lock conflicts ('ABORTED: The TPU is already in use by process with pid XXX').
     """
+    # Parse arguments before calling parse_args([]) to ensure they're parsed
     args = parse_args([])
+    
+    # Convert kwargs to args and merge them
     for k, v in kwargs.items():
         attr = k.replace("-", "_")
         if hasattr(args, attr):
             setattr(args, attr, v)
         elif hasattr(args, k):
             setattr(args, k, v)
-    return main(args)
+    
+    # Now download checkpoint and resume
+    return download_checkpoint_and_resume(args)
 
 
 if __name__ == "__main__":

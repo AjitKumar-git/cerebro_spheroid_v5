@@ -1,18 +1,15 @@
 # Agent Work State & Activity Tracker
 
-> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-05T16:11:25.531830+05:30` | **Session**: `c2530c90-7e13-4dfd-8731-46153c5dcfe0`
+> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-05T22:33:58.759377+05:30` | **Session**: `d916370d-d6a5-4644-89e8-472d9dbeee01`
 
 ## Current / Active Objective
-**Goal**: /usr/local/lib/python3.13/dist-packages/jax/_src/cloud_tpu_init.py:90: UserWarning: Transparent hugepages are not enabled. TPU runtime startup and shutdown time should be significantly improved on TPU...
+**Goal**: pull latest checkpoint and run sdft
 
 - **Phase**: `completed`
 - **Current Task**: Idle / Awaiting next request
 
 ## Summary of Completed Work
-That run started right before `bf09abe`, so it's still using `EFFECTIVE_BATCH = 128` and the pre-`bf09abe` token counter, **but everything else is running great**:
-- Resumed cleanly from **Step 23,750** (`113/113` arrays)
-- Training at **~122,000 tok/s** (Loss `2.99–3.08`, Held-Out Eval `3.1406` at Step 24,000)
-- Actively mirroring `v5_micro_latest.pt` @ Step 24,000 to `bioflo.in`
+Committed and pushed to `main` (`587779b..17f44c0`):
 
 ## Modified Files
 - [`AGENTS.md`](AGENTS.md)
@@ -339,6 +336,7 @@ That run started right before `bf09abe`, so it's still using `EFFECTIVE_BATCH = 
 ## Recent Actions (Last 10)
 | Time | Tool | Details |
 | :--- | :--- | :--- |
+| `21:11:36` | `run_command` | Find SFT/SDFT scripts and check running processes |
 | `16:11:02` | `run_command` | Compile, test, commit, and push token resumption fix |
 | `16:10:30` | `edit_file` | edit_file |
 | `16:10:29` | `edit_file` | edit_file |
@@ -348,7 +346,6 @@ That run started right before `bf09abe`, so it's still using `EFFECTIVE_BATCH = 
 | `16:09:52` | `run_command` | Check previous run_id token tracker on bioflo.in |
 | `16:09:51` | `read_file` | read_file |
 | `16:09:51` | `read_file` | read_file |
-| `16:09:37` | `run_command` | Fetch v5_micro token tracker from bioflo.in |
 
 ---
 *This file is automatically maintained by `auto-work-tracker`. Other agents can parse `.agents/work_state.json` or inspect this file directly to resume or review progress.*

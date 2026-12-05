@@ -322,7 +322,7 @@ def _apply_spheroid_grads(
     lr_1d_scale: float = 0.2,
 ) -> Tuple[Dict[str, jnp.ndarray], Dict[str, Any]]:
     """Applies Polar Newton-Schulz, recurrent spectral clamp, and float32 master-weight AdamW."""
-    eff_lambda = neg_cov_lambda if (neg_cov_lambda is not None and scmer_lambda == 0.0) else scmer_lambda
+    eff_lambda = neg_cov_lambda if neg_cov_lambda is not None else scmer_lambda
     eff_subsample = neg_cov_subsample if neg_cov_subsample is not None else scmer_subsample
     eff_interval = neg_cov_interval if neg_cov_interval is not None else scmer_interval
     eff_margin = neg_cov_margin if neg_cov_margin is not None else scmer_margin
@@ -577,7 +577,7 @@ def build_spheroid_train_engine(
     Builds decoupled JIT-compiled gradient computation and optimizer application functions.
     Enables gradient accumulation across batches with zero intermediate Python overhead.
     """
-    eff_lambda = neg_cov_lambda if (neg_cov_lambda is not None and scmer_lambda == 0.0) else scmer_lambda
+    eff_lambda = neg_cov_lambda if neg_cov_lambda is not None else scmer_lambda
     eff_subsample = neg_cov_subsample if neg_cov_subsample is not None else scmer_subsample
     eff_interval = neg_cov_interval if neg_cov_interval is not None else scmer_interval
     eff_margin = neg_cov_margin if neg_cov_margin is not None else scmer_margin
@@ -629,7 +629,7 @@ def build_train_step_spheroid(
     lr_1d_scale: float = 0.2,
 ) -> Callable:
     """Builds a single fused JIT-compiled train_step combining forward, backward, and SpheroidOptimizer."""
-    eff_lambda = neg_cov_lambda if (neg_cov_lambda is not None and scmer_lambda == 0.0) else scmer_lambda
+    eff_lambda = neg_cov_lambda if neg_cov_lambda is not None else scmer_lambda
     eff_subsample = neg_cov_subsample if neg_cov_subsample is not None else scmer_subsample
     eff_interval = neg_cov_interval if neg_cov_interval is not None else scmer_interval
     eff_margin = neg_cov_margin if neg_cov_margin is not None else scmer_margin
@@ -778,7 +778,7 @@ def build_pmap_local_sgd_step_spheroid(
     SpheroidOptimizer steps on distinct minibatches via lax.scan, then merges replicas with pmean.
     Inputs q_micro and r_micro have shape [num_devices, local_steps, B_per_tpu, L].
     """
-    eff_lambda = neg_cov_lambda if (neg_cov_lambda is not None and scmer_lambda == 0.0) else scmer_lambda
+    eff_lambda = neg_cov_lambda if neg_cov_lambda is not None else scmer_lambda
     eff_subsample = neg_cov_subsample if neg_cov_subsample is not None else scmer_subsample
     eff_interval = neg_cov_interval if neg_cov_interval is not None else scmer_interval
     eff_margin = neg_cov_margin if neg_cov_margin is not None else scmer_margin
@@ -921,7 +921,7 @@ def build_spmd_train_step_spheroid(
             shard_buffers,
         )
 
-    eff_lambda = neg_cov_lambda if (neg_cov_lambda is not None and scmer_lambda == 0.0) else scmer_lambda
+    eff_lambda = neg_cov_lambda if neg_cov_lambda is not None else scmer_lambda
     eff_subsample = neg_cov_subsample if neg_cov_subsample is not None else scmer_subsample
     eff_interval = neg_cov_interval if neg_cov_interval is not None else scmer_interval
     eff_margin = neg_cov_margin if neg_cov_margin is not None else scmer_margin

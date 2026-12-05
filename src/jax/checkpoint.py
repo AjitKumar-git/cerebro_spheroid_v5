@@ -469,9 +469,15 @@ def save_jax_safetensors(
     """
     os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
     tensors: Dict[str, Any] = {}
+    cfg_meta = meta.get("config") if isinstance(meta, dict) else None
+    is_tied_emb = (
+        getattr(cfg_meta, "use_tied_embeddings", True)
+        if (cfg_meta is not None and not isinstance(cfg_meta, dict))
+        else (cfg_meta.get("use_tied_embeddings", True) if isinstance(cfg_meta, dict) else True)
+    )
     for k, v in params.items():
-        # Skip duplicate tied motor head if identical to sensory.embedding.weight
-        if k == "motor.head.weight" and "sensory.embedding.weight" in params:
+        # Only skip motor.head.weight when embeddings are tied
+        if k == "motor.head.weight" and is_tied_emb and "sensory.embedding.weight" in params:
             continue
         tensors[k] = v
     tensors["core.src_indices"] = buffers[0]
@@ -555,8 +561,14 @@ def save_jax_cloud_bundle(
     """
     os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
     tensors: Dict[str, Any] = {}
+    cfg_meta = meta.get("config") if isinstance(meta, dict) else None
+    is_tied_emb = (
+        getattr(cfg_meta, "use_tied_embeddings", True)
+        if (cfg_meta is not None and not isinstance(cfg_meta, dict))
+        else (cfg_meta.get("use_tied_embeddings", True) if isinstance(cfg_meta, dict) else True)
+    )
     for k, v in params.items():
-        if k == "motor.head.weight" and "sensory.embedding.weight" in params:
+        if k == "motor.head.weight" and is_tied_emb and "sensory.embedding.weight" in params:
             continue
         tensors[k] = v
     tensors["core.src_indices"] = buffers[0]
@@ -1069,7 +1081,7 @@ def restore_spheroid_opt_state(
                     opt_tensors, opt_meta = decode_safetensors_bytes(f.read(), as_jax=False)
                 opt_state = init_spheroid_opt_state(params, key=key)
                 if "step" in opt_meta:
-                    opt_state["step"] = int(float(opt_meta["step"]))
+                    opt_state["step"] = jnp.array(int(float(opt_meta["step"])), dtype=jnp.int32)
                 restored_components = 0
                 for full_k, val in opt_tensors.items():
                     if "." not in full_k:
@@ -1103,7 +1115,7 @@ def restore_spheroid_opt_state(
     opt_state = init_spheroid_opt_state(params, key=key)
     if "step" in raw_opt:
         raw_s = raw_opt["step"]
-        opt_state["step"] = int(raw_s.item()) if hasattr(raw_s, "item") else int(raw_s)
+        opt_state["step"] = jnp.array(int(raw_s.item()) if hasattr(raw_s, "item") else int(raw_s), dtype=jnp.int32)
 
     restored_components = 0
     for sub_dict in ["m", "v", "master_p", "power_v"]:
@@ -1314,7 +1326,7 @@ def adapt_and_load_checkpoint_weights(
 
     has_radial_up_out = isinstance(raw_state, dict) and any(k.endswith("radial_up_out.weight") for k in raw_state.keys())
     if not has_radial_up_out and "core.radial_up_out.weight" in target_params and "core.radial_up.weight" in target_params:
-        target_params["core.radial_up_out.weight"] = target_params["core.radial_up.weight"]
+        target_params["core.radial_up_out.weight"] = jnp.copy(target_params["core.radial_up.weight"])
 
     if "sensory.out_self.weight" in target_params and "sensory.out_self.weight" not in restored_keys:
         target_params["sensory.out_self.weight"] = jnp.zeros_like(target_params["sensory.out_self.weight"])

@@ -901,15 +901,29 @@ class FactualKnowledgeEngine:
         if _FORBIDDEN_READONLY_SQL_RE.search(q_no_trailing):
             raise ValueError("Write, DDL, or administrative SQL keywords are not permitted")
 
-        with self._get_connection() as conn:
+        if self.db_path == ":memory:":
+            conn = sqlite3.connect(":memory:", timeout=5.0)
             conn.execute("PRAGMA query_only = ON;")
-            try:
-                cur = conn.cursor()
-                cur.execute(q_no_trailing, params)
-                rows = cur.fetchmany(max_rows)
-                return [dict(r) for r in rows]
-            finally:
-                conn.execute("PRAGMA query_only = OFF;")
+        else:
+            ro_uri = f"file:{os.path.abspath(self.db_path)}?mode=ro"
+            conn = sqlite3.connect(ro_uri, uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        vm_ticks = 0
+
+        def _abort_slow_query() -> int:
+            nonlocal vm_ticks
+            vm_ticks += 1
+            return 1 if vm_ticks > 50 else 0
+
+        try:
+            conn.set_progress_handler(_abort_slow_query, 10000)
+            cur = conn.cursor()
+            cur.execute(q_no_trailing, params)
+            rows = cur.fetchmany(min(max(1, int(max_rows)), 200))
+            return [dict(r) for r in rows]
+        finally:
+            conn.set_progress_handler(None, 0)
+            conn.close()
 
     def ingest_from_csv(
         self,

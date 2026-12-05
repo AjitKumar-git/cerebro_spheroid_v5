@@ -16,7 +16,7 @@ import random
 import re
 import sys
 import time
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if WORKSPACE_ROOT not in sys.path:
@@ -91,14 +91,21 @@ def build_passkey_prompt(
 
 
 def evaluate_passkey_matrix(
-    engine: JAXCerebroEngine,
-    tokenizer: Any,
-    lengths: List[int],
-    depths: List[float],
+    engine: Optional[JAXCerebroEngine] = None,
+    tokenizer: Any = None,
+    lengths: List[int] = None,
+    depths: List[float] = None,
     trials_per_cell: int = 3,
     digits: int = 5,
+    model: Optional[Any] = None,
+    device: Optional[Any] = None,
 ) -> Dict[str, Any]:
-    """Runs the full (length x depth) evaluation matrix in pure JAX."""
+    """Runs the full (length x depth) evaluation matrix (JAX engine or optional PyTorch model)."""
+    active_engine = engine if engine is not None else model
+    if active_engine is None:
+        raise ValueError("evaluate_passkey_matrix requires either `engine` (JAX) or `model` (PyTorch).")
+    lengths = lengths or [512]
+    depths = depths or [0.1, 0.5, 0.9]
     depth_labels = {0.1: "Beginning (10%)", 0.5: "Middle (50%)", 0.9: "End (90%)"}
     results_matrix: Dict[int, Dict[float, float]] = {}
     details: List[Dict[str, Any]] = []
@@ -136,13 +143,16 @@ def evaluate_passkey_matrix(
                 prompt, target = build_passkey_prompt(length, depth, passkey, tokenizer)
 
                 t0 = time.time()
-                output = engine.generate_text(
+                gen_kwargs = dict(
                     prompt=prompt,
                     tokenizer=tokenizer,
                     max_new_tokens=16,
                     temperature=0.01,
                     return_parsed=False,
                 )
+                if engine is None and device is not None:
+                    gen_kwargs["device"] = device
+                output = active_engine.generate_text(**gen_kwargs)
                 elapsed = time.time() - t0
                 trial_times.append(elapsed)
 

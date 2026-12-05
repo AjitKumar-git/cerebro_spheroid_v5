@@ -314,6 +314,8 @@ class SpheroidOptimizer(Optimizer):
                 grad = p.grad
                 if grad.is_sparse:
                     raise RuntimeError("SpheroidOptimizer does not support sparse gradients.")
+                if not torch.isfinite(grad).all():
+                    continue
 
                 is_adamw = (
                     is_adamw_group
@@ -370,7 +372,7 @@ class SpheroidOptimizer(Optimizer):
                         work_p.mul_(1.0 - lr * wd)
 
                     beta1, beta2 = 0.9, 0.95
-                    eps = 1e-8
+                    eps = 1e-6
 
                     exp_avg.mul_(beta1).add_(work_g, alpha=1.0 - beta1)
                     exp_avg_sq.mul_(beta2).addcmul_(work_g, work_g, value=1.0 - beta2)
@@ -379,7 +381,20 @@ class SpheroidOptimizer(Optimizer):
                     bias_correction2 = 1.0 - beta2 ** step
                     step_size = lr / bias_correction1
                     denom = (exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(eps)
+                    prev_p = work_p.clone()
                     work_p.addcdiv_(exp_avg, denom, value=-step_size)
+                    # Mirror JAX structural coupling valve clamps
+                    p_name = group.get("name", "")
+                    if "radial_mix_scale" in p_name:
+                        work_p.clamp_(0.02, 1.0)
+                    elif "shortcut_mix_scale" in p_name:
+                        work_p.clamp_(0.01, 1.0)
+                    elif "shell_scale" in p_name:
+                        work_p.clamp_(0.05, 5.0)
+                    elif "shell_gains" in p_name:
+                        work_p.clamp_(0.02, 2.0)
+                    if not torch.isfinite(work_p).all():
+                        work_p.copy_(prev_p)
                     if need_master:
                         p.copy_(work_p.to(p.dtype))
 

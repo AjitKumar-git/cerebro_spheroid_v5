@@ -127,22 +127,19 @@ class TestCerebroSpheroidV5JAX(unittest.TestCase):
             st_path = os.path.join(tmpdir, "v5_test_step_10.safetensors")
             zip_path = os.path.join(tmpdir, "v5_test_cloud.safetensors.zip")
 
+            ckpt_meta = {"config": self.cfg_test, "step": 10, "loss": 2.34}
             save_jax_safetensors(
-                st_path,
                 self.params,
                 self.buffers,
-                config=self.cfg_test,
-                step=10,
-                loss=2.34,
-                dtype="bfloat16",
+                st_path,
+                meta=ckpt_meta,
+                bare_bf16=True,
             )
             save_jax_cloud_bundle(
-                zip_path,
                 self.params,
                 self.buffers,
-                config=self.cfg_test,
-                step=10,
-                loss=2.34,
+                zip_path,
+                meta=ckpt_meta,
             )
 
             self.assertTrue(is_safetensors_file(st_path))
@@ -240,7 +237,7 @@ class TestCerebroSpheroidV5JAX(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             st_path = os.path.join(tmpdir, "jax_export_test.safetensors")
-            save_jax_safetensors(st_path, self.params, self.buffers, config=self.cfg_test, step=1, loss=1.0)
+            save_jax_safetensors(self.params, self.buffers, st_path, meta={"config": self.cfg_test, "step": 1, "loss": 1.0})
 
             model_pt = CerebroSpheroidV5(self.cfg_test).eval()
             loaded, total = load_v5_checkpoint_into_torch(model_pt, st_path, verbose=False)

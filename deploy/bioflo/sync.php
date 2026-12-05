@@ -1362,9 +1362,9 @@ if ($action === 'dashboard' || $action === 'tracker' || $action === 'view') {
                     const b = document.getElementById(`phaseBox${i}`);
                     if (b) b.classList.remove('current');
                 }
-                if (pct < 15) document.getElementById('phaseBox1').classList.add('current');
-                else if (pct < 50) document.getElementById('phaseBox2').classList.add('current');
-                else if (pct < 85) document.getElementById('phaseBox3').classList.add('current');
+                if (pct < 37.92) document.getElementById('phaseBox1').classList.add('current');
+                else if (pct < 75.85) document.getElementById('phaseBox2').classList.add('current');
+                else if (pct < 87.92) document.getElementById('phaseBox3').classList.add('current');
                 else document.getElementById('phaseBox4').classList.add('current');
 
             } catch (err) {
@@ -1713,33 +1713,47 @@ if ($action === 'upload_chunk') {
     $part_file = $storage_dir . '/' . $target_filename . '.' . $upload_id . '.part';
     $final_file = $storage_dir . '/' . $target_filename;
 
-    // Idempotent retry: if this chunk was already received and written with non-zero size, acknowledge immediately
+    // Atomic chunk persistence: write to temp file, verify Content-Length when provided, then rename()
+    $expected_chunk_bytes = isset($_POST['chunk_size']) ? intval($_POST['chunk_size']) : (isset($_SERVER['CONTENT_LENGTH']) && !isset($_FILES['chunk']) ? intval($_SERVER['CONTENT_LENGTH']) : 0);
     $chunk_reused = false;
-    if (file_exists($chunk_file) && filesize($chunk_file) > 0) {
+    if (file_exists($chunk_file) && filesize($chunk_file) > 0 && ($expected_chunk_bytes <= 0 || filesize($chunk_file) === $expected_chunk_bytes)) {
         $chunk_reused = true;
     } else {
-        // Zero-copy storage: if uploaded via multipart/form-data, move temp file directly without reading into PHP memory
+        $tmp_chunk = $chunk_file . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
         if (isset($_FILES['chunk']) && is_uploaded_file($_FILES['chunk']['tmp_name'])) {
-            if (!move_uploaded_file($_FILES['chunk']['tmp_name'], $chunk_file)) {
+            if (!move_uploaded_file($_FILES['chunk']['tmp_name'], $tmp_chunk)) {
+                @unlink($tmp_chunk);
                 http_response_code(500);
                 echo json_encode(['error' => 'Failed to move uploaded chunk file']);
                 exit;
             }
         } else {
-            // Stream php://input directly to chunk file without loading full payload into PHP memory
             $in_fp = fopen('php://input', 'rb');
-            $out_fp = fopen($chunk_file, 'wb');
+            $out_fp = fopen($tmp_chunk, 'wb');
             if ($in_fp && $out_fp) {
-                stream_copy_to_stream($in_fp, $out_fp);
+                $copied = stream_copy_to_stream($in_fp, $out_fp);
                 fclose($in_fp);
                 fclose($out_fp);
+                if ($expected_chunk_bytes > 0 && $copied !== $expected_chunk_bytes) {
+                    @unlink($tmp_chunk);
+                    http_response_code(400);
+                    echo json_encode(['error' => 'Truncated chunk upload (size mismatch)', 'expected' => $expected_chunk_bytes, 'received' => $copied]);
+                    exit;
+                }
             } else {
                 if ($in_fp) fclose($in_fp);
                 if ($out_fp) fclose($out_fp);
+                @unlink($tmp_chunk);
                 http_response_code(400);
                 echo json_encode(['error' => 'Failed to write chunk stream']);
                 exit;
             }
+        }
+        if (!@rename($tmp_chunk, $chunk_file)) {
+            @unlink($tmp_chunk);
+            http_response_code(500);
+            echo json_encode(['error' => 'Failed to commit chunk atomically']);
+            exit;
         }
     }
 
@@ -1956,7 +1970,12 @@ if ($action === 'upload_chunk') {
             $latest_key = !empty($norm_m) ? ($norm_m . '_latest') : 'latest';
             $curr_latest_step = isset($manifest[$latest_key]['step']) ? intval($manifest[$latest_key]['step']) : 0;
             if ($step >= $curr_latest_step) {
-                @copy($final_file, $latest_file);
+                $tmp_latest = $latest_file . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
+                if (@copy($final_file, $tmp_latest)) {
+                    @rename($tmp_latest, $latest_file);
+                } else {
+                    @unlink($tmp_latest);
+                }
                 $manifest[$latest_key] = [
                     'model' => $norm_m,
                     'type' => 'latest',
@@ -1974,6 +1993,8 @@ if ($action === 'upload_chunk') {
         // Auto-record completed checkpoint into model loss history
         if (!empty($norm_m) && $step > 0 && $loss > 0) {
             $h_file = $storage_dir . '/loss_history_' . $norm_m . '.json';
+            $h_lock_fp = @fopen($h_file . '.lock', 'cb');
+            if ($h_lock_fp) @flock($h_lock_fp, LOCK_EX);
             $h_list = (file_exists($h_file) && filesize($h_file) > 2) ? (json_decode(file_get_contents($h_file), true) ?: []) : [];
             $h_by_step = [];
             foreach ($h_list as $item) {
@@ -1993,6 +2014,10 @@ if ($action === 'upload_chunk') {
             $h_clean = array_values($h_by_step);
             if (count($h_clean) > 10000) $h_clean = array_slice($h_clean, -10000);
             write_json_atomic($h_file, $h_clean);
+            if ($h_lock_fp) {
+                @flock($h_lock_fp, LOCK_UN);
+                @fclose($h_lock_fp);
+            }
         }
 
         echo json_encode([
