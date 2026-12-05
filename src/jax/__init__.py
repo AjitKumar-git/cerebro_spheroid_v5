@@ -1,68 +1,91 @@
 """Pure JAX high-throughput CerebroSpheroid V5 engine, 2D TPU/GPU SPMD sharding, Safetensors checkpointing, and eval runtime."""
 
-from .v5_model import (
-    ModelConfigV5,
-    PRESETS_V5,
-    init_params_v5,
-    generate_small_world_indices,
-    encode_sensory,
-    deliberate_step,
-    emit_step,
-    training_rollout,
-    generate_causal_prefill_jax,
-    generate_tri_stream_jax,
-    build_fast_generate_fn,
+import importlib.util as _importlib_util
+
+_HAS_JAX_RUNTIME = _importlib_util.find_spec("jax") is not None
+
+from .rendezvous import (
+    configure_multidevice_nccl_env,
+    maybe_initialize_distributed,
+    is_rendezvous_error,
+    run_device_rendezvous_barrier,
+    acquire_multidevice_clique_or_fallback,
 )
-from .spheroid_optimizer import (
-    init_spheroid_opt_state,
-    build_spheroid_train_engine,
-    build_train_step_spheroid,
-    build_pmap_local_sgd_step_spheroid,
-    build_spmd_train_step_spheroid,
-    build_spmd_eval_step,
-    replicate_for_pmap,
+from .hardware_benchmark import (
+    ACCELERATOR_SPECS,
+    resolve_accelerator_spec,
+    estimate_v5_parameter_breakdown,
+    estimate_v5_step_flops,
+    profile_v5_workload,
+    run_jax_hardware_benchmark,
+    save_hardware_benchmark_report,
+    build_dashboard_hardware_telemetry,
 )
-from .sharding import (
-    resolve_valid_mp_size,
-    create_v5_mesh,
-    get_mesh_axis_sizes,
-    get_param_partition_tuple,
-    get_param_partition_spec,
-    build_param_sharding_tree,
-    build_opt_state_sharding_tree,
-    shard_params,
-    shard_opt_state,
-    shard_buffers,
-    get_batch_sharding,
-    unshard_to_host,
-    constrain_sharding,
-    estimate_sharded_memory_summary,
-    should_auto_use_spmd,
-)
-from .checkpoint import (
-    encode_safetensors_bytes,
-    decode_safetensors_bytes,
-    is_safetensors_file,
-    is_safetensors_zip_bundle,
-    save_jax_safetensors,
-    save_jax_cloud_bundle,
-    load_raw_checkpoint_dict,
-    load_jax_checkpoint,
-    infer_v5_config_from_checkpoint,
-    save_jax_to_torch_pt,
-    load_torch_pt_to_jax,
-    adapt_and_load_checkpoint_weights,
-    adapt_jax_to_torch_state_dict,
-    discover_latest_checkpoint,
-    restore_spheroid_opt_state,
-    AsyncCheckpointManager,
-    get_current_rss_gb,
-)
-from .eval_runtime import (
-    JAXCerebroEngine,
-    count_jax_parameters,
-)
-from .data_streamer import LinguisticDataStreamer
+
+if _HAS_JAX_RUNTIME:
+    from .v5_model import (
+        ModelConfigV5,
+        PRESETS_V5,
+        init_params_v5,
+        generate_small_world_indices,
+        encode_sensory,
+        deliberate_step,
+        emit_step,
+        training_rollout,
+        generate_causal_prefill_jax,
+        generate_tri_stream_jax,
+        build_fast_generate_fn,
+    )
+    from .spheroid_optimizer import (
+        init_spheroid_opt_state,
+        build_spheroid_train_engine,
+        build_train_step_spheroid,
+        build_pmap_local_sgd_step_spheroid,
+        build_spmd_train_step_spheroid,
+        build_spmd_eval_step,
+        replicate_for_pmap,
+    )
+    from .sharding import (
+        resolve_valid_mp_size,
+        create_v5_mesh,
+        get_mesh_axis_sizes,
+        get_param_partition_tuple,
+        get_param_partition_spec,
+        build_param_sharding_tree,
+        build_opt_state_sharding_tree,
+        shard_params,
+        shard_opt_state,
+        shard_buffers,
+        get_batch_sharding,
+        unshard_to_host,
+        constrain_sharding,
+        estimate_sharded_memory_summary,
+        should_auto_use_spmd,
+    )
+    from .checkpoint import (
+        encode_safetensors_bytes,
+        decode_safetensors_bytes,
+        is_safetensors_file,
+        is_safetensors_zip_bundle,
+        save_jax_safetensors,
+        save_jax_cloud_bundle,
+        load_raw_checkpoint_dict,
+        load_jax_checkpoint,
+        infer_v5_config_from_checkpoint,
+        save_jax_to_torch_pt,
+        load_torch_pt_to_jax,
+        adapt_and_load_checkpoint_weights,
+        adapt_jax_to_torch_state_dict,
+        discover_latest_checkpoint,
+        restore_spheroid_opt_state,
+        AsyncCheckpointManager,
+        get_current_rss_gb,
+    )
+    from .eval_runtime import (
+        JAXCerebroEngine,
+        count_jax_parameters,
+    )
+    from .data_streamer import LinguisticDataStreamer
 
 __all__ = [
     "ModelConfigV5",
@@ -118,4 +141,17 @@ __all__ = [
     "JAXCerebroEngine",
     "count_jax_parameters",
     "LinguisticDataStreamer",
+    "configure_multidevice_nccl_env",
+    "maybe_initialize_distributed",
+    "is_rendezvous_error",
+    "run_device_rendezvous_barrier",
+    "acquire_multidevice_clique_or_fallback",
+    "ACCELERATOR_SPECS",
+    "resolve_accelerator_spec",
+    "estimate_v5_parameter_breakdown",
+    "estimate_v5_step_flops",
+    "profile_v5_workload",
+    "run_jax_hardware_benchmark",
+    "save_hardware_benchmark_report",
+    "build_dashboard_hardware_telemetry",
 ]

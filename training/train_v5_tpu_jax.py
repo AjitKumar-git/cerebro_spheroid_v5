@@ -70,6 +70,20 @@ if (
     except Exception:
         pass
 
+# Load rendezvous module directly before importing jax so src.jax.__init__ does not initialize PJRT early
+try:
+    import importlib.util as _imp_util
+    _rdv_spec = _imp_util.spec_from_file_location(
+        "cerebro_prejax_rendezvous",
+        os.path.join(WORKSPACE_ROOT, "src", "jax", "rendezvous.py"),
+    )
+    if _rdv_spec and _rdv_spec.loader:
+        _rdv_mod = _imp_util.module_from_spec(_rdv_spec)
+        _rdv_spec.loader.exec_module(_rdv_mod)
+        _rdv_mod.configure_multidevice_nccl_env(verbose=False)
+except Exception:
+    pass
+
 # Claim TPU for JAX first before importing PyTorch so torch/torch_xla cannot steal TPU devices
 import jax
 import jax.numpy as jnp
@@ -119,6 +133,15 @@ from src.jax.sharding import (
     unshard_to_host,
     estimate_sharded_memory_summary,
     should_auto_use_spmd,
+)
+from src.jax.rendezvous import (
+    acquire_multidevice_clique_or_fallback,
+    is_rendezvous_error,
+    maybe_initialize_distributed,
+)
+from src.jax.hardware_benchmark import (
+    profile_v5_workload,
+    save_hardware_benchmark_report,
 )
 from src.jax.checkpoint import (
     save_jax_safetensors,
@@ -780,7 +803,8 @@ def main(args=None):
     if args.total_window in (288, 768) and (args.seq_len != 512 or args.prompt_len != 256):
         args.total_window = args.prompt_len + args.seq_len
 
-    # 1. Hardware Platform & Devices
+    # 1. Hardware Platform, Distributed Coordinator & Devices
+    maybe_initialize_distributed(verbose=True)
     devices = jax.devices()
     backend = jax.default_backend().upper()
     dev_kind = devices[0].device_kind.lower() if devices else ""
@@ -1356,10 +1380,39 @@ def main(args=None):
     spmd_mesh = None
     spmd_fsdp_size = 1
     spmd_mp_size = 1
-    if use_multi_tpu_spmd:
-        req_mp = 1 if multi_mode == "fsdp" else (int(args.mp_size) if int(getattr(args, "mp_size", 0)) > 0 else (auto_mp if multi_mode == "auto" else 0))
-        spmd_mesh = create_v5_mesh(devices=devices, mp_size=req_mp, config=config)
-        spmd_fsdp_size, spmd_mp_size = get_mesh_axis_sizes(spmd_mesh)
+    rendezvous_info: Dict[str, Any] = {
+        "ok": True,
+        "mode": "single",
+        "attempts": 0,
+        "barrier_ms": 0.0,
+        "fallback_to_single": False,
+    }
+    if use_multi_tpu_spmd or use_multi_tpu_local_sgd:
+        req_mode = "spmd" if use_multi_tpu_spmd else "local_sgd"
+        req_mp = (
+            1
+            if multi_mode == "fsdp"
+            else (int(args.mp_size) if int(getattr(args, "mp_size", 0)) > 0 else (auto_mp if multi_mode == "auto" else 0))
+        )
+        rendezvous_info = acquire_multidevice_clique_or_fallback(
+            devices=devices,
+            requested_mode=req_mode,
+            mesh_factory=(lambda devs: create_v5_mesh(devices=devs, mp_size=req_mp, config=config)) if use_multi_tpu_spmd else None,
+            max_retries=3,
+            retry_delay_sec=1.5,
+            allow_single_device_fallback=True,
+            verbose=True,
+        )
+        if rendezvous_info.get("fallback_to_single"):
+            use_multi_tpu_spmd = False
+            use_multi_tpu_local_sgd = False
+            spmd_mesh = None
+            devices = list(rendezvous_info["active_devices"])
+            num_devices = len(devices)
+            eff_num_devices = 1
+        elif use_multi_tpu_spmd:
+            spmd_mesh = rendezvous_info.get("mesh") or create_v5_mesh(devices=devices, mp_size=req_mp, config=config)
+            spmd_fsdp_size, spmd_mp_size = get_mesh_axis_sizes(spmd_mesh)
     spmd_dp = spmd_fsdp_size if use_multi_tpu_spmd else 1
 
     # 7. Effective Batch Size & Target Token Budget Scheduling
@@ -1919,6 +1972,51 @@ def main(args=None):
                 del _warm_p, _warm_opt
                 break
             except Exception as e_warm_spmd:
+                if is_rendezvous_error(e_warm_spmd):
+                    print(
+                        f"🛡️ [Rendezvous Fallback] Multi-device XLA warmup hit clique timeout ({type(e_warm_spmd).__name__}). "
+                        f"Switching cleanly to single-accelerator execution on {devices[0]}..."
+                    )
+                    jax.clear_caches()
+                    use_multi_tpu_spmd = False
+                    use_multi_tpu_local_sgd = False
+                    spmd_mesh = None
+                    spmd_fsdp_size, spmd_mp_size, spmd_dp, eff_num_devices = 1, 1, 1, 1
+                    params = jax.tree_util.tree_map(lambda x: jax.device_put(x, devices[0]), unshard_to_host(params))
+                    opt_state = jax.tree_util.tree_map(lambda x: jax.device_put(x, devices[0]), unshard_to_host(opt_state))
+                    train_step_fn_anneal = build_train_step_spheroid(
+                        config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
+                        repetition_penalty=args.repetition_penalty, remat=remat_choice,
+                        deliberation_mode=args.deliberation_mode, param_masks=None,
+                        scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
+                        scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
+                        scmer_pair_samples=eff_scmer_pairs,
+                    )
+                    train_step_fn_frozen = train_step_fn_anneal
+                    train_step_fn = train_step_fn_anneal
+                    if grad_accum > 1:
+                        compute_grad_step, apply_opt_step_anneal = build_spheroid_train_engine(
+                            config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
+                            repetition_penalty=args.repetition_penalty, remat=remat_choice,
+                            deliberation_mode=args.deliberation_mode, param_masks=None,
+                            scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
+                            scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
+                            scmer_pair_samples=eff_scmer_pairs,
+                        )
+                        apply_opt_step_frozen = apply_opt_step_anneal
+                        apply_opt_step = apply_opt_step_anneal
+                    else:
+                        compute_grad_step, apply_opt_step = None, None
+                    _w_q = jnp.zeros((args.batch_size, dummy_prompt_len), dtype=jnp.int32)
+                    _w_r = jnp.zeros((args.batch_size, dummy_target_len), dtype=jnp.int32)
+                    _w_fb = jnp.full((args.batch_size, dummy_target_len), dummy_fb_fill, dtype=jnp.int32) if (elastic_batcher is not None or is_pretrain_source) else None
+                    _warm_p, _warm_opt, initial_loss = train_step_fn(
+                        params, opt_state, _w_q, _w_r, args.lr, feedback_tokens=_w_fb,
+                    )
+                    jax.block_until_ready(initial_loss)
+                    init_loss_val = float(initial_loss)
+                    del _warm_p, _warm_opt
+                    break
                 if not is_oom_error(e_warm_spmd) or (args.batch_size <= 1 and remat_choice):
                     raise
                 args.batch_size, grad_accum = oom_handler.handle_oom(
@@ -1979,18 +2077,50 @@ def main(args=None):
             if is_pretrain_source
             else None
         )
-        _warm_p, _warm_opt, initial_loss = pmap_round_fn(
-            rep_params,
-            rep_opt_state,
-            dummy_prompts,
-            dummy_targets,
-            args.lr,
-            feedback_micro=dummy_feedback,
-            target_weights_micro=dummy_weights,
-        )
-        jax.block_until_ready(initial_loss)
-        init_loss_val = float(initial_loss[0])
-        del _warm_p, _warm_opt
+        try:
+            _warm_p, _warm_opt, initial_loss = pmap_round_fn(
+                rep_params,
+                rep_opt_state,
+                dummy_prompts,
+                dummy_targets,
+                args.lr,
+                feedback_micro=dummy_feedback,
+                target_weights_micro=dummy_weights,
+            )
+            jax.block_until_ready(initial_loss)
+            init_loss_val = float(initial_loss[0])
+            del _warm_p, _warm_opt
+        except Exception as e_warm_pmap:
+            if not is_rendezvous_error(e_warm_pmap):
+                raise
+            print(
+                f"🛡️ [Rendezvous Fallback] pmap warmup hit clique timeout ({type(e_warm_pmap).__name__}). "
+                f"Falling back cleanly to single-accelerator JIT on {devices[0]}..."
+            )
+            jax.clear_caches()
+            use_multi_tpu_local_sgd = False
+            eff_num_devices, eff_local_steps, step_stride = 1, 1, 1
+            rep_params = None
+            rep_opt_state = None
+            train_step_fn_anneal = build_train_step_spheroid(
+                config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
+                repetition_penalty=args.repetition_penalty, remat=remat_choice,
+                deliberation_mode=args.deliberation_mode, param_masks=None,
+                scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
+                scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
+                scmer_pair_samples=eff_scmer_pairs,
+            )
+            train_step_fn_frozen = train_step_fn_anneal
+            train_step_fn = train_step_fn_anneal
+            _w_q = jnp.zeros((args.batch_size, dummy_prompt_len), dtype=jnp.int32)
+            _w_r = jnp.zeros((args.batch_size, dummy_target_len), dtype=jnp.int32)
+            _w_fb = jnp.full((args.batch_size, dummy_target_len), dummy_fb_fill, dtype=jnp.int32) if (elastic_batcher is not None or is_pretrain_source) else None
+            _warm_p, _warm_opt, initial_loss = train_step_fn(
+                params, opt_state, _w_q, _w_r, args.lr, feedback_tokens=_w_fb,
+            )
+            jax.block_until_ready(initial_loss)
+            init_loss_val = float(initial_loss)
+            del _warm_p, _warm_opt
     else:
         while True:
             dummy_prompts = jnp.zeros((args.batch_size, dummy_prompt_len), dtype=jnp.int32)
@@ -3060,6 +3190,8 @@ def main(args=None):
 
                 rss_gb = get_current_rss_gb()
                 mem_str = f"Host RSS: {rss_gb:.2f} GB | "
+                used_hbm = 0.0
+                limit_hbm = 0.0
                 devs = jax.devices()
                 if devs and hasattr(devs[0], "memory_stats"):
                     stats = devs[0].memory_stats()
@@ -3068,17 +3200,44 @@ def main(args=None):
                         limit_hbm = stats.get("bytes_limit", 0) / (1024.0 ** 3)
                         mem_str = f"Host RSS: {rss_gb:.2f} GB | HBM: {used_hbm:.1f}/{limit_hbm:.1f} GB | "
 
+                step_ms_avg = (elapsed_log / max(1, step_window_count)) * 1000.0
                 print(
                     f"[Step {step:6d}/{args.total_steps}]{phase_tag} "
                     f"{tok_str}"
                     f"Loss: {loss_val:6.4f} | "
-                    f"Steps/s: {steps_per_sec:5.2f} | "
+                    f"Steps/s: {steps_per_sec:5.2f} ({step_ms_avg:6.1f} ms) | "
                     f"Tok/s: {tok_per_sec:7,.0f} | "
                     f"{mem_str}"
                     f"LR: {cur_lr:.2e} | "
                     f"Samp_p: {cur_sampling_p:.2f}{gov_str}"
                     f"{diag_info}"
                 )
+                try:
+                    hw_prof = profile_v5_workload(
+                        preset=args.preset,
+                        hardware=devs[0].device_kind if devs else backend,
+                        batch_size=args.batch_size,
+                        seq_len=args.seq_len,
+                        prompt_len=real_prompt_slots,
+                        remat=remat_choice,
+                        dtype=dtype_str,
+                        num_devices=eff_num_devices,
+                        execution_mode="spmd" if use_multi_tpu_spmd else ("local_sgd" if use_multi_tpu_local_sgd else "single"),
+                        measured_step_ms=step_ms_avg,
+                        measured_vram_gb=used_hbm if used_hbm > 0 else None,
+                        vram_limit_gb=limit_hbm if limit_hbm > 0 else None,
+                        rendezvous_ms=float(rendezvous_info.get("barrier_ms", 0.0)),
+                        config=config,
+                    )
+                    hw_prof["step"] = int(step)
+                    hw_prof["loss"] = float(loss_val)
+                    hw_prof["rendezvous"] = rendezvous_info
+                    save_hardware_benchmark_report(
+                        os.path.join(args.checkpoint_dir, "hardware_telemetry.json"),
+                        hw_prof,
+                    )
+                except Exception:
+                    pass
                 t_last_log = time.time()
                 step_window_tokens = 0
                 step_window_count = 0

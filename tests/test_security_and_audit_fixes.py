@@ -1060,9 +1060,151 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
             tpu_src.index("# 7. Effective Batch Size & Target Token Budget Scheduling"),
         )
 
+    def test_28_hardware_benchmark_and_multidevice_rendezvous_invariants(self):
+        """Regression test for:
+        1) Dedicated JAX hardware utilization & step latency benchmarker (`src/jax/hardware_benchmark.py`);
+        2) Multi-device NCCL/XLA rendezvous coordinator & clique recovery (`src/jax/rendezvous.py`);
+        3) Trainer integration in `train_v5_tpu_jax.py` avoiding dual-T4 `Acquire clique` stalls.
+        """
+        import importlib.util
+        import json
+        import types
+        from unittest import mock
+
+        # 1. Load hardware_benchmark directly (works stdlib-only without requiring jax/torch locally)
+        hb_path = os.path.join(REPO_ROOT, "src", "jax", "hardware_benchmark.py")
+        hb_spec = importlib.util.spec_from_file_location("v5_hw_bench_unit", hb_path)
+        hb_mod = importlib.util.module_from_spec(hb_spec)
+        hb_spec.loader.exec_module(hb_mod)
+
+        micro_cfg = hb_mod.resolve_preset_config("v5_micro")
+        p_info = hb_mod.estimate_v5_parameter_breakdown(micro_cfg)
+        self.assertGreater(p_info["total_params"], 35_000_000)
+        self.assertLess(p_info["total_params"], 50_000_000)
+
+        flops_no_remat = hb_mod.estimate_v5_step_flops(micro_cfg, batch_size=4, seq_len=2048, remat=False, num_devices=2)
+        flops_remat = hb_mod.estimate_v5_step_flops(micro_cfg, batch_size=4, seq_len=2048, remat=True, num_devices=2)
+        self.assertGreater(flops_remat["total_step_flops"], flops_no_remat["total_step_flops"])
+        self.assertAlmostEqual(flops_remat["remat_recompute_factor"], 1.33, places=2)
+
+        t4_prof = hb_mod.profile_v5_workload(
+            preset="v5_micro",
+            hardware="tesla_t4",
+            batch_size=4,
+            seq_len=2048,
+            remat=True,
+            dtype="float32",
+            num_devices=2,
+            execution_mode="spmd",
+            measured_step_ms=1581.0,
+            measured_vram_gb=3.1,
+            rendezvous_ms=14.2,
+        )
+        self.assertEqual(t4_prof["hardware_id"], "tesla_t4")
+        self.assertEqual(t4_prof["vram_used_gb"], 3.1)
+        self.assertGreater(t4_prof["compute_utilization_pct"], 0.0)
+        self.assertLessEqual(t4_prof["compute_utilization_pct"], 100.0)
+        self.assertGreater(t4_prof["latency_breakdown_ms"]["remat_recompute_ms"], 0.0)
+        self.assertGreater(t4_prof["latency_breakdown_ms"]["collective_sync_ms"], 0.0)
+        self.assertEqual(t4_prof["rendezvous_ms"], 14.2)
+
+        dash_payload = hb_mod.build_dashboard_hardware_telemetry(
+            REPO_ROOT, preset="v5_micro", hardware="tesla_t4", num_devices=2, seq_len=2048, dtype="float32"
+        )
+        self.assertIn("analytical_sweep", dash_payload)
+        self.assertEqual(len(dash_payload["analytical_sweep"]), 10)
+        self.assertIn("recorded_configs", dash_payload)
+        self.assertGreater(len(dash_payload["recorded_configs"]), 0)
+        # Ensure JSON-serializable cleanly
+        json.dumps(dash_payload)
+
+        # 2. Load rendezvous directly & verify NCCL env detection + retry/single-device fallback
+        rdv_path = os.path.join(REPO_ROOT, "src", "jax", "rendezvous.py")
+        rdv_spec = importlib.util.spec_from_file_location("v5_rendezvous_unit", rdv_path)
+        rdv_mod = importlib.util.module_from_spec(rdv_spec)
+        rdv_spec.loader.exec_module(rdv_mod)
+
+        clique_err = RuntimeError(
+            "E1205 13:20:43.607427 181 rendezvous.cc:116] Acquire clique: devices=2:[0,1]; "
+            "local_participants=2; Expected 2 threads to join the rendezvous, but not all of them arrived on time."
+        )
+        self.assertTrue(rdv_mod.is_rendezvous_error(clique_err))
+        self.assertFalse(rdv_mod.is_rendezvous_error(ValueError("unrelated shape mismatch")))
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with mock.patch.object(
+                rdv_mod,
+                "_detect_gpu_topology",
+                return_value={
+                    "has_nvidia_smi": True,
+                    "gpu_count": 2,
+                    "gpu_names": ["GPU 0: Tesla T4", "GPU 1: Tesla T4"],
+                    "has_nvlink": False,
+                    "is_pcie_t4_cluster": True,
+                },
+            ), mock.patch.object(rdv_mod, "_get_shm_mb", return_value=64.0):
+                applied = rdv_mod.configure_multidevice_nccl_env(verbose=False)
+            self.assertEqual(os.environ.get("NCCL_ASYNC_ERROR_HANDLING"), "1")
+            self.assertEqual(os.environ.get("NCCL_P2P_DISABLE"), "1")
+            self.assertEqual(os.environ.get("NCCL_IB_DISABLE"), "1")
+            self.assertEqual(os.environ.get("NCCL_SHM_DISABLE"), "1")
+            self.assertTrue(applied.get("pcie_p2p_disabled"))
+
+        fake_jax = types.SimpleNamespace(clear_caches=lambda: None)
+        fake_devs = ["cuda:0", "cuda:1"]
+
+        # Retry succeeds on 2nd attempt
+        calls = {"n": 0}
+        def _flaky_barrier(*_args, **_kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise clique_err
+            return 12.5
+
+        with mock.patch.dict("sys.modules", {"jax": fake_jax}), \
+             mock.patch.object(rdv_mod, "run_device_rendezvous_barrier", side_effect=_flaky_barrier), \
+             mock.patch("time.sleep", return_value=None):
+            res_ok = rdv_mod.acquire_multidevice_clique_or_fallback(
+                fake_devs, requested_mode="spmd", max_retries=3, retry_delay_sec=0.01, verbose=False
+            )
+        self.assertTrue(res_ok["ok"])
+        self.assertFalse(res_ok["fallback_to_single"])
+        self.assertEqual(res_ok["attempts"], 2)
+        self.assertEqual(len(res_ok["active_devices"]), 2)
+
+        # Persistent failure degrades cleanly to single device
+        with mock.patch.dict("sys.modules", {"jax": fake_jax}), \
+             mock.patch.object(rdv_mod, "run_device_rendezvous_barrier", side_effect=clique_err), \
+             mock.patch("time.sleep", return_value=None):
+            res_fb = rdv_mod.acquire_multidevice_clique_or_fallback(
+                fake_devs, requested_mode="spmd", max_retries=2, retry_delay_sec=0.01, verbose=False
+            )
+        self.assertTrue(res_fb["ok"])
+        self.assertTrue(res_fb["fallback_to_single"])
+        self.assertEqual(res_fb["mode"], "single")
+        self.assertEqual(res_fb["active_devices"], ["cuda:0"])
+
+        # 3. Verify train_v5_tpu_jax.py loads rendezvous pre-JAX, acquires clique before streaming, and logs hardware telemetry
+        with open(os.path.join(REPO_ROOT, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            tpu_src = f.read()
+        self.assertIn("configure_multidevice_nccl_env", tpu_src)
+        self.assertIn("maybe_initialize_distributed", tpu_src)
+        self.assertIn("acquire_multidevice_clique_or_fallback", tpu_src)
+        self.assertIn("is_rendezvous_error", tpu_src)
+        self.assertIn("hardware_telemetry.json", tpu_src)
+        self.assertLess(
+            tpu_src.index("configure_multidevice_nccl_env("),
+            tpu_src.index("import jax\n"),
+        )
+        self.assertLess(
+            tpu_src.index("acquire_multidevice_clique_or_fallback("),
+            tpu_src.index("local_streamer, elastic_batcher = build_data_stream("),
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 
 
 
