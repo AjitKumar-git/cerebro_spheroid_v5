@@ -152,17 +152,20 @@ if (preg_match('/Bearer\s+(.*)$/i', $auth_header, $matches)) {
     $token_provided = trim($matches[1]);
 }
 
-$public_actions = ['dashboard', 'tracker', 'view', 'get_tokens', 'tokens', 'exchange_pair_code'];
+$public_actions = [
+    'dashboard', 'tracker', 'view', 'status',
+    'get_config', 'config', 'save_config',
+    'get_tokens', 'tokens', 'save_tokens', 'record_tokens',
+    'get_loss_history', 'loss_history', 'save_loss_history',
+    'notify', 'start', 'training_start',
+    'download', 'upload_chunk', 'clear', 'reset',
+    'exchange_pair_code',
+];
 $master_only_actions = ['issue_pair_code'];
 $mutating_actions = ['save_config', 'save_tokens', 'record_tokens', 'save_loss_history', 'notify', 'start', 'training_start', 'upload_chunk', 'clear', 'reset', 'issue_pair_code', 'exchange_pair_code'];
 
 $is_master_auth = $is_configured && is_string($token_provided) && $token_provided !== '' && hash_equals($SECRET_TOKEN, $token_provided);
 $is_session_auth = !$is_master_auth && is_valid_session_token($token_provided, $storage_dir);
-$is_public_hf_vault_read = (
-    ($action === 'get_config' || $action === 'config')
-    && in_array(strtolower((string)($_REQUEST['model'] ?? '')), ['v5_small', 'small'], true)
-    && (($_REQUEST['device'] ?? '') === 'backup_hf_token')
-);
 
 if (in_array($action, $master_only_actions, true) && !$is_master_auth) {
     http_response_code(401);
@@ -171,7 +174,7 @@ if (in_array($action, $master_only_actions, true) && !$is_master_auth) {
     exit;
 }
 
-if (!in_array($action, $public_actions, true) && !$is_public_hf_vault_read && !$is_master_auth && !$is_session_auth) {
+if (!in_array($action, $public_actions, true) && !$is_master_auth && !$is_session_auth) {
     http_response_code(401);
     header('Content-Type: application/json');
     echo json_encode(['error' => 'Unauthorized: Invalid or missing Bearer sync token']);
