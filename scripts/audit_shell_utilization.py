@@ -137,14 +137,19 @@ def reconstruct_checkpoint_config(checkpoint_path: str, preset: str = "v5_small"
     sd, meta = _extract_state_and_meta(ckpt)
 
     cfg = infer_v5_config_from_state_dict(ckpt, default_preset=preset)
-    n_extra_sensory = sum(1 for k in sd if k.startswith("sensory.layers.") and k.endswith(".norm1.weight"))
+    n_extra_sensory = sum(
+        1 for k in sd
+        if (k.startswith("sensory_dnn.extra_layers.") or k.startswith("sensory.extra_layers.") or k.startswith("sensory.layers."))
+        and k.endswith(".norm1.weight")
+    )
     cfg.num_sensory_layers = 1 + n_extra_sensory
-    cfg.use_sensory_self_attn = "sensory.out_self.weight" in sd
-    cfg.use_laminar_transport = "core.laminar_in_gate" in sd
-    cfg.use_spectral_core_readout = "core.spectral_band_gates" in sd
-    cfg.use_bidirectional_tracts = "core.radial_up_out.weight" in sd
-    cfg.use_deliberation_probe = "core.deliberation_probe.weight" in sd
-    cfg.use_adaptive_thinking = "core.halting_gate.weight" in sd
+    cfg.use_sensory_self_attn = "sensory.out_self.weight" in sd or "sensory_dnn.out_self.weight" in sd
+    cfg.use_laminar_transport = "core.laminar_in_gate" in sd or "volumetric_core.laminar_in_gate" in sd
+    cfg.use_spectral_core_readout = "core.spectral_band_gates" in sd or "volumetric_core.spectral_band_gates" in sd
+    cfg.use_bidirectional_tracts = "core.radial_up_out.weight" in sd or "volumetric_core.radial_up_out.weight" in sd
+    cfg.use_deliberation_probe = "core.deliberation_probe.weight" in sd or "deliberation_probe.weight" in sd
+    hg_w = sd.get("core.halting_gate.weight", sd.get("halting_gate.weight"))
+    cfg.use_adaptive_thinking = bool(hg_w is not None and float(hg_w.float().abs().max()) > 0.0)
 
     if "use_centralized_readout" in meta:
         cfg.use_centralized_readout = bool(meta["use_centralized_readout"])
@@ -159,16 +164,18 @@ def reconstruct_checkpoint_config(checkpoint_path: str, preset: str = "v5_small"
 
     cfg.use_rope = bool(meta.get("use_rope", True))
     cfg.top_k_resonance = int(meta.get("top_k_resonance", 0))
-    cfg.preserve_shell_norm_clamp = bool(meta.get("preserve_shell_norm_clamp", False))
+    cfg.preserve_shell_norm_clamp = bool(meta.get("preserve_shell_norm_clamp", True))
     return cfg, sd, meta
 
 
-def build_fixed_eval_batches(tokenizer: AutoTokenizer, seq_len: int = 96) -> List[Tuple[jnp.ndarray, jnp.ndarray]]:
-    """Builds fixed multi-domain (prompt_len=1, target_len=seq_len-1) evaluation batches without padding."""
+def build_fixed_eval_batches(tokenizer: AutoTokenizer, seq_len: int = 60) -> List[Tuple[jnp.ndarray, jnp.ndarray]]:
+    """Builds fixed multi-domain (prompt_len=1, target_len=eff_len-1) evaluation batches without padding."""
+    raw_pairs = [tokenizer(pair, add_special_tokens=True, truncation=True, max_length=seq_len)["input_ids"] for pair in FIXED_EVAL_BATCHES_TEXT]
+    min_tok_len = min(len(seq) for pair in raw_pairs for seq in pair)
+    eff_len = min(seq_len, min_tok_len)
     batches: List[Tuple[jnp.ndarray, jnp.ndarray]] = []
-    for pair in FIXED_EVAL_BATCHES_TEXT:
-        tok_res = tokenizer(pair, padding="max_length", max_length=seq_len, truncation=True, return_tensors="np")
-        ids = jnp.asarray(tok_res["input_ids"], dtype=jnp.int32)
+    for pair in raw_pairs:
+        ids = jnp.asarray([seq[:eff_len] for seq in pair], dtype=jnp.int32)
         prompts = ids[:, :1]
         targets = ids[:, 1:]
         batches.append((prompts, targets))
@@ -291,7 +298,8 @@ def run_audit(checkpoint_path: str, preset: str = "v5_small", seq_len: int = 96)
 
     eps = 1e-2
     jac_table = []
-    print(f"{'Shell':<6} | {'dS0/ds_k':<12} | {'dS15/ds_k':<12} | {'dPool/ds_k':<12} | {'dLogits/ds_k':<12}")
+    outer_lbl = f"dS{K-1}/ds_k"
+    print(f"{'Shell':<6} | {'dS0/ds_k':<12} | {outer_lbl:<12} | {'dPool/ds_k':<12} | {'dLogits/ds_k':<12}")
     print("-" * 64)
     for k in range(K):
         pert_np = np.zeros((B_jac, K, D), dtype=np.float32)
@@ -307,9 +315,9 @@ def run_audit(checkpoint_path: str, preset: str = "v5_small", seq_len: int = 96)
         jac_table.append((d_s0, d_s15, d_pool, d_log))
         print(f"S{k:<5} | {d_s0:<12.4f} | {d_s15:<12.4f} | {d_pool:<12.4f} | {d_log:<12.4f}")
 
-    # Autodiff JVP validation on S0, S7, S15
+    # Autodiff JVP validation on S0, mid, and outer shell
     print("\nAutodiff JVP Validation (Exact ||J * v_k||_2 vs Finite-Diff):")
-    for k in [0, 7, 15]:
+    for k in sorted(set([0, min(7, K - 1), K - 1])):
         pert_np = np.zeros((B_jac, K, D), dtype=np.float32)
         pert_np[:, k, :] = 1.0 / math.sqrt(float(D))
         v_dir = jnp.asarray(pert_np)
@@ -319,13 +327,13 @@ def run_audit(checkpoint_path: str, preset: str = "v5_small", seq_len: int = 96)
         j_s15 = float(jnp.linalg.norm(tangents[1])) / v_norm
         j_log = float(jnp.linalg.norm(tangents[3])) / v_norm
         fd_s0, fd_s15, _, fd_log = jac_table[k]
-        print(f"  S{k:<2}: dS0 JVP={j_s0:.4f} (FD={fd_s0:.4f}) | dS15 JVP={j_s15:.4f} (FD={fd_s15:.4f}) | dLogits JVP={j_log:.4f} (FD={fd_log:.4f})")
+        print(f"  S{k:<2}: dS0 JVP={j_s0:.4f} (FD={fd_s0:.4f}) | dS{K-1} JVP={j_s15:.4f} (FD={fd_s15:.4f}) | dLogits JVP={j_log:.4f} (FD={fd_log:.4f})")
 
     # --------------------------------------------------------------------------
-    # 3. FULL 16-SHELL ZERO-ABLATION & 16x16 SIMILARITY
+    # 3. FULL K-SHELL ZERO-ABLATION & KxK SIMILARITY
     # --------------------------------------------------------------------------
     print("\n" + "-" * 92)
-    print("3. FULL 16-SHELL ZERO-ABLATION (Multi-Batch Baseline NLL = {:.4f})".format(base_nll))
+    print(f"3. FULL {K}-SHELL ZERO-ABLATION (Multi-Batch Baseline NLL = {base_nll:.4f})")
     print("-" * 92)
 
     @jax.jit
@@ -340,10 +348,9 @@ def run_audit(checkpoint_path: str, preset: str = "v5_small", seq_len: int = 96)
         if state_mask is not None:
             st = st * state_mask
 
-        for _ in range(cycles):
-            st = deliberate_step(p_override, st, buffers, config=cfg)
-            if state_mask is not None:
-                st = st * state_mask
+        st, _ = deliberate_cycles_jax(p_override, st, buffers, config=cfg, is_training=False, sensory_kv=(p_k, p_v))
+        if state_mask is not None:
+            st = st * state_mask
 
         bos_pad = jnp.full((B_loc, 1), -100, dtype=t_b.dtype)
         prev_toks = jnp.concatenate([bos_pad, t_b[:, :T_loc - 1]], axis=1)
@@ -378,11 +385,21 @@ def run_audit(checkpoint_path: str, preset: str = "v5_small", seq_len: int = 96)
         _, nlls = jax.lax.scan(_step, (st, None, jnp.zeros((B_loc, D), dtype=jnp.float32)), jnp.arange(T_loc))
         return jnp.mean(nlls)
 
+    @jax.jit
+    def eval_tf_rollout(p_override, q_b, t_b):
+        return training_rollout(
+            p_override, q_b, target_len=t_b.shape[1], buffers=buffers, config=cfg,
+            targets=t_b, pad_id=pad_id, pure_teacher_forcing=True, repetition_penalty=1.0,
+        )
+
     def eval_multi_batch(p_override, state_mask=None) -> float:
+        if state_mask is None:
+            return float(np.mean([float(eval_tf_rollout(p_override, q_b, t_b)) for q_b, t_b in eval_batches]))
         return float(np.mean([float(eval_masked_rollout(p_override, state_mask, q_b, t_b)) for q_b, t_b in eval_batches]))
 
     matched_base = eval_multi_batch(params, None)
-    print(f"Matched Rollout Baseline NLL: {matched_base:.4f}\n")
+    masked_base = float(np.mean([float(eval_masked_rollout(params, jnp.ones((1, K, 1), dtype=jnp.float32), q_b, t_b)) for q_b, t_b in eval_batches]))
+    print(f"Matched Rollout Baseline NLL: {matched_base:.4f} (Sequential emit_step baseline: {masked_base:.4f})\n")
     print(f"{'Zero-Ablated Target':<26} | {'Ablated NLL':<12} | {'Delta NLL':<12}")
     print("-" * 56)
     shell_ablation_deltas = []
@@ -390,15 +407,15 @@ def run_audit(checkpoint_path: str, preset: str = "v5_small", seq_len: int = 96)
         m_np = np.ones((1, K, 1), dtype=np.float32)
         m_np[:, k, :] = 0.0
         l_ab = eval_multi_batch(params, jnp.asarray(m_np))
-        d_l = l_ab - matched_base
+        d_l = l_ab - masked_base
         shell_ablation_deltas.append(d_l)
         print(f"Shell {k:<20} | {l_ab:<12.4f} | {d_l:<+12.4f}")
 
-    # Core-Only (ablate 1..15) & Outer-Only (ablate 0)
+    # Core-Only (ablate 1..K-1) & Outer-Only (ablate 0)
     m_core = np.ones((1, K, 1), dtype=np.float32)
     m_core[:, 1:, :] = 0.0
     l_core = eval_multi_batch(params, jnp.asarray(m_core))
-    print(f"{'Core-Only (Ablate S1..15)':<26} | {l_core:<12.4f} | {l_core - matched_base:<+12.4f}")
+    print(f"{'Core-Only (Ablate S1..K-1)':<26} | {l_core:<12.4f} | {l_core - masked_base:<+12.4f}")
 
     # 16x16 Cross-Shell Cosine Similarity at Final Deliberation Cycle
     delib_final, _ = deliberate_cycles_jax(params, init_state, buffers, config=cfg, is_training=False, sensory_kv=s_kv)
@@ -406,7 +423,7 @@ def run_audit(checkpoint_path: str, preset: str = "v5_small", seq_len: int = 96)
     sim_mat = np.array(jnp.mean(jnp.einsum("bmd,bnd->bmn", normed_s, normed_s), axis=0))
     off_diag = sim_mat[np.triu_indices(K, k=1)]
     adj_sim = [float(sim_mat[k, k + 1]) for k in range(K - 1)]
-    print(f"\n16x16 Cross-Shell Cosine Similarity Summary:")
+    print(f"\n{K}x{K} Cross-Shell Cosine Similarity Summary:")
     print(f"  Mean off-diagonal sim: {float(np.mean(off_diag)):.4f} | Min: {float(np.min(off_diag)):.4f} | Max: {float(np.max(off_diag)):.4f}")
     print(f"  Adjacent-shell sim (k, k+1): " + ", ".join([f"{k}-{k+1}:{v:.2f}" for k, v in enumerate(adj_sim)]))
 
@@ -436,7 +453,7 @@ def run_audit(checkpoint_path: str, preset: str = "v5_small", seq_len: int = 96)
     print("-" * 92)
     ig_vals = np.array(params["motor.input_gate"], dtype=np.float32)
     sc_weights = np.array(jax.nn.softmax(params["motor.shell_score"].astype(jnp.float32), axis=0))
-    stream_names = ["S15 motor_surface", "S0 eff_core", "Resonance", "Shell Pool", "Plan"]
+    stream_names = [f"S{K-1} motor_surface", "S0 eff_core", "Resonance", "Shell Pool", "Plan"]
     print("Learned motor.input_gate: " + ", ".join([f"{n}={v:.4f}" for n, v in zip(stream_names, ig_vals)]))
     print("Softmax(motor.shell_score): " + ", ".join([f"S{k}:{sc_weights[k]:.3f}" for k in range(K)]))
 
@@ -474,7 +491,7 @@ def main():
     parser.add_argument("--checkpoint", type=str, default=None, help="Single checkpoint path")
     parser.add_argument("--checkpoints", nargs="+", default=None, help="Multiple checkpoints (sorted chronologically by step)")
     parser.add_argument("--preset", type=str, default="v5_small", help="Model preset")
-    parser.add_argument("--seq_len", type=int, default=96, help="Evaluation sequence length")
+    parser.add_argument("--seq_len", type=int, default=60, help="Evaluation sequence length (capped to min unpadded sequence length)")
     args = parser.parse_args()
 
     paths = args.checkpoints if args.checkpoints else [args.checkpoint or "checkpoints/v5_small_bioflo_latest.pt"]
@@ -491,18 +508,23 @@ def main():
         results.append(run_audit(p, preset=args.preset, seq_len=args.seq_len))
 
     if len(results) > 1:
+        k_ref = len(results[0]["shell_ablation_deltas"])
+        mid_lo = max(1, k_ref // 3)
+        mid_hi = max(mid_lo + 1, k_ref - 2)
+        mid_lbl = f"S{mid_lo}-{mid_hi - 1}"
+        out_lbl = f"S{k_ref - 1} dNLL"
         print("\n" + "=" * 92)
         print("CHRONOLOGICAL CHECKPOINT COMPARISON SUMMARY")
         print("=" * 92)
-        print(f"{'Step':<8} | {'Cent':<5} | {'Lam':<5} | {'BaseNLL':<8} | {'SimOff':<7} | {'S6-13 MaxR':<10} | {'S6-13 MaxdNLL':<13} | {'S0 dNLL':<9} | {'S15 dNLL':<9}")
+        print(f"{'Step':<8} | {'Cent':<5} | {'Lam':<5} | {'BaseNLL':<8} | {'SimOff':<7} | {mid_lbl + ' MaxR':<10} | {mid_lbl + ' MaxdNLL':<13} | {'S0 dNLL':<9} | {out_lbl:<9}")
         print("-" * 92)
         for r in results:
-            max_r_mid = max(r["grad_ratios"][6:14])
-            max_dnll_mid = max(r["shell_ablation_deltas"][6:14])
+            max_r_mid = max(r["grad_ratios"][mid_lo:mid_hi])
+            max_dnll_mid = max(r["shell_ablation_deltas"][mid_lo:mid_hi])
             print(
                 f"{r['step']:<8,} | {str(r['centralized']):<5} | {str(r['laminar']):<5} | "
                 f"{r['base_nll']:<8.4f} | {r['mean_offdiag_sim']:<7.4f} | {max_r_mid:<10.2e} | "
-                f"{max_dnll_mid:<+13.4f} | {r['shell_ablation_deltas'][0]:<+9.4f} | {r['shell_ablation_deltas'][15]:<+9.4f}"
+                f"{max_dnll_mid:<+13.4f} | {r['shell_ablation_deltas'][0]:<+9.4f} | {r['shell_ablation_deltas'][-1]:<+9.4f}"
             )
 
 

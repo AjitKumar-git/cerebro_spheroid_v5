@@ -2186,8 +2186,11 @@ def build_pretrain_eval_split(
 
     for name, stream_opener, ds_tag, weight in domain_configs:
         collected_texts: List[str] = []
+        est_tokens = 0
+        min_docs_needed = max(batch_size * num_batches, 8)
+        max_scan = max(batch_size * num_batches * 8, 512)
 
-        # 1. Online stream extraction
+        # 1. Online stream extraction (collect until we have enough unique tokens for all batches)
         try:
             it = stream_opener()
             scan_count = 0
@@ -2199,14 +2202,16 @@ def build_pretrain_eval_split(
                 elif isinstance(row, str):
                     text = row
                 if text and len(text.strip()) >= 200:
-                    collected_texts.append(text.strip())
-                if len(collected_texts) >= max(batch_size * num_batches, 64) or scan_count >= max(batch_size * num_batches * 2, 200):
+                    s = text.strip()
+                    collected_texts.append(s)
+                    est_tokens += max(1, len(s) // 4)
+                if (est_tokens >= int(target_tokens_needed * 1.1) and len(collected_texts) >= min_docs_needed) or scan_count >= max_scan:
                     break
         except Exception:
             pass
 
-        # 2. Local parquets extraction if present
-        if len(collected_texts) < batch_size:
+        # 2. Local parquets extraction if online stream did not supply enough tokens
+        if est_tokens < target_tokens_needed or len(collected_texts) < min_docs_needed:
             try:
                 if ds_tag == "code":
                     local_code = glob.glob(os.path.join(REPO_ROOT, "data", "*code*.parquet"))
@@ -2218,10 +2223,12 @@ def build_pretrain_eval_split(
                                 if col in tbl.column_names:
                                     for item in tbl[col].to_pylist():
                                         if item and len(item) > 200:
-                                            collected_texts.append(item.strip())
-                                            if len(collected_texts) >= max(batch_size, 64):
+                                            s = item.strip()
+                                            collected_texts.append(s)
+                                            est_tokens += max(1, len(s) // 4)
+                                            if est_tokens >= int(target_tokens_needed * 1.1) and len(collected_texts) >= min_docs_needed:
                                                 break
-                elif ds_tag == "broad_web":
+                elif ds_tag in ("broad_web", "edu_academic"):
                     local_val_path = os.path.join(REPO_ROOT, "data", "cerebro_v5_custom_dataset", "validation.parquet")
                     if os.path.exists(local_val_path):
                         import pyarrow.parquet as pq
@@ -2230,14 +2237,16 @@ def build_pretrain_eval_split(
                             if col in tbl.column_names:
                                 for item in tbl[col].to_pylist():
                                     if item and len(item) > 200:
-                                        collected_texts.append(item.strip())
-                                        if len(collected_texts) >= max(batch_size, 64):
+                                        s = item.strip()
+                                        collected_texts.append(s)
+                                        est_tokens += max(1, len(s) // 4)
+                                        if est_tokens >= int(target_tokens_needed * 1.1) and len(collected_texts) >= min_docs_needed:
                                             break
             except Exception:
                 pass
 
-        # 3. Authentic embedded fallbacks
-        if len(collected_texts) < batch_size and ds_tag in domain_fallbacks:
+        # 3. Authentic embedded fallbacks if still short on tokens or diversity
+        if (est_tokens < target_tokens_needed or len(collected_texts) < min_docs_needed) and ds_tag in domain_fallbacks:
             collected_texts.extend(domain_fallbacks[ds_tag])
 
         # Convert collected texts to unbroken contiguous token stream

@@ -1826,7 +1826,11 @@ def main(args=None):
                 pct_str = ", ".join(f"{d} {w*100:.0f}%" for d, w in weights_req.items())
                 desc = f"Pretrain Token-Based Mixture ({pct_str})"
             domains_req = list(weights_req.keys())
-            eval_num_batches = max(1, int(grad_accum) if "grad_accum" in locals() else max(1, int(getattr(args, "effective_batch_size", args.batch_size) // max(1, args.batch_size))))
+            eval_num_batches = max(
+                1,
+                int(getattr(args, "grad_accum", 1)),
+                int(getattr(args, "effective_batch_size", args.batch_size) // max(1, args.batch_size)),
+            )
             new_batches, new_domains, new_weights = build_pretrain_eval_split(
                 tokenizer=tokenizer,
                 batch_size=args.batch_size,
