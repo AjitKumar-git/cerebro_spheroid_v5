@@ -1291,6 +1291,19 @@ def main(args=None):
         resumed_cum_tokens = 0
         if "ckpt" in locals() and isinstance(ckpt, dict) and not getattr(args, "reset_step_counter", False):
             resumed_cum_tokens = int(ckpt.get("cumulative_tokens", 0))
+            if args.cloud_sync:
+                try:
+                    rt = fetch_remote_token_tracker(sync_model_name or args.preset, run_id=run_id, url=args.cloud_url, token=args.cloud_token)
+                    rt_cum = int(rt.get("cumulative_tokens", 0)) if isinstance(rt, dict) else 0
+                    if rt_cum <= 0:
+                        rt_model = fetch_remote_token_tracker(sync_model_name or args.preset, run_id=None, url=args.cloud_url, token=args.cloud_token)
+                        rt_cum = int(rt_model.get("cumulative_tokens", 0)) if isinstance(rt_model, dict) else 0
+                    if rt_cum > resumed_cum_tokens:
+                        resumed_cum_tokens = rt_cum
+                except Exception:
+                    pass
+            if start_step > 0 and resumed_cum_tokens < start_step * 32768:
+                resumed_cum_tokens = max(resumed_cum_tokens, int(start_step) * int(tokens_per_opt_step))
 
         remaining_budget = max(0.0, target_budget - float(resumed_cum_tokens))
 
@@ -1629,18 +1642,24 @@ def main(args=None):
         cumulative_padded_tokens = int(loaded_ckpt.get("cumulative_padded_tokens", 0))
         initial_lifetime_tokens = int(loaded_ckpt.get("lifetime_tokens", 0))
 
-        # Check website remote token tracker to prevent token regression on worker restart within the same run
+        # Check website remote token tracker to prevent token regression on worker restart
         if args.cloud_sync:
             try:
                 remote_tracker = fetch_remote_token_tracker(sync_model_name or args.preset, run_id=run_id, url=args.cloud_url, token=args.cloud_token)
-                if remote_tracker and isinstance(remote_tracker, dict):
-                    remote_cum = int(remote_tracker.get("cumulative_tokens", 0))
-                    remote_run = remote_tracker.get("run_id")
-                    if (not remote_run or remote_run == run_id) and remote_cum > cumulative_tokens:
-                        print(f"🌐 [cloud_sync] Restored persistent cumulative tokens from bioflo.in website ({run_id}): {remote_cum:,} tokens")
-                        cumulative_tokens = remote_cum
+                remote_cum = int(remote_tracker.get("cumulative_tokens", 0)) if isinstance(remote_tracker, dict) else 0
+                if remote_cum <= 0:
+                    model_tracker = fetch_remote_token_tracker(sync_model_name or args.preset, run_id=None, url=args.cloud_url, token=args.cloud_token)
+                    remote_cum = int(model_tracker.get("cumulative_tokens", 0)) if isinstance(model_tracker, dict) else 0
+                if remote_cum > cumulative_tokens:
+                    print(f"🌐 [cloud_sync] Restored persistent cumulative tokens from bioflo.in website: {remote_cum:,} tokens")
+                    cumulative_tokens = remote_cum
             except Exception:
                 pass
+        if start_step > 0 and cumulative_tokens < start_step * 32768:
+            est_tok = int(start_step) * int(tokens_per_opt_step)
+            if est_tok > cumulative_tokens:
+                print(f"🎯 [Token Recovery] Restored step-consistent cumulative tokens: {est_tok:,} ({est_tok/1e9:.3f}B) from Step {start_step:,}")
+                cumulative_tokens = est_tok
 
     lifetime_tokens = initial_lifetime_tokens + cumulative_tokens
     resumed_cum_tokens = cumulative_tokens
