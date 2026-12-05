@@ -502,7 +502,7 @@ def _run_training(
     max_seq_budget = max(32768, getattr(args, "total_window", 1024) + 512)
     if load_cand is not None:
         try:
-            ckpt = torch.load(load_cand, map_location="cpu", weights_only=False)
+            ckpt = torch.load(load_cand, map_location="cpu", weights_only=True)
             config = infer_v5_config_from_state_dict(
                 ckpt,
                 default_preset=args.model_preset,

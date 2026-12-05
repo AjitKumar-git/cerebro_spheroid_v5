@@ -514,7 +514,7 @@ def run_loss_tracker(
                                     preset_cfg = PRESETS_V5[model].copy()
                                     preset_cfg["vocab_size"] = tokenizer.vocab_size
                                     cached_model = CerebroSpheroidV5(ModelConfigV5(**preset_cfg))
-                                ckpt_dict = torch.load(scratch_ckpt, map_location="cpu", weights_only=False)
+                                ckpt_dict = torch.load(scratch_ckpt, map_location="cpu", weights_only=True)
                                 load_v5_checkpoint_into_torch(cached_model, ckpt_dict, verbose=False)
                                 eval_metrics = evaluate_checkpoint_loss(
                                     model=cached_model,

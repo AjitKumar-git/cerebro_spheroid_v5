@@ -40,18 +40,25 @@ if (isset($_SERVER['HTTP_AUTHORIZATION'])) {
 
 $token_provided = '';
 if (preg_match('/Bearer\s+(.*)$/i', $auth_header, $matches)) {
-    $token_provided = $matches[1];
-} elseif (isset($_REQUEST['token'])) {
-    $token_provided = $_REQUEST['token'];
+    $token_provided = trim($matches[1]);
 }
 
 $action = isset($_REQUEST['action']) ? $_REQUEST['action'] : 'status';
 $public_actions = ['dashboard', 'tracker', 'view', 'get_tokens', 'tokens'];
+$mutating_actions = ['save_config', 'save_tokens', 'record_tokens', 'save_loss_history', 'notify', 'start', 'training_start', 'upload_chunk', 'clear', 'reset'];
 
-if (!in_array($action, $public_actions) && (!is_string($token_provided) || !hash_equals($SECRET_TOKEN, $token_provided))) {
+if (!in_array($action, $public_actions, true) && (!is_string($token_provided) || $token_provided === '' || !hash_equals($SECRET_TOKEN, $token_provided))) {
     http_response_code(401);
     header('Content-Type: application/json');
-    echo json_encode(['error' => 'Unauthorized: Invalid or missing sync token']);
+    echo json_encode(['error' => 'Unauthorized: Invalid or missing Bearer sync token']);
+    exit;
+}
+
+if (in_array($action, $mutating_actions, true) && strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+    http_response_code(405);
+    header('Allow: POST');
+    header('Content-Type: application/json');
+    echo json_encode(['error' => 'Method Not Allowed: POST required for mutating action']);
     exit;
 }
 
@@ -59,8 +66,28 @@ if (!in_array($action, $public_actions) && (!is_string($token_provided) || !hash
 $storage_dir = __DIR__ . '/data';
 if (!is_dir($storage_dir)) {
     mkdir($storage_dir, 0755, true);
-    // Protect data directory from direct unauthenticated browser downloads
-    file_put_contents($storage_dir . '/.htaccess', "Order Deny,Allow\nDeny from all\n");
+    // Protect data directory from direct unauthenticated browser downloads (Apache 2.2 + 2.4)
+    file_put_contents(
+        $storage_dir . '/.htaccess',
+        "<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n    Order Deny,Allow\n    Deny from all\n</IfModule>\n"
+    );
+}
+
+function write_json_atomic($filepath, $data) {
+    $encoded = json_encode($data, JSON_PRETTY_PRINT);
+    if ($encoded === false) {
+        return false;
+    }
+    $tmp = $filepath . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
+    if (file_put_contents($tmp, $encoded, LOCK_EX) === false) {
+        @unlink($tmp);
+        return false;
+    }
+    if (!@rename($tmp, $filepath)) {
+        @unlink($tmp);
+        return false;
+    }
+    return true;
 }
 
 function normalize_model_name($model) {
@@ -159,7 +186,7 @@ if ($action === 'status') {
 if ($action === 'get_config' || $action === 'config') {
     header('Content-Type: application/json');
     $model = isset($_REQUEST['model']) ? normalize_model_name($_REQUEST['model']) : 'v5_small';
-    $device = isset($_REQUEST['device']) ? preg_replace('/[^a-zA-Z0-9_\-\.]/', '', $_REQUEST['device']) : 'default';
+    $device = isset($_REQUEST['device']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '_', $_REQUEST['device']) : 'default';
 
     $configs_file = $storage_dir . '/hardware_configs.json';
     $configs = (file_exists($configs_file) && filesize($configs_file) > 2) ? json_decode(file_get_contents($configs_file), true) : [];
@@ -209,7 +236,7 @@ if ($action === 'save_config') {
     }
 
     $model = isset($payload['model']) ? normalize_model_name($payload['model']) : 'v5_small';
-    $device = isset($payload['device']) ? preg_replace('/[^a-zA-Z0-9_\-\.]/', '', $payload['device']) : 'default';
+    $device = isset($payload['device']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '_', $payload['device']) : 'default';
 
     $batch_size = isset($payload['batch_size']) ? intval($payload['batch_size']) : 16;
     $remat = isset($payload['remat']) ? filter_var($payload['remat'], FILTER_VALIDATE_BOOLEAN) : true;
@@ -246,7 +273,7 @@ if ($action === 'save_config') {
     }
     $configs[$model][$device] = $entry;
 
-    file_put_contents($configs_file, json_encode($configs, JSON_PRETTY_PRINT));
+    write_json_atomic($configs_file, $configs);
 
     echo json_encode([
         'success' => true,
@@ -322,8 +349,8 @@ if ($action === 'save_tokens' || $action === 'record_tokens') {
         'timestamp' => time()
     ];
 
-    file_put_contents($run_tracker_file, json_encode($tracker_data, JSON_PRETTY_PRINT));
-    file_put_contents($latest_tracker_file, json_encode($tracker_data, JSON_PRETTY_PRINT));
+    write_json_atomic($run_tracker_file, $tracker_data);
+    write_json_atomic($latest_tracker_file, $tracker_data);
 
     // Update manifest
     $manifest_file = $storage_dir . '/manifest.json';
@@ -339,7 +366,7 @@ if ($action === 'save_tokens' || $action === 'record_tokens') {
         'updated_at' => date('c'),
     ];
     $manifest['token_tracker_' . $model . '_' . $run_id] = $manifest['token_tracker_' . $model];
-    file_put_contents($manifest_file, json_encode($manifest, JSON_PRETTY_PRINT));
+    write_json_atomic($manifest_file, $manifest);
 
     echo json_encode([
         'success' => true,
@@ -907,7 +934,7 @@ if ($action === 'dashboard' || $action === 'tracker' || $action === 'view') {
     </div>
 
     <script>
-        const CURRENT_MODEL = '<?php echo $model; ?>';
+        const CURRENT_MODEL = <?php echo json_encode($model, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP); ?>;
 
         function formatTokens(num) {
             if (!num || isNaN(num)) return '0.00 B';
@@ -1134,7 +1161,7 @@ if ($action === 'save_loss_history' || $action === 'save_loss' || $action === 'r
         $merged = array_slice($merged, -10000);
     }
 
-    file_put_contents($history_file, json_encode($merged, JSON_PRETTY_PRINT));
+    write_json_atomic($history_file, $merged);
 
     echo json_encode([
         'success' => true,
@@ -1175,7 +1202,7 @@ if ($action === 'notify' || $action === 'start' || $action === 'training_start')
         'started_at' => date('c'),
         'last_ping' => date('c'),
     ];
-    file_put_contents($manifest_file, json_encode($manifest, JSON_PRETTY_PRINT));
+    write_json_atomic($manifest_file, $manifest);
 
     // Send email alert to user so they know training has started
     $to = 'meajitsheoran@gmail.com';
@@ -1216,11 +1243,12 @@ if ($action === 'download') {
     $target_filename = get_model_filename($model, $type);
     $target_file = $storage_dir . '/' . $target_filename;
 
+    $norm_model = normalize_model_name($model);
     if (!file_exists($target_file)) {
         if ($model === 'gemma2cerebro' && file_exists($storage_dir . '/gemma2cerebro_latest.pt')) {
             $target_file = $storage_dir . '/gemma2cerebro_latest.pt';
-        } else {
-            // Fallback to legacy un-prefixed file if model-specific file does not exist yet
+        } elseif ($norm_model === '' || $norm_model === 'v5_small') {
+            // Legacy un-prefixed fallback is restricted strictly to root/v5_small to prevent cross-tier contamination
             $fallback = $storage_dir . '/' . $type . '.pt';
             if (file_exists($fallback)) {
                 $target_file = $fallback;
@@ -1230,10 +1258,21 @@ if ($action === 'download') {
                 echo json_encode(['error' => "Checkpoint {$target_filename} not found on server"]);
                 exit;
             }
+        } else {
+            http_response_code(404);
+            header('Content-Type: application/json');
+            echo json_encode(['error' => "Checkpoint {$target_filename} not found on server"]);
+            exit;
         }
     }
 
     $file_size = filesize($target_file);
+    if ($file_size === false || $file_size <= 0) {
+        http_response_code(404);
+        header('Content-Type: application/json');
+        echo json_encode(['error' => "Checkpoint {$target_filename} is empty"]);
+        exit;
+    }
 
     // Disable all active PHP output buffering to avoid server memory ballooning & throttling
     while (ob_get_level()) {
@@ -1252,12 +1291,17 @@ if ($action === 'download') {
     $start = 0;
     $end = $file_size - 1;
 
-    // Check for HTTP Range header
+    // Check for HTTP Range header with strict bounds validation
     if (isset($_SERVER['HTTP_RANGE'])) {
         if (preg_match('/bytes=\h*(\d+)-(\d*)[\D.*]?/i', $_SERVER['HTTP_RANGE'], $matches)) {
             $start = intval($matches[1]);
-            if (!empty($matches[2])) {
+            if ($matches[2] !== '') {
                 $end = min(intval($matches[2]), $file_size - 1);
+            }
+            if ($start < 0 || $start >= $file_size || $start > $end) {
+                http_response_code(416);
+                header("Content-Range: bytes */{$file_size}");
+                exit;
             }
             http_response_code(206);
             header("Content-Range: bytes {$start}-{$end}/{$file_size}");
@@ -1304,6 +1348,11 @@ if ($action === 'upload_chunk') {
 
     $chunk_index = isset($_POST['chunk_index']) ? intval($_POST['chunk_index']) : 0;
     $total_chunks = isset($_POST['total_chunks']) ? intval($_POST['total_chunks']) : 1;
+    if ($total_chunks < 1 || $total_chunks > 2000 || $chunk_index < 0 || $chunk_index >= $total_chunks) {
+        http_response_code(400);
+        echo json_encode(['error' => 'Invalid chunk_index or total_chunks range']);
+        exit;
+    }
     $step = isset($_POST['step']) ? intval($_POST['step']) : 0;
     $loss = isset($_POST['loss']) ? floatval($_POST['loss']) : 0.0;
     $source = isset($_POST['source']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '', $_POST['source']) : 'unknown';
@@ -1456,10 +1505,18 @@ if ($action === 'upload_chunk') {
     for ($i = 0; $i < $total_chunks; $i++) {
         $c_path = $parts_dir . '/' . $upload_id . '_chunk_' . $i . '.bin';
         $in_fp = fopen($c_path, 'rb');
-        if ($in_fp) {
-            stream_copy_to_stream($in_fp, $out_fp);
-            fclose($in_fp);
+        if (!$in_fp) {
+            fclose($out_fp);
+            @unlink($part_file);
+            flock($lock_fp, LOCK_UN);
+            fclose($lock_fp);
+            @unlink($assembly_lock);
+            http_response_code(500);
+            echo json_encode(['error' => "Failed to read chunk {$i} during assembly"]);
+            exit;
         }
+        stream_copy_to_stream($in_fp, $out_fp);
+        fclose($in_fp);
     }
     fclose($out_fp);
 
@@ -1475,15 +1532,19 @@ if ($action === 'upload_chunk') {
                 $za->close();
             }
         } else {
+            $part_size = filesize($part_file);
             $fh = fopen($part_file, 'rb');
-            if ($fh) {
+            if ($fh && $part_size >= 22) {
                 $head = fread($fh, 4);
-                fseek($fh, -65536, SEEK_END);
-                $tail = fread($fh, 65536);
+                $tail_len = min(65536, $part_size);
+                fseek($fh, -$tail_len, SEEK_END);
+                $tail = fread($fh, $tail_len);
                 fclose($fh);
                 if ($head === "PK\x03\x04" && strpos($tail, "PK\x05\x06") !== false) {
                     $is_valid_zip = true;
                 }
+            } elseif ($fh) {
+                fclose($fh);
             }
         }
         if (!$is_valid_zip) {
@@ -1549,7 +1610,7 @@ if ($action === 'upload_chunk') {
                 ];
             }
         }
-        file_put_contents($manifest_file, json_encode($manifest, JSON_PRETTY_PRINT));
+        write_json_atomic($manifest_file, $manifest);
 
         // Auto-record completed checkpoint into model loss history
         if (!empty($norm_m) && $step > 0 && $loss > 0) {
@@ -1572,7 +1633,7 @@ if ($action === 'upload_chunk') {
             ksort($h_by_step);
             $h_clean = array_values($h_by_step);
             if (count($h_clean) > 10000) $h_clean = array_slice($h_clean, -10000);
-            file_put_contents($h_file, json_encode($h_clean, JSON_PRETTY_PRINT));
+            write_json_atomic($h_file, $h_clean);
         }
 
         echo json_encode([
@@ -1634,7 +1695,7 @@ if ($action === 'clear' || $action === 'reset') {
         }
         foreach ($targets as $f) {
             if (file_exists($f)) {
-                unlink($f);
+                @unlink($f);
                 $deleted_files[] = basename($f);
             }
         }
@@ -1649,8 +1710,32 @@ if ($action === 'clear' || $action === 'reset') {
                 if (!empty($run_id)) {
                     unset($manifest['token_tracker_' . $model . '_' . $run_id]);
                 }
-                file_put_contents($manifest_file, json_encode($manifest, JSON_PRETTY_PRINT));
+                write_json_atomic($manifest_file, $manifest);
             }
+        }
+    } elseif ($clear_all) {
+        $patterns = [
+            $storage_dir . '/token_tracker_*.json',
+            $storage_dir . '/loss_history_*.json',
+            $storage_dir . '/active_session_*.json',
+        ];
+        if ($clear_checkpoints) {
+            $patterns[] = $storage_dir . '/*.pt';
+        }
+        foreach ($patterns as $pat) {
+            $matches = glob($pat);
+            if (is_array($matches)) {
+                foreach ($matches as $f) {
+                    if (is_file($f)) {
+                        @unlink($f);
+                        $deleted_files[] = basename($f);
+                    }
+                }
+            }
+        }
+        $manifest_file = $storage_dir . '/manifest.json';
+        if (file_exists($manifest_file)) {
+            write_json_atomic($manifest_file, []);
         }
     }
 
@@ -1666,4 +1751,5 @@ if ($action === 'clear' || $action === 'reset') {
 
 http_response_code(400);
 header('Content-Type: application/json');
-echo json_encode(['error' => "Unknown action '{$action}'"]);
+$safe_action = preg_replace('/[^a-zA-Z0-9_\-]/', '', (string)$action);
+echo json_encode(['error' => "Unknown action '{$safe_action}'"]);

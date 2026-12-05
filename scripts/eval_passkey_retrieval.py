@@ -226,7 +226,7 @@ def main():
         sys.exit(1)
 
     print(f"⚙️ Loading model checkpoint: {ckpt_path} onto {device}...")
-    raw = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    raw = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     cfg_d = raw.get("config", {})
     if isinstance(cfg_d, dict):
         valid_keys = set(ModelConfigV5.__dataclass_fields__.keys())

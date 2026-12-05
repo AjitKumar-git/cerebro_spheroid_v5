@@ -95,7 +95,7 @@ def run_test_suite(
     print("=" * 85)
 
     device = torch.device(device_str)
-    raw = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    raw = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     cfg = infer_v5_config_from_state_dict(raw, default_preset="v5_small")
     model = CerebroSpheroidV5(cfg).to(torch.bfloat16).to(device)
 

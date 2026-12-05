@@ -50,7 +50,7 @@ def load_chat_engine(checkpoint_path: str, device: torch.device):
         raise FileNotFoundError(f"Checkpoint not found at: {checkpoint_path}")
 
     print(f"\n🧠 Loading CerebroSpheroid V5 from: {os.path.basename(checkpoint_path)}...")
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     state = ckpt.get("model_state", ckpt.get("model", ckpt))
     cfg = infer_v5_config_from_state_dict(ckpt, default_preset="v5_small")
     # Preserve V5.1 architectural flags when loading V5.1 / v5_micro / sync-cascade checkpoints
@@ -253,7 +253,8 @@ def interactive_chat_loop(checkpoint_path: str, thinking_cycles: int = 4, temper
     print("🧠 CEREBROSPHEROID V5: INTERACTIVE LOCAL CHAT TERMINAL")
     print("=" * 80)
     print(f"  • Model Checkpoint   : {os.path.basename(checkpoint_path)}")
-    print(f"  • Training Milestone : Step {step:,} | Loss: {loss:.4f} | Eval Loss: {eval_loss:.4f}")
+    step_str = f"{step:,}" if isinstance(step, (int, float)) else str(step)
+    print(f"  • Training Milestone : Step {step_str} | Loss: {loss:.4f} | Eval Loss: {eval_loss:.4f}")
     print(f"  • Spheroid Manifold  : {cfg.num_shells} concentric shells | Surface: {cfg.surface_dim}D | Radial: {cfg.radial_dim}D")
     print(f"  • Subconscious Passes: {session.thinking_cycles} cycles/token (Deliberation Engine)")
     print(f"  • Hardware Device    : {device} ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'})")
@@ -352,7 +353,7 @@ def interactive_chat_loop(checkpoint_path: str, thinking_cycles: int = 4, temper
             # 2. Non-Conversational Action Execution (<act>: Coding, Calculator, SQL, Tools, Diagrams)
             act_category = "Action"
             if parsed.get("tool_calls"):
-                for act in parsed["tool_calls"]:
+                for act_idx, act in enumerate(parsed["tool_calls"]):
                     act_lower = act.lower().strip()
                     if any(act_lower.startswith(p) for p in ("calculator:", "calc:", "math:")):
                         title = "Calculator Action (<act>)"
@@ -390,7 +391,7 @@ def interactive_chat_loop(checkpoint_path: str, thinking_cycles: int = 4, temper
                         print(f"│  {line}")
                     from src.tools.tool_dispatcher import execute_action
                     cached_results = parsed.get("tool_results") or []
-                    tool_res = cached_results[0] if cached_results else execute_action(act)
+                    tool_res = cached_results[act_idx] if act_idx < len(cached_results) else execute_action(act)
                     if tool_res and tool_res != act and not tool_res.startswith("[Tool Error"):
                         print(f"│  ↳ 🔬 Result: {tool_res}")
                     print(f"└{'─' * 79}")

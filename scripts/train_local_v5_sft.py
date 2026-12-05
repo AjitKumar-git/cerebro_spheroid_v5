@@ -209,7 +209,7 @@ def run_local_sft(
 
     # 2. Load Model
     print(f"\n🚀 Loading weights from: {load_ckpt_path}...")
-    ckpt = torch.load(load_ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(load_ckpt_path, map_location="cpu", weights_only=True)
     cfg = infer_v5_config_from_state_dict(ckpt)
     model = CerebroSpheroidV5(config=cfg).to(device)
     load_v5_checkpoint_into_torch(model, ckpt)

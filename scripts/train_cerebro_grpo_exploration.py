@@ -228,7 +228,7 @@ def setup_model_and_tokenizer(
     state = None
     if model_path and os.path.exists(model_path):
         print(f"⏳ Loading policy checkpoint from: {model_path}")
-        ckpt = torch.load(model_path, map_location="cpu", weights_only=False)
+        ckpt = torch.load(model_path, map_location="cpu", weights_only=True)
         cfg = ckpt.get("config")
         state = ckpt.get("model_state", ckpt.get("model", ckpt))
         if cfg is None or not hasattr(cfg, "surface_dim"):

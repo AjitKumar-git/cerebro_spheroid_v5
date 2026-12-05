@@ -50,19 +50,25 @@ def _read_token_from_env_file(filepath: str) -> Optional[str]:
 
 def fetch_hf_token_from_website(url: Optional[str] = None, sync_token: Optional[str] = None) -> Optional[str]:
     """Dynamically fetches HF token from centralized bioflo.in website vault."""
+    import urllib.parse
     import urllib.request
     import json
     try:
-        from src.cloud_sync import get_sync_token, DEFAULT_URL
+        from src.cloud_sync import get_sync_token, DEFAULT_URL, _safe_urlopen
         endpoint = url or DEFAULT_URL
+        parsed = urllib.parse.urlparse(endpoint)
+        if parsed.scheme not in ("https", "http") or not parsed.netloc:
+            return None
         token = get_sync_token(sync_token)
+        if not token:
+            return None
         req_url = f"{endpoint}?action=get_config&model=v5_small&device=backup_hf_token"
         req = urllib.request.Request(
             req_url,
             headers={"Authorization": f"Bearer {token}", "User-Agent": "CerebroV5HFUtils/1.0"}
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode())
+        with _safe_urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
             hf_tok = data.get("config", {}).get("dtype", "")
             return _clean_token(hf_tok)
     except Exception:
@@ -164,6 +170,7 @@ def setup_hf_token(explicit_token: Optional[str] = None, verbose: bool = True) -
 
     if token:
         os.environ["HF_TOKEN"] = token
+        os.environ["HUGGINGFACE_HUB_TOKEN"] = token
         os.environ["HUGGING_FACE_HUB_TOKEN"] = token
         try:
             from huggingface_hub import login
@@ -172,8 +179,7 @@ def setup_hf_token(explicit_token: Optional[str] = None, verbose: bool = True) -
             pass
 
         if verbose:
-            masked = f"{token[:3]}...{token[-4:]}" if len(token) > 8 else "***"
-            print(f"🔑 Hugging Face Hub token verified and active (token: {masked})")
+            print("🔑 Hugging Face Hub token verified and active (token: ***)")
         return token
 
     if verbose:

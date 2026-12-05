@@ -24,7 +24,7 @@ def analyze_model_weights(model_path, label):
         print(f"❌ File not found: {model_path}")
         return None
 
-    ckpt = torch.load(model_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(model_path, map_location="cpu", weights_only=True)
     state = ckpt.get("model_state", ckpt.get("model", ckpt))
     cfg = infer_v5_config_from_state_dict(ckpt)
 
@@ -220,13 +220,13 @@ def print_comparison_report(results):
 
 if __name__ == "__main__":
     checkpoints = [
-        ("/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_latest_step900k.pt", "Native V5 Pretrained (900k)"),
-        ("/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_sft_best.pt", "Native V5 SFT Best (100)"),
-        ("/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_best_step911k.pt", "Native V5 Website Best (911.6k)"),
-        ("/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_latest_step920k.pt", "Native V5 Website Latest (920.5k)"),
-        ("/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_qwen_0_5b_uwbl_scm.pt", "Converted Qwen (UWBL SCM)"),
-        ("/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_qwen_0_5b_converged.pt", "Converted Qwen (Converged)"),
-        ("/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_smollm_converged.pt", "Converted SmolLM (Converged)"),
+        ("checkpoints/v5_small_latest_step900k.pt", "Native V5 Pretrained (900k)"),
+        ("checkpoints/v5_small_sft_best.pt", "Native V5 SFT Best (100)"),
+        ("checkpoints/v5_small_best_step911k.pt", "Native V5 Website Best (911.6k)"),
+        ("checkpoints/v5_small_latest_step920k.pt", "Native V5 Website Latest (920.5k)"),
+        ("checkpoints/v5_qwen_0_5b_uwbl_scm.pt", "Converted Qwen (UWBL SCM)"),
+        ("checkpoints/v5_qwen_0_5b_converged.pt", "Converted Qwen (Converged)"),
+        ("checkpoints/v5_small_smollm_converged.pt", "Converted SmolLM (Converged)"),
     ]
 
     all_res = []

@@ -81,7 +81,7 @@ def expand_v5_small_to_compact(
     print(f"  Output Seed Checkpoint  : {output_path}")
 
     # 1. Load small checkpoint
-    small_raw = torch.load(small_ckpt_path, map_location="cpu", weights_only=False)
+    small_raw = torch.load(small_ckpt_path, map_location="cpu", weights_only=True)
     small_sd = small_raw.get("model_state", small_raw.get("model", small_raw))
 
     # Convert JAX keys if needed

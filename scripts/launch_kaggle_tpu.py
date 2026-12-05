@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -66,9 +67,17 @@ def get_kernel_status(slug: str = KERNEL_SLUG) -> str:
     return "UNKNOWN"
 
 
+def _validate_ntfy_topic(topic: str) -> str:
+    cleaned = (topic or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", cleaned):
+        raise ValueError(f"Invalid ntfy.sh topic name: {topic!r}")
+    return cleaned
+
+
 def read_ntfy_events(topic: str, since: int):
     try:
-        url = f"https://ntfy.sh/{topic}/json?poll=1&since={since}"
+        safe_topic = urllib.parse.quote(_validate_ntfy_topic(topic), safe="")
+        url = f"https://ntfy.sh/{safe_topic}/json?poll=1&since={int(since)}"
         with urllib.request.urlopen(url, timeout=10) as resp:
             body = resp.read().decode("utf-8")
     except Exception:

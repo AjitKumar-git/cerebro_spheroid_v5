@@ -34,7 +34,9 @@ def fetch_hf_token_from_website() -> str:
     if env_token and env_token.strip().startswith("hf_"):
         return env_token.strip()
 
-    sync_token = os.environ.get("BIOFLO_SYNC_TOKEN") or os.environ.get("CEREBRO_SYNC_TOKEN") or "CerebroSpheroid_Sync_Secure_2026"
+    sync_token = os.environ.get("BIOFLO_SYNC_TOKEN") or os.environ.get("CEREBRO_SYNC_TOKEN") or ""
+    if not sync_token:
+        return None
     url = "https://bioflo.in/api/cerebro/sync.php?action=get_config&model=v5_small&device=backup_hf_token"
     try:
         req = urllib.request.Request(

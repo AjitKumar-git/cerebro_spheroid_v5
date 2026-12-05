@@ -24,17 +24,29 @@ import ast
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
 from enum import IntEnum
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from src.spheroid_v5 import CerebroSpheroidV5, ModelConfigV5, RMSNorm
+    _TORCH_AVAILABLE = True
+except ImportError:
+    torch = None  # type: ignore[assignment]
+    nn = None  # type: ignore[assignment]
+    F = None  # type: ignore[assignment]
+    CerebroSpheroidV5 = Any  # type: ignore[assignment,misc]
+    ModelConfigV5 = Any  # type: ignore[assignment,misc]
+    RMSNorm = Any  # type: ignore[assignment,misc]
+    _TORCH_AVAILABLE = False
 
-from src.spheroid_v5 import CerebroSpheroidV5, ModelConfigV5, RMSNorm
+_ModuleBase = nn.Module if _TORCH_AVAILABLE else object
 
 
 class ActionType(IntEnum):
@@ -57,13 +69,15 @@ ACTION_NAMES = {
 }
 
 
-class ToolActionHead(nn.Module):
+class ToolActionHead(_ModuleBase):
     """
     Cortical Action Classifier Head.
     Predicts discrete action dispatch directly from Cortical Mantle state (Shell K-1).
     """
 
     def __init__(self, surface_dim: int, num_actions: int = len(ActionType)):
+        if not _TORCH_AVAILABLE:
+            raise ImportError("PyTorch is required to instantiate ToolActionHead.")
         super().__init__()
         self.norm = RMSNorm(surface_dim)
         self.fc = nn.Linear(surface_dim, num_actions, bias=True)
@@ -95,23 +109,70 @@ class SandboxedToolExecutor:
         "HUGGING_FACE_HUB_TOKEN",
         "BIOFLO_SYNC_TOKEN",
         "CEREBRO_SYNC_TOKEN",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
     )
+    _SENSITIVE_ENV_SUFFIXES = ("_TOKEN", "_API_KEY", "_SECRET", "_SECRET_KEY", "_PASSWORD", "_CREDENTIAL")
+    _ALLOWED_SHELL_BINARIES = frozenset({
+        "echo", "pwd", "ls", "cat", "head", "tail", "wc", "grep",
+        "date", "uname", "whoami", "basename", "dirname", "sort", "uniq",
+        "git",
+    })
+    _BLOCKED_GIT_SUBCOMMANDS = frozenset({
+        "push", "reset", "clean", "checkout", "rebase", "merge", "config", "remote", "filter-branch",
+    })
+    _SHELL_META_TOKENS = (";", "&&", "||", "|", "`", "$(", ">", "<", "\n", "\r")
+    _MAX_AST_NODES = 128
+    _MAX_EXPONENT = 1000
+    _MAX_ABS_VALUE = 1e100
+    _MAX_WRITE_BYTES = 1_048_576  # 1 MiB safety cap
 
     def __init__(self, workspace_root: Optional[str] = None):
         self.workspace_root = os.path.abspath(workspace_root or os.getcwd())
 
     def _sanitized_env(self) -> Dict[str, str]:
-        return {k: v for k, v in os.environ.items() if k not in self._SENSITIVE_ENV_KEYS}
+        return {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() not in self._SENSITIVE_ENV_KEYS
+            and not k.upper().endswith(self._SENSITIVE_ENV_SUFFIXES)
+        }
 
     def execute_bash(self, command: str, timeout: int = 15) -> str:
-        """Runs a shell command safely with timeout and secret-stripped environment."""
-        clean_cmd = command.strip().strip("`").strip()
-        if clean_cmd.startswith("bash"):
-            clean_cmd = clean_cmd[4:].strip()
+        """Runs an allowlisted command safely without shell interpolation."""
+        clean_cmd = str(command or "").strip().strip("`").strip()
+        if clean_cmd.startswith("bash "):
+            clean_cmd = clean_cmd[5:].strip()
+        if not clean_cmd:
+            return "[Blocked Command: Empty command]"
+
+        for meta in self._SHELL_META_TOKENS:
+            if meta in clean_cmd:
+                return f"[Blocked Command: Shell operator '{meta}' is not permitted]"
+
+        try:
+            argv = shlex.split(clean_cmd)
+        except ValueError as e:
+            return f"[Blocked Command: Malformed command syntax ({e})]"
+
+        if not argv:
+            return "[Blocked Command: Empty command]"
+
+        binary = os.path.basename(argv[0])
+        if binary not in self._ALLOWED_SHELL_BINARIES:
+            return f"[Blocked Command: Executable '{binary}' is not in the sandbox allowlist]"
+        if binary == "git" and len(argv) > 1 and argv[1] in self._BLOCKED_GIT_SUBCOMMANDS:
+            return f"[Blocked Command: 'git {argv[1]}' is not permitted in sandbox]"
+
         try:
             res = subprocess.run(
-                clean_cmd,
-                shell=True,
+                argv,
+                shell=False,
                 check=False,
                 cwd=self.workspace_root,
                 env=self._sanitized_env(),
@@ -154,12 +215,24 @@ class SandboxedToolExecutor:
         except Exception as e:
             return f"[Python Error: {e}]"
 
+    def _resolve_confined_path(self, path: str) -> Optional[str]:
+        """Resolves a relative path strictly inside workspace_root, rejecting traversal or symlinks outside root."""
+        clean_path = str(path or "").strip().strip("\"'").strip()
+        if not clean_path or "\x00" in clean_path or os.path.isabs(clean_path):
+            return None
+        root_real = os.path.realpath(self.workspace_root)
+        candidate = os.path.realpath(os.path.join(root_real, clean_path))
+        if os.path.commonpath([root_real, candidate]) != root_real:
+            return None
+        if candidate == root_real:
+            return None
+        return candidate
+
     def execute_file_read(self, path: str, max_chars: int = 2000) -> str:
         """Reads content of a local file strictly confined within workspace_root."""
         clean_path = path.strip().strip("\"'").strip()
-        root_real = os.path.realpath(self.workspace_root)
-        full_path = os.path.realpath(os.path.join(root_real, clean_path))
-        if os.path.commonpath([root_real, full_path]) != root_real or not os.path.isfile(full_path):
+        full_path = self._resolve_confined_path(clean_path)
+        if not full_path or not os.path.isfile(full_path):
             return f"[Access Denied / Not Found: {clean_path}]"
         try:
             with open(full_path, "r", encoding="utf-8", errors="replace") as f:
@@ -168,34 +241,92 @@ class SandboxedToolExecutor:
         except Exception as e:
             return f"[File Read Error: {e}]"
 
+    def execute_file_write(self, path: str, content: str) -> str:
+        """Writes UTF-8 text strictly confined within workspace_root with a size cap."""
+        clean_path = str(path or "").strip().strip("\"'").strip()
+        full_path = self._resolve_confined_path(clean_path)
+        if not full_path:
+            return f"[Access Denied: Path '{clean_path}' escapes workspace root]"
+        data = str(content)
+        encoded = data.encode("utf-8")
+        if len(encoded) > self._MAX_WRITE_BYTES:
+            return f"[File Write Error: Payload exceeds {self._MAX_WRITE_BYTES} byte limit]"
+        try:
+            parent_dir = os.path.dirname(full_path)
+            root_real = os.path.realpath(self.workspace_root)
+            if os.path.commonpath([root_real, os.path.realpath(parent_dir)]) != root_real:
+                return f"[Access Denied: Parent directory escapes workspace root]"
+            os.makedirs(parent_dir, exist_ok=True)
+            with open(full_path, "w", encoding="utf-8") as f:
+                f.write(data)
+            return f"[Wrote {len(encoded)} bytes to {clean_path}]"
+        except Exception as e:
+            return f"[File Write Error: {e}]"
+
+    @classmethod
+    def _eval_math_ast(cls, node: ast.AST, safe_funcs: Dict[str, Any]) -> Union[int, float]:
+        """Pure recursive AST evaluator with strict resource bounds (no eval())."""
+        if isinstance(node, ast.Expression):
+            return cls._eval_math_ast(node.body, safe_funcs)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+                return node.value
+            raise ValueError(f"Unsupported constant type: {type(node.value).__name__}")
+        if isinstance(node, ast.UnaryOp):
+            operand = cls._eval_math_ast(node.operand, safe_funcs)
+            if isinstance(node.op, ast.UAdd):
+                return +operand
+            if isinstance(node.op, ast.USub):
+                return -operand
+            raise ValueError(f"Unsupported unary operator: {type(node.op).__name__}")
+        if isinstance(node, ast.BinOp):
+            left = cls._eval_math_ast(node.left, safe_funcs)
+            right = cls._eval_math_ast(node.right, safe_funcs)
+            if isinstance(node.op, ast.Add):
+                val = left + right
+            elif isinstance(node.op, ast.Sub):
+                val = left - right
+            elif isinstance(node.op, ast.Mult):
+                val = left * right
+            elif isinstance(node.op, ast.Div):
+                val = left / right
+            elif isinstance(node.op, ast.FloorDiv):
+                val = left // right
+            elif isinstance(node.op, ast.Mod):
+                val = left % right
+            elif isinstance(node.op, ast.Pow):
+                if abs(right) > cls._MAX_EXPONENT:
+                    raise ValueError(f"Exponent exceeds safe limit ({cls._MAX_EXPONENT})")
+                if abs(left) > 1e12 and abs(right) > 10:
+                    raise ValueError("Base/exponent combination exceeds safe limit")
+                val = left ** right
+            else:
+                raise ValueError(f"Unsupported binary operator: {type(node.op).__name__}")
+            if isinstance(val, (int, float)) and abs(val) > cls._MAX_ABS_VALUE:
+                raise ValueError("Result exceeds safe numeric magnitude")
+            return val
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in safe_funcs:
+                raise ValueError("Unauthorized function call")
+            if node.keywords:
+                raise ValueError("Keyword arguments are not supported in calculator")
+            args = [cls._eval_math_ast(a, safe_funcs) for a in node.args]
+            fn = safe_funcs[node.func.id]
+            if node.func.id == "pow" and len(args) >= 2 and abs(args[1]) > cls._MAX_EXPONENT:
+                raise ValueError(f"Exponent exceeds safe limit ({cls._MAX_EXPONENT})")
+            val = fn(*args)
+            if isinstance(val, (int, float)) and abs(val) > cls._MAX_ABS_VALUE:
+                raise ValueError("Result exceeds safe numeric magnitude")
+            return val
+        raise ValueError(f"Unsafe calculator expression: {type(node).__name__}")
+
     def execute_calculator(self, expression: str) -> str:
-        """Safely evaluates arithmetic expressions using AST parsing."""
-        clean_expr = expression.strip().replace("=", "").strip()
+        """Safely evaluates arithmetic expressions using a bounded pure-AST interpreter."""
+        clean_expr = str(expression).strip().replace("=", "").strip()
+        if len(clean_expr) > 512:
+            return "[Calculator Error: Expression exceeds maximum length]"
         try:
             node = ast.parse(clean_expr, mode="eval")
-            # Only allow safe arithmetic AST nodes
-            allowed_nodes = (
-                ast.Expression,
-                ast.BinOp,
-                ast.UnaryOp,
-                ast.Constant,
-                ast.Add,
-                ast.Sub,
-                ast.Mult,
-                ast.Div,
-                ast.FloorDiv,
-                ast.Mod,
-                ast.Pow,
-                ast.USub,
-                ast.UAdd,
-                ast.Call,
-                ast.Name,
-                ast.Load,
-            )
-            # Add backwards-compatibility for older Python versions if ast.Num exists
-            if hasattr(ast, "Num"):
-                allowed_nodes = allowed_nodes + (getattr(ast, "Num"),)
-
             safe_funcs = {
                 "min": min,
                 "max": max,
@@ -203,14 +334,11 @@ class SandboxedToolExecutor:
                 "round": round,
                 "pow": pow,
             }
+            nodes = list(ast.walk(node))
+            if len(nodes) > self._MAX_AST_NODES:
+                return f"[Calculator Error: Expression complexity exceeds limit ({self._MAX_AST_NODES} nodes)]"
 
-            for subnode in ast.walk(node):
-                if not isinstance(subnode, allowed_nodes):
-                    return f"[Error: Unsafe calculator expression: {type(subnode).__name__}]"
-                if isinstance(subnode, ast.Name) and subnode.id not in safe_funcs:
-                    return f"[Error: Unauthorized identifier '{subnode.id}']"
-
-            result = eval(compile(node, "<calc>", "eval"), {"__builtins__": safe_funcs})
+            result = self._eval_math_ast(node, safe_funcs)
             if isinstance(result, float) and result.is_integer():
                 result = int(result)
             return str(result)
@@ -225,6 +353,14 @@ class SandboxedToolExecutor:
             return self.execute_python(argument)
         elif action == ActionType.FILE_READ:
             return self.execute_file_read(argument)
+        elif action == ActionType.FILE_WRITE:
+            try:
+                payload = json.loads(argument)
+                if isinstance(payload, dict) and "path" in payload:
+                    return self.execute_file_write(str(payload["path"]), str(payload.get("content", "")))
+            except Exception:
+                pass
+            return "[File Write Error: Expected JSON object with 'path' and 'content']"
         elif action == ActionType.CALCULATOR:
             return self.execute_calculator(argument)
         elif action == ActionType.CHAT:
@@ -367,7 +503,7 @@ def execute_agentic_tool(tool_str: str, workspace_root: Optional[str] = None) ->
 
 
 
-class AgenticSpheroidHarness(nn.Module):
+class AgenticSpheroidHarness(_ModuleBase):
     """
     Agentic Spheroid Execution Engine:
     Wraps CerebroSpheroidV5 with:
@@ -377,6 +513,8 @@ class AgenticSpheroidHarness(nn.Module):
     """
 
     def __init__(self, model: CerebroSpheroidV5, workspace_root: Optional[str] = None):
+        if not _TORCH_AVAILABLE:
+            raise ImportError("PyTorch is required to instantiate AgenticSpheroidHarness.")
         super().__init__()
         self.model = model
         self.surface_dim = model.config.surface_dim

@@ -27,7 +27,7 @@ def analyze_checkpoint(path: str) -> None:
     print(f"WEIGHT DISTRIBUTION & SHELL TOPOLOGY: {path}")
     print("=" * 80)
 
-    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)
     state = ckpt.get("model_state", ckpt.get("model", ckpt))
     step = ckpt.get("step", "?")
     loss = ckpt.get("loss", "?")

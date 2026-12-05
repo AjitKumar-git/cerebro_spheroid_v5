@@ -173,7 +173,7 @@ def audit_checkpoint(ckpt_path: str):
         print(f"❌ File not found: {ckpt_path}")
         return
     
-    ckpt = torch.load(ckpt_path, map_location="cpu")
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     step = ckpt.get("step", "N/A")
     loss = ckpt.get("loss", "N/A")
     eval_loss = ckpt.get("eval_loss", "N/A")

@@ -113,7 +113,7 @@ def expand_v5_small_to_compact(
     print(f"  Output Seed Checkpoint  : {output_seed_path}")
 
     # Load small checkpoint
-    small_raw = torch.load(small_ckpt_path, map_location="cpu", weights_only=False)
+    small_raw = torch.load(small_ckpt_path, map_location="cpu", weights_only=True)
     small_sd = small_raw.get("model_state", small_raw.get("model", small_raw))
 
     # Convert JAX keys if needed
@@ -421,7 +421,7 @@ def run_pretraining(
 
     if os.path.exists(latest_ckpt_path):
         print(f"🔄 Auto-resuming from existing pretraining checkpoint: {latest_ckpt_path}")
-        raw = torch.load(latest_ckpt_path, map_location="cpu", weights_only=False)
+        raw = torch.load(latest_ckpt_path, map_location="cpu", weights_only=True)
         with open(compact_config) as f:
             raw_cfg = json.load(f)
         valid_keys = {k: v for k, v in raw_cfg.items() if k in ModelConfigV5.__dataclass_fields__}

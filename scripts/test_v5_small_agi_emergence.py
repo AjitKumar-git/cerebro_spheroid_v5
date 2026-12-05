@@ -160,7 +160,7 @@ BENCHMARK_BATTERY = [
 
 
 def load_model_instance(ckpt_path: str, device: torch.device):
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     cfg = infer_v5_config_from_state_dict(ckpt, default_preset="v5_small")
     model = CerebroSpheroidV5(config=cfg)
     loaded, total = load_v5_checkpoint_into_torch(model, ckpt, verbose=False)

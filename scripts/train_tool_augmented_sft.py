@@ -86,7 +86,7 @@ def setup_model(
 
     if not os.path.isabs(checkpoint_path) and not os.path.exists(checkpoint_path):
         checkpoint_path = os.path.join(WORKSPACE_ROOT, checkpoint_path)
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     state = ckpt.get("model_state", ckpt.get("model", ckpt))
 
     cfg_dict = PRESETS_V5["v5_small"].copy()

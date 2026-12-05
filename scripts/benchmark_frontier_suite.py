@@ -313,7 +313,7 @@ def run_frontier_benchmark(
     cfg.use_sensory_self_attn = True
 
     model = CerebroSpheroidV5(cfg)
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     raw_s = ckpt.get("model_state", ckpt.get("state_dict", ckpt.get("model", ckpt)))
     state = raw_s if isinstance(raw_s, dict) else ckpt.get("model_state", ckpt)
     step = ckpt.get("step", "unknown")

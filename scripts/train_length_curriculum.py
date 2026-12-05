@@ -142,7 +142,7 @@ def run_length_curriculum(
 
         # 2. Evaluate Passkey Retrieval on Stage Checkpoint
         print(f"\n🔍 Evaluating Passkey Matrix for Stage {s_num} Checkpoint: {stage_ckpt}...")
-        raw = torch.load(stage_ckpt, map_location="cpu", weights_only=False)
+        raw = torch.load(stage_ckpt, map_location="cpu", weights_only=True)
         cfg = infer_v5_config_from_state_dict(raw)
         cfg.use_rope = True
         eval_model = CerebroSpheroidV5(cfg)

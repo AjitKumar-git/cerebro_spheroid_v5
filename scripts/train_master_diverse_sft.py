@@ -205,7 +205,7 @@ def train_master_diverse_sft(
 
     # 3. Load Model
     print(f"\n🧠 Loading Base Model from {base_checkpoint}...")
-    ckpt = torch.load(base_checkpoint, map_location="cpu", weights_only=False)
+    ckpt = torch.load(base_checkpoint, map_location="cpu", weights_only=True)
     config = infer_v5_config_from_state_dict(ckpt, default_preset="v5_small", vocab_size_override=vocab_size)
     model = CerebroSpheroidV5(config).to(device)
     load_v5_checkpoint_into_torch(model, ckpt, verbose=False)

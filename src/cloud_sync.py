@@ -73,7 +73,7 @@ def _get_resilient_ssl_context() -> ssl.SSLContext:
 _RESILIENT_SSL_CTX = _get_resilient_ssl_context()
 
 def _safe_urlopen(req: urllib.request.Request, timeout: int = 30):
-    """Executes urllib.request.urlopen with robust SSL context, automatic retry, and unverified fallback."""
+    """Executes urllib.request.urlopen with verified TLS context and automatic transient retry."""
     for attempt in range(4):
         try:
             return urllib.request.urlopen(req, timeout=timeout, context=_RESILIENT_SSL_CTX)
@@ -83,20 +83,20 @@ def _safe_urlopen(req: urllib.request.Request, timeout: int = 30):
                 raise
             time.sleep(0.5 * (1.5 ** attempt))
 
-DEFAULT_SYNC_TOKEN = os.environ.get("BIOFLO_SYNC_TOKEN", os.environ.get("CEREBRO_SYNC_TOKEN", "CerebroSpheroid_Sync_Secure_2026"))
+DEFAULT_SYNC_TOKEN = os.environ.get("BIOFLO_SYNC_TOKEN", os.environ.get("CEREBRO_SYNC_TOKEN", ""))
 
 
 def get_sync_token(token: Optional[str] = None, fail_closed: bool = False) -> str:
-    """Retrieves sync token from argument, environment variables, local secret store, or default website vault."""
+    """Retrieves sync token from argument, environment variables, or local secret store (never hardcoded)."""
     if token:
         return token
-    tok = os.environ.get("BIOFLO_SYNC_TOKEN", os.environ.get("CEREBRO_SYNC_TOKEN", ""))
+    tok = os.environ.get("BIOFLO_SYNC_TOKEN") or os.environ.get("CEREBRO_SYNC_TOKEN") or ""
     if tok:
         return tok
     for p in (os.path.expanduser("~/.bioflo_token"), os.path.expanduser("~/.cerebro_token")):
         if os.path.exists(p):
             try:
-                with open(p, "r") as f:
+                with open(p, "r", encoding="utf-8") as f:
                     t = f.read().strip()
                     if t:
                         return t
@@ -104,7 +104,7 @@ def get_sync_token(token: Optional[str] = None, fail_closed: bool = False) -> st
                 pass
     if fail_closed:
         raise ValueError("Missing sync token: neither BIOFLO_SYNC_TOKEN, CEREBRO_SYNC_TOKEN, nor token file found.")
-    return DEFAULT_SYNC_TOKEN
+    return ""
 
 
 DEFAULT_URL = os.environ.get("BIOFLO_SYNC_URL", "https://bioflo.in/api/cerebro/sync.php")
@@ -128,7 +128,8 @@ def normalize_model_name(model: Optional[str]) -> Optional[str]:
 _IN_FLIGHT_UPLOADS: Dict[str, int] = {}
 _IN_FLIGHT_UPLOAD_TIMES: Dict[str, float] = {}
 _LAST_BEST_UPLOAD_TIME: float = 0.0
-_BEST_COOLDOWN_SECONDS: float = 300.0  # 5 minutes minimum between best.pt uploads
+_LAST_BEST_UPLOAD_TIMES: Dict[str, float] = {}
+_BEST_COOLDOWN_SECONDS: float = 300.0  # 5 minutes minimum between best.pt uploads per slot
 _UPLOAD_LOCK = threading.Lock()
 _ACTIVE_UPLOAD_THREADS: list = []
 
@@ -162,11 +163,11 @@ def check_remote_manifest(
     """Queries bioflo.in to retrieve checkpoint status, step numbers, and loss metrics for model tier."""
     model = normalize_model_name(model)
     sync_url = url or DEFAULT_URL
-    sync_token = token or DEFAULT_TOKEN
+    sync_token = get_sync_token(token)
 
     req_url = f"{sync_url}?action=status"
     if model:
-        req_url += f"&model={model}"
+        req_url += f"&model={urllib.parse.quote(str(model))}"
 
     req = urllib.request.Request(
         req_url,
@@ -257,13 +258,13 @@ def pull_checkpoint(
     Returns True if successfully downloaded and integrity verified.
     """
     sync_url = url or DEFAULT_URL
-    sync_token = token or DEFAULT_TOKEN
+    sync_token = get_sync_token(token)
     model = normalize_model_name(model)
 
     os.makedirs(os.path.dirname(os.path.abspath(local_dest)), exist_ok=True)
-    download_url = f"{sync_url}?action=download&type={target_type}"
+    download_url = f"{sync_url}?action=download&type={urllib.parse.quote(str(target_type))}"
     if model:
-        download_url += f"&model={model}"
+        download_url += f"&model={urllib.parse.quote(str(model))}"
     tmp_dest = local_dest + ".part"
 
     try:
@@ -295,7 +296,7 @@ def pull_checkpoint(
                 ranges.append((start, end))
                 start = end + 1
 
-            fd = os.open(tmp_dest, os.O_CREAT | os.O_RDWR | os.O_TRUNC)
+            fd = os.open(tmp_dest, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o644)
             try:
                 os.ftruncate(fd, total_bytes)
                 completed_bytes = 0
@@ -334,9 +335,6 @@ def pull_checkpoint(
                         speed = (downloaded / 1e6) / max(time.time() - t0, 0.1)
                         print(f"\r  Downloading: {downloaded / 1e6:.1f} / {total_bytes / 1e6:.1f} MB "
                               f"({pct:.1f}%) | {speed:.1f} MB/s", end="", flush=True)
-                        speed = (downloaded / 1e6) / max(time.time() - t0, 0.1)
-                        print(f"\r  Downloading: {downloaded / 1e6:.1f} / {total_bytes / 1e6:.1f} MB "
-                              f"({pct:.1f}%) | {speed:.1f} MB/s", end="", flush=True)
 
         if os.path.exists(tmp_dest):
             actual_sz = os.path.getsize(tmp_dest)
@@ -368,25 +366,28 @@ def pull_checkpoint(
         return False
 
 
-def _ensure_bfloat16_checkpoint(file_path: str) -> None:
+def _ensure_bfloat16_checkpoint(file_path: str) -> bool:
     """Ensures any PyTorch .pt checkpoint uploaded to cloud contains ONLY bare bfloat16 weights,
     stripping optimizer state ('opt_state'), master weights, and non-essential fluff.
+
+    Returns True if the checkpoint is verified/converted and safe to upload, False otherwise.
     """
     if not file_path.endswith(".pt") or not os.path.exists(file_path):
-        return
+        return False
     try:
         import torch
     except ImportError:
-        return
+        return zipfile.is_zipfile(file_path)
 
     try:
         try:
             ckpt = torch.load(file_path, map_location="cpu", weights_only=True)
         except Exception as e:
             print(f"⚠️ [cloud_sync] Rejected checkpoint with unsafe or unsupported serialization: {e}")
-            return
+            return False
         if not isinstance(ckpt, dict):
-            return
+            print(f"⚠️ [cloud_sync] Rejected non-dict checkpoint payload: {type(ckpt).__name__}")
+            return False
 
         needs_rewrite = False
 
@@ -444,7 +445,7 @@ def _ensure_bfloat16_checkpoint(file_path: str) -> None:
                 needs_rewrite = True
 
         if not needs_rewrite:
-            return
+            return True
 
         tmp_out = f"{file_path}.bare_bf16.{os.getpid()}"
         torch.save(ckpt, tmp_out)
@@ -452,12 +453,14 @@ def _ensure_bfloat16_checkpoint(file_path: str) -> None:
             os.replace(tmp_out, file_path)
             new_mb = os.path.getsize(file_path) / 1e6
             print(f"✅ [cloud_sync] Pruned fluff & converted {converted_count} tensors to bare bfloat16 ({new_mb:.1f} MB) in {os.path.basename(file_path)}")
-        else:
-            if os.path.exists(tmp_out):
-                os.remove(tmp_out)
-            print(f"⚠️ [cloud_sync] Bare bfloat16 conversion produced invalid zip archive; keeping original {file_path}")
+            return True
+        if os.path.exists(tmp_out):
+            os.remove(tmp_out)
+        print(f"⚠️ [cloud_sync] Bare bfloat16 conversion produced invalid zip archive; aborting upload of {file_path}")
+        return False
     except Exception as e:
-        print(f"⚠️ [cloud_sync] Warning during bare bfloat16 check: {e}")
+        print(f"⚠️ [cloud_sync] Error during bare bfloat16 check: {e}")
+        return False
 
 
 _ensure_bare_bf16_checkpoint = _ensure_bfloat16_checkpoint
@@ -535,14 +538,14 @@ def _upload_single_chunk(
                 err_detail = f": {he.read().decode('utf-8', errors='ignore')}"
             except Exception:
                 pass
-            if attempt == 2:
+            if attempt == 3:
                 raise RuntimeError(f"HTTP {he.code} {he.reason}{err_detail}") from he
             time.sleep(1.5 * (attempt + 1))
         except Exception as e:
-            if attempt == 2:
+            if attempt == 3:
                 raise e
             time.sleep(1.5 * (attempt + 1))
-    return len(chunk_data)
+    raise RuntimeError(f"Failed to upload chunk {chunk_idx} after 4 attempts")
 
 
 def push_checkpoint(
@@ -567,8 +570,15 @@ def push_checkpoint(
         print(f"⚠️ [cloud_sync] Cannot push: {file_path} not found.")
         return False
 
-    # Ensure any float32 tensors are converted to bfloat16 before chunking and uploading
-    _ensure_bfloat16_checkpoint(file_path)
+    # Ensure any float32 tensors are converted to bare bfloat16 before chunking and uploading (fail closed)
+    if file_path.endswith(".pt") and not _ensure_bfloat16_checkpoint(file_path):
+        print(f"⚠️ [cloud_sync] Pre-upload bare bfloat16 check failed for {file_path}. Aborting push.")
+        if ".upload." in file_path and os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
+        return False
 
     # Pre-upload archive verification: never push a corrupted or truncated archive
     if not zipfile.is_zipfile(file_path):
@@ -595,7 +605,8 @@ def push_checkpoint(
     with _UPLOAD_LOCK:
         now = time.time()
         if target_type == "best":
-            elapsed = now - _LAST_BEST_UPLOAD_TIME
+            last_slot_best = _LAST_BEST_UPLOAD_TIMES.get(slot_key, 0.0)
+            elapsed = now - last_slot_best
             if elapsed < _BEST_COOLDOWN_SECONDS and _IN_FLIGHT_UPLOADS.get(slot_key) != step:
                 _discard_staged_upload()
                 return False
@@ -613,9 +624,10 @@ def push_checkpoint(
         _IN_FLIGHT_UPLOAD_TIMES[slot_key] = now
         if target_type == "best":
             _LAST_BEST_UPLOAD_TIME = now
+            _LAST_BEST_UPLOAD_TIMES[slot_key] = now
 
     sync_url = url or DEFAULT_URL
-    sync_token = token or DEFAULT_TOKEN
+    sync_token = get_sync_token(token)
     model = normalize_model_name(model)
     node_name = source_node or detect_source_environment()
 
@@ -669,7 +681,7 @@ def push_checkpoint(
                 lg,
             )
             uploaded_bytes += bytes_sent
-            pct = (uploaded_bytes / file_size) * 100
+            pct = (uploaded_bytes / max(file_size, 1)) * 100
             speed = (uploaded_bytes / 1e6) / max(time.time() - t0, 0.1)
             print(f"\r  Uploading: {uploaded_bytes / 1e6:.1f} / {file_size / 1e6:.1f} MB "
                   f"({pct:.1f}%) | {speed:.1f} MB/s", end="", flush=True)
@@ -738,28 +750,34 @@ def notify_training_start(
 ) -> bool:
     """Notifies the central hub on bioflo.in that training has started."""
     sync_url = url or DEFAULT_URL
-    sync_token = token or DEFAULT_TOKEN
+    sync_token = get_sync_token(token)
     model = normalize_model_name(model)
     node_name = source_node or detect_source_environment()
     model_name = model or "v5_small"
     msg = message or f"🚀 CerebroSpheroid {model_name} training active on {node_name}"
 
-    params = urllib.parse.urlencode({
+    form_body = urllib.parse.urlencode({
         "action": "notify",
         "model": model_name,
         "source": node_name,
         "step": str(step),
         "hours": str(hours),
         "message": msg,
-    })
+    }).encode("utf-8")
     req = urllib.request.Request(
-        f"{sync_url}?{params}",
-        headers={"Authorization": f"Bearer {sync_token}", "User-Agent": "CerebroV5CloudSync/1.0"}
+        f"{sync_url}?action=notify",
+        data=form_body,
+        headers={
+            "Authorization": f"Bearer {sync_token}",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": DEFAULT_USER_AGENT,
+        },
+        method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _safe_urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            return data.get("success", False)
+            return bool(data.get("success", False))
     except Exception as e:
         print(f"⚠️ [cloud_sync] Could not send start notification: {e}")
         return False
@@ -773,16 +791,20 @@ def fetch_remote_hardware_config(
 ) -> Optional[Dict[str, Any]]:
     """Retrieves cached optimal batch size, remat, and throughput config for hardware from bioflo.in."""
     sync_url = url or DEFAULT_URL
-    sync_token = token or DEFAULT_TOKEN
+    sync_token = get_sync_token(token)
     clean_model = normalize_model_name(model) or model
 
-    req_url = f"{sync_url}?action=get_config&model={clean_model}&device={urllib.parse.quote(device_signature)}"
+    req_url = (
+        f"{sync_url}?action=get_config"
+        f"&model={urllib.parse.quote(str(clean_model))}"
+        f"&device={urllib.parse.quote(device_signature)}"
+    )
     req = urllib.request.Request(
         req_url,
-        headers={"Authorization": f"Bearer {sync_token}", "User-Agent": "CerebroV5CloudSync/1.0"}
+        headers={"Authorization": f"Bearer {sync_token}", "User-Agent": DEFAULT_USER_AGENT}
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with _safe_urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             if data.get("status") == "found" and "config" in data:
                 return data["config"]
@@ -801,7 +823,7 @@ def push_remote_hardware_config(
 ) -> bool:
     """Uploads benchmarked optimal hyperparameters to bioflo.in for zero-delay reuse."""
     sync_url = url or DEFAULT_URL
-    sync_token = token or DEFAULT_TOKEN
+    sync_token = get_sync_token(token)
     clean_model = normalize_model_name(model) or model
     source = source_node or detect_source_environment()
 
@@ -828,10 +850,11 @@ def push_remote_hardware_config(
             headers={
                 "Authorization": f"Bearer {sync_token}",
                 "Content-Type": "application/json",
-                "User-Agent": "CerebroV5CloudSync/1.0",
-            }
+                "User-Agent": DEFAULT_USER_AGENT,
+            },
+            method="POST",
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _safe_urlopen(req, timeout=15) as resp:
             res = json.loads(resp.read().decode("utf-8"))
             return bool(res.get("success", False))
     except Exception as e:
@@ -847,7 +870,7 @@ def push_remote_loss_history(
 ) -> bool:
     """Uploads/syncs loss records over time to bioflo.in website data repository."""
     sync_url = url or DEFAULT_URL
-    sync_token = token or DEFAULT_TOKEN
+    sync_token = get_sync_token(token)
     clean_model = normalize_model_name(model) or model
 
     serialized = []
@@ -871,11 +894,11 @@ def push_remote_loss_history(
             headers={
                 "Authorization": f"Bearer {sync_token}",
                 "Content-Type": "application/json",
-                "User-Agent": "CerebroV5CloudSync/1.0",
+                "User-Agent": DEFAULT_USER_AGENT,
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _safe_urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return bool(data.get("success", False))
     except Exception as e:
@@ -890,16 +913,16 @@ def fetch_remote_loss_history(
 ) -> Optional[List[Dict[str, Any]]]:
     """Retrieves recorded training loss progression over time from bioflo.in website data repository."""
     sync_url = url or DEFAULT_URL
-    sync_token = token or DEFAULT_TOKEN
+    sync_token = get_sync_token(token)
     clean_model = normalize_model_name(model) or model
 
-    req_url = f"{sync_url}?action=get_loss_history&model={clean_model}"
+    req_url = f"{sync_url}?action=get_loss_history&model={urllib.parse.quote(str(clean_model))}"
     req = urllib.request.Request(
         req_url,
-        headers={"Authorization": f"Bearer {sync_token}", "User-Agent": "CerebroV5CloudSync/1.0"}
+        headers={"Authorization": f"Bearer {sync_token}", "User-Agent": DEFAULT_USER_AGENT}
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _safe_urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             if data.get("status") == "found" and "records" in data:
                 return data["records"]
@@ -928,7 +951,7 @@ def push_remote_token_tracker(
     """
     clean_model = normalize_model_name(model) or model
     sync_url = url or DEFAULT_URL
-    sync_token = token or DEFAULT_TOKEN
+    sync_token = get_sync_token(token)
 
     payload = {
         "action": "save_tokens",
@@ -954,11 +977,11 @@ def push_remote_token_tracker(
             headers={
                 "Authorization": f"Bearer {sync_token}",
                 "Content-Type": "application/json",
-                "User-Agent": "CerebroV5CloudSync/1.0",
+                "User-Agent": DEFAULT_USER_AGENT,
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with _safe_urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return bool(data.get("success", False))
     except Exception:
@@ -1031,17 +1054,17 @@ def fetch_remote_token_tracker(
     """
     clean_model = normalize_model_name(model) or model
     sync_url = url or DEFAULT_URL
-    sync_token = token or DEFAULT_TOKEN
+    sync_token = get_sync_token(token)
 
-    req_url = f"{sync_url}?action=get_tokens&model={clean_model}"
+    req_url = f"{sync_url}?action=get_tokens&model={urllib.parse.quote(str(clean_model))}"
     if run_id:
         req_url += f"&run_id={urllib.parse.quote(str(run_id))}"
     req = urllib.request.Request(
         req_url,
-        headers={"Authorization": f"Bearer {sync_token}", "User-Agent": "CerebroV5CloudSync/1.0"},
+        headers={"Authorization": f"Bearer {sync_token}", "User-Agent": DEFAULT_USER_AGENT},
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with _safe_urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return data.get("data", {})
     except Exception:
@@ -1058,24 +1081,30 @@ def clear_remote_tokens(
     """Clears remote token counts, loss history, and optionally checkpoints for a model and run on bioflo.in."""
     clean_model = normalize_model_name(model) if model else ""
     sync_url = url or DEFAULT_URL
-    sync_token = token or DEFAULT_TOKEN
+    sync_token = get_sync_token(token)
 
-    req_url = f"{sync_url}?action=clear"
+    params: Dict[str, str] = {"action": "clear"}
     if clean_model:
-        req_url += f"&model={clean_model}"
+        params["model"] = clean_model
     else:
-        req_url += "&all=true"
+        params["all"] = "true"
     if run_id:
-        req_url += f"&run_id={urllib.parse.quote(str(run_id))}"
+        params["run_id"] = str(run_id)
     if clear_checkpoints:
-        req_url += "&checkpoints=true"
+        params["checkpoints"] = "true"
 
     req = urllib.request.Request(
-        req_url,
-        headers={"Authorization": f"Bearer {sync_token}", "User-Agent": "CerebroV5CloudSync/1.0"},
+        f"{sync_url}?action=clear",
+        data=urllib.parse.urlencode(params).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {sync_token}",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": DEFAULT_USER_AGENT,
+        },
+        method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _safe_urlopen(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception as e:
         print(f"⚠️ [cloud_sync] Could not clear tokens on {sync_url}: {e}")

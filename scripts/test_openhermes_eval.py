@@ -81,7 +81,7 @@ def evaluate_checkpoint_on_openhermes(ckpt_path: str, questions: list, device: t
     cfg = ModelConfigV5(**raw_cfg)
     model = CerebroSpheroidV5(cfg)
 
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     state = ckpt.get("model", ckpt.get("model_state", ckpt))
     step = ckpt.get("step", "N/A")
     train_loss = ckpt.get("loss", "N/A")
@@ -180,10 +180,10 @@ if __name__ == "__main__":
     ckpt_target = args.checkpoint
     if ckpt_target is None:
         candidates = [
-            "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_latest_step664k.pt",
-            "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_best_step586k.pt",
-            "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_latest_step593k.pt",
-            "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_latest_step612k.pt",
+            "checkpoints/v5_small_latest_step664k.pt",
+            "checkpoints/v5_small_best_step586k.pt",
+            "checkpoints/v5_small_latest_step593k.pt",
+            "checkpoints/v5_small_latest_step612k.pt",
         ]
         for c in candidates:
             if os.path.exists(c):
@@ -191,7 +191,7 @@ if __name__ == "__main__":
                 break
 
     parquet_candidates = [
-        "/home/ajit/Documents/Startup/Active_Development/reasoning_agent/data/openhermes/openhermes_2_5.parquet",
+        os.environ.get("OPENHERMES_PARQUET_PATH", "data/openhermes/openhermes_2_5.parquet"),
         os.path.join(REPO_ROOT, "data", "openhermes", "openhermes_2_5.parquet"),
     ]
     parquet_file = next((p for p in parquet_candidates if os.path.exists(p)), None)

@@ -58,6 +58,13 @@ def get_current_rss_gb() -> float:
             return 0.0
 
 
+def _sidecar_json_path(pt_path: str) -> str:
+    """Safely derives the sidecar .json path by replacing only a trailing .pt extension."""
+    if pt_path.endswith(".pt"):
+        return pt_path[:-3] + ".json"
+    return pt_path + ".json"
+
+
 def _safe_torch_tensor(arr, dtype=None):
     """Safely converts an array (including ml_dtypes.bfloat16 from TPU/JAX) into a torch.Tensor."""
     if not HAS_TORCH:
@@ -195,14 +202,16 @@ def save_jax_to_torch_pt(
     os.replace(tmp_path, save_path)
 
     if meta and not bare_bf16:
-        meta_path = save_path.replace(".pt", ".json")
+        meta_path = _sidecar_json_path(save_path)
         def _json_default(obj):
             if dataclasses.is_dataclass(obj):
                 return dataclasses.asdict(obj)
             return str(obj)
 
-        with open(meta_path, "w") as f:
+        tmp_meta = f"{meta_path}.tmp.{os.getpid()}.{time.time_ns()}"
+        with open(tmp_meta, "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2, default=_json_default)
+        os.replace(tmp_meta, meta_path)
 
 
 def restore_spheroid_opt_state(
@@ -638,10 +647,10 @@ def load_torch_pt_to_jax(
         for k in ["step", "loss", "eval_loss", "best_eval_loss", "timestamp", "config"]:
             if k in ckpt:
                 meta[k] = ckpt[k]
-    json_path = ckpt_path.replace(".pt", ".json")
+    json_path = _sidecar_json_path(ckpt_path)
     if os.path.exists(json_path):
         try:
-            with open(json_path) as f:
+            with open(json_path, encoding="utf-8") as f:
                 meta.update(json.load(f))
         except Exception:
             pass
@@ -664,10 +673,15 @@ def discover_latest_checkpoint(
     best_path = None
     max_step = -1
     best_loss = float("inf")
-    known_presets = {"v5_compact", "v5_small", "v5_base", "v5_large"}
+    known_presets = {"v5_micro", "v5_compact", "v5_small", "v5_base", "v5_large"}
 
     # Priority 1: Checkpoint matching preset name
     for c in candidates:
+        try:
+            if os.path.getsize(c) <= 0:
+                continue
+        except OSError:
+            continue
         fname = os.path.basename(c)
         if preset:
             # Strictly reject candidates belonging to other known presets
@@ -680,10 +694,10 @@ def discover_latest_checkpoint(
         step = -1
         loss = float("inf")
         # Try sidecar json first
-        j_path = c.replace(".pt", ".json")
+        j_path = _sidecar_json_path(c)
         if os.path.exists(j_path):
             try:
-                with open(j_path) as jf:
+                with open(j_path, encoding="utf-8") as jf:
                     data = json.load(jf)
                     step = int(data.get("step", -1))
                     loss = float(data.get("eval_loss", data.get("loss", float("inf"))))
@@ -694,7 +708,7 @@ def discover_latest_checkpoint(
             if match:
                 step = int(match.group(1))
         if "latest" in fname and step < 0:
-            step = 9000  # Default fallback step for latest
+            step = 0  # Fallback only when no explicit step metadata exists
 
         if step > max_step:
             max_step = step
@@ -760,11 +774,12 @@ class AsyncCheckpointManager:
                 tmp_target = f"{target_path}.tmp.{os.getpid()}.{time.time_ns()}"
                 shutil.copyfile(local_path, tmp_target)
                 os.replace(tmp_target, target_path)
-                local_json = local_path.replace(".pt", ".json")
+                local_json = _sidecar_json_path(local_path)
                 if os.path.exists(local_json):
-                    tmp_json = f"{target_path.replace('.pt', '.json')}.tmp.{os.getpid()}.{time.time_ns()}"
+                    target_json = _sidecar_json_path(target_path)
+                    tmp_json = f"{target_json}.tmp.{os.getpid()}.{time.time_ns()}"
                     shutil.copyfile(local_json, tmp_json)
-                    os.replace(tmp_json, target_path.replace(".pt", ".json"))
+                    os.replace(tmp_json, target_json)
 
             # Prune scratch disk
             self._prune_scratch()
@@ -820,7 +835,7 @@ class AsyncCheckpointManager:
                 for old_f in pt_files[:-3]:
                     try:
                         os.remove(old_f)
-                        old_j = old_f.replace(".pt", ".json")
+                        old_j = _sidecar_json_path(old_f)
                         if os.path.exists(old_j):
                             os.remove(old_j)
                     except OSError:

@@ -139,7 +139,7 @@ def main():
 
     if args.checkpoint and os.path.exists(args.checkpoint):
         print(f"Loading checkpoint from: {args.checkpoint}...")
-        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+        ckpt = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
         cfg = infer_v5_config_from_state_dict(ckpt, default_preset=args.preset)
         model = CerebroSpheroidV5(cfg).to(device)
         loaded, total = load_v5_checkpoint_into_torch(model, ckpt, verbose=False)

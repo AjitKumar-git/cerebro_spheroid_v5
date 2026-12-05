@@ -553,7 +553,7 @@ def run_refined_sft(
     dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
 
     # Load Model
-    raw = torch.load(base_checkpoint, map_location="cpu", weights_only=False)
+    raw = torch.load(base_checkpoint, map_location="cpu", weights_only=True)
     cfg = infer_v5_config_from_state_dict(raw)
     if use_rope is not None:
         cfg.use_rope = use_rope

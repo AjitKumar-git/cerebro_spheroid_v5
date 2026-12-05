@@ -40,7 +40,7 @@ def run_probe(checkpoint_path: str, preset: str = "v5_small"):
     tok_dir = os.path.join(WORKSPACE_ROOT, "data", "tokenizer")
     tokenizer = AutoTokenizer.from_pretrained(tok_dir)
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     state = ckpt.get("model", ckpt.get("model_state", ckpt))
 
     if "config" in ckpt and isinstance(ckpt["config"], ModelConfigV5):

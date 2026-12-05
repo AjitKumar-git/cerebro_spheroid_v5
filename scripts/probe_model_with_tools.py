@@ -150,7 +150,7 @@ def load_model(checkpoint_path: str, device: str = "cuda"):
     tokenizer = AutoTokenizer.from_pretrained(tok_dir)
     dev = torch.device(device if torch.cuda.is_available() and device.startswith("cuda") else "cpu")
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     state = ckpt.get("model_state", ckpt.get("model", ckpt))
 
     cfg_dict = PRESETS_V5["v5_small"].copy()

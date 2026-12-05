@@ -79,11 +79,13 @@ class TestAuditRemediations(unittest.TestCase):
                 os.remove(tmp_path)
 
     def test_finding_2_cloud_sync_token_vault_resolution(self):
-        """Verifies get_sync_token resolves dynamically from env and falls back to centralized vault token."""
+        """Verifies get_sync_token resolves dynamically from env and never returns a hardcoded secret."""
         with patch.dict(os.environ, {}, clear=True):
-            # Without environment variables or local token files, resolves to centralized vault token
+            # Without environment variables or local token files, no hardcoded secret is returned
             tok = get_sync_token()
-            self.assertEqual(tok, "CerebroSpheroid_Sync_Secure_2026")
+            self.assertEqual(tok, "")
+            with self.assertRaises(ValueError):
+                get_sync_token(fail_closed=True)
 
         # When environment variable is set, it resolves correctly
         with patch.dict(os.environ, {"BIOFLO_SYNC_TOKEN": "custom_secret_test_token"}):
@@ -166,7 +168,7 @@ class TestAuditRemediations(unittest.TestCase):
 
     def test_finding_6_no_readme_file_created(self):
         """Verifies strictly that no README.md file exists in the repository."""
-        workspace_dir = "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5"
+        workspace_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         readme_path = os.path.join(workspace_dir, "README.md")
         self.assertFalse(
             os.path.exists(readme_path),
@@ -569,7 +571,8 @@ class TestAuditRemediations(unittest.TestCase):
 
     def test_sync_php_lock_cleanup_and_atomic_replace_invariants(self):
         """Verifies sync.php cleans up assembly locks and does not reject existing destination files."""
-        sync_php_path = "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/deploy/bioflo/sync.php"
+        workspace_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        sync_php_path = os.path.join(workspace_dir, "deploy", "bioflo", "sync.php")
         with open(sync_php_path, "r", encoding="utf-8") as f:
             content = f.read()
 

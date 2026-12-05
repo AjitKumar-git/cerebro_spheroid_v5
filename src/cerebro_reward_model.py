@@ -32,18 +32,25 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class RunningMeanStd:
+class RunningMeanStd(nn.Module):
     """Tracks running mean and standard deviation for reward normalization (Welford's algorithm)."""
 
     def __init__(self, epsilon: float = 1e-4, shape: Tuple[int, ...] = ()):
-        self.mean = torch.zeros(shape, dtype=torch.float32)
-        self.var = torch.ones(shape, dtype=torch.float32)
-        self.count = epsilon
+        super().__init__()
+        self.register_buffer("mean", torch.zeros(shape, dtype=torch.float32))
+        self.register_buffer("var", torch.ones(shape, dtype=torch.float32))
+        self.count = float(epsilon)
 
     def update(self, x: torch.Tensor) -> None:
-        batch_mean = torch.mean(x.detach().float(), dim=0)
-        batch_var = torch.var(x.detach().float(), dim=0, unbiased=False)
-        batch_count = x.shape[0]
+        if x.numel() == 0 or x.shape[0] == 0:
+            return
+        x_f = x.detach().float()
+        if self.mean.device != x_f.device:
+            self.mean = self.mean.to(x_f.device)
+            self.var = self.var.to(x_f.device)
+        batch_mean = torch.mean(x_f, dim=0)
+        batch_var = torch.var(x_f, dim=0, unbiased=False)
+        batch_count = x_f.shape[0]
 
         delta = batch_mean - self.mean
         total_count = self.count + batch_count
@@ -56,8 +63,10 @@ class RunningMeanStd:
         self.count = total_count
 
     def normalize(self, x: torch.Tensor, clamp_min: float = -5.0, clamp_max: float = 5.0) -> torch.Tensor:
-        std = torch.sqrt(self.var + 1e-8)
-        normed = (x - self.mean) / std
+        mean = self.mean.to(x.device)
+        var = self.var.to(x.device)
+        std = torch.sqrt(var + 1e-8)
+        normed = (x - mean) / std
         return torch.clamp(normed, min=clamp_min, max=clamp_max)
 
 
@@ -173,6 +182,15 @@ class ConcentricManifoldExplorer:
         # 1. Effective Rank per shell via SVD
         ranks = []
         rms_per_shell = []
+        single_batch_rank = None
+        if B == 1:
+            try:
+                s_vals = torch.linalg.svdvals(state_f[0])
+                s2 = s_vals.pow(2)
+                single_batch_rank = (s2.sum().pow(2) / (s2.pow(2).sum() + 1e-9)).item()
+            except Exception:
+                single_batch_rank = 1.0
+
         for k in range(K):
             s_k = state_f[:, k, :]
             rms = s_k.pow(2).mean().sqrt().item()
@@ -187,13 +205,7 @@ class ConcentricManifoldExplorer:
                 except Exception:
                     eff_rank = 1.0
             else:
-                # Spatial rank across feature dimension
-                try:
-                    s_vals = torch.linalg.svdvals(state_f[0])
-                    s2 = s_vals.pow(2)
-                    eff_rank = (s2.sum().pow(2) / (s2.pow(2).sum() + 1e-9)).item()
-                except Exception:
-                    eff_rank = 1.0
+                eff_rank = single_batch_rank if single_batch_rank is not None else 1.0
             ranks.append(eff_rank)
 
         mean_rank = float(sum(ranks) / max(len(ranks), 1))
@@ -432,6 +444,49 @@ class ToolExecutionEvaluator:
                 self._dispatcher = None
         return self._dispatcher
 
+    @staticmethod
+    def _extract_balanced_fn_calls(text: str) -> List[str]:
+        """Extracts functional tool calls while respecting nested parentheses and quoted strings."""
+        pattern = re.compile(
+            r"\b(?:calc(?:ulator)?|factual(?:_db)?|python|unit_convert|db_lookup|hash_query|sensor_read|auth_token|order_status|config_get)\s*\(",
+            re.IGNORECASE,
+        )
+        extracted: List[str] = []
+        pos = 0
+        n = len(text)
+        while pos < n:
+            m = pattern.search(text, pos)
+            if not m:
+                break
+            start = m.start()
+            i = m.end()
+            depth = 1
+            in_quote: Optional[str] = None
+            escaped = False
+            while i < n and depth > 0:
+                ch = text[i]
+                if escaped:
+                    escaped = False
+                elif in_quote is not None:
+                    if ch == "\\":
+                        escaped = True
+                    elif ch == in_quote:
+                        in_quote = None
+                else:
+                    if ch in ("'", '"'):
+                        in_quote = ch
+                    elif ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                i += 1
+            if depth == 0:
+                extracted.append(text[start:i].strip())
+                pos = i
+            else:
+                pos = m.end()
+        return extracted
+
     def extract_tool_calls(self, text: str) -> List[str]:
         """Extracts tool call strings from XML tags, functional calls, or JSON."""
         calls = []
@@ -444,13 +499,7 @@ class ToolExecutionEvaluator:
 
         # 2. Functional calls if not already in XML: calc(...), factual(...), python(...), etc.
         if not calls:
-            fn_matches = re.findall(
-                r"\b(?:calc(?:ulator)?|factual(?:_db)?|python|unit_convert|db_lookup|hash_query|sensor_read|auth_token|order_status|config_get)\s*\([^\)]*\)",
-                text,
-                re.IGNORECASE,
-            )
-            for m in fn_matches:
-                c = m.strip()
+            for c in self._extract_balanced_fn_calls(text):
                 if c:
                     calls.append(c)
 

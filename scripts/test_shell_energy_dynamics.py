@@ -27,12 +27,12 @@ from src.spheroid_v5 import (
 
 
 def load_model_and_tokenizer(device):
-    ckpt_path = "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_qwen_0_5b_uwbl_scm.pt"
+    ckpt_path = "checkpoints/v5_qwen_0_5b_uwbl_scm.pt"
     if not os.path.exists(ckpt_path):
         ckpt_path = os.path.join(WORKSPACE_ROOT, "checkpoints", "v5_qwen_0_5b_uwbl_scm.pt")
     
     print(f"Loading Checkpoint: {ckpt_path}...")
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     cfg = infer_v5_config_from_state_dict(ckpt)
     
     model = CerebroSpheroidV5(cfg)

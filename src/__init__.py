@@ -29,60 +29,57 @@ Unified functional namespace providing modular isolation across core subsystems:
    - Factual table grounding and knowledge retrieval.
 """
 
-# Functional Subsystem Aliases / Namespaces
-from . import cloud_sync as cloud
-from . import rectified_streamer as streamer
-from . import corpus
-from . import elastic_window
-from . import hf_utils
-from . import spheroid_v5 as model
-from . import spheroid_optimizer as optimizer
-from . import agentic_harness as agentic
-from . import jax
+import importlib
+from typing import Any
 
-# Primary Functional Exports
-from .cloud_sync import (
-    push_checkpoint,
-    push_checkpoint_async,
-    pull_checkpoint,
-    get_sync_token,
-    notify_training_start,
-    push_remote_token_tracker,
-    fetch_remote_token_tracker,
-    clear_remote_tokens,
-)
-from .hf_utils import (
-    get_hf_token,
-    fetch_hf_token_from_website,
-)
-from .rectified_streamer import (
-    RectifiedContiguousPretrainStreamer,
-)
-from .spheroid_optimizer import (
-    SCMEROptimizer,
-    newton_schulz5,
-    build_scmer_optimizer,
-)
-from .cortical_expansion import (
-    build_cortical_expansion_masks,
-    apply_net2net_cortical_init,
-    generate_expanded_tract_wiring,
-    count_cortical_expansion_params,
-    compute_cortical_anneal_factor,
-)
-from .cerebro_reward_model import (
-    CerebroExplorationRewardModel,
-    CerebroCuriosityRND,
-    ConcentricManifoldExplorer,
-)
-from .agentic_harness import (
-    AgenticSpheroidHarness,
-    SandboxedToolExecutor,
-    execute_agentic_tool,
-)
-from .factual_knowledge_engine import (
-    FactualKnowledgeEngine,
-)
+_NAMESPACE_ALIASES = {
+    "cloud": "cloud_sync",
+    "streamer": "rectified_streamer",
+    "corpus": "corpus",
+    "elastic_window": "elastic_window",
+    "hf_utils": "hf_utils",
+    "model": "spheroid_v5",
+    "optimizer": "spheroid_optimizer",
+    "agentic": "agentic_harness",
+    "jax": "jax",
+}
+
+_SYMBOL_MODULES = {
+    # cloud_sync
+    "push_checkpoint": "cloud_sync",
+    "push_checkpoint_async": "cloud_sync",
+    "pull_checkpoint": "cloud_sync",
+    "get_sync_token": "cloud_sync",
+    "notify_training_start": "cloud_sync",
+    "push_remote_token_tracker": "cloud_sync",
+    "fetch_remote_token_tracker": "cloud_sync",
+    "clear_remote_tokens": "cloud_sync",
+    # hf_utils
+    "get_hf_token": "hf_utils",
+    "fetch_hf_token_from_website": "hf_utils",
+    # rectified_streamer
+    "RectifiedContiguousPretrainStreamer": "rectified_streamer",
+    # spheroid_optimizer
+    "SCMEROptimizer": "spheroid_optimizer",
+    "newton_schulz5": "spheroid_optimizer",
+    "build_scmer_optimizer": "spheroid_optimizer",
+    # cortical_expansion
+    "build_cortical_expansion_masks": "cortical_expansion",
+    "apply_net2net_cortical_init": "cortical_expansion",
+    "generate_expanded_tract_wiring": "cortical_expansion",
+    "count_cortical_expansion_params": "cortical_expansion",
+    "compute_cortical_anneal_factor": "cortical_expansion",
+    # cerebro_reward_model
+    "CerebroExplorationRewardModel": "cerebro_reward_model",
+    "CerebroCuriosityRND": "cerebro_reward_model",
+    "ConcentricManifoldExplorer": "cerebro_reward_model",
+    # agentic_harness
+    "AgenticSpheroidHarness": "agentic_harness",
+    "SandboxedToolExecutor": "agentic_harness",
+    "execute_agentic_tool": "agentic_harness",
+    # factual_knowledge_engine
+    "FactualKnowledgeEngine": "factual_knowledge_engine",
+}
 
 __all__ = [
     # Namespaces
@@ -123,3 +120,21 @@ __all__ = [
     "execute_agentic_tool",
     "FactualKnowledgeEngine",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """PEP 562 lazy attribute loader to avoid pulling heavy ML backends on pure-Python imports."""
+    if name in _NAMESPACE_ALIASES:
+        mod = importlib.import_module(f".{_NAMESPACE_ALIASES[name]}", __name__)
+        globals()[name] = mod
+        return mod
+    if name in _SYMBOL_MODULES:
+        mod = importlib.import_module(f".{_SYMBOL_MODULES[name]}", __name__)
+        attr = getattr(mod, name)
+        globals()[name] = attr
+        return attr
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals().keys()) | set(__all__))

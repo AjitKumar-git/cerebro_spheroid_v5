@@ -419,7 +419,10 @@ pub fn evaluate_text_column(
             })?
         };
 
-        col_name = headers.get(text_col_idx).unwrap().to_string();
+        col_name = headers
+            .get(text_col_idx)
+            .ok_or_else(|| format!("Header index {text_col_idx} out of bounds"))?
+            .to_string();
 
         for record in rdr.records() {
             let record = record.map_err(|e| format!("CSV row error: {e}"))?;

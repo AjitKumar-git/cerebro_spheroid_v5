@@ -499,7 +499,7 @@ def run_academic_benchmark_suite(
     tokenizer = AutoTokenizer.from_pretrained(os.path.join(REPO_ROOT, "data", "tokenizer"))
 
     # Load Model
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     cfg = infer_v5_config_from_state_dict(ckpt, default_preset="v5_small")
     model = CerebroSpheroidV5(config=cfg)
     load_v5_checkpoint_into_torch(model, ckpt, verbose=False)

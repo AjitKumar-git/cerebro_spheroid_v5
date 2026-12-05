@@ -31,6 +31,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -41,7 +42,7 @@ if REPO_ROOT not in sys.path:
 
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "cs5-tpu-ajitsheoran")
 DEFAULT_CLOUD_URL = os.environ.get("BIOFLO_SYNC_URL", "https://bioflo.in/api/cerebro/sync.php")
-DEFAULT_SYNC_TOKEN = os.environ.get("BIOFLO_SYNC_TOKEN", "CerebroSpheroid_Sync_Secure_2026")
+DEFAULT_SYNC_TOKEN = os.environ.get("BIOFLO_SYNC_TOKEN") or os.environ.get("CEREBRO_SYNC_TOKEN") or ""
 
 
 def publish_telemetry(event: str, **kwargs) -> None:
@@ -71,7 +72,7 @@ def publish_telemetry(event: str, **kwargs) -> None:
 
 def fetch_remote_status(model_preset: str, cloud_url: str = DEFAULT_CLOUD_URL, token: str = DEFAULT_SYNC_TOKEN) -> Dict[str, Any]:
     """Queries bioflo.in for current checkpoint, step, loss, and cumulative tokens."""
-    req_url = f"{cloud_url}?action=status&model={model_preset}"
+    req_url = f"{cloud_url}?action=status&model={urllib.parse.quote(str(model_preset))}"
     req = urllib.request.Request(
         req_url,
         headers={"Authorization": f"Bearer {token}", "User-Agent": "ContinuousSupervisor/5.0"},
@@ -115,8 +116,6 @@ def build_trainer_command(args: argparse.Namespace, extra_args: List[str]) -> Li
 
     if args.cloud_sync:
         cmd.extend(["--cloud-sync", "--cloud_url", args.cloud_url])
-        if args.cloud_token:
-            cmd.extend(["--cloud_token", args.cloud_token])
 
     if args.reasoning_transition_tokens:
         cmd.extend(["--reasoning-transition-tokens", str(args.reasoning_transition_tokens)])
@@ -219,6 +218,9 @@ def run_continuous_training_supervisor(args: argparse.Namespace, extra_args: Lis
 
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
+        # Pass sync token via process environment rather than CLI argv (invisible to ps aux)
+        if args.cloud_sync and (args.cloud_token or DEFAULT_SYNC_TOKEN):
+            env["BIOFLO_SYNC_TOKEN"] = args.cloud_token or DEFAULT_SYNC_TOKEN
         # Enable transparent hugepages optimization if available
         env["JAX_PLATFORMS"] = env.get("JAX_PLATFORMS", "tpu,cuda,cpu")
 

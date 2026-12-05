@@ -44,7 +44,7 @@ REASONING_PROMPTS = [
 def find_best_checkpoint():
     candidate_dirs = [
         os.path.join(WORKSPACE_ROOT, "checkpoints"),
-        "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints",
+        "checkpoints",
     ]
     priorities = [
         "v5_qwen_0_5b_uwbl_scm.pt",
@@ -210,7 +210,7 @@ def main():
         return
 
     print(f"Loading Checkpoint: {ckpt_path}...")
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     
     # Infer config
     cfg = infer_v5_config_from_state_dict(ckpt)

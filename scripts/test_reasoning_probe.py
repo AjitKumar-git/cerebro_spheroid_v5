@@ -24,7 +24,7 @@ def test_checkpoint(checkpoint_path: str, preset: str = "tpu_v5e_1"):
     cfg = ModelConfigV5(**raw_cfg) if isinstance(raw_cfg, dict) else raw_cfg
     model = CerebroSpheroidV5(cfg)
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     state = ckpt.get("model", ckpt.get("model_state", ckpt))
     step = ckpt.get("step", "unknown")
     loss = ckpt.get("loss", "unknown")

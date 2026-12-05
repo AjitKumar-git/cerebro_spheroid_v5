@@ -38,16 +38,47 @@ import csv
 import random
 import re
 from typing import List, Dict, Any, Optional, Tuple, Union
-import pyarrow as pa
-import pyarrow.parquet as pq
 
 WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if WORKSPACE_ROOT not in sys.path:
     sys.path.insert(0, WORKSPACE_ROOT)
 
-from src.corpus import format_stimulus_prompt
+try:
+    from src.corpus import format_stimulus_prompt
+except ImportError:
+    def format_stimulus_prompt(prompt: str) -> str:
+        """Pure-Python fallback when optional parquet dependencies are absent."""
+        p = str(prompt or "").strip()
+        if p.startswith("stim "):
+            p = p[5:].strip()
+        if p.startswith("<stim>"):
+            p = p[6:].strip()
+        if p.endswith("</stim>"):
+            p = p[:-7].strip()
+        return p
 
 DEFAULT_DB_PATH = os.path.join(WORKSPACE_ROOT, "data", "factual_tables", "cerebro_factual.db")
+
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_FORBIDDEN_READONLY_SQL_RE = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE|LOAD_EXTENSION)\b",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_sql_identifier(name: str, kind: str = "identifier") -> str:
+    """Normalizes and validates a SQLite table or column identifier."""
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", str(name or "").strip())
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = f"_{cleaned}"
+    if not _IDENTIFIER_RE.match(cleaned) or len(cleaned) > 128:
+        raise ValueError(f"Invalid SQL {kind}: {name!r}")
+    return cleaned
+
+
+def _quote_sql_identifier(name: str, kind: str = "identifier") -> str:
+    """Safely quotes a validated SQLite identifier."""
+    return f'"{_sanitize_sql_identifier(name, kind=kind)}"'
 
 
 # ==============================================================================
@@ -346,7 +377,7 @@ LINUX_COMMANDS_DATA = [
     ("curl", "-d", "Send specified data in a POST request to HTTP server", "curl -d '{\"key\":\"val\"}' -H 'Content-Type: application/json' http://localhost:8000/api", "Networking"),
     ("ps", "aux", "Report snapshot of current processes across all users with terminal/no-terminal", "ps aux | grep python", "Process Management"),
     ("df", "-h", "Report file system disk space usage in human-readable units (GB, MB)", "df -h", "System Monitoring"),
-    ("du", "-sh", "Display summary disk usage of target directory in human-readable format", "du -sh /home/ajit", "System Monitoring"),
+    ("du", "-sh", "Display summary disk usage of target directory in human-readable format", "du -sh /var/log", "System Monitoring"),
     ("kill", "-9", "Send SIGKILL signal to forcibly terminate process immediately without cleanup", "kill -9 12345", "Process Management"),
     ("kill", "-15", "Send SIGTERM signal requesting graceful process termination", "kill -15 12345", "Process Management"),
     ("rsync", "-avz", "Archive mode, verbose, compressed remote file transfer", "rsync -avz ./src/ remote:/opt/app/", "Networking / Transfer"),
@@ -842,17 +873,43 @@ class FactualKnowledgeEngine:
             tables = [r[0] for r in cur.fetchall()]
             stats = {}
             for t in sorted(tables):
-                c = cur.execute(f"SELECT COUNT(*) FROM {t};").fetchone()[0]
+                q_tbl = _quote_sql_identifier(t, kind="table name")
+                c = cur.execute(f"SELECT COUNT(*) FROM {q_tbl};").fetchone()[0]
                 stats[t] = c
             return stats
 
     def query(self, sql_query: str, params: Tuple = ()) -> List[Dict[str, Any]]:
-        """Executes arbitrary SQL query and returns results as a list of dicts."""
+        """Executes trusted internal SQL query and returns results as a list of dicts."""
         with self._get_connection() as conn:
             cur = conn.cursor()
             cur.execute(sql_query, params)
             rows = cur.fetchall()
             return [dict(r) for r in rows]
+
+    def query_readonly(self, sql_query: str, params: Tuple = (), max_rows: int = 200) -> List[Dict[str, Any]]:
+        """Executes an untrusted single-statement SELECT query in SQLite read-only mode."""
+        q = str(sql_query or "").strip()
+        if not q:
+            raise ValueError("Empty SQL query")
+        q_no_trailing = q.rstrip(";").strip()
+        if ";" in q_no_trailing:
+            raise ValueError("Multi-statement SQL queries are not permitted")
+        if "--" in q_no_trailing or "/*" in q_no_trailing or "*/" in q_no_trailing:
+            raise ValueError("SQL comments are not permitted in read-only queries")
+        if not re.match(r"^\s*(?:SELECT|WITH)\b", q_no_trailing, re.IGNORECASE):
+            raise ValueError("Only read-only SELECT queries are permitted")
+        if _FORBIDDEN_READONLY_SQL_RE.search(q_no_trailing):
+            raise ValueError("Write, DDL, or administrative SQL keywords are not permitted")
+
+        with self._get_connection() as conn:
+            conn.execute("PRAGMA query_only = ON;")
+            try:
+                cur = conn.cursor()
+                cur.execute(q_no_trailing, params)
+                rows = cur.fetchmany(max_rows)
+                return [dict(r) for r in rows]
+            finally:
+                conn.execute("PRAGMA query_only = OFF;")
 
     def ingest_from_csv(
         self,
@@ -906,37 +963,49 @@ class FactualKnowledgeEngine:
         if not records:
             return 0
 
-        # Sanitize table name
-        clean_tbl = re.sub(r"[^a-zA-Z0-9_]", "_", table_name)
-        keys = list(records[0].keys())
+        # Sanitize and quote table & column names to prevent SQL injection
+        clean_tbl = _sanitize_sql_identifier(table_name, kind="table name")
+        quoted_tbl = f'"{clean_tbl}"'
+        raw_keys = list(records[0].keys())
+        sanitized_keys: List[Tuple[str, str]] = []
+        seen_cols = set()
+        for raw_k in raw_keys:
+            clean_col = _sanitize_sql_identifier(raw_k, kind="column name")
+            if clean_col in seen_cols:
+                raise ValueError(f"Duplicate sanitized column name: {clean_col!r}")
+            seen_cols.add(clean_col)
+            sanitized_keys.append((raw_k, clean_col))
+
+        clean_pk = _sanitize_sql_identifier(primary_key, kind="primary key") if primary_key else None
 
         with self._get_connection() as conn:
             cur = conn.cursor()
 
             if if_exists == "replace":
-                cur.execute(f"DROP TABLE IF EXISTS {clean_tbl};")
+                cur.execute(f"DROP TABLE IF EXISTS {quoted_tbl};")
 
             # Determine column types
             col_defs = []
-            for k in keys:
-                val = records[0][k]
-                if isinstance(val, int):
+            for raw_k, clean_col in sanitized_keys:
+                val = records[0][raw_k]
+                if isinstance(val, int) and not isinstance(val, bool):
                     t = "INTEGER"
                 elif isinstance(val, float):
                     t = "REAL"
                 else:
                     t = "TEXT"
-                pk_clause = " PRIMARY KEY" if (primary_key and k == primary_key) else ""
-                col_defs.append(f"{k} {t}{pk_clause}")
+                pk_clause = " PRIMARY KEY" if (clean_pk and clean_col == clean_pk) else ""
+                col_defs.append(f'"{clean_col}" {t}{pk_clause}')
 
-            create_sql = f"CREATE TABLE IF NOT EXISTS {clean_tbl} ({', '.join(col_defs)});"
+            create_sql = f"CREATE TABLE IF NOT EXISTS {quoted_tbl} ({', '.join(col_defs)});"
             cur.execute(create_sql)
 
             # Insert records
-            placeholders = ", ".join(["?"] * len(keys))
-            insert_sql = f"INSERT OR REPLACE INTO {clean_tbl} ({', '.join(keys)}) VALUES ({placeholders});"
+            quoted_cols = ", ".join(f'"{clean_col}"' for _, clean_col in sanitized_keys)
+            placeholders = ", ".join(["?"] * len(sanitized_keys))
+            insert_sql = f"INSERT OR REPLACE INTO {quoted_tbl} ({quoted_cols}) VALUES ({placeholders});"
 
-            rows_to_insert = [[r.get(k) for k in keys] for r in records]
+            rows_to_insert = [[r.get(raw_k) for raw_k, _ in sanitized_keys] for r in records]
             cur.executemany(insert_sql, rows_to_insert)
             conn.commit()
 
@@ -1308,6 +1377,8 @@ class FactualKnowledgeEngine:
 
         is_parquet = output_path.endswith(".parquet") or format_type == "parquet"
         if is_parquet:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
             table = pa.Table.from_pydict({
                 "id": [s["id"] for s in samples],
                 "category": [s["category"] for s in samples],
@@ -1334,7 +1405,8 @@ class FactualKnowledgeEngine:
 
         stats = self.list_tables()
         for t in stats.keys():
-            rows = self.query(f"SELECT * FROM {t};")
+            q_tbl = _quote_sql_identifier(t, kind="table name")
+            rows = self.query(f"SELECT * FROM {q_tbl};")
             if not rows:
                 continue
             csv_path = os.path.join(out_dir, f"{t}.csv")

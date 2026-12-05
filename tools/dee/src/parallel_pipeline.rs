@@ -187,25 +187,25 @@ impl ParallelPipeline {
 
             match pedagogical.recommended_stage {
                 CurriculumStage::Stage1Fundamental => {
-                    stage1_docs.lock().unwrap().push(row_payload.clone());
+                    stage1_docs.lock().unwrap_or_else(|e| e.into_inner()).push(row_payload.clone());
                 }
                 CurriculumStage::Stage2Intermediate => {
-                    stage2_docs.lock().unwrap().push(row_payload.clone());
+                    stage2_docs.lock().unwrap_or_else(|e| e.into_inner()).push(row_payload.clone());
                 }
                 CurriculumStage::Stage3Advanced => {
-                    stage3_docs.lock().unwrap().push(row_payload.clone());
+                    stage3_docs.lock().unwrap_or_else(|e| e.into_inner()).push(row_payload.clone());
                 }
                 CurriculumStage::Stage4Research => {
-                    stage4_docs.lock().unwrap().push(row_payload.clone());
+                    stage4_docs.lock().unwrap_or_else(|e| e.into_inner()).push(row_payload.clone());
                 }
             }
         });
 
         // 4. Flush Clean Documents to Stage Partitions
-        let s1 = stage1_docs.into_inner().unwrap();
-        let s2 = stage2_docs.into_inner().unwrap();
-        let s3 = stage3_docs.into_inner().unwrap();
-        let s4 = stage4_docs.into_inner().unwrap();
+        let s1 = stage1_docs.into_inner().unwrap_or_else(|e| e.into_inner());
+        let s2 = stage2_docs.into_inner().unwrap_or_else(|e| e.into_inner());
+        let s3 = stage3_docs.into_inner().unwrap_or_else(|e| e.into_inner());
+        let s4 = stage4_docs.into_inner().unwrap_or_else(|e| e.into_inner());
 
         let ext = if is_jsonl { "jsonl" } else { "csv" };
         let write_stage = |stage_name: &str, rows: &[String]| -> Result<(), String> {

@@ -168,7 +168,7 @@ def test_zero_regression_step_0_equivalence():
 
     ckpt_path = "checkpoints/v5_small_best.pt"
     if not os.path.exists(ckpt_path):
-        archive_path = "/home/ajit/Documents/Startup/Active_Development/cerebro_checkpoints_archive/archived_v5_small_runs/v5_small_best.pt"
+        archive_path = os.environ.get("CEREBRO_ARCHIVE_CKPT", "checkpoints/v5_small_best.pt")
         if os.path.exists(archive_path):
             ckpt_path = archive_path
         else:

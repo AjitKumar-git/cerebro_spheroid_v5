@@ -42,10 +42,72 @@ class UnifiedToolDispatcher:
                 self._fke = None
         return self._fke
 
+    _MAX_AST_NODES = 128
+    _MAX_EXPONENT = 1000
+    _MAX_ABS_VALUE = 1e100
+
+    @classmethod
+    def _eval_math_ast(cls, node: ast.AST, safe_funcs: Dict[str, Any]) -> Union[int, float]:
+        """Pure recursive AST evaluator with strict resource bounds (no eval())."""
+        if isinstance(node, ast.Expression):
+            return cls._eval_math_ast(node.body, safe_funcs)
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+                return node.value
+            raise ValueError(f"Unsupported constant type: {type(node.value).__name__}")
+        if isinstance(node, ast.UnaryOp):
+            operand = cls._eval_math_ast(node.operand, safe_funcs)
+            if isinstance(node.op, ast.UAdd):
+                return +operand
+            if isinstance(node.op, ast.USub):
+                return -operand
+            raise ValueError(f"Unsupported unary operator: {type(node.op).__name__}")
+        if isinstance(node, ast.BinOp):
+            left = cls._eval_math_ast(node.left, safe_funcs)
+            right = cls._eval_math_ast(node.right, safe_funcs)
+            if isinstance(node.op, ast.Add):
+                val = left + right
+            elif isinstance(node.op, ast.Sub):
+                val = left - right
+            elif isinstance(node.op, ast.Mult):
+                val = left * right
+            elif isinstance(node.op, ast.Div):
+                val = left / right
+            elif isinstance(node.op, ast.FloorDiv):
+                val = left // right
+            elif isinstance(node.op, ast.Mod):
+                val = left % right
+            elif isinstance(node.op, ast.Pow):
+                if abs(right) > cls._MAX_EXPONENT:
+                    raise ValueError(f"Exponent exceeds safe limit ({cls._MAX_EXPONENT})")
+                if abs(left) > 1e12 and abs(right) > 10:
+                    raise ValueError("Base/exponent combination exceeds safe limit")
+                val = left ** right
+            else:
+                raise ValueError(f"Unsupported binary operator: {type(node.op).__name__}")
+            if isinstance(val, (int, float)) and abs(val) > cls._MAX_ABS_VALUE:
+                raise ValueError("Result exceeds safe numeric magnitude")
+            return val
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in safe_funcs:
+                raise ValueError("Unauthorized function call")
+            if node.keywords:
+                raise ValueError("Keyword arguments are not supported in calculator")
+            args = [cls._eval_math_ast(a, safe_funcs) for a in node.args]
+            fn = safe_funcs[node.func.id]
+            if node.func.id == "pow" and len(args) >= 2 and abs(args[1]) > cls._MAX_EXPONENT:
+                raise ValueError(f"Exponent exceeds safe limit ({cls._MAX_EXPONENT})")
+            val = fn(*args)
+            if isinstance(val, (int, float)) and abs(val) > cls._MAX_ABS_VALUE:
+                raise ValueError("Result exceeds safe numeric magnitude")
+            return val
+        raise ValueError(f"Unsafe expression element {type(node).__name__}")
+
     def execute_calculator(self, expression: str) -> str:
-        """Safely evaluates mathematical expressions using Python AST."""
+        """Safely evaluates mathematical expressions using a bounded pure-AST interpreter."""
         clean_expr = str(expression).strip().replace("=", "").strip()
-        # Handle simple replacements
+        if len(clean_expr) > 512:
+            return "[Calculator Error: Expression exceeds maximum length]"
         clean_expr = clean_expr.replace("^", "**")
         clean_expr = re.sub(r"\bmath\.", "", clean_expr)
         clean_expr = re.sub(r"\bpi\b", str(math.pi), clean_expr, flags=re.IGNORECASE)
@@ -53,24 +115,6 @@ class UnifiedToolDispatcher:
 
         try:
             node = ast.parse(clean_expr, mode="eval")
-            allowed_nodes = (
-                ast.Expression,
-                ast.BinOp,
-                ast.UnaryOp,
-                ast.Constant,
-                ast.Add,
-                ast.Sub,
-                ast.Mult,
-                ast.Div,
-                ast.FloorDiv,
-                ast.Mod,
-                ast.Pow,
-                ast.USub,
-                ast.UAdd,
-                ast.Call,
-                ast.Name,
-                ast.Load,
-            )
             safe_funcs = {
                 "sqrt": math.sqrt,
                 "sin": math.sin,
@@ -87,14 +131,11 @@ class UnifiedToolDispatcher:
                 "max": max,
                 "pow": pow,
             }
+            nodes = list(ast.walk(node))
+            if len(nodes) > self._MAX_AST_NODES:
+                return f"[Calculator Error: Expression complexity exceeds limit ({self._MAX_AST_NODES} nodes)]"
 
-            for subnode in ast.walk(node):
-                if not isinstance(subnode, allowed_nodes):
-                    return f"[Error: Unsafe expression element {type(subnode).__name__}]"
-                if isinstance(subnode, ast.Name) and subnode.id not in safe_funcs:
-                    return f"[Error: Unauthorized identifier '{subnode.id}']"
-
-            result = eval(compile(node, "<calc>", "eval"), {"__builtins__": safe_funcs})
+            result = self._eval_math_ast(node, safe_funcs)
             if isinstance(result, float) and result.is_integer():
                 result = int(result)
             elif isinstance(result, float):
@@ -107,7 +148,22 @@ class UnifiedToolDispatcher:
         "HF_TOKEN",
         "HUGGINGFACE_HUB_TOKEN",
         "HUGGING_FACE_HUB_TOKEN",
+        "BIOFLO_SYNC_TOKEN",
+        "CEREBRO_SYNC_TOKEN",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
     )
+    _SENSITIVE_ENV_SUFFIXES = ("_TOKEN", "_API_KEY", "_SECRET", "_SECRET_KEY", "_PASSWORD", "_CREDENTIAL")
+
+    @classmethod
+    def _is_sensitive_env(cls, key: str) -> bool:
+        upper = key.upper()
+        return upper in cls._SENSITIVE_ENV_KEYS or upper.endswith(cls._SENSITIVE_ENV_SUFFIXES)
 
     def execute_python(self, code: str, timeout: int = 10) -> str:
         """Executes Python code in a secret-stripped subprocess."""
@@ -115,7 +171,7 @@ class UnifiedToolDispatcher:
         if clean_code.startswith("python"):
             clean_code = clean_code[6:].strip()
 
-        safe_env = {k: v for k, v in os.environ.items() if k not in self._SENSITIVE_ENV_KEYS}
+        safe_env = {k: v for k, v in os.environ.items() if not self._is_sensitive_env(k)}
         try:
             res = subprocess.run(
                 [sys.executable, "-c", clean_code],
@@ -139,13 +195,16 @@ class UnifiedToolDispatcher:
     def execute_factual_query(self, query: str) -> str:
         """Queries relational factual database tables or curated knowledge."""
         q = str(query).strip()
-        # Direct single-statement SELECT execution
-        if q.upper().startswith("SELECT"):
+        # Direct single-statement SELECT execution (read-only enforced)
+        if re.match(r"^\s*(?:SELECT|WITH)\b", q, re.IGNORECASE):
             if ";" in q.rstrip(";"):
                 return "[SQL Error: Multi-statement queries are not permitted]"
             if self.factual_engine is not None:
                 try:
-                    res = self.factual_engine.query(q)
+                    if hasattr(self.factual_engine, "query_readonly"):
+                        res = self.factual_engine.query_readonly(q)
+                    else:
+                        res = self.factual_engine.query(q)
                     if res:
                         return json.dumps(res, default=str)
                     return "[No matching records found]"

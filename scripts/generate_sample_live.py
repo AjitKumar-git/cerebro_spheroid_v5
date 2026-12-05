@@ -26,7 +26,7 @@ def run_sample_generation(checkpoint_path: str, preset: str = "tpu_v5e_1"):
     cfg = ModelConfigV5(**raw_cfg) if isinstance(raw_cfg, dict) else raw_cfg
     model = CerebroSpheroidV5(cfg)
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     state = ckpt.get("model", ckpt.get("model_state", ckpt))
     step = ckpt.get("step", "unknown")
     loss = ckpt.get("loss", "unknown")
@@ -70,5 +70,5 @@ def run_sample_generation(checkpoint_path: str, preset: str = "tpu_v5e_1"):
         print(f"[Strict Motor Action Output]:\n{out.strip()}\n" + "-"*60)
 
 if __name__ == "__main__":
-    ckpt = sys.argv[1] if len(sys.argv) > 1 else "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_cloud_best_live.pt"
+    ckpt = sys.argv[1] if len(sys.argv) > 1 else "checkpoints/v5_small_cloud_best_live.pt"
     run_sample_generation(ckpt)

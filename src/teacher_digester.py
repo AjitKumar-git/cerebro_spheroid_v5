@@ -45,7 +45,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-os.environ["HF_HOME"] = os.path.expanduser("~/.hf_cache")
+os.environ.setdefault("HF_HOME", os.path.expanduser("~/.hf_cache"))
 
 logger = logging.getLogger("TeacherDigester")
 
@@ -66,6 +66,7 @@ class QwenTeacherDigester:
         w_min: float = 0.2,
         w_max: float = 4.0,
         lazy_load: bool = True,
+        trust_remote_code: bool = False,
     ):
         self.model_id = model_id
         self.device = torch.device(device)
@@ -73,6 +74,7 @@ class QwenTeacherDigester:
         self.beta = beta
         self.w_min = w_min
         self.w_max = w_max
+        self.trust_remote_code = trust_remote_code
         self.loaded = False
 
         if dtype is None:
@@ -116,7 +118,7 @@ class QwenTeacherDigester:
                         print(f"  ✓ Resolved local cached snapshot: {resolved_path}")
                         break
 
-        self.tokenizer = AutoTokenizer.from_pretrained(resolved_path, trust_remote_code=True)
+        self.tokenizer = AutoTokenizer.from_pretrained(resolved_path, trust_remote_code=self.trust_remote_code)
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token_id = self.tokenizer.eos_token_id
 
@@ -124,7 +126,7 @@ class QwenTeacherDigester:
             resolved_path,
             torch_dtype=self.dtype,
             device_map=str(self.device) if "cuda" in str(self.device) else None,
-            trust_remote_code=True,
+            trust_remote_code=self.trust_remote_code,
         )
         if "cpu" in str(self.device):
             self.model = self.model.to(self.device)
@@ -306,16 +308,18 @@ class QwenTeacherDigester:
             self.load()
 
         def _get_logprob(prompt: str, target: str) -> float:
-            full_text = prompt.rstrip() + " " + target.lstrip()
+            prompt_clean = prompt.rstrip()
+            full_text = (prompt_clean + " " + target.lstrip()) if prompt_clean else target.lstrip()
             enc = self.tokenizer(full_text, return_tensors="pt").to(self.device)
-            prompt_len = self.tokenizer(prompt.rstrip(), return_tensors="pt")["input_ids"].shape[1]
-            target_ids = enc["input_ids"][:, prompt_len:]
+            prompt_len = self.tokenizer(prompt_clean, return_tensors="pt")["input_ids"].shape[1] if prompt_clean else 0
+            start_idx = max(1, prompt_len)
+            target_ids = enc["input_ids"][:, start_idx:]
 
             if target_ids.shape[1] == 0:
                 return -100.0
 
             with torch.no_grad():
-                logits = self.model(**enc).logits[:, prompt_len - 1 : -1, :]
+                logits = self.model(**enc).logits[:, start_idx - 1 : -1, :]
                 log_probs = F.log_softmax(logits, dim=-1)
                 token_lps = log_probs.gather(dim=-1, index=target_ids.unsqueeze(-1)).squeeze(-1)
                 return float(token_lps.sum().item())
@@ -354,7 +358,9 @@ class QwenTeacherDigester:
         sycophantic agreeing fillers and prompt parroting while rewarding objective
         factual correction tokens.
         """
-        full_text = prompt.rstrip() + "\n" + response.lstrip()
+        prompt_clean = prompt.rstrip()
+        resp_clean = response.lstrip()
+        full_text = prompt_clean + "\n" + resp_clean
         s_ids, s_weights = self.digest_text(full_text, spheroid_tokenizer)
 
         if flattery_phrases is None:
@@ -365,10 +371,10 @@ class QwenTeacherDigester:
                 "i completely agree", "i agree with your", "as you pointed out",
             ]
 
-        response_lower = response.lower()
+        response_lower = resp_clean.lower()
         flattery_char_mask = np.zeros(len(full_text), dtype=bool)
-        resp_start_idx = full_text.find(response)
-        if resp_start_idx != -1:
+        resp_start_idx = len(prompt_clean) + 1
+        if resp_clean:
             for phrase in flattery_phrases:
                 p_idx = 0
                 while True:
@@ -376,7 +382,7 @@ class QwenTeacherDigester:
                     if found == -1:
                         break
                     start_char = resp_start_idx + found
-                    end_char = start_char + len(phrase)
+                    end_char = min(len(full_text), start_char + len(phrase))
                     flattery_char_mask[start_char:end_char] = True
                     p_idx = found + len(phrase)
 
@@ -401,7 +407,8 @@ class QwenTeacherDigester:
         # Normalize mean to 1.0
         if adjusted_weights:
             mean_w = sum(adjusted_weights) / len(adjusted_weights)
-            adjusted_weights = [min(max(w / mean_w, self.w_min), self.w_max) for w in adjusted_weights]
+            if mean_w > 1e-8:
+                adjusted_weights = [min(max(w / mean_w, self.w_min), self.w_max) for w in adjusted_weights]
 
         return s_ids, adjusted_weights
 
@@ -467,7 +474,8 @@ class HeuristicDigester:
         # Normalize sequence mean to 1.0
         if weights:
             mean_w = sum(weights) / len(weights)
-            weights = [min(max(w / mean_w, self.w_min), self.w_max) for w in weights]
+            if mean_w > 1e-8:
+                weights = [min(max(w / mean_w, self.w_min), self.w_max) for w in weights]
 
         return s_input_ids, weights
 

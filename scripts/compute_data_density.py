@@ -15,7 +15,7 @@ import torch
 import numpy as np
 
 # Set custom HF cache directory
-os.environ["HF_HOME"] = "/home/ajit/.hf_cache"
+os.environ.setdefault("HF_HOME", os.path.expanduser("~/.hf_cache"))
 
 def compute_matrix_spectral_metrics(W_tensor):
     """
@@ -213,9 +213,9 @@ def main():
     summary = {}
     
     # 1. Trained Spheroid V5 Small
-    p1 = '/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_latest_step900k.pt'
+    p1 = 'checkpoints/v5_small_latest_step900k.pt'
     if os.path.exists(p1):
-        d1 = torch.load(p1, map_location='cpu', weights_only=False)
+        d1 = torch.load(p1, map_location='cpu', weights_only=True)
         summary['trained_spheroid_v5'] = analyze_model_weights(
             "Trained Spheroid V5 Small (Step 900k)",
             d1['model_state'],
@@ -241,9 +241,9 @@ def main():
         print(f"Could not load Qwen: {e}")
         
     # 3. Converted Qwen Spheroid V5 (Step 262 Converged)
-    p3 = '/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_qwen_0_5b_converged.pt'
+    p3 = 'checkpoints/v5_qwen_0_5b_converged.pt'
     if os.path.exists(p3):
-        d3 = torch.load(p3, map_location='cpu', weights_only=False)
+        d3 = torch.load(p3, map_location='cpu', weights_only=True)
         summary['converted_qwen_spheroid'] = analyze_model_weights(
             "Converted Model (Qwen -> Spheroid V5, Step 262)",
             d3['model_state'],
@@ -251,9 +251,9 @@ def main():
         )
 
     # 4. Refined SFT Spheroid V5 (Optional comparison)
-    p4 = '/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_qwen_0_5b_refined_sft.pt'
+    p4 = 'checkpoints/v5_qwen_0_5b_refined_sft.pt'
     if os.path.exists(p4):
-        d4 = torch.load(p4, map_location='cpu', weights_only=False)
+        d4 = torch.load(p4, map_location='cpu', weights_only=True)
         summary['refined_sft_spheroid'] = analyze_model_weights(
             "Refined SFT Model (Qwen -> Spheroid V5 SFT)",
             d4['model_state'],
@@ -261,7 +261,7 @@ def main():
         )
 
     # Save output to JSON
-    out_path = '/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/metrics/data_density_comparison.json'
+    out_path = 'metrics/data_density_comparison.json'
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     with open(out_path, 'w') as f:
         json.dump(summary, f, indent=2)

@@ -149,7 +149,7 @@ def verify_cortical_expansion(ckpt_path: str = "checkpoints/v5_small_best.pt") -
         ckpt_path = os.path.join(REPO_ROOT, ckpt_path)
     assert os.path.exists(ckpt_path), f"Checkpoint not found: {ckpt_path}"
     
-    torch_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    torch_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     src_state = torch_ckpt.get("model_state", torch_ckpt)
     step = torch_ckpt.get("step", "unknown")
     print(f"📦 Loaded pre-trained weights from {os.path.basename(ckpt_path)} (Step: {step})")

@@ -133,7 +133,7 @@ def _extract_state_and_meta(ckpt: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[
 
 def reconstruct_checkpoint_config(checkpoint_path: str, preset: str = "v5_small") -> Tuple[ModelConfigV5, Dict[str, Any], Dict[str, Any]]:
     """Reconstructs the exact trained ModelConfigV5 from checkpoint metadata and tensor shapes."""
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
     sd, meta = _extract_state_and_meta(ckpt)
 
     cfg = infer_v5_config_from_state_dict(ckpt, default_preset=preset)
@@ -499,7 +499,7 @@ def main():
     # Sort chronologically by actual step from metadata
     indexed = []
     for p in paths:
-        ck = torch.load(p, map_location="cpu", weights_only=False)
+        ck = torch.load(p, map_location="cpu", weights_only=True)
         indexed.append((int(ck.get("step", 0)), p))
     indexed.sort(key=lambda x: x[0])
 

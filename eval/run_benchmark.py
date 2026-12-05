@@ -116,7 +116,7 @@ def evaluate_benchmark(
     ckpt = None
     if os.path.exists(checkpoint_path):
         print(f"Loading checkpoint weights from {checkpoint_path}...")
-        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
         config = infer_v5_config_from_state_dict(ckpt, default_preset="v5_small", vocab_size_override=vocab_size)
     else:
         preset = PRESETS_V5["v5_small"].copy()

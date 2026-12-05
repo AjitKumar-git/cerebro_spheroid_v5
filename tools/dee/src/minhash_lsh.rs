@@ -237,8 +237,8 @@ impl MinHashLshEngine {
                 let start = band_idx * r;
                 let end = start + r;
                 let band_slice = &sig[start..end];
-                // Hash the band slice
-                let band_hash = fnv1a_64(bytemuck_slice(band_slice));
+                // Hash the band slice safely without unsafe pointer casts
+                let band_hash = fnv1a_64_u64s(band_slice);
                 buckets.entry((band_idx, band_hash)).or_default().push(doc_id);
             }
         }
@@ -290,14 +290,12 @@ impl MinHashLshEngine {
             if members.len() > 1 {
                 duplicate_clusters += 1;
                 // Elect longest document as winner
-                let best_doc_id = *members
-                    .iter()
-                    .max_by_key(|&&id| docs[id].len())
-                    .unwrap();
-                keep_mask[best_doc_id] = true;
-                kept_count += 1;
-            } else {
-                keep_mask[members[0]] = true;
+                if let Some(&best_doc_id) = members.iter().max_by_key(|&&id| docs[id].len()) {
+                    keep_mask[best_doc_id] = true;
+                    kept_count += 1;
+                }
+            } else if let Some(&single_id) = members.first() {
+                keep_mask[single_id] = true;
                 kept_count += 1;
             }
         }
@@ -318,14 +316,16 @@ impl MinHashLshEngine {
     }
 }
 
-/// Helper to view u64 slice as byte slice.
-fn bytemuck_slice(u64s: &[u64]) -> &[u8] {
-    unsafe {
-        std::slice::from_raw_parts(
-            u64s.as_ptr() as *const u8,
-            u64s.len() * std::mem::size_of::<u64>(),
-        )
+/// Safe, endian-independent FNV-1a 64-bit hash over a slice of u64 values (zero unsafe code).
+fn fnv1a_64_u64s(u64s: &[u64]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &val in u64s {
+        for b in val.to_le_bytes() {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
     }
+    hash
 }
 
 #[cfg(test)]

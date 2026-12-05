@@ -29,8 +29,8 @@ from typing import Optional, Tuple, Dict, Any, List
 
 # 1. First-person persona claims (Model claiming to be another entity)
 FORBIDDEN_SELF_IDENTITY_REGEXES = [
-    # Direct first-person model name claims
-    re.compile(r"\b(?:i\s*am|i'm|as)\s+(?:chatgpt|gpt-?3\.?5|gpt-?4o?|gpt-?5|claude|qwen|deepseek|bard|gemini|llama|baichuan|chatglm|glm-4|kimi|moonshot|ernie\s*bot)\b", re.IGNORECASE),
+    # Direct first-person model name claims (Claude handled below with historical-name lookahead)
+    re.compile(r"\b(?:i\s*am|i'm|as)\s+(?:chatgpt|gpt-?3\.?5|gpt-?4o?|gpt-?5|qwen|deepseek|bard|gemini|llama|baichuan|chatglm|glm-4|kimi|moonshot|ernie\s*bot)\b", re.IGNORECASE),
 
     # Company attribution: trained / created / developed by <company>
     re.compile(r"\b(?:trained|created|developed|built|engineered)\s+by\s+(?:openai|anthropic|google|deepmind|meta|deepseek|alibaba|baidu|zhipu|moonshot|baichuan)\b", re.IGNORECASE),
@@ -89,11 +89,12 @@ SYSTEM_PROMPT_LEAK_PATTERNS = [
 TRIGGER_KEYWORDS = (
     "openai", "chatgpt", "gpt-3", "gpt-4", "gpt-5",
     "claude", "anthropic",
+    "google", "deepmind", "meta",
     "deepseek", "深度求索",
-    "qwen", "tongyi", "通义千问", "阿里巴巴", "阿里",
-    "baichuan", "百川", "chatglm", "智谱", "glm-4",
+    "qwen", "tongyi", "alibaba", "通义千问", "阿里巴巴", "阿里",
+    "baichuan", "百川", "chatglm", "zhipu", "智谱", "glm-4",
     "kimi", "moonshot", "月之暗面",
-    "ernie", "文心一言",
+    "ernie", "baidu", "文心一言",
     "gemini", "bard", "llama",
     "knowledge cutoff",
 )
