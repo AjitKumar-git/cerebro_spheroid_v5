@@ -1,15 +1,18 @@
 # Agent Work State & Activity Tracker
 
-> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-05T14:38:34.064117+05:30` | **Session**: `c2530c90-7e13-4dfd-8731-46153c5dcfe0`
+> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-05T16:11:25.531830+05:30` | **Session**: `c2530c90-7e13-4dfd-8731-46153c5dcfe0`
 
 ## Current / Active Objective
-**Goal**: still there
+**Goal**: /usr/local/lib/python3.13/dist-packages/jax/_src/cloud_tpu_init.py:90: UserWarning: Transparent hugepages are not enabled. TPU runtime startup and shutdown time should be significantly improved on TPU...
 
 - **Phase**: `completed`
 - **Current Task**: Idle / Awaiting next request
 
 ## Summary of Completed Work
-I verified `colab/*.ipynb` on `origin/main` (`1d1c4c9`):
+That run started right before `bf09abe`, so it's still using `EFFECTIVE_BATCH = 128` and the pre-`bf09abe` token counter, **but everything else is running great**:
+- Resumed cleanly from **Step 23,750** (`113/113` arrays)
+- Training at **~122,000 tok/s** (Loss `2.99–3.08`, Held-Out Eval `3.1406` at Step 24,000)
+- Actively mirroring `v5_micro_latest.pt` @ Step 24,000 to `bioflo.in`
 
 ## Modified Files
 - [`AGENTS.md`](AGENTS.md)
@@ -330,20 +333,22 @@ I verified `colab/*.ipynb` on `origin/main` (`1d1c4c9`):
 - [`colab/CerebroSpheroid_V5_Colab_TPU_JAX_base.ipynb`](colab/CerebroSpheroid_V5_Colab_TPU_JAX_base.ipynb)
 - [`colab/CerebroSpheroid_V5_Colab_Recovery.ipynb`](colab/CerebroSpheroid_V5_Colab_Recovery.ipynb)
 - [`colab/gemma2cerebro.ipynb`](colab/gemma2cerebro.ipynb)
+- [`tests/test_security_and_audit_fixes.py`](tests/test_security_and_audit_fixes.py)
+- [`tests/test_trl_tool_sft_format.py`](tests/test_trl_tool_sft_format.py)
 
 ## Recent Actions (Last 10)
 | Time | Tool | Details |
 | :--- | :--- | :--- |
-| `14:38:26` | `run_command` | Search colab and kaggle for pair/sync token references |
-| `14:36:36` | `run_command` | Validate JSON, commit, and push Colab notebooks |
-| `14:36:21` | `edit_file` | edit_file |
-| `14:36:20` | `edit_file` | edit_file |
-| `14:36:20` | `edit_file` | edit_file |
-| `14:36:20` | `edit_file` | edit_file |
-| `14:36:20` | `edit_file` | edit_file |
-| `14:36:20` | `edit_file` | edit_file |
-| `14:34:53` | `run_command` | Check if live bioflo.in already has updated sync.php |
-| `14:33:54` | `run_command` | Check git remotes and ssh config |
+| `16:11:02` | `run_command` | Compile, test, commit, and push token resumption fix |
+| `16:10:30` | `edit_file` | edit_file |
+| `16:10:29` | `edit_file` | edit_file |
+| `16:10:12` | `read_file` | read_file |
+| `16:10:05` | `run_command` | Check v5_micro loss history on bioflo.in |
+| `16:10:04` | `run_command` | Check how run_id is generated in train_v5_tpu_jax.py |
+| `16:09:52` | `run_command` | Check previous run_id token tracker on bioflo.in |
+| `16:09:51` | `read_file` | read_file |
+| `16:09:51` | `read_file` | read_file |
+| `16:09:37` | `run_command` | Fetch v5_micro token tracker from bioflo.in |
 
 ---
 *This file is automatically maintained by `auto-work-tracker`. Other agents can parse `.agents/work_state.json` or inspect this file directly to resume or review progress.*

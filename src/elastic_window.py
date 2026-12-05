@@ -139,6 +139,30 @@ def _normalize_3tier_response(r_txt: str, q_txt: str = "", strip_scratchpad: boo
     return r_txt
 
 
+def _format_trl_assistant_content(msg: Dict[str, Any]) -> str:
+    """Format an assistant message, prepending any TRL ``tool_calls`` as ``<tool_call>`` blocks."""
+    val = str(msg.get("content", "") or "").strip()
+    t_calls = msg.get("tool_calls") or []
+    if not t_calls:
+        return val
+    call_blocks = []
+    for tc in t_calls:
+        fn = tc.get("function", tc) if isinstance(tc, dict) else {}
+        name = fn.get("name", "")
+        args_raw = fn.get("arguments", {})
+        if isinstance(args_raw, str):
+            try:
+                args_obj = json.loads(args_raw)
+            except Exception:
+                args_obj = args_raw
+        else:
+            args_obj = args_raw
+        payload = json.dumps({"name": name, "arguments": args_obj}, ensure_ascii=False)
+        call_blocks.append(f"<tool_call>\n{payload}\n</tool_call>")
+    tc_str = "\n".join(call_blocks)
+    return f"{tc_str}\n{val}".strip() if val else tc_str
+
+
 def extract_prompt_response_pair(row: Any) -> Tuple[str, str]:
     """Extract `(prompt, response)` strings from HF/Parquet/tuple dataset records."""
     if isinstance(row, (tuple, list)):
@@ -194,20 +218,23 @@ def extract_prompt_response_pair(row: Any) -> Tuple[str, str]:
                     q_txt = "User: Please assist with the following task."
                 return str(q_txt), _normalize_3tier_response(str(last_response), str(q_txt))
 
-        # 2. SmolTalk / UltraChat / ChatML format (Preserving Complete Multi-Turn History)
+        # 2. SmolTalk / UltraChat / ChatML / TRL Tool-Calling format (Preserving Complete Multi-Turn History)
         msgs = row.get("messages", [])
         if msgs:
+            tools_schema = row.get("tools")
             sys_txt = ""
             turns = []
             for msg in msgs:
                 role = str(msg.get("role", "")).lower()
-                val = str(msg.get("content", "") or "").strip()
+                val = _format_trl_assistant_content(msg) if "assistant" in role else str(msg.get("content", "") or "").strip()
                 if not val:
                     continue
                 if "system" in role and not sys_txt:
                     sys_txt = val
                 elif "user" in role or "human" in role:
                     turns.append(("user", val))
+                elif "tool" in role:
+                    turns.append(("tool", f"<tool_response>\n{val}\n</tool_response>"))
                 elif "assistant" in role or "model" in role or "gpt" in role:
                     turns.append(("assistant", val))
 
@@ -215,10 +242,14 @@ def extract_prompt_response_pair(row: Any) -> Tuple[str, str]:
                 last_response = turns[-1][1]
                 history_turns = turns[:-1]
                 parts = []
-                if sys_txt:
+                if tools_schema:
+                    tools_json = json.dumps(tools_schema, ensure_ascii=False)
+                    sys_prefix = f"{sys_txt}\n\n" if sys_txt else ""
+                    parts.append(f"System: {sys_prefix}Available tools:\n{tools_json}")
+                elif sys_txt:
                     parts.append(f"System: {sys_txt}")
                 for r, text in history_turns:
-                    prefix = "User" if r == "user" else "Assistant"
+                    prefix = "User" if r == "user" else ("Tool" if r == "tool" else "Assistant")
                     parts.append(f"{prefix}: {text}")
                 q_txt = "\n\n".join(parts)
                 if not q_txt:
@@ -2217,6 +2248,82 @@ def build_pretrain_eval_split(
     if return_weights:
         return eval_batches, domain_labels, eval_weights_out
     return eval_batches, domain_labels
+
+
+def build_trl_sft_jsonl_dataset(
+    jsonl_path: str,
+    tokenizer: Any,
+    max_seq_len: int = 2048,
+    bos_id: Optional[int] = None,
+    max_rows: Optional[int] = None,
+) -> List[Tuple[List[int], List[int], List[int]]]:
+    """
+    Loads a TRL-format JSONL file ({"tools": [...], "messages": [...]}) into [BOS]-aligned
+    contiguous SFT tuples (prompt_ids=[bos_id], target_ids, feedback_ids) with strict
+    assistant-only loss masking (-100 on system, user, and <tool_response> turns).
+    """
+    eff_bos = bos_id if bos_id is not None else (getattr(tokenizer, "bos_token_id", 1) or 1)
+    samples: List[Tuple[List[int], List[int], List[int]]] = []
+    with open(jsonl_path, "r", encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            msgs = row.get("messages", [])
+            if not msgs:
+                continue
+            tools_schema = row.get("tools")
+            seq_ids: List[int] = []
+            tgt_ids: List[int] = []
+
+            for idx, msg in enumerate(msgs):
+                role = str(msg.get("role", "")).lower()
+                val = _format_trl_assistant_content(msg) if "assistant" in role else str(msg.get("content", "") or "").strip()
+                if not val and not (idx == 0 and tools_schema):
+                    continue
+
+                if "system" in role:
+                    if tools_schema:
+                        val = f"{val}\n\nAvailable tools:\n{json.dumps(tools_schema, ensure_ascii=False)}".strip()
+                        tools_schema = None
+                    seg_text = f"<|im_start|>system\n{val}<|im_end|>\n"
+                    seg_toks = encode_no_special(tokenizer, seg_text)
+                    seq_ids.extend(seg_toks)
+                    tgt_ids.extend([-100] * len(seg_toks))
+                elif "user" in role or "human" in role:
+                    if tools_schema:
+                        pre = f"<|im_start|>system\nAvailable tools:\n{json.dumps(tools_schema, ensure_ascii=False)}<|im_end|>\n"
+                        pre_toks = encode_no_special(tokenizer, pre)
+                        seq_ids.extend(pre_toks)
+                        tgt_ids.extend([-100] * len(pre_toks))
+                        tools_schema = None
+                    seg_text = f"<|im_start|>user\n{val}<|im_end|>\n"
+                    seg_toks = encode_no_special(tokenizer, seg_text)
+                    seq_ids.extend(seg_toks)
+                    tgt_ids.extend([-100] * len(seg_toks))
+                elif "tool" in role:
+                    seg_text = f"<|im_start|>tool\n<tool_response>\n{val}\n</tool_response><|im_end|>\n"
+                    seg_toks = encode_no_special(tokenizer, seg_text)
+                    seq_ids.extend(seg_toks)
+                    tgt_ids.extend([-100] * len(seg_toks))
+                elif "assistant" in role or "model" in role or "gpt" in role:
+                    hdr_toks = encode_no_special(tokenizer, "<|im_start|>assistant\n")
+                    ans_toks = encode_no_special(tokenizer, f"{val}<|im_end|>\n")
+                    seq_ids.extend(hdr_toks + ans_toks)
+                    tgt_ids.extend([-100] * len(hdr_toks) + ans_toks)
+
+            seq_ids = seq_ids[:max_seq_len]
+            tgt_ids = tgt_ids[:max_seq_len]
+            if not seq_ids or not any(t != -100 for t in tgt_ids):
+                continue
+            fb_ids = [-100] + seq_ids[:-1]
+            samples.append(([eff_bos], tgt_ids, fb_ids))
+            if max_rows is not None and len(samples) >= max_rows:
+                break
+    return samples
 
 
 
