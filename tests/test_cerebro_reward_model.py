@@ -404,3 +404,122 @@ def test_protocol_and_formatting_evaluator():
     assert res_bad["format_reward"] < 0.0
 
 
+def test_task_specific_grpo_reward_routing():
+    reward_model = CerebroExplorationRewardModel(surface_dim=64, rnd_out_dim=32)
+
+    # 1. tool_calling with synthetic tool (db_lookup) + penalty for hallucinating <tool_response>
+    good_tc = (
+        "Calling the database to look up sensor_hub_62...\n"
+        "<tool_call> db_lookup('sensor_hub_62') </tool_call>\n"
+        "Waiting for tool execution..."
+    )
+    hallucinated_tc = (
+        "<tool_call> db_lookup('sensor_hub_62') </tool_call>\n"
+        "<tool_response> DELTA-884 </tool_response>\n"
+        "The tool has responded. The answer is DELTA-884."
+    )
+    res_good_tc = reward_model.score_single_trajectory(
+        prompt="Look up sensor_hub_62",
+        response_text=good_tc,
+        token_ids=list(range(20)),
+        task_category="tool_calling",
+        expected_tool_call="db_lookup('sensor_hub_62')",
+    )
+    res_hall_tc = reward_model.score_single_trajectory(
+        prompt="Look up sensor_hub_62",
+        response_text=hallucinated_tc,
+        token_ids=list(range(20)),
+        task_category="tool_calling",
+        expected_tool_call="db_lookup('sensor_hub_62')",
+    )
+    assert res_good_tc["tool_success"] is True
+    assert res_good_tc["tool_matches_ground_truth"] is True
+    assert res_good_tc["outcome_reward"] == 1.0
+    assert res_good_tc["format_reward"] > res_hall_tc["format_reward"]
+    assert res_good_tc["total_reward"] > res_hall_tc["total_reward"]
+
+    # 2. sensory_kv_needle_grounding (tool already ran in prompt; grounded answer wins)
+    good_kv = "The tool has responded. The answer is DELTA-884."
+    redundant_kv = "<tool_call>db_lookup('sensor_hub_62')</tool_call> Waiting for tool response..."
+    res_good_kv = reward_model.score_single_trajectory(
+        prompt="Look up sensor_hub_62",
+        response_text=good_kv,
+        token_ids=list(range(20)),
+        ground_truth="DELTA-884",
+        task_category="sensory_kv_needle_grounding",
+    )
+    res_red_kv = reward_model.score_single_trajectory(
+        prompt="Look up sensor_hub_62",
+        response_text=redundant_kv,
+        token_ids=list(range(20)),
+        ground_truth="DELTA-884",
+        task_category="sensory_kv_needle_grounding",
+    )
+    assert res_good_kv["outcome_reward"] == 1.0
+    assert res_good_kv["total_reward"] > res_red_kv["total_reward"]
+
+    # 3. pulsating_waiting_loop (must wait, not fabricate tool_call or answer)
+    good_wait = "Still waiting for the tool to respond. The background process is running."
+    bad_wait = "<tool_call>factual('capital')</tool_call> The answer is Berlin."
+    res_good_wait = reward_model.score_single_trajectory(
+        prompt="Has the tool responded yet?",
+        response_text=good_wait,
+        token_ids=list(range(20)),
+        task_category="pulsating_waiting_loop",
+    )
+    res_bad_wait = reward_model.score_single_trajectory(
+        prompt="Has the tool responded yet?",
+        response_text=bad_wait,
+        token_ids=list(range(20)),
+        task_category="pulsating_waiting_loop",
+    )
+    assert res_good_wait["outcome_reward"] == 1.0
+    assert res_bad_wait["outcome_reward"] == 0.0
+    assert res_good_wait["total_reward"] > res_bad_wait["total_reward"]
+
+    # 4. factual_conceptual (paraphrased overlap gets >0 outcome reward, no tool bias)
+    ref_concept = (
+        "A transformer uses self-attention by projecting input embeddings into queries, keys, and values, "
+        "computing scaled dot-product compatibility scores and taking a softmax-weighted sum."
+    )
+    good_concept = (
+        "Self-attention projects embeddings into queries, keys, and values, "
+        "then computes scaled dot-product scores with softmax weights."
+    )
+    res_concept = reward_model.score_single_trajectory(
+        prompt="How does self-attention work?",
+        response_text=good_concept,
+        token_ids=list(range(20)),
+        ground_truth=ref_concept,
+        task_category="factual_conceptual",
+    )
+    assert res_concept["outcome_reward"] > 0.5
+
+
+def test_load_exploration_dataset_task_filtering():
+    from scripts.train_cerebro_grpo_exploration import load_exploration_dataset
+
+    ds_path = os.path.join(
+        os.path.dirname(__file__),
+        "..",
+        "data",
+        "consolidated",
+        "02_agentic_tools",
+        "agentic_tools_sensory_grounded.jsonl",
+    )
+    if not os.path.exists(ds_path):
+        pytest.skip("Consolidated dataset not present")
+
+    tc_recs = load_exploration_dataset(ds_path, max_samples=50, categories=["tool_calling"])
+    assert len(tc_recs) > 0
+    assert all(r["category"] == "tool_calling" for r in tc_recs)
+    assert all(not r["ground_truth"].startswith("[Unknown Tool:") for r in tc_recs)
+    assert any(r["expected_tool_call"] for r in tc_recs)
+
+    wait_recs = load_exploration_dataset(ds_path, max_samples=50, categories=["pulsating_waiting_loop"])
+    assert len(wait_recs) > 0
+    assert all(r["category"] == "pulsating_waiting_loop" for r in wait_recs)
+    assert all(r["ground_truth"] == "" for r in wait_recs)
+
+
+

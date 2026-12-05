@@ -328,10 +328,32 @@ class ProcessVerificationEvaluator:
     ]
 
     @classmethod
+    def _compute_conceptual_overlap(cls, text_lower: str, gt_clean: str) -> float:
+        """Computes stopword-filtered token F1 overlap for conceptual/open-ended answers."""
+        stopwords = {
+            "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+            "of", "in", "to", "for", "with", "on", "at", "by", "from", "as",
+            "and", "or", "that", "this", "it", "its", "into", "can", "which",
+        }
+        gt_tokens = [t for t in re.findall(r"[a-z0-9_]+", gt_clean) if t not in stopwords and len(t) > 1]
+        cand_tokens = [t for t in re.findall(r"[a-z0-9_]+", text_lower) if t not in stopwords and len(t) > 1]
+        if not gt_tokens or not cand_tokens:
+            return 0.0
+        gt_set = set(gt_tokens)
+        cand_set = set(cand_tokens)
+        overlap = len(gt_set & cand_set)
+        if overlap == 0:
+            return 0.0
+        precision = overlap / len(cand_set)
+        recall = overlap / len(gt_set)
+        return float(2.0 * precision * recall / (precision + recall))
+
+    @classmethod
     def evaluate_process_and_verification(
         cls,
         text: str,
         ground_truth: Optional[str] = None,
+        task_category: Optional[str] = None,
     ) -> Dict[str, float]:
         text_lower = text.lower()
 
@@ -361,13 +383,21 @@ class ProcessVerificationEvaluator:
                 outcome_reward = 1.0
             else:
                 # Check for numerical equivalence
+                matched_num = False
                 try:
-                    gt_num = float(re.findall(r"-?\d+(?:\.\d+)?", gt_clean)[0])
-                    cand_nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", extracted_ans)]
-                    if cand_nums and abs(cand_nums[-1] - gt_num) < 1e-4:
-                        outcome_reward = 1.0
+                    gt_nums = re.findall(r"-?\d+(?:\.\d+)?", gt_clean)
+                    if gt_nums:
+                        gt_num = float(gt_nums[0])
+                        cand_nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", extracted_ans)]
+                        if cand_nums and abs(cand_nums[-1] - gt_num) < 1e-4:
+                            outcome_reward = 1.0
+                            matched_num = True
                 except Exception:
                     pass
+
+                # Conceptual / multi-word fallback (e.g. factual_conceptual)
+                if not matched_num and (task_category == "factual_conceptual" or len(gt_clean.split()) >= 5):
+                    outcome_reward = cls._compute_conceptual_overlap(text_lower, gt_clean)
 
         return {
             "process_reward": float(process_reward),
@@ -412,9 +442,13 @@ class ToolExecutionEvaluator:
             if c:
                 calls.append(c)
 
-        # 2. Functional calls if not already in XML: calc(...), factual(...), python(...)
+        # 2. Functional calls if not already in XML: calc(...), factual(...), python(...), etc.
         if not calls:
-            fn_matches = re.findall(r"\b(?:calc(?:ulator)?|factual|python|unit_convert)\s*\([^\)]*\)", text, re.IGNORECASE)
+            fn_matches = re.findall(
+                r"\b(?:calc(?:ulator)?|factual(?:_db)?|python|unit_convert|db_lookup|hash_query|sensor_read|auth_token|order_status|config_get)\s*\([^\)]*\)",
+                text,
+                re.IGNORECASE,
+            )
             for m in fn_matches:
                 c = m.strip()
                 if c:
@@ -422,10 +456,25 @@ class ToolExecutionEvaluator:
 
         return calls
 
+    @staticmethod
+    def _normalize_tool_call(call_str: str) -> Tuple[str, str]:
+        """Normalizes a tool call string into (tool_name, normalized_arg)."""
+        raw = call_str.strip()
+        m = re.match(r"^([a-zA-Z_][a-zA-Z0-9_]*)\s*\((.*)\)$", raw, re.DOTALL)
+        if not m:
+            return ("", re.sub(r"\s+", " ", raw.lower()))
+        fn = m.group(1).lower().strip()
+        if fn == "calculator":
+            fn = "calc"
+        arg = m.group(2).strip().strip("'\"").strip()
+        arg = re.sub(r"\s+", " ", arg.lower())
+        return (fn, arg)
+
     def evaluate_tool_execution(
         self,
         text: str,
         ground_truth: Optional[str] = None,
+        expected_tool_call: Optional[str] = None,
     ) -> Dict[str, Any]:
         calls = self.extract_tool_calls(text)
         if not calls or self.dispatcher is None:
@@ -438,19 +487,52 @@ class ToolExecutionEvaluator:
                 "tool_reward": 0.0,
             }
 
+        # Lazily resolve ground_truth from expected_tool_call if missing (e.g., python tasks)
+        effective_gt = ground_truth.strip() if ground_truth else ""
+        if not effective_gt and expected_tool_call:
+            exp_fn, _ = self._normalize_tool_call(expected_tool_call)
+            if exp_fn in ("calc", "factual", "factual_db", "python"):
+                try:
+                    exp_res = self.dispatcher.execute_raw_call_string(expected_tool_call)
+                    if not any(err in exp_res for err in ("[Cannot parse", "Traceback", "Error:", "[Unknown Tool:", "zero matches]")):
+                        effective_gt = exp_res.strip()
+                except Exception:
+                    pass
+
+        expected_norm = self._normalize_tool_call(expected_tool_call) if expected_tool_call else None
+
         results = []
         any_success = False
         matches_gt = False
 
         for c_str in calls:
             try:
+                cand_norm = self._normalize_tool_call(c_str)
                 res = self.dispatcher.execute_raw_call_string(c_str)
-                is_err = "[Cannot parse" in res or "Traceback" in res or "Error:" in res
+                is_unknown_tool = "[Unknown Tool:" in res
+                is_err = (
+                    "[Cannot parse" in res
+                    or "Traceback" in res
+                    or "Error:" in res
+                    or is_unknown_tool
+                    or "zero matches]" in res
+                )
+
+                # Synthetic / domain-specific tools (db_lookup, hash_query, etc.)
+                # are verified by matching the expected tool signature & arguments.
+                if is_unknown_tool and expected_norm is not None and cand_norm == expected_norm:
+                    results.append(f"[Matched expected tool call: {c_str}]")
+                    any_success = True
+                    matches_gt = True
+                    continue
+
                 results.append(res)
                 if not is_err:
                     any_success = True
-                    if ground_truth and ground_truth.strip():
-                        gt_clean = ground_truth.strip().lower()
+                    if expected_norm is not None and cand_norm == expected_norm:
+                        matches_gt = True
+                    elif effective_gt:
+                        gt_clean = effective_gt.lower()
                         res_clean = res.strip().lower()
                         if gt_clean == res_clean or gt_clean in res_clean:
                             matches_gt = True
@@ -533,7 +615,11 @@ class ProtocolAndFormattingEvaluator:
     ]
 
     @classmethod
-    def evaluate_protocol_and_formatting(cls, text: str) -> Dict[str, float]:
+    def evaluate_protocol_and_formatting(
+        cls,
+        text: str,
+        task_category: Optional[str] = None,
+    ) -> Dict[str, float]:
         text_lower = text.lower()
 
         # 1. Tag balance checks
@@ -564,15 +650,59 @@ class ProtocolAndFormattingEvaluator:
         legacy_hits = sum(1 for pat in cls.LEGACY_TAG_PATTERNS if re.search(pat, text_lower))
         legacy_penalty = min(1.0, legacy_hits * 0.50)
 
-        # Composite format reward in [-1.0, 1.0]
-        format_reward = (
-            0.30 * min(1.0, balanced_bonus)
-            + 0.25 * temporal_score
-            + 0.25 * waiting_score
-            + 0.20 * grounded_score
-            - unbalanced_pen
-            - legacy_penalty
-        )
+        # 6. Task-specific protocol routing
+        task_violation_pen = 0.0
+        if task_category == "tool_calling":
+            # Must NOT hallucinate <tool_response> or claim the tool already responded
+            if "<tool_response>" in text_lower or "</tool_response>" in text_lower or "the tool has responded" in text_lower:
+                task_violation_pen += 0.60
+            format_reward = (
+                0.35 * min(1.0, balanced_bonus)
+                + 0.35 * temporal_score
+                + 0.30 * waiting_score
+                - unbalanced_pen
+                - legacy_penalty
+                - task_violation_pen
+            )
+        elif task_category in ("sensory_kv_grounded_answer", "sensory_kv_needle_grounding"):
+            # Tool already ran in prompt; reward grounded phrasing, penalize redundant <tool_call>
+            if "<tool_call>" in text_lower:
+                task_violation_pen += 0.40
+            format_reward = (
+                0.30 * min(1.0, balanced_bonus)
+                + 0.70 * grounded_score
+                - unbalanced_pen
+                - legacy_penalty
+                - task_violation_pen
+            )
+        elif task_category == "pulsating_waiting_loop":
+            # Must stay in waiting state without fabricating tool calls, responses, or answers
+            if "<tool_call>" in text_lower or "<tool_response>" in text_lower or "the answer is" in text_lower:
+                task_violation_pen += 0.70
+            format_reward = (
+                0.20 * min(1.0, balanced_bonus)
+                + 0.80 * waiting_score
+                - unbalanced_pen
+                - legacy_penalty
+                - task_violation_pen
+            )
+        elif task_category == "factual_conceptual":
+            # Pure conceptual response: do not reward tool-calling or waiting cues
+            format_reward = (
+                0.40 * min(1.0, balanced_bonus)
+                - unbalanced_pen
+                - legacy_penalty
+            )
+        else:
+            # Default composite format reward in [-1.0, 1.0]
+            format_reward = (
+                0.30 * min(1.0, balanced_bonus)
+                + 0.25 * temporal_score
+                + 0.25 * waiting_score
+                + 0.20 * grounded_score
+                - unbalanced_pen
+                - legacy_penalty
+            )
 
         return {
             "format_reward": float(np.clip(format_reward, -1.0, 1.0)),
@@ -582,6 +712,7 @@ class ProtocolAndFormattingEvaluator:
             "grounded_phrasing": float(grounded_score),
             "unbalanced_penalty": float(unbalanced_pen),
             "legacy_tag_penalty": float(legacy_penalty),
+            "task_violation_penalty": float(task_violation_pen),
         }
 
 
@@ -670,30 +801,58 @@ class CerebroExplorationRewardModel(nn.Module):
         hidden_representation: Optional[torch.Tensor] = None,
         concentric_state: Optional[torch.Tensor] = None,
         ground_truth: Optional[str] = None,
+        task_category: Optional[str] = None,
+        expected_tool_call: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Computes the exploration-augmented reward for a single rollout.
         """
         # 1. Tool execution evaluation & verification
         tool_metrics = self.tool_evaluator.evaluate_tool_execution(
-            text=response_text, ground_truth=ground_truth
+            text=response_text,
+            ground_truth=ground_truth,
+            expected_tool_call=expected_tool_call,
         )
 
         # 2. Protocol and formatting evaluation
         format_metrics = self.format_evaluator.evaluate_protocol_and_formatting(
-            text=response_text
+            text=response_text,
+            task_category=task_category,
         )
 
         # 3. Process & Verification Reward
         proc_metrics = self.process_evaluator.evaluate_process_and_verification(
-            text=response_text, ground_truth=ground_truth
+            text=response_text,
+            ground_truth=ground_truth,
+            task_category=task_category,
         )
 
-        # Outcome score: verified either via text ground truth match or tool execution match
-        verified_outcome = max(
-            proc_metrics["outcome_reward"],
-            1.0 if tool_metrics["tool_matches_ground_truth"] else 0.0
-        )
+        # Task-specific outcome & tool weight routing
+        effective_w_tool = self.w_tool_exec
+        if task_category == "tool_calling":
+            verified_outcome = 1.0 if tool_metrics["tool_matches_ground_truth"] else 0.0
+        elif task_category in ("sensory_kv_grounded_answer", "sensory_kv_needle_grounding"):
+            verified_outcome = proc_metrics["outcome_reward"]
+            effective_w_tool = 0.0
+        elif task_category == "pulsating_waiting_loop":
+            text_l = response_text.lower()
+            valid_wait = (
+                format_metrics["waiting_cues"] > 0.0
+                and not tool_metrics["has_tool_call"]
+                and "<tool_response>" not in text_l
+                and "the answer is" not in text_l
+            )
+            verified_outcome = 1.0 if valid_wait else 0.0
+            effective_w_tool = 0.0
+        elif task_category == "factual_conceptual":
+            verified_outcome = proc_metrics["outcome_reward"]
+            effective_w_tool = 0.0
+        else:
+            # Default: verified either via text ground truth match or tool execution match
+            verified_outcome = max(
+                proc_metrics["outcome_reward"],
+                1.0 if tool_metrics["tool_matches_ground_truth"] else 0.0,
+            )
 
         # 4. RND Curiosity Novelty Bonus
         curiosity_score = 0.0
@@ -715,7 +874,7 @@ class CerebroExplorationRewardModel(nn.Module):
         # 7. Composite Reward Formulation
         total_reward = (
             self.w_outcome * verified_outcome
-            + self.w_tool_exec * tool_metrics["tool_reward"]
+            + effective_w_tool * tool_metrics["tool_reward"]
             + self.w_format * format_metrics["format_reward"]
             + self.w_process * proc_metrics["process_reward"]
             + self.w_curiosity * curiosity_score
@@ -753,6 +912,8 @@ class CerebroExplorationRewardModel(nn.Module):
         prompt: str,
         candidates: List[Dict[str, Any]],
         ground_truth: Optional[str] = None,
+        task_category: Optional[str] = None,
+        expected_tool_call: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Scores a group of G parallel candidates (for GRPO exploration training).
@@ -783,6 +944,8 @@ class CerebroExplorationRewardModel(nn.Module):
                 hidden_representation=cand.get("hidden"),
                 concentric_state=cand.get("state"),
                 ground_truth=ground_truth,
+                task_category=task_category,
+                expected_tool_call=expected_tool_call,
             )
             div_reward = diversity_bonuses[i]
             score_dict["diversity_reward"] = float(div_reward)

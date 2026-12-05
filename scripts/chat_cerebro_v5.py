@@ -45,20 +45,34 @@ from src.corpus import (
 
 
 def load_chat_engine(checkpoint_path: str, device: torch.device):
-    """Loads CerebroSpheroid checkpoint into evaluation mode."""
+    """Loads CerebroSpheroid checkpoint into evaluation mode with V5.1 preset/arch parity."""
     if not os.path.exists(checkpoint_path):
         raise FileNotFoundError(f"Checkpoint not found at: {checkpoint_path}")
 
     print(f"\n🧠 Loading CerebroSpheroid V5 from: {os.path.basename(checkpoint_path)}...")
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    state = ckpt.get("model_state", ckpt.get("model", ckpt))
     cfg = infer_v5_config_from_state_dict(ckpt, default_preset="v5_small")
+    # Preserve V5.1 architectural flags when loading V5.1 / v5_micro / sync-cascade checkpoints
+    if getattr(cfg, "use_sync_inward_cascade", False) or getattr(cfg, "num_sensory_layers", 1) >= 4:
+        cfg.use_sensory_core_coupling = True
+        cfg.use_parallel_plan_scan = True
+        cfg.use_sequential_cascade = True
+        cfg.preserve_shell_norm_clamp = True
+        cfg.use_core_halting = True
+        cfg.top_k_resonance = 0
+        cfg.use_centralized_readout = False
+        if isinstance(state, dict) and "volumetric_core.tract_router.weight" not in state and "core.tract_router.weight" not in state:
+            cfg.use_sparse_mot = False
+
     model = CerebroSpheroidV5(config=cfg)
-    loaded, total = load_v5_checkpoint_into_torch(model, ckpt, verbose=False)
-    model.to(device).eval()
+    load_v5_checkpoint_into_torch(model, ckpt, verbose=False)
+    target_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    model.to(device=device, dtype=target_dtype).eval()
 
     step = ckpt.get("step", ckpt.get("global_step", "unknown"))
-    loss = float(ckpt.get("loss", ckpt.get("eval_loss", 0.0)))
-    eval_loss = float(ckpt.get("eval_loss", 0.0))
+    loss = float(ckpt.get("loss", ckpt.get("sft_val_loss", ckpt.get("eval_loss", 0.0))))
+    eval_loss = float(ckpt.get("eval_loss", ckpt.get("sft_val_loss", 0.0)))
 
     return model, cfg, step, loss, eval_loss
 
@@ -89,7 +103,7 @@ class CerebroChatSession:
         self.max_new_tokens = max_new_tokens
         self.show_thinking = show_thinking
         self.raw_prompt = raw_prompt
-        self.tri_head_mode = True
+        self.tri_head_mode = False
         self.history: List[Dict[str, str]] = []
 
     def reset(self):
@@ -155,20 +169,21 @@ class CerebroChatSession:
     def generate_reply(self, user_text: str):
         """Processes user input, runs subconscious deliberation, and emits parsed response."""
         t0 = time.time()
+        formatted_prompt = user_text if self.raw_prompt else f"<|im_start|>user\n{user_text.strip()}<|im_end|>\n<|im_start|>assistant\n"
         with torch.no_grad():
             parsed = self.model.generate_text(
-                prompt=user_text,
+                prompt=formatted_prompt,
                 tokenizer=self.tokenizer,
                 max_new_tokens=self.max_new_tokens,
                 temperature=self.temperature,
-                top_k=5,
+                top_k=40,
                 top_p=self.top_p,
                 repetition_penalty=self.repetition_penalty,
                 thinking_cycles=self.thinking_cycles,
                 device=self.device,
                 strict_act=False,
                 return_parsed=True,
-                raw_prompt=self.raw_prompt,
+                raw_prompt=True,
             )
 
         # Sensory Afference ReAct Loop: Execute Action and Ground Answer
@@ -381,7 +396,7 @@ def interactive_chat_loop(checkpoint_path: str, thinking_cycles: int = 4, temper
                     print(f"└{'─' * 79}")
 
             # 3. Main plain-text response (unbounded to EOS)
-            answer = parsed.get("answer") or parsed.get("raw") or "..."
+            answer = (parsed.get("answer") or parsed.get("raw") or "...").split("<|im_end|>")[0].strip() or "..."
             print(f"\n🧠 CerebroSpheroid V5 > {answer}")
             print(f"   ⏱️  {elapsed_sec*1000:.1f}ms | {tok_speed:.1f} tok/s | {num_toks} tokens | {session.thinking_cycles} thinking cycles")
 
@@ -404,20 +419,33 @@ def interactive_chat_loop(checkpoint_path: str, thinking_cycles: int = 4, temper
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Chat with CerebroSpheroid V5 Small.")
-    default_ckpt = os.path.join(REPO_ROOT, "checkpoints", "v5_small_sft_master_diverse.pt")
-    if not os.path.exists(default_ckpt):
-        default_ckpt = os.path.join(REPO_ROOT, "checkpoints", "v5_small_sft_best.pt")
-    if not os.path.exists(default_ckpt):
-        default_ckpt = os.path.join(REPO_ROOT, "checkpoints", "v5_small_sft_step50k.pt")
-    if not os.path.exists(default_ckpt):
-        default_ckpt = os.path.join(REPO_ROOT, "checkpoints", "v5_small_latest_step900k.pt")
+    parser = argparse.ArgumentParser(description="Chat with CerebroSpheroid V5.")
+    candidates = [
+        os.path.join(REPO_ROOT, "checkpoints", "v5_micro_sft", "v5_micro_sft_best.pt"),
+        os.path.join(REPO_ROOT, "checkpoints", "v5_micro_bioflo_latest.pt"),
+        os.path.join(REPO_ROOT, "checkpoints", "v5_small_sft_master_diverse.pt"),
+        os.path.join(REPO_ROOT, "checkpoints", "v5_small_sft_best.pt"),
+        os.path.join(REPO_ROOT, "checkpoints", "v5_compact_bioflo_latest.pt"),
+    ]
+    default_ckpt = next((p for p in candidates if os.path.exists(p)), candidates[0])
 
     parser.add_argument("--checkpoint", type=str, default=default_ckpt, help="Path to checkpoint")
     parser.add_argument("--cycles", type=int, default=4, help="Subconscious deliberation cycles (1-8)")
     parser.add_argument("--temp", type=float, default=0.6, help="Sampling temperature")
-    parser.add_argument("--raw", action="store_true", help="Bypass ChatML/<think> formatting for base pretrained checkpoints")
+    parser.add_argument("--raw", action="store_true", help="Bypass ChatML formatting for base pretrained checkpoints")
+    parser.add_argument("--once", type=str, default=None, help="Run a single prompt and exit")
     args = parser.parse_args()
+
+    if args.once is not None:
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model, cfg, step, loss, eval_loss = load_chat_engine(args.checkpoint, device)
+        tokenizer = build_tokenizer("llama")
+        session = CerebroChatSession(model=model, tokenizer=tokenizer, device=device, thinking_cycles=args.cycles, temperature=args.temp, raw_prompt=args.raw)
+        parsed, elapsed_sec, tok_speed, num_toks = session.generate_reply(args.once)
+        ans = (parsed.get("answer") or parsed.get("raw") or "").split("<|im_end|>")[0].strip()
+        print(f"🧠 CerebroSpheroid V5 > {ans}")
+        print(f"   ⏱️  {elapsed_sec*1000:.1f}ms | {tok_speed:.1f} tok/s | {num_toks} tokens")
+        return
 
     interactive_chat_loop(args.checkpoint, thinking_cycles=args.cycles, temperature=args.temp, raw_prompt=args.raw)
 

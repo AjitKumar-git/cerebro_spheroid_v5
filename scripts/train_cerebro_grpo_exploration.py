@@ -111,8 +111,10 @@ FALLBACK_PROMPTS = [
 def load_exploration_dataset(
     dataset_path: Optional[str] = None,
     max_samples: int = 10000,
+    categories: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Loads prompt-ground_truth pairs from jsonl or falls back to built-in curriculum."""
+    allowed_cats = {c.strip().lower() for c in categories if c.strip()} if categories else None
     records = []
     if dataset_path and os.path.exists(dataset_path):
         print(f"📖 Loading exploration prompts from {dataset_path}...")
@@ -127,50 +129,69 @@ def load_exploration_dataset(
                         prompt = data.get("prompt", "").strip()
                         raw_input = data.get("input", "").strip()
                         raw_output = data.get("output", data.get("response", data.get("answer", ""))).strip()
-                        category = data.get("category", "general")
+                        category = data.get("category", "general").strip()
+
+                        if allowed_cats and category.lower() not in allowed_cats:
+                            continue
 
                         if not prompt and not raw_input:
                             continue
 
-                        # Extract ground truth target
                         gt = data.get("ground_truth", "").strip()
+                        expected_tool_call = data.get("expected_tool_call", "").strip()
+
+                        # Extract expected tool call from output for tool_calling tasks
+                        if not expected_tool_call and raw_output:
+                            m_tc = re.findall(r"<tool_call>\s*(.*?)\s*</tool_call>", raw_output, re.DOTALL | re.IGNORECASE)
+                            if m_tc:
+                                expected_tool_call = m_tc[0].strip()
+
                         if not gt:
-                            # 1. Check for tool_response tag in input (sensory KV grounding)
-                            m_resp = re.findall(r"<tool_response>\s*([^\n<]+)\s*</tool_response>", raw_input)
+                            if category == "pulsating_waiting_loop":
+                                gt = ""
+                            elif category in ("sensory_kv_needle_grounding", "sensory_kv_grounded_answer"):
+                                m_resp = re.findall(r"<tool_response>\s*([^\n<]+)\s*</tool_response>", raw_input, re.IGNORECASE)
+                                if m_resp:
+                                    gt = m_resp[-1].strip()
+                            elif category == "tool_calling" and expected_tool_call:
+                                # Fast in-process AST evaluation for calc(); defer python/db/synthetic tools to rollout scoring
+                                m_calc = re.match(r"^calc(?:ulator)?\s*\((.*)\)$", expected_tool_call, re.DOTALL | re.IGNORECASE)
+                                if m_calc:
+                                    try:
+                                        from src.tools.unified_tool_dispatcher import UnifiedToolDispatcher
+                                        if "_shared_dispatcher" not in globals():
+                                            globals()["_shared_dispatcher"] = UnifiedToolDispatcher()
+                                        res = globals()["_shared_dispatcher"].execute_calculator(m_calc.group(1).strip())
+                                        if not res.startswith("["):
+                                            gt = res.strip()
+                                    except Exception:
+                                        pass
+                            elif category == "factual_conceptual":
+                                gt = raw_output
+
+                        if not gt and category not in ("pulsating_waiting_loop", "tool_calling"):
+                            # Fallback answer pattern extraction
+                            m_resp = re.findall(r"<tool_response>\s*([^\n<]+)\s*</tool_response>", raw_input, re.IGNORECASE)
                             if m_resp:
-                                gt = m_resp[0].strip()
-
-                        if not gt:
-                            # 2. Check for tool_call in output (for tool_calling records)
-                            m_call = re.findall(r"<tool_call>\s*(calc(?:ulator)?|factual|python)\((.*?)\)\s*</tool_call>", raw_output, re.DOTALL | re.IGNORECASE)
-                            if m_call:
-                                fn, arg = m_call[0]
-                                try:
-                                    from src.tools.unified_tool_dispatcher import UnifiedToolDispatcher
-                                    if "_shared_dispatcher" not in globals():
-                                        globals()["_shared_dispatcher"] = UnifiedToolDispatcher()
-                                    gt = globals()["_shared_dispatcher"].dispatch_call(fn, arg).strip()
-                                except Exception:
-                                    pass
-
-                        if not gt:
-                            # 3. Check for answer patterns in output
-                            m_code = re.findall(
-                                r"(?:code for \S+ is|the answer is|equals|yielded|output|####|result:?)\s*([^\n\.,]+)",
-                                raw_output,
-                                re.IGNORECASE,
-                            )
-                            if m_code:
-                                gt = m_code[-1].strip()
-                            elif raw_output and category != "pulsating_waiting_loop":
-                                lines = [l.strip() for l in raw_output.split("\n") if l.strip()]
-                                if lines:
-                                    gt = lines[-1].strip()
+                                gt = m_resp[-1].strip()
+                            else:
+                                m_code = re.findall(
+                                    r"(?:the answer is|equals|yielded|####|result:?)\s*([^\n\.,]+)",
+                                    raw_output,
+                                    re.IGNORECASE,
+                                )
+                                if m_code:
+                                    gt = m_code[-1].strip()
+                                elif raw_output:
+                                    lines = [l.strip() for l in raw_output.split("\n") if l.strip()]
+                                    if lines:
+                                        gt = lines[-1].strip()
 
                         records.append({
                             "prompt": prompt or raw_input,
                             "formatted_input": raw_input,
                             "ground_truth": gt,
+                            "expected_tool_call": expected_tool_call,
                             "category": category,
                         })
                         if len(records) >= max_samples:
@@ -182,7 +203,10 @@ def load_exploration_dataset(
 
     if not records:
         print("ℹ️ Using built-in reasoning & math curriculum prompts.")
-        records = FALLBACK_PROMPTS.copy()
+        if allowed_cats:
+            records = [r for r in FALLBACK_PROMPTS if r["category"].lower() in allowed_cats] or FALLBACK_PROMPTS.copy()
+        else:
+            records = FALLBACK_PROMPTS.copy()
 
     print(f"✓ Total exploration prompts loaded: {len(records):,}")
     return records
@@ -318,6 +342,8 @@ def train_grpo_exploration(
     kl_coef: float = 0.04,
     rnd_lr: float = 1e-4,
     save_interval: int = 25,
+    tasks: Optional[List[str]] = None,
+    balanced_tasks: bool = False,
 ) -> None:
     """Executes the complete exploration-driven GRPO training loop."""
     os.makedirs(output_dir, exist_ok=True)
@@ -349,7 +375,14 @@ def train_grpo_exploration(
     ).to(dev)
 
     optimizer = torch.optim.AdamW(policy_model.parameters(), lr=learning_rate, weight_decay=1e-4)
-    prompts_dataset = load_exploration_dataset(dataset_path)
+    prompts_dataset = load_exploration_dataset(dataset_path, categories=tasks)
+
+    by_category: Dict[str, List[Dict[str, Any]]] = {}
+    for rec in prompts_dataset:
+        by_category.setdefault(rec.get("category", "general"), []).append(rec)
+    category_names = list(by_category.keys())
+    if tasks or balanced_tasks:
+        print(f"🎯 Active task categories ({len(category_names)}): {', '.join(category_names)} | balanced={balanced_tasks}")
 
     eos_id = getattr(tokenizer, "eos_token_id", 2) or 2
     pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
@@ -366,9 +399,15 @@ def train_grpo_exploration(
         t0 = time.time()
 
         # 1. Sample Prompt
-        sample = random.choice(prompts_dataset)
+        if balanced_tasks and category_names:
+            chosen_cat = random.choice(category_names)
+            sample = random.choice(by_category[chosen_cat])
+        else:
+            sample = random.choice(prompts_dataset)
         raw_prompt = sample["prompt"]
         gt_answer = sample.get("ground_truth", "")
+        task_category = sample.get("category")
+        expected_tool_call = sample.get("expected_tool_call") or None
 
         formatted_p = sample.get("formatted_input")
         if not formatted_p:
@@ -376,7 +415,8 @@ def train_grpo_exploration(
 
         p_ids = encode_no_special(tokenizer, formatted_p)
         if len(p_ids) > max_prompt_len:
-            p_ids = p_ids[:max_prompt_len]
+            # Left-truncate so trailing <tool_response> / Answer: / status checks are preserved
+            p_ids = p_ids[-max_prompt_len:]
 
         # 2. Batched Parallel Rollout Generation
         # Prompt tensor: [G, L_p]
@@ -426,6 +466,8 @@ def train_grpo_exploration(
             prompt=raw_prompt,
             candidates=candidates,
             ground_truth=gt_answer,
+            task_category=task_category,
+            expected_tool_call=expected_tool_call,
         )
 
         # 4. Group Advantage Standardization
@@ -503,7 +545,7 @@ def train_grpo_exploration(
 
         # Detailed rollout sample display periodically
         if step == 1 or step % 10 == 0:
-            print(f"\n--- [Step {step} Prompt: \"{raw_prompt}\" (GT: \"{gt_answer}\")] ---")
+            print(f"\n--- [Step {step} | Task: {task_category} | Prompt: \"{raw_prompt}\" (GT: \"{str(gt_answer)[:60]}\")] ---")
             for g_idx, sc in enumerate(scored_candidates):
                 txt_preview = sc['details'].get('response_text', candidates[g_idx]['text'])
                 txt_snippet = txt_preview.replace('\n', ' ')[:90]
@@ -570,11 +612,14 @@ def parse_args():
     parser.add_argument("--kl_coef", type=float, default=0.04, help="KL divergence penalty coefficient")
     parser.add_argument("--rnd_lr", type=float, default=1e-4, help="RND curiosity predictor learning rate")
     parser.add_argument("--save_interval", type=int, default=25, help="Checkpoint save interval")
+    parser.add_argument("--tasks", type=str, default="", help="Comma-separated task categories to filter (e.g. tool_calling,sensory_kv_needle_grounding)")
+    parser.add_argument("--balanced_tasks", action="store_true", help="Sample uniformly across task categories")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
+    task_list = [t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else None
     train_grpo_exploration(
         model_path=args.model_path,
         dataset_path=args.dataset_path,
@@ -592,4 +637,6 @@ if __name__ == "__main__":
         kl_coef=args.kl_coef,
         rnd_lr=args.rnd_lr,
         save_interval=args.save_interval,
+        tasks=task_list,
+        balanced_tasks=args.balanced_tasks,
     )

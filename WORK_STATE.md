@@ -1,6 +1,6 @@
 # Agent Work State & Activity Tracker
 
-> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-04T14:56:51.528637+05:30` | **Session**: `570e1caf-5ef9-4e56-9ada-acb5964f2923`
+> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-05T09:53:51.426961+05:30` | **Session**: `32ebcb70-828f-4222-af16-b9aa934144f5`
 
 ## Current / Active Objective
 **Goal**: yes
@@ -9,7 +9,7 @@
 - **Current Task**: Idle / Awaiting next request
 
 ## Summary of Completed Work
-*(Say `push` when you want these changes—plus `v5_base` notebook, `c_chunk=2048`, and auxiliary radial+shortcut tracts—pushed to `origin/main`.)*
+**Yes—using clean, industry-standard Chat + Tool-Calling datasets (the `{"tools": ..., "messages": ...}` schema) is much better for industry parity**, and it maps cleanly onto `CerebroSpheroid V5`.
 
 ## Modified Files
 - [`AGENTS.md`](AGENTS.md)
@@ -323,20 +323,23 @@
 - [`src/pytorch/spheroid_optimizer.py`](src/pytorch/spheroid_optimizer.py)
 - [`scripts/compact_hf_datasets.py`](scripts/compact_hf_datasets.py)
 - [`deploy/kaggle/compact_datasets/kernel-metadata.json`](deploy/kaggle/compact_datasets/kernel-metadata.json)
+- [`../../../../.gemini/antigravity/brain/32ebcb70-828f-4222-af16-b9aa934144f5/scratch/eval_v5_micro_latest.py`](../../../../.gemini/antigravity/brain/32ebcb70-828f-4222-af16-b9aa934144f5/scratch/eval_v5_micro_latest.py)
+- [`../../../../.gemini/antigravity/brain/32ebcb70-828f-4222-af16-b9aa934144f5/scratch/train_v5_micro_sft_local.py`](../../../../.gemini/antigravity/brain/32ebcb70-828f-4222-af16-b9aa934144f5/scratch/train_v5_micro_sft_local.py)
+- [`../../../../.gemini/antigravity/brain/32ebcb70-828f-4222-af16-b9aa934144f5/scratch/chat_v5_micro.py`](../../../../.gemini/antigravity/brain/32ebcb70-828f-4222-af16-b9aa934144f5/scratch/chat_v5_micro.py)
 
 ## Recent Actions (Last 10)
 | Time | Tool | Details |
 | :--- | :--- | :--- |
-| `14:56:41` | `run_command` | Verify SCMER centroid anchor and run test_jax_scmer.py |
-| `14:55:59` | `edit_file` | edit_file |
-| `14:55:57` | `edit_file` | edit_file |
-| `14:55:40` | `read_file` | read_file |
-| `14:55:25` | `run_command` | Compare centered vs uncentered embedding cosine similarity |
-| `14:55:11` | `read_file` | read_file |
-| `14:55:11` | `read_file` | read_file |
-| `14:53:40` | `run_command` | Check latest v5_micro weights, SCMER, and generation |
-| `14:53:00` | `run_command` | Download latest v5_micro checkpoints from bioflo.in |
-| `13:23:54` | `run_command` | Check compaction kernel status on Kaggle |
+| `09:42:28` | `run_command` | Test chat_cerebro_v5.py with <\|im_end\|> stop token fix |
+| `09:42:17` | `edit_file` | edit_file |
+| `09:42:17` | `edit_file` | edit_file |
+| `09:42:17` | `update_focus` | update_focus |
+| `09:37:53` | `run_command` | Test fixed scripts/chat_cerebro_v5.py |
+| `09:37:44` | `edit_file` | edit_file |
+| `09:37:43` | `edit_file` | edit_file |
+| `09:37:43` | `edit_file` | edit_file |
+| `09:37:43` | `edit_file` | edit_file |
+| `09:37:19` | `read_file` | read_file |
 
 ---
 *This file is automatically maintained by `auto-work-tracker`. Other agents can parse `.agents/work_state.json` or inspect this file directly to resume or review progress.*

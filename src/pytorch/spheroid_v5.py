@@ -2841,8 +2841,14 @@ class CerebroSpheroidV5(nn.Module):
         eos_id = int(raw_eos) if raw_eos is not None else 2
         seed_id = seed_token_id  # Unbiased generation: do not force tool call by default
 
-        # Dynamic Stopping Criteria: EOS and optional end delimiters
+        # Dynamic Stopping Criteria: EOS, ChatML <|im_end|> (when ChatML is used), and optional end delimiters
         stop_list = [eos_id]
+        if "<|im_start|>" in prompt or "<|im_end|>" in prompt:
+            im_end_id = tokenizer.convert_tokens_to_ids("<|im_end|>") if hasattr(tokenizer, "convert_tokens_to_ids") else 28
+            if isinstance(im_end_id, int) and im_end_id >= 0 and im_end_id != getattr(tokenizer, "unk_token_id", 0):
+                stop_list.append(im_end_id)
+            else:
+                stop_list.append(28)
         if strict_act and (bio_ids.get("tool_call_end") is not None or bio_ids.get("act_end") is not None):
             end_t = bio_ids.get("tool_call_end") or bio_ids.get("act_end")
             stop_list.append(end_t)

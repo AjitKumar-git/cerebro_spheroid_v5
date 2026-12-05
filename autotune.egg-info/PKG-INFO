@@ -1,0 +1,18 @@
+Metadata-Version: 2.4
+Name: autotune
+Version: 1.0.0
+Summary: High-Performance Accelerator & Architecture Auto-Tuning Engine for TPUs, GPUs, and CPUs
+Author-email: Ajit Kumar <meajitsheoran@gmail.com>
+Keywords: deep-learning,jax,pytorch,tpu,gpu,autotune,vram,throughput,pareto
+Requires-Python: >=3.9
+Requires-Dist: typing-extensions>=4.0.0; python_version < "3.10"
+Requires-Dist: numpy>=1.24.0
+Requires-Dist: pyarrow>=14.0.0
+Requires-Dist: transformers>=4.40.0
+Provides-Extra: jax
+Requires-Dist: jax>=0.4.20; extra == "jax"
+Requires-Dist: jaxlib>=0.4.20; extra == "jax"
+Provides-Extra: torch
+Requires-Dist: torch>=2.0.0; extra == "torch"
+Provides-Extra: dev
+Requires-Dist: pytest>=8.0.0; extra == "dev"

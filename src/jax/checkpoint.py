@@ -586,6 +586,9 @@ def adapt_jax_to_torch_state_dict(
         ("perceptual.norm_out.weight", "perceptual_projector.3.weight"),
         ("sensory.", "sensory_dnn."),
         ("core.halting_gate.", "halting_gate."),
+        ("core.deliberation_probe.", "deliberation_probe."),
+        ("core.deliberation_probe_norm.", "deliberation_probe_norm."),
+        ("core.evidence_core_gate", "evidence_core_gate"),
         ("core.", "volumetric_core."),
         ("motor.", "motor_decoder."),
     ]
@@ -596,6 +599,9 @@ def adapt_jax_to_torch_state_dict(
             "core.intra_swiglu.w_val",
             "core.intra_swiglu.w_down",
             "core.intra_norms.weight",
+            "core.sync_inward_phi.w_gate",
+            "core.sync_inward_phi.w_val",
+            "core.sync_inward_phi.w_down",
             "core.src_indices",
             "core.dst_indices",
         ):
