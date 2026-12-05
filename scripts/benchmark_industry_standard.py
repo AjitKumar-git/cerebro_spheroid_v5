@@ -51,23 +51,18 @@ import json
 import argparse
 from typing import Any, Dict, List, Optional, Tuple
 
-import torch
-import torch.nn.functional as F
+import numpy as np
+import jax
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from transformers import AutoTokenizer
 from datasets import load_dataset
 
-from src.spheroid_v5 import (
-    CerebroSpheroidV5,
-    ModelConfigV5,
-    infer_v5_config_from_state_dict,
-    load_v5_checkpoint_into_torch,
-)
-from src.corpus import format_stimulus_prompt
+from src.corpus import build_tokenizer, format_stimulus_prompt
+from src.jax.checkpoint import discover_latest_checkpoint
+from src.jax.eval_runtime import JAXCerebroEngine
 
 LOCAL_CACHE_DIR = os.path.join(REPO_ROOT, "data", "benchmark_cache")
 os.makedirs(LOCAL_CACHE_DIR, exist_ok=True)
@@ -374,81 +369,47 @@ def load_gsm8k_dataset(limit: Optional[int] = 25) -> List[Dict[str, Any]]:
 # ==============================================================================
 
 def score_multiple_choice(
-    model: CerebroSpheroidV5,
+    engine: JAXCerebroEngine,
     tokenizer: Any,
     prompt: str,
     choices: List[str],
-    device: torch.device,
+    device: Optional[Any] = None,
     protocol: str = "stim_act",
 ) -> Tuple[int, int, List[float], List[float]]:
     """
-    Standard EleutherAI / Lighteval zero-shot log-likelihood multiple choice scoring.
-    Batches candidate choices into a single forward pass for 4x throughput acceleration.
-    Computes both unnormalized cross-entropy and per-token length-normalized cross-entropy.
+    Standard EleutherAI / Lighteval zero-shot log-likelihood multiple choice scoring in pure JAX.
+    Computes both unnormalized cross-entropy (-sum_logprob) and per-token length-normalized
+    cross-entropy (-avg_logprob) using power-of-2 bucketed XLA-JIT scoring.
     Returns (pred_unnorm, pred_norm, losses_unnorm, losses_norm).
     """
+    del device
     if protocol == "stim_act":
         prompt_str = format_stimulus_prompt(prompt) + " <act> "
     else:
         prompt_str = prompt.strip() + " "
 
     p_toks = tokenizer.encode(prompt_str, add_special_tokens=False)
+    pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
     letters = ["A", "B", "C", "D"][:len(choices)]
-    max_seq = getattr(model.config, "total_window", 768)
 
-    c_tok_list = []
+    losses_unnorm: List[float] = []
+    losses_norm: List[float] = []
     for idx, ch in enumerate(choices):
         lbl = letters[idx] if idx < len(letters) else str(idx + 1)
         comp_str = f" {lbl}) {ch.strip()}"
         ct = tokenizer.encode(comp_str, add_special_tokens=False)
         if not ct:
             ct = tokenizer.encode(f" {lbl}", add_special_tokens=False)
-        c_tok_list.append(ct)
+        if not ct:
+            losses_unnorm.append(999.0)
+            losses_norm.append(999.0)
+            continue
+        sum_lp, avg_lp = engine.score_continuation(p_toks, ct, pad_id=pad_id)
+        losses_unnorm.append(-float(sum_lp))
+        losses_norm.append(-float(avg_lp))
 
-    # Prepare batched sequences with padding
-    max_l = max(len(p_toks + ct) for ct in c_tok_list)
-    if max_l > max_seq:
-        max_l = max_seq
-
-    batch_seq = []
-    batch_tgt = []
-
-    for ct in c_tok_list:
-        seq_i = p_toks + ct
-        if len(seq_i) > max_seq:
-            seq_i = seq_i[-max_seq:]
-            eff_p = max(0, len(seq_i) - len(ct))
-            tgt_i = [-100] * eff_p + ct[- (len(seq_i) - eff_p):]
-        else:
-            eff_p = len(p_toks)
-            pad_len = max_l - len(seq_i)
-            tgt_i = [-100] * eff_p + ct + [-100] * pad_len
-            seq_i = seq_i + [0] * pad_len
-
-        batch_seq.append(seq_i)
-        batch_tgt.append(tgt_i)
-
-    b_full = torch.tensor(batch_seq, dtype=torch.long, device=device)
-    b_tgt = torch.tensor(batch_tgt, dtype=torch.long, device=device)
-
-    with torch.no_grad():
-        _, logits = model(b_full, targets=b_tgt)
-        losses_norm = []
-        losses_unnorm = []
-
-        for i in range(len(choices)):
-            mask = (b_tgt[i] != -100)
-            num_tokens = int(mask.sum().item())
-            if num_tokens == 0:
-                losses_norm.append(999.0)
-                losses_unnorm.append(999.0)
-            else:
-                mean_l = float(F.cross_entropy(logits[i, mask].float(), b_tgt[i, mask], reduction="mean").item())
-                losses_norm.append(mean_l)
-                losses_unnorm.append(mean_l * num_tokens)
-
-    pred_unnorm = int(torch.argmin(torch.tensor(losses_unnorm)))
-    pred_norm = int(torch.argmin(torch.tensor(losses_norm)))
+    pred_unnorm = int(np.argmin(np.asarray(losses_unnorm, dtype=np.float64)))
+    pred_norm = int(np.argmin(np.asarray(losses_norm, dtype=np.float64)))
     return pred_unnorm, pred_norm, losses_unnorm, losses_norm
 
 
@@ -486,31 +447,36 @@ def run_academic_benchmark_suite(
     protocol: str = "auto",
     device_str: Optional[str] = None,
     export_json: Optional[str] = None,
+    dtype: str = "auto",
+    mp_size: int = 1,
 ):
+    del device_str
     print("\n" + "=" * 98)
-    print("🏆 CEREBROSPHEROID V5: OFFICIAL ACADEMIC BENCHMARK BATTERY")
+    print("🏆 CEREBROSPHEROID V5: OFFICIAL ACADEMIC BENCHMARK BATTERY (PURE JAX)")
     print(f"Checkpoint : {os.path.basename(checkpoint_path)}")
-    print(f"Harness    : EleutherAI LM Evaluation Harness / Hugging Face Lighteval Standard")
+    print("Harness    : EleutherAI LM Evaluation Harness / Hugging Face Lighteval Standard")
     print("=" * 98)
 
-    device = torch.device(device_str if device_str else ("cuda" if torch.cuda.is_available() else "cpu"))
-    print(f"⚙️ Execution Device : {device} ({torch.cuda.get_device_name(0) if device.type == 'cuda' else 'CPU'})")
+    devs = jax.devices()
+    device = f"{jax.default_backend().upper()} x{len(devs)} ({devs[0].device_kind})" if devs else jax.default_backend().upper()
+    print(f"⚙️ JAX Device Mesh  : {device} (mp_size={mp_size})")
 
-    tokenizer = AutoTokenizer.from_pretrained(os.path.join(REPO_ROOT, "data", "tokenizer"))
+    tok_dir = os.path.join(REPO_ROOT, "data", "tokenizer")
+    tokenizer = build_tokenizer(tok_dir if os.path.exists(tok_dir) else "llama")
 
-    # Load Model
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    cfg = infer_v5_config_from_state_dict(ckpt, default_preset="v5_small")
-    model = CerebroSpheroidV5(config=cfg)
-    load_v5_checkpoint_into_torch(model, ckpt, verbose=False)
-    model.to(device).eval()
-
-    step = ckpt.get("step", ckpt.get("global_step", "Final"))
-    loss = ckpt.get("loss", ckpt.get("train_loss", ckpt.get("eval_loss", "unknown")))
+    model = JAXCerebroEngine.from_checkpoint(
+        checkpoint_path,
+        default_preset="v5_small",
+        dtype=dtype,
+        mp_size=mp_size,
+    )
+    cfg = model.config
+    meta = model.meta or {}
+    step = meta.get("step", meta.get("global_step", "Final"))
+    loss = meta.get("loss", meta.get("train_loss", meta.get("eval_loss", "unknown")))
     print(f"✓ Model Loaded    : Step {step} | Loss: {loss}")
     print(f"✓ Architecture    : {cfg.num_shells} concentric shells, {cfg.surface_dim}D surface, {cfg.thinking_cycles} cycles")
 
-    # Determine prompt protocol
     if protocol == "auto":
         is_sft = "sft" in os.path.basename(checkpoint_path).lower()
         active_protocol = "stim_act" if is_sft else "raw"
@@ -707,17 +673,16 @@ def run_academic_benchmark_suite(
             else:
                 prompt_str = f"Question: {item['question']}\nAnswer: Let's calculate step by step:"
 
-            inp = tokenizer(prompt_str, return_tensors="pt").to(device)
-            with torch.no_grad():
-                out_ids = model.generate(
-                    inp["input_ids"],
+            gen_ans = str(
+                model.generate_text(
+                    prompt=prompt_str,
+                    tokenizer=tokenizer,
                     max_new_tokens=48,
                     temperature=0.1,
-                    top_k=20,
                     repetition_penalty=1.15,
+                    raw_prompt=True,
                 )
-            gen_text = tokenizer.decode(out_ids[0], skip_special_tokens=True)
-            gen_ans = gen_text[len(prompt_str):].strip()
+            ).strip()
             extracted = extract_numerical_answer(gen_ans)
             target = item["target_number"]
             is_em = (extracted is not None and extracted == target)
@@ -787,23 +752,20 @@ def run_academic_benchmark_suite(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Official Academic Benchmark Battery for CerebroSpheroid V5")
-    parser.add_argument("--checkpoint", type=str, default="checkpoints/v5_small_sft_best.pt", help="Path to checkpoint")
+    parser = argparse.ArgumentParser(description="Official Academic Benchmark Battery for CerebroSpheroid V5 (Pure JAX)")
+    default_ckpt = discover_latest_checkpoint(os.path.join(REPO_ROOT, "checkpoints"))[0] or "checkpoints/v5_micro_latest.safetensors"
+    parser.add_argument("--checkpoint", type=str, default=default_ckpt, help="Path to .safetensors, .safetensors.zip, or .pt checkpoint")
     parser.add_argument("--tasks", type=str, default="all", help="Comma-separated tasks: arc_challenge,arc_easy,hellaswag,mmlu,winogrande,openbookqa,gsm8k,all")
     parser.add_argument("--samples", type=int, default=50, help="Number of questions per benchmark (e.g. 50, 100, 500)")
     parser.add_argument("--full", action="store_true", help="Evaluate full official dataset splits (thousands of questions)")
     parser.add_argument("--protocol", type=str, choices=["auto", "stim_act", "raw"], default="auto", help="Prompt formatting protocol")
-    parser.add_argument("--device", type=str, default=None, help="Execution device (cuda/cpu)")
+    parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="JAX compute dtype")
+    parser.add_argument("--mp-size", type=int, default=1, help="Tensor parallel shards across multiple TPUs/GPUs")
     parser.add_argument("--export-json", type=str, default="eval/results/academic_benchmark_results.json", help="Path to export full JSON results")
 
     args = parser.parse_args()
 
     ckpt_path = os.path.join(REPO_ROOT, args.checkpoint) if not os.path.isabs(args.checkpoint) else args.checkpoint
-    if not os.path.exists(ckpt_path):
-        alt = os.path.join(REPO_ROOT, "checkpoints", "v5_small_latest_step900k.pt")
-        if os.path.exists(alt):
-            ckpt_path = alt
-
     task_list = [t.strip().lower() for t in args.tasks.split(",")]
     samples = None if args.full else args.samples
 
@@ -812,8 +774,9 @@ def main():
         tasks=task_list,
         samples_per_task=samples,
         protocol=args.protocol,
-        device_str=args.device,
         export_json=args.export_json,
+        dtype=args.dtype,
+        mp_size=args.mp_size,
     )
 
 

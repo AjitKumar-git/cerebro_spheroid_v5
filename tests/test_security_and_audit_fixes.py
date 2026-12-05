@@ -879,7 +879,131 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertIn("unshard_to_host(", tpu_src)
         self.assertIn("prefetch=not (use_multi_tpu_local_sgd or use_multi_tpu_spmd)", tpu_src)
 
+    def test_26_jax_native_safetensors_compressed_cloud_and_eval_invariants(self):
+        """Regression test for JAX-native Safetensors checkpointing, lossless BF16 byte-shuffle
+        cloud upload compression, pure-JAX eval/benchmark/test scripts, and PyTorch export bridge.
+        """
+        import importlib.util
+        import json
+        import random
+        import struct
+        import tempfile
+        import zipfile
+        import zlib
+
+        # Load src/jax/checkpoint.py directly (pure-Python helpers work even without JAX/NumPy/Torch)
+        ckpt_path_mod = os.path.join(REPO_ROOT, "src", "jax", "checkpoint.py")
+        spec = importlib.util.spec_from_file_location("cerebro_jax_checkpoint_unit", ckpt_path_mod)
+        ckpt_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ckpt_mod)
+
+        # 1. Lossless BF16 byte-plane shuffle: exact round-trip & strong upload compression gain
+        rng = random.Random(2026)
+        raw_bf16_parts = [struct.pack("<f", rng.gauss(0.0, 0.02))[2:] for _ in range(100_000)]
+        raw_bf16 = b"".join(raw_bf16_parts)  # 200 KB of realistic Gaussian neural-weight BF16 bytes
+        shuffled = ckpt_mod._byte_shuffle_bf16(raw_bf16)
+        restored = ckpt_mod._byte_unshuffle_bf16(shuffled)
+        self.assertEqual(restored, raw_bf16, "BF16 byte-plane shuffle must be 100% lossless bit-for-bit")
+
+        unshuffled_zip = zlib.compress(raw_bf16, level=6)
+        shuffled_zip = zlib.compress(shuffled, level=6)
+        self.assertLess(
+            len(shuffled_zip),
+            int(len(raw_bf16) * 0.72),
+            f"Shuffled BF16 DEFLATE must shrink raw BF16 upload by >28% (got {len(shuffled_zip)} vs {len(raw_bf16)})",
+        )
+        self.assertLess(
+            len(shuffled_zip),
+            int(len(unshuffled_zip) * 0.92),
+            f"Byte-plane shuffle must materially outperform unshuffled DEFLATE ({len(shuffled_zip)} vs {len(unshuffled_zip)})",
+        )
+
+        # 2. Format detectors, sidecar path helpers, and discover_latest_checkpoint (.safetensors priority)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # Valid minimal safetensors file
+            hdr_bytes = json.dumps({"w": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}}).encode("utf-8")
+            st_file = os.path.join(tmpdir, "v5_micro_step_1000.safetensors")
+            with open(st_file, "wb") as f:
+                f.write(struct.pack("<Q", len(hdr_bytes)) + hdr_bytes + b"\x00\x3f\x00\x3f")
+
+            # Valid .safetensors.zip cloud bundle
+            zip_file = os.path.join(tmpdir, "v5_micro_cloud.safetensors.zip")
+            with zipfile.ZipFile(zip_file, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("manifest.json", json.dumps({"format": "cerebro_v5_safetensors_zip", "byte_shuffle": "bf16_v1"}))
+                zf.writestr("model.safetensors.bshuf", b"\x00\x00\x3f\x3f")
+
+            # Competing legacy .pt at identical step 1000
+            pt_file = os.path.join(tmpdir, "v5_micro_step_1000.pt")
+            with open(pt_file, "wb") as f:
+                f.write(b"PK\x03\x04dummy")
+
+            self.assertTrue(ckpt_mod.is_safetensors_file(st_file))
+            self.assertFalse(ckpt_mod.is_safetensors_file(zip_file))
+            self.assertTrue(ckpt_mod.is_safetensors_zip_bundle(zip_file))
+            self.assertTrue(zipfile.is_zipfile(zip_file))
+            self.assertEqual(ckpt_mod._sidecar_json_path(st_file), os.path.join(tmpdir, "v5_micro_step_1000.json"))
+            self.assertEqual(ckpt_mod._opt_safetensors_path(st_file), os.path.join(tmpdir, "v5_micro_step_1000.opt.safetensors"))
+
+            # Prefer .safetensors over .pt at identical step 1000
+            picked_path, picked_step, _ = ckpt_mod.discover_latest_checkpoint(tmpdir)
+            self.assertEqual(picked_path, st_file)
+            self.assertEqual(picked_step, 1000)
+
+        # 3. JAX-native eval/benchmark/chat/test scripts have zero hard top-level `import torch`
+        jax_native_scripts = [
+            os.path.join(REPO_ROOT, "training", "train_v5_sft.py"),
+            os.path.join(REPO_ROOT, "scripts", "generate_sample_live.py"),
+            os.path.join(REPO_ROOT, "scripts", "eval_passkey_retrieval.py"),
+            os.path.join(REPO_ROOT, "scripts", "chat_cerebro_v5.py"),
+            os.path.join(REPO_ROOT, "scripts", "benchmark_industry_standard.py"),
+            os.path.join(REPO_ROOT, "scripts", "benchmark_frontier_suite.py"),
+            os.path.join(REPO_ROOT, "scripts", "benchmark_cerebro_cognitive.py"),
+        ]
+        for script_path in jax_native_scripts:
+            with open(script_path, "r", encoding="utf-8") as f:
+                src = f.read()
+            self.assertNotIn("\nimport torch\n", src, f"{os.path.basename(script_path)} must not hard-import torch")
+            self.assertNotIn("\nimport torch.nn", src, f"{os.path.basename(script_path)} must not hard-import torch.nn")
+
+        # Architecture test is JAX-native with torch strictly optional
+        with open(os.path.join(REPO_ROOT, "training", "test_v5_architecture.py"), "r", encoding="utf-8") as f:
+            arch_test_src = f.read()
+        self.assertIn("class TestCerebroSpheroidV5JAX", arch_test_src)
+        self.assertIn("@unittest.skipUnless(HAS_TORCH", arch_test_src)
+        self.assertIn("save_jax_cloud_bundle", arch_test_src)
+
+        # Trainers switched to Safetensors + compressed cloud bundles
+        with open(os.path.join(REPO_ROOT, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            tpu_src = f.read()
+        self.assertIn("save_jax_safetensors", tpu_src)
+        self.assertIn("save_jax_cloud_bundle", tpu_src)
+        self.assertIn(".safetensors", tpu_src)
+
+        with open(os.path.join(REPO_ROOT, "training", "train_v5_sft.py"), "r", encoding="utf-8") as f:
+            sft_src = f.read()
+        self.assertIn("AsyncCheckpointManager", sft_src)
+        self.assertIn("load_raw_checkpoint_dict", sft_src)
+        self.assertIn(".safetensors", sft_src)
+
+        with open(ckpt_path_mod, "r", encoding="utf-8") as f:
+            ckpt_src = f.read()
+        self.assertIn("def save_jax_cloud_bundle(", ckpt_src)
+        self.assertIn("ZIP_DEFLATED", ckpt_src)
+
+        # PyTorch compatibility & export bridge exists and supports loading Safetensors directly
+        self.assertTrue(os.path.exists(os.path.join(REPO_ROOT, "scripts", "export_jax_to_pytorch.py")))
+        with open(os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_v5.py"), "r", encoding="utf-8") as f:
+            pt_src = f.read()
+        self.assertIn("load_raw_checkpoint_dict", pt_src)
+
+        # Requirements include safetensors and do not force torch installation
+        with open(os.path.join(REPO_ROOT, "requirements.txt"), "r", encoding="utf-8") as f:
+            req_src = f.read()
+        self.assertIn("safetensors", req_src)
+        self.assertNotIn("\ntorch>=2.0.0\n", req_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 

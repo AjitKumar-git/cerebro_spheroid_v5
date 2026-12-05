@@ -16,6 +16,7 @@ Key Innovations in V5:
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from typing import Any, Dict, List, Optional, Tuple, Union
 
@@ -3710,10 +3711,15 @@ def _adapt_jax_state_to_torch(raw_state: Dict[str, Any], target_sd: Dict[str, to
 
 def load_v5_checkpoint_into_torch(
     model: CerebroSpheroidV5,
-    ckpt_or_state: Dict[str, Any],
+    ckpt_or_state: Union[str, os.PathLike, Dict[str, Any]],
     verbose: bool = True,
 ) -> Tuple[int, int]:
-    """Loads either PyTorch or JAX V5 checkpoints into CerebroSpheroidV5, returning (loaded, total) tensor counts."""
+    """Loads either PyTorch or JAX V5 checkpoints (dict or `.safetensors` / `.safetensors.zip` / `.pt` path)
+    into CerebroSpheroidV5, returning (loaded, total) tensor counts.
+    """
+    if isinstance(ckpt_or_state, (str, os.PathLike)):
+        from src.jax.checkpoint import load_raw_checkpoint_dict
+        ckpt_or_state = load_raw_checkpoint_dict(str(ckpt_or_state))
     raw_state, _ = _extract_raw_v5_state(ckpt_or_state)
     target_sd = model.state_dict()
     is_jax_format = any(k.startswith(("sensory.", "core.", "motor.")) for k in raw_state.keys())

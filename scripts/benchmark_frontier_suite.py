@@ -32,16 +32,16 @@ import time
 import argparse
 from typing import Dict, List, Tuple, Any, Optional
 
-import torch
-import torch.nn.functional as F
+import numpy as np
+import jax
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from transformers import AutoTokenizer
-from src.spheroid_v5 import CerebroSpheroidV5, ModelConfigV5, PRESETS_V5
-from src.jax.checkpoint import adapt_jax_to_torch_state_dict
+from src.corpus import build_tokenizer
+from src.jax.checkpoint import discover_latest_checkpoint
+from src.jax.eval_runtime import JAXCerebroEngine
 
 
 # ==============================================================================
@@ -208,64 +208,55 @@ HUMANEVAL_TASKS = [
 # ==============================================================================
 
 def score_multiple_choice_loglik(
-    model: CerebroSpheroidV5,
+    engine: JAXCerebroEngine,
     tokenizer: Any,
     prompt: str,
     choices: List[str],
-    device: torch.device,
+    device: Optional[Any] = None,
 ) -> Tuple[int, List[float]]:
     """
-    Standard EleutherAI / OpenLLM-Leaderboard zero-shot multiple-choice scoring.
-    Computes conditional log-likelihood log P(Choice | Prompt) for each choice.
+    Standard EleutherAI / OpenLLM-Leaderboard zero-shot multiple-choice scoring in pure JAX.
+    Computes conditional NLL (-avg_logprob) for each choice.
     Returns (predicted_choice_index, list_of_choice_losses).
     """
-    choice_losses = []
+    del device
+    choice_losses: List[float] = []
     letters = ["A", "B", "C", "D"][:len(choices)]
-
+    pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
     prompt_toks = tokenizer.encode(prompt, add_special_tokens=False)
-    p_len = len(prompt_toks)
 
     for i, ch in enumerate(choices):
-        # Format candidate completion: " (A) ChoiceText" or " ChoiceText"
         comp_str = f" {letters[i]}) {ch}"
         comp_toks = tokenizer.encode(comp_str, add_special_tokens=False)
         if not comp_toks:
             comp_toks = tokenizer.encode(f" {letters[i]}", add_special_tokens=False)
+        _, avg_lp = engine.score_continuation(prompt_toks, comp_toks, pad_id=pad_id)
+        choice_losses.append(-float(avg_lp))
 
-        full_seq = torch.tensor([prompt_toks + comp_toks], dtype=torch.long, device=device)
-        targets = full_seq.clone()
-        targets[:, :p_len] = -100  # Mask prompt, evaluate loss strictly on choice tokens
-
-        with torch.no_grad():
-            loss, _ = model(full_seq, targets=targets)
-            choice_losses.append(float(loss.detach().cpu()))
-
-    # Lowest cross-entropy loss = highest conditional log-likelihood
-    best_idx = int(torch.argmin(torch.tensor(choice_losses)))
+    best_idx = int(np.argmin(np.asarray(choice_losses, dtype=np.float64)))
     return best_idx, choice_losses
 
 
 def evaluate_generative_response(
-    model: CerebroSpheroidV5,
+    engine: JAXCerebroEngine,
     tokenizer: Any,
     prompt: str,
     max_tokens: int = 80,
     temperature: float = 0.1,
-    device: torch.device = torch.device("cpu"),
+    device: Optional[Any] = None,
 ) -> str:
-    """Generates autoregressive response with greedy or low-temperature decoding."""
-    with torch.no_grad():
-        out = model.generate_text(
-            prompt=prompt,
-            tokenizer=tokenizer,
-            max_new_tokens=max_tokens,
-            temperature=temperature,
-            top_p=0.95,
-            repetition_penalty=1.2,
-            device=device,
-            strict_act=False,
-        )
-    return out.strip()
+    """Generates autoregressive response with low-temperature pure-JAX decoding."""
+    del device
+    out = engine.generate_text(
+        prompt=prompt,
+        tokenizer=tokenizer,
+        max_new_tokens=max_tokens,
+        temperature=temperature,
+        top_p=0.95,
+        repetition_penalty=1.2,
+        strict_act=False,
+    )
+    return str(out).strip()
 
 
 def extract_gsm8k_number(text: str) -> Optional[str]:
@@ -295,37 +286,33 @@ def run_frontier_benchmark(
     device_str: Optional[str] = None,
     samples_per_task: Optional[int] = None,
     export_json: Optional[str] = None,
+    dtype: str = "auto",
+    mp_size: int = 1,
 ):
+    del device_str
     print("=" * 88)
-    print("🏆 CEREBROSPHEROID V5: FRONTIER STANDARDIZED BENCHMARK SUITE")
+    print("🏆 CEREBROSPHEROID V5: FRONTIER STANDARDIZED BENCHMARK SUITE (PURE JAX)")
     print(f"Checkpoint : {os.path.basename(checkpoint_path)}")
     print("=" * 88)
 
-    # 1. Device and Model Setup
-    device = torch.device(device_str if device_str else ("cuda" if torch.cuda.is_available() else "cpu"))
-    print(f"⚙️ Execution Device: {device}")
+    devs = jax.devices()
+    device = f"{jax.default_backend().upper()} x{len(devs)} ({devs[0].device_kind})" if devs else jax.default_backend().upper()
+    print(f"⚙️ JAX Device Mesh: {device} (mp_size={mp_size})")
 
     tok_dir = os.path.join(REPO_ROOT, "data", "tokenizer")
-    tokenizer = AutoTokenizer.from_pretrained(tok_dir)
+    tokenizer = build_tokenizer(tok_dir if os.path.exists(tok_dir) else "llama")
 
-    raw_cfg = PRESETS_V5.get(preset, PRESETS_V5.get("v5_small"))
-    cfg = ModelConfigV5(**raw_cfg) if isinstance(raw_cfg, dict) else raw_cfg
-    cfg.use_sensory_self_attn = True
-
-    model = CerebroSpheroidV5(cfg)
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    raw_s = ckpt.get("model_state", ckpt.get("state_dict", ckpt.get("model", ckpt)))
-    state = raw_s if isinstance(raw_s, dict) else ckpt.get("model_state", ckpt)
-    step = ckpt.get("step", "unknown")
-    loss = ckpt.get("loss", "unknown")
-    eval_loss = ckpt.get("eval_loss", "unknown")
-
-    if any(k.startswith(("sensory.", "core.", "motor.")) for k in state.keys()):
-        state = adapt_jax_to_torch_state_dict(state, cfg)
-
-    model.load_state_dict(state, strict=False)
-    model.to(device)
-    model.eval()
+    model = JAXCerebroEngine.from_checkpoint(
+        checkpoint_path,
+        default_preset=preset,
+        dtype=dtype,
+        mp_size=mp_size,
+    )
+    cfg = model.config
+    meta = model.meta or {}
+    step = meta.get("step", "unknown")
+    loss = meta.get("loss", "unknown")
+    eval_loss = meta.get("eval_loss", "unknown")
 
     print(f"✓ Model Loaded: Step {step} | Train Loss: {loss} | Eval Loss: {eval_loss}")
     print(f"✓ Architecture: {cfg.num_shells} shells, {cfg.surface_dim}D surface, {cfg.thinking_cycles} thinking cycles\n")
@@ -555,10 +542,11 @@ def run_frontier_benchmark(
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Frontier Standardized Benchmark Suite for CerebroSpheroid V5")
-    parser.add_argument("--checkpoint", type=str, default=None, help="Path to checkpoint (.pt)")
+    parser = argparse.ArgumentParser(description="Frontier Standardized Benchmark Suite for CerebroSpheroid V5 (Pure JAX)")
+    parser.add_argument("--checkpoint", type=str, default=None, help="Path to .safetensors, .safetensors.zip, or .pt checkpoint")
     parser.add_argument("--preset", type=str, default="v5_small", help="Architecture preset")
-    parser.add_argument("--device", type=str, default=None, help="Device to execute on (cuda, cpu)")
+    parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="JAX compute dtype")
+    parser.add_argument("--mp-size", type=int, default=1, help="Tensor parallel shards across multiple TPUs/GPUs")
     parser.add_argument("--samples-per-task", type=int, default=None, help="Subsample items per task for rapid testing")
     parser.add_argument("--export-json", type=str, default=None, help="Path to export results JSON")
     return parser.parse_args()
@@ -567,15 +555,15 @@ def parse_args():
 if __name__ == "__main__":
     args = parse_args()
     if args.checkpoint is None:
-        default_ckpt = os.path.join(REPO_ROOT, "checkpoints", "v5_small_latest_step700k.pt")
-        if not os.path.exists(default_ckpt):
-            default_ckpt = os.path.join(REPO_ROOT, "checkpoints", "v5_small_latest_step612k.pt")
-        args.checkpoint = default_ckpt
+        args.checkpoint = discover_latest_checkpoint(os.path.join(REPO_ROOT, "checkpoints"))[0] or os.path.join(
+            REPO_ROOT, "checkpoints", "v5_micro_latest.safetensors"
+        )
 
     run_frontier_benchmark(
         checkpoint_path=args.checkpoint,
         preset=args.preset,
-        device_str=args.device,
         samples_per_task=args.samples_per_task,
         export_json=args.export_json,
+        dtype=args.dtype,
+        mp_size=args.mp_size,
     )

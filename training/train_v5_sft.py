@@ -46,7 +46,6 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 import numpy as np
-import torch
 
 # Ensure repository root is on sys.path
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -55,7 +54,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from src.corpus import build_tokenizer, format_stimulus_prompt, format_motor_response, encode_no_special
-from src.spheroid_v5 import PRESETS_V5
+from src.v5_config import PRESETS_V5
 from src.cloud_sync import (
     get_sync_token,
     push_checkpoint,
@@ -74,7 +73,12 @@ from src.jax.v5_model import (
     encode_sensory,
     rms_norm,
 )
-from src.jax.checkpoint import safe_torch_load, adapt_and_load_checkpoint_weights, discover_latest_checkpoint, AsyncCheckpointManager
+from src.jax.checkpoint import (
+    load_raw_checkpoint_dict,
+    adapt_and_load_checkpoint_weights,
+    discover_latest_checkpoint,
+    AsyncCheckpointManager,
+)
 from autotune import (
     resolve_jax_compute_dtype,
     run_auto_tuner,
@@ -383,9 +387,19 @@ def main(args=None):
     best_eval_loss = float("inf")
     loaded_source = None
 
-    # Candidate paths for resuming an in-progress SFT run
+    # Candidate paths for resuming an in-progress SFT run (native .safetensors prioritized over legacy .pt)
     sft_candidates = [
         args.pretrained_checkpoint if (args.pretrained_checkpoint and "sft" in os.path.basename(args.pretrained_checkpoint)) else None,
+        os.path.join(args.checkpoint_dir, f"{sft_model_name}_latest.safetensors"),
+        os.path.join(args.checkpoint_dir, f"{sft_model_name}_best.safetensors"),
+        os.path.join(args.checkpoint_dir, f"{base_preset}_sft_latest.safetensors"),
+        os.path.join(args.checkpoint_dir, f"{base_preset}_sft_best.safetensors"),
+        os.path.join(args.checkpoint_dir, "v5_small_sft_latest.safetensors"),
+        os.path.join(args.checkpoint_dir, "v5_small_sft_best.safetensors"),
+        os.path.join(REPO_ROOT, "checkpoints", f"{sft_model_name}_latest.safetensors"),
+        os.path.join(REPO_ROOT, "checkpoints", f"{sft_model_name}_best.safetensors"),
+        os.path.join(REPO_ROOT, "checkpoints", f"{base_preset}_sft_latest.safetensors"),
+        os.path.join(REPO_ROOT, "checkpoints", f"{base_preset}_sft_best.safetensors"),
         os.path.join(args.checkpoint_dir, f"{sft_model_name}_latest.pt"),
         os.path.join(args.checkpoint_dir, f"{sft_model_name}_best.pt"),
         os.path.join(args.checkpoint_dir, f"{base_preset}_sft_latest.pt"),
@@ -437,7 +451,7 @@ def main(args=None):
 
     if args.resume_sft and sft_resume_path:
         print(f"\n🔄 [SFT Resume] Resuming in-progress SFT from: {sft_resume_path}")
-        ckpt = safe_torch_load(sft_resume_path, map_location="cpu", weights_only=True)
+        ckpt = load_raw_checkpoint_dict(sft_resume_path)
         start_step = int(ckpt.get("step", 0))
         start_cumulative_tokens = int(ckpt.get("cumulative_tokens", 0))
         best_eval_loss = float(ckpt.get("eval_loss", float("inf")))
@@ -445,9 +459,17 @@ def main(args=None):
         print(f"✓ Resumed SFT Step {start_step:,} (Eval Loss: {best_eval_loss:.4f}, Restored: {restored}/{len(params)} arrays)")
         loaded_source = sft_resume_path
     else:
-        # Discover or download base pre-trained foundation model
+        # Discover or download base pre-trained foundation model (.safetensors prioritized over .pt)
         cand_paths = [
             args.pretrained_checkpoint,
+            os.path.join(args.checkpoint_dir, f"{args.preset}_latest.safetensors"),
+            os.path.join(args.checkpoint_dir, f"{args.preset}_best.safetensors"),
+            os.path.join(args.checkpoint_dir, f"{base_preset}_latest.safetensors"),
+            os.path.join(args.checkpoint_dir, f"{base_preset}_best.safetensors"),
+            os.path.join(args.checkpoint_dir, "v5_small_latest.safetensors"),
+            os.path.join(args.checkpoint_dir, "v5_small_best.safetensors"),
+            os.path.join(REPO_ROOT, "checkpoints", f"{base_preset}_latest.safetensors"),
+            os.path.join(REPO_ROOT, "checkpoints", f"{base_preset}_best.safetensors"),
             os.path.join(args.checkpoint_dir, f"{args.preset}_latest.pt"),
             os.path.join(args.checkpoint_dir, f"{args.preset}_best.pt"),
             os.path.join(args.checkpoint_dir, f"{base_preset}_latest_step900k.pt"),
@@ -492,7 +514,7 @@ def main(args=None):
 
         if base_ckpt_path and os.path.exists(base_ckpt_path):
             print(f"\n🚀 Loading base pre-trained foundation weights from: {os.path.basename(base_ckpt_path)}...")
-            ckpt = safe_torch_load(base_ckpt_path, map_location="cpu", weights_only=True)
+            ckpt = load_raw_checkpoint_dict(base_ckpt_path)
             pretrain_step = int(ckpt.get("step", 0))
             pretrain_loss = float(ckpt.get("loss", ckpt.get("eval_loss", 0.0)))
             restored, buffers = adapt_and_load_checkpoint_weights(ckpt, params, target_dtype, config, buffers=buffers, apply_net2net=False)
@@ -799,7 +821,7 @@ def main(args=None):
                 if is_champion or converged_target_met:
                     if is_champion:
                         best_eval_loss = eval_loss
-                    best_fname = f"{sft_model_name}_best.pt"
+                    best_fname = f"{sft_model_name}_best.safetensors"
                     meta_best = {
                         "step": step,
                         "eval_loss": eval_loss,
@@ -818,7 +840,7 @@ def main(args=None):
                     ckpt_mgr.dispatch(params, buffers, best_fname, meta_dict=meta_best, block_if_busy=False)
 
                     if converged_target_met:
-                        conv_fname = f"{sft_model_name}_converged.pt"
+                        conv_fname = f"{sft_model_name}_converged.safetensors"
                         ckpt_mgr.dispatch(params, buffers, conv_fname, meta_dict=meta_best, block_if_busy=False)
 
                     if args.cloud_sync:
@@ -853,7 +875,7 @@ def main(args=None):
 
             # Checkpoint Saving & Remote Token Telemetry
             if step % args.save_interval == 0:
-                latest_fname = f"{sft_model_name}_latest.pt"
+                latest_fname = f"{sft_model_name}_latest.safetensors"
                 meta_latest = {
                     "step": step,
                     "loss": float(loss_val),
@@ -911,7 +933,7 @@ def main(args=None):
         traceback.print_exc()
     finally:
         print(f"\n💾 Flushing final SFT checkpoint state for Step {step:,}...")
-        final_fname = f"{sft_model_name}_latest.pt"
+        final_fname = f"{sft_model_name}_latest.safetensors"
         final_meta = {
             "step": step,
             "loss": float(loss_val) if "loss_val" in locals() else 0.0,

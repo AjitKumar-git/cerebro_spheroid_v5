@@ -99,6 +99,9 @@ from src.jax.sharding import (
     should_auto_use_spmd,
 )
 from src.jax.checkpoint import (
+    save_jax_safetensors,
+    save_jax_cloud_bundle,
+    load_raw_checkpoint_dict,
     save_jax_to_torch_pt,
     load_torch_pt_to_jax,
     safe_torch_load,
@@ -855,8 +858,10 @@ def main(args=None):
     last_eval_loss = float("inf")
     initial_ema_loss: Optional[float] = None
     sync_model_name = getattr(args, "sync_model", None) or ("v5_small" if args.preset in ("tpu_v5e_1", "tpu_v6e_1", "tpu_v6e") else args.preset)
-    local_latest = os.path.join(args.checkpoint_dir, f"{args.preset}_latest.pt")
-    fallback_latest = os.path.join(args.checkpoint_dir, f"{sync_model_name}_latest.pt")
+    local_latest = os.path.join(args.checkpoint_dir, f"{args.preset}_latest.safetensors")
+    fallback_latest = os.path.join(args.checkpoint_dir, f"{sync_model_name}_latest.safetensors")
+    legacy_local_latest = os.path.join(args.checkpoint_dir, f"{args.preset}_latest.pt")
+    legacy_fallback_latest = os.path.join(args.checkpoint_dir, f"{sync_model_name}_latest.pt")
 
     # 5.1 Run Identification (strictly link token ingestion and telemetry to model and run)
     run_id_file = os.path.join(args.checkpoint_dir, "run_id.txt")
@@ -885,20 +890,26 @@ def main(args=None):
         best_eval_loss = float("inf")
         last_eval_loss = float("inf")
         # Clean local target checkpoints if present to prevent accidental mixing
-        for old_f in [local_latest, fallback_latest, os.path.join(args.checkpoint_dir, f"{args.preset}_best.pt")]:
-            if os.path.exists(old_f):
-                try:
-                    os.remove(old_f)
-                except Exception:
-                    pass
-            old_j = old_f.replace(".pt", ".json")
-            if os.path.exists(old_j):
-                try:
-                    os.remove(old_j)
-                except Exception:
-                    pass
+        for old_f in [
+            local_latest,
+            fallback_latest,
+            legacy_local_latest,
+            legacy_fallback_latest,
+            os.path.join(args.checkpoint_dir, f"{args.preset}_best.safetensors"),
+            os.path.join(args.checkpoint_dir, f"{args.preset}_best.pt"),
+        ]:
+            for rem in (
+                old_f,
+                old_f.replace(".safetensors", ".opt.safetensors"),
+                old_f.replace(".safetensors", ".json").replace(".pt", ".json"),
+            ):
+                if os.path.exists(rem):
+                    try:
+                        os.remove(rem)
+                    except Exception:
+                        pass
 
-        # Fix starting model at Step 0
+        # Fix starting model at Step 0 (native Safetensors)
         step0_meta = {
             "step": 0,
             "loss": float("inf"),
@@ -909,11 +920,11 @@ def main(args=None):
             "sync_model": sync_model_name,
             "run_id": run_id,
         }
-        step0_fname = f"{args.preset}_step0.pt"
+        step0_fname = f"{args.preset}_step0.safetensors"
         step0_path = os.path.join(args.checkpoint_dir, step0_fname)
-        save_jax_to_torch_pt(params, buffers, local_latest, meta=step0_meta)
-        save_jax_to_torch_pt(params, buffers, step0_path, meta=step0_meta)
-        print(f"📦 [Starting Model Fixed] Clean base architecture saved at Step 0:\n   ├─ {local_latest}\n   └─ {step0_path}")
+        save_jax_safetensors(params, buffers, local_latest, meta=step0_meta)
+        save_jax_safetensors(params, buffers, step0_path, meta=step0_meta)
+        print(f"📦 [Starting Model Fixed] Clean base architecture saved at Step 0 (Safetensors):\n   ├─ {local_latest}\n   └─ {step0_path}")
 
         if args.cloud_sync:
             try:
@@ -936,8 +947,8 @@ def main(args=None):
                 print(f"⚠️ [cloud_sync] Notice on initial token counter reset: {e_tok}")
 
             try:
-                step0_stage = f"{local_latest}.upload.{os.getpid()}.{time.time_ns()}.pt"
-                save_jax_to_torch_pt(params, buffers, step0_stage, meta=step0_meta, opt_state=None, bare_bf16=True)
+                step0_stage = f"{local_latest}.upload.{os.getpid()}.{time.time_ns()}.safetensors.zip"
+                save_jax_cloud_bundle(params, buffers, step0_stage, meta=step0_meta)
                 push_checkpoint_async(
                     step0_stage,
                     step=0,
@@ -1037,10 +1048,13 @@ def main(args=None):
             discovered_ckpt = found_ckpt
             existing_preset_step = found_step
 
-        target_local = local_latest if os.path.exists(local_latest) else (fallback_latest if os.path.exists(fallback_latest) else None)
+        target_local = next(
+            (p for p in (local_latest, fallback_latest, legacy_local_latest, legacy_fallback_latest) if os.path.exists(p)),
+            None,
+        )
         if target_local and os.path.exists(target_local):
             try:
-                chk_test = safe_torch_load(target_local, map_location="cpu", weights_only=True)
+                chk_test = load_raw_checkpoint_dict(target_local)
                 step_t = int(chk_test.get("step", 0))
                 if step_t > existing_preset_step:
                     existing_preset_step = step_t
@@ -1117,7 +1131,7 @@ def main(args=None):
 
         if discovered_ckpt and os.path.exists(discovered_ckpt):
             try:
-                ckpt = safe_torch_load(discovered_ckpt, map_location="cpu", weights_only=True)
+                ckpt = load_raw_checkpoint_dict(discovered_ckpt)
                 start_step = int(ckpt.get("step", 0))
                 saved_eval = float(ckpt.get("eval_loss", float("inf")))
                 saved_train_loss = float(ckpt.get("loss", float("inf")))
@@ -3073,7 +3087,7 @@ def main(args=None):
 
                 if is_champion or converged_target_met:
                     best_eval_loss = eval_loss
-                    best_fname = f"{args.preset}_best.pt"
+                    best_fname = f"{args.preset}_best.safetensors"
                     meta_best = {
                         "step": step,
                         "eval_loss": eval_loss,
@@ -3108,7 +3122,7 @@ def main(args=None):
                     }
                     ckpt_mgr.dispatch(_get_host_params(), buffers, best_fname, meta_dict=meta_best, block_if_busy=False, opt_state=_get_host_opt_state())
                     if converged_target_met:
-                        converged_fname = f"{args.preset}_converged_1.6.pt"
+                        converged_fname = f"{args.preset}_converged_1.6.safetensors"
                         ckpt_mgr.dispatch(_get_host_params(), buffers, converged_fname, meta_dict=meta_best, block_if_busy=False, opt_state=_get_host_opt_state())
 
                     if args.cloud_sync:
@@ -3147,7 +3161,7 @@ def main(args=None):
                 save_latest = True
 
             if save_latest:
-                latest_fname = f"{args.preset}_latest.pt"
+                latest_fname = f"{args.preset}_latest.safetensors"
                 meta_latest = {
                     "step": step,
                     "loss": float(loss),
@@ -3224,7 +3238,7 @@ def main(args=None):
 
             # Periodic Milestone Archive Saving
             if (step // max(1, args.periodic_every)) > (prev_step // max(1, args.periodic_every)):
-                periodic_fname = f"{args.preset}_step_{step}.pt"
+                periodic_fname = f"{args.preset}_step_{step}.safetensors"
                 ckpt_mgr.dispatch(
                     _get_host_params(),
                     buffers,
@@ -3263,7 +3277,7 @@ def main(args=None):
     finally:
         step_val = last_successful_step if "last_successful_step" in locals() else (step if "step" in locals() else start_step)
         print(f"\n💾 Flushing final checkpoint state for last verified Step {step_val:,}...")
-        final_fname = f"{args.preset}_latest.pt"
+        final_fname = f"{args.preset}_latest.safetensors"
         b_ref = batcher if ("batcher" in locals() and batcher is not None) else (elastic_batcher if ("elastic_batcher" in locals() and elastic_batcher is not None) else None)
         ds_stats = b_ref.get_tokens_by_dataset() if (b_ref is not None and hasattr(b_ref, "get_tokens_by_dataset")) else {}
         final_meta = {

@@ -20,15 +20,15 @@ import json
 import time
 import argparse
 import sqlite3
-import torch
+import jax
 from typing import Dict, Any, List, Tuple
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from src.spheroid_v5 import build_spheroid_v5, ModelConfigV5, PRESETS_V5
 from src.corpus import build_tokenizer, parse_model_output
+from src.jax.checkpoint import discover_latest_checkpoint
 from scripts.chat_cerebro_v5 import load_chat_engine, CerebroChatSession
 
 DB_PATH = os.path.join(REPO_ROOT, "data", "factual_tables", "cerebro_factual.db")
@@ -141,18 +141,20 @@ BENCHMARK_PILLARS = {
 }
 
 
-def run_cognitive_benchmark(checkpoint_path: str) -> Dict[str, Any]:
+def run_cognitive_benchmark(checkpoint_path: str, dtype: str = "auto", mp_size: int = 1) -> Dict[str, Any]:
     print("\n" + "=" * 80)
-    print("🧠 CEREBROSPHEROID V5: RUNNING CUSTOM COGNITIVE BENCHMARK SUITE")
+    print("🧠 CEREBROSPHEROID V5: RUNNING CUSTOM COGNITIVE BENCHMARK SUITE (PURE JAX)")
     print("=" * 80)
     print(f"• Model Checkpoint: {os.path.basename(checkpoint_path)}")
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"• Hardware Device : {device}")
+    devs = jax.devices()
+    device_desc = f"{jax.default_backend().upper()} x{len(devs)} ({devs[0].device_kind})" if devs else jax.default_backend().upper()
+    print(f"• JAX Device Mesh : {device_desc} (mp_size={mp_size})")
 
-    tokenizer = build_tokenizer("data/tokenizer")
-    model, cfg, step, loss, eval_loss = load_chat_engine(checkpoint_path, device)
-    session = CerebroChatSession(model=model, tokenizer=tokenizer, device=device, thinking_cycles=4, temperature=0.6)
+    tok_dir = os.path.join(REPO_ROOT, "data", "tokenizer")
+    tokenizer = build_tokenizer(tok_dir if os.path.exists(tok_dir) else "llama")
+    model, cfg, step, loss, eval_loss = load_chat_engine(checkpoint_path, dtype=dtype, mp_size=mp_size)
+    session = CerebroChatSession(model=model, tokenizer=tokenizer, thinking_cycles=4, temperature=0.6)
     session.tri_head_mode = True
 
     results = {
@@ -294,17 +296,16 @@ def run_cognitive_benchmark(checkpoint_path: str) -> Dict[str, Any]:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run CerebroSpheroid V5 Custom Cognitive Benchmark.")
-    default_ckpt = os.path.join(REPO_ROOT, "checkpoints", "v5_small_sft_master_diverse.pt")
-    if not os.path.exists(default_ckpt):
-        default_ckpt = os.path.join(REPO_ROOT, "checkpoints", "v5_small_sft_best.pt")
-    if not os.path.exists(default_ckpt):
-        default_ckpt = os.path.join(REPO_ROOT, "checkpoints", "v5_small_latest_step900k.pt")
-
-    parser.add_argument("--checkpoint", type=str, default=default_ckpt, help="Path to checkpoint .pt")
+    parser = argparse.ArgumentParser(description="Run CerebroSpheroid V5 Custom Cognitive Benchmark (Pure JAX).")
+    default_ckpt = discover_latest_checkpoint(os.path.join(REPO_ROOT, "checkpoints"))[0] or os.path.join(
+        REPO_ROOT, "checkpoints", "v5_micro_latest.safetensors"
+    )
+    parser.add_argument("--checkpoint", type=str, default=default_ckpt, help="Path to .safetensors, .safetensors.zip, or .pt checkpoint")
+    parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="JAX compute dtype")
+    parser.add_argument("--mp-size", type=int, default=1, help="Tensor parallel shards across multiple TPUs/GPUs")
     args = parser.parse_args()
 
-    run_cognitive_benchmark(args.checkpoint)
+    run_cognitive_benchmark(args.checkpoint, dtype=args.dtype, mp_size=args.mp_size)
 
 
 if __name__ == "__main__":

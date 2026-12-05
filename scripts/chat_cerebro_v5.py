@@ -1,90 +1,75 @@
 #!/usr/bin/env python3
 """
-💬 CerebroSpheroid V5: Interactive Local Conversational Terminal
-================================================================
-Interactive CLI chat interface for CerebroSpheroid V5 Small.
+💬 CerebroSpheroid V5: Interactive Local Conversational Terminal (JAX-Native)
+==============================================================================
+Interactive CLI chat interface for CerebroSpheroid V5.
 Features:
-- Pure native PyTorch inference with concentric spheroidal manifold deliberation
+- Pure native JAX inference (TPU / GPU / CPU) with $O(1)$ pre-rotated KV cache
+- Direct loading of `.safetensors`, compressed `.safetensors.zip`, and legacy `.pt`
 - Full support for biological stimulus-action delimiters: <stim> ... </stim> <act> ... </act>
 - Configurable subconscious deliberation cycles (1 -> 8 thinking passes per token)
+- Multi-device Tensor Parallel inference (`--mp-size`)
 - Generation speed (tokens/sec) and latency diagnostics
-- Multi-turn conversational memory tracking
 
 Usage:
   python3 scripts/chat_cerebro_v5.py
-  python3 scripts/chat_cerebro_v5.py --checkpoint checkpoints/v5_small_sft_best.pt
-  python3 scripts/chat_cerebro_v5.py --cycles 4 --temp 0.6
+  python3 scripts/chat_cerebro_v5.py --checkpoint checkpoints/v5_micro_latest.safetensors
+  python3 scripts/chat_cerebro_v5.py --cycles 4 --temp 0.6 --mp-size 2
 """
 
+import argparse
 import os
+import readline  # For smooth arrow-key navigation in terminal
 import sys
 import time
-import argparse
-import readline  # For smooth arrow-key navigation in terminal
-from typing import List, Dict, Optional
+from typing import Any, Dict, List, Optional
 
-import torch
+import jax
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from src.spheroid_v5 import (
-    CerebroSpheroidV5,
-    ModelConfigV5,
-    infer_v5_config_from_state_dict,
-    load_v5_checkpoint_into_torch,
-)
-from src.corpus import (
-    build_tokenizer,
-    format_stimulus_prompt,
-    format_motor_response,
-    clean_motor_response,
-    encode_no_special,
-)
+from src.corpus import build_tokenizer
+from src.jax.checkpoint import discover_latest_checkpoint
+from src.jax.eval_runtime import JAXCerebroEngine
 
 
-def load_chat_engine(checkpoint_path: str, device: torch.device):
-    """Loads CerebroSpheroid checkpoint into evaluation mode with V5.1 preset/arch parity."""
+def load_chat_engine(
+    checkpoint_path: str,
+    device: Optional[Any] = None,
+    dtype: str = "auto",
+    mp_size: int = 1,
+):
+    """Loads CerebroSpheroid checkpoint into pure-JAX JAXCerebroEngine."""
+    del device  # Retained for backward signature compatibility; JAX automatically targets TPU/GPU/CPU
     if not os.path.exists(checkpoint_path):
         raise FileNotFoundError(f"Checkpoint not found at: {checkpoint_path}")
 
-    print(f"\n🧠 Loading CerebroSpheroid V5 from: {os.path.basename(checkpoint_path)}...")
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-    state = ckpt.get("model_state", ckpt.get("model", ckpt))
-    cfg = infer_v5_config_from_state_dict(ckpt, default_preset="v5_small")
-    # Preserve V5.1 architectural flags when loading V5.1 / v5_micro / sync-cascade checkpoints
-    if getattr(cfg, "use_sync_inward_cascade", False) or getattr(cfg, "num_sensory_layers", 1) >= 4:
-        cfg.use_sensory_core_coupling = True
-        cfg.use_parallel_plan_scan = True
-        cfg.use_sequential_cascade = True
-        cfg.preserve_shell_norm_clamp = True
-        cfg.use_core_halting = True
-        cfg.top_k_resonance = 0
-        cfg.use_centralized_readout = False
-        if isinstance(state, dict) and "volumetric_core.tract_router.weight" not in state and "core.tract_router.weight" not in state:
-            cfg.use_sparse_mot = False
+    print(f"\n🧠 Loading CerebroSpheroid V5 (JAX) from: {os.path.basename(checkpoint_path)}...")
+    engine = JAXCerebroEngine.from_checkpoint(
+        checkpoint_path,
+        default_preset="v5_small",
+        dtype=dtype,
+        mp_size=mp_size,
+    )
+    cfg = engine.config
+    meta = engine.meta or {}
+    step = meta.get("step", meta.get("global_step", "unknown"))
+    loss = float(meta.get("loss", meta.get("sft_val_loss", meta.get("eval_loss", 0.0))) or 0.0)
+    eval_loss = float(meta.get("eval_loss", meta.get("sft_val_loss", 0.0)) or 0.0)
 
-    model = CerebroSpheroidV5(config=cfg)
-    load_v5_checkpoint_into_torch(model, ckpt, verbose=False)
-    target_dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    model.to(device=device, dtype=target_dtype).eval()
-
-    step = ckpt.get("step", ckpt.get("global_step", "unknown"))
-    loss = float(ckpt.get("loss", ckpt.get("sft_val_loss", ckpt.get("eval_loss", 0.0))))
-    eval_loss = float(ckpt.get("eval_loss", ckpt.get("sft_val_loss", 0.0)))
-
-    return model, cfg, step, loss, eval_loss
+    return engine, cfg, step, loss, eval_loss
 
 
 class CerebroChatSession:
-    """Manages multi-turn conversation and token generation."""
+    """Manages multi-turn conversation and pure-JAX token generation."""
 
     def __init__(
         self,
-        model: CerebroSpheroidV5,
-        tokenizer: any,
-        device: torch.device,
+        model: JAXCerebroEngine,
+        tokenizer: Any,
+        device: Optional[Any] = None,
         thinking_cycles: int = 4,
         temperature: float = 0.6,
         top_p: float = 0.9,
@@ -93,9 +78,10 @@ class CerebroChatSession:
         show_thinking: bool = True,
         raw_prompt: bool = False,
     ):
+        self.engine = model
         self.model = model
         self.tokenizer = tokenizer
-        self.device = device
+        self.device = device or jax.default_backend()
         self.thinking_cycles = thinking_cycles
         self.temperature = temperature
         self.top_p = top_p
@@ -110,41 +96,35 @@ class CerebroChatSession:
         self.history.clear()
 
     def generate_tri_reply(self, user_text: str):
-        """Generates all three cognitive tiers simultaneously in parallel using the Three Heads."""
+        """Generates all three cognitive tiers simultaneously in parallel using pure JAX Tri-Head."""
         t0 = time.time()
-        with torch.no_grad():
-            res = self.model.generate_tri_stream(
-                prompt=user_text,
-                tokenizer=self.tokenizer,
-                max_new_tokens=self.max_new_tokens,
-                temperature=self.temperature,
-                top_k=40,
-                top_p=self.top_p,
-                repetition_penalty=self.repetition_penalty,
-                device=self.device,
-            )
+        res = self.engine.generate_tri_stream(
+            prompt=user_text,
+            tokenizer=self.tokenizer,
+            max_new_tokens=self.max_new_tokens,
+            temperature=self.temperature,
+            repetition_penalty=self.repetition_penalty,
+        )
         elapsed = time.time() - t0
         all_text = res.get("thinking", "") + res.get("action", "") + res.get("answer", "")
         tok_count = max(1, len(self.tokenizer.encode(all_text, add_special_tokens=False)))
         speed = tok_count / max(elapsed, 1e-4)
 
-        self.history.append({"user": user_text, "bot": res["answer"]})
+        self.history.append({"user": user_text, "bot": res.get("answer", "")})
         parsed = {
-            "thinking": res["thinking"],
-            "tool_calls": [res["action"]] if res["action"] else [],
-            "answer": res["answer"],
+            "thinking": res.get("thinking", ""),
+            "tool_calls": [res["action"]] if res.get("action") else [],
+            "answer": res.get("answer", ""),
             "temporal_decisions": res.get("temporal_decisions", {}),
-            "raw": f"<think>\n{res['thinking']}\n</think>\n<act>\n{res['action']}\n</act>\n{res['answer']}",
+            "raw": f"<think>\n{res.get('thinking', '')}\n</think>\n<act>\n{res.get('action', '')}\n</act>\n{res.get('answer', '')}",
         }
 
-        # Sensory Afference ReAct Loop: Ground Answer in Tool Observation
         if res.get("action"):
             from src.tools.tool_dispatcher import execute_action
             act = res["action"]
             obs = execute_action(act)
             if obs and not obs.startswith("[Tool Error"):
                 parsed["tool_results"] = [obs]
-                # If answer is missing or truncated, ground it in observation
                 if not res.get("answer") or len(res.get("answer", "").strip()) < 3:
                     afferent_prompt = (
                         f"{user_text}\n"
@@ -152,41 +132,35 @@ class CerebroChatSession:
                         f"<act>\n{act}\n</act>\n"
                         f"Observation: {obs}\n"
                     )
-                    with torch.no_grad():
-                        grounded = self.model.generate_text(
-                            prompt=afferent_prompt,
-                            tokenizer=self.tokenizer,
-                            max_new_tokens=self.max_new_tokens,
-                            temperature=self.temperature,
-                            device=self.device,
-                            return_parsed=True,
-                        )
-                        grounded_ans = grounded.get("answer") or grounded.get("raw") or ""
-                        if grounded_ans:
-                            parsed["answer"] = grounded_ans
+                    grounded = self.engine.generate_text(
+                        prompt=afferent_prompt,
+                        tokenizer=self.tokenizer,
+                        max_new_tokens=self.max_new_tokens,
+                        temperature=self.temperature,
+                        return_parsed=True,
+                    )
+                    grounded_ans = grounded.get("answer") or grounded.get("raw") or ""
+                    if grounded_ans:
+                        parsed["answer"] = grounded_ans
         return parsed, elapsed, speed, tok_count
 
     def generate_reply(self, user_text: str):
-        """Processes user input, runs subconscious deliberation, and emits parsed response."""
+        """Processes user input, runs subconscious deliberation in JAX, and emits parsed response."""
         t0 = time.time()
         formatted_prompt = user_text if self.raw_prompt else f"<|im_start|>user\n{user_text.strip()}<|im_end|>\n<|im_start|>assistant\n"
-        with torch.no_grad():
-            parsed = self.model.generate_text(
-                prompt=formatted_prompt,
-                tokenizer=self.tokenizer,
-                max_new_tokens=self.max_new_tokens,
-                temperature=self.temperature,
-                top_k=40,
-                top_p=self.top_p,
-                repetition_penalty=self.repetition_penalty,
-                thinking_cycles=self.thinking_cycles,
-                device=self.device,
-                strict_act=False,
-                return_parsed=True,
-                raw_prompt=True,
-            )
+        parsed = self.engine.generate_text(
+            prompt=formatted_prompt,
+            tokenizer=self.tokenizer,
+            max_new_tokens=self.max_new_tokens,
+            temperature=self.temperature,
+            top_p=self.top_p,
+            repetition_penalty=self.repetition_penalty,
+            thinking_cycles=self.thinking_cycles,
+            strict_act=False,
+            return_parsed=True,
+            raw_prompt=True,
+        )
 
-        # Sensory Afference ReAct Loop: Execute Action and Ground Answer
         if parsed.get("tool_calls"):
             from src.tools.tool_dispatcher import execute_action
             tool_results = []
@@ -197,7 +171,6 @@ class CerebroChatSession:
 
             if tool_results:
                 parsed["tool_results"] = tool_results
-                # If answer is truncated or missing after </act>, articulate grounded answer
                 if not parsed.get("answer") or len(parsed.get("answer", "").strip()) < 3:
                     afferent_prompt = (
                         f"{user_text}\n"
@@ -205,59 +178,64 @@ class CerebroChatSession:
                         f"<act>\n{parsed['tool_calls'][0]}\n</act>\n"
                         f"Observation: {tool_results[0]}\n"
                     )
-                    with torch.no_grad():
-                        grounded = self.model.generate_text(
-                            prompt=afferent_prompt,
-                            tokenizer=self.tokenizer,
-                            max_new_tokens=self.max_new_tokens,
-                            temperature=self.temperature,
-                            top_k=5,
-                            top_p=self.top_p,
-                            repetition_penalty=self.repetition_penalty,
-                            thinking_cycles=1,
-                            device=self.device,
-                            strict_act=False,
-                            return_parsed=True,
-                        )
-                        grounded_ans = grounded.get("answer") or grounded.get("raw") or ""
-                        if grounded_ans:
-                            parsed["answer"] = grounded_ans
+                    grounded = self.engine.generate_text(
+                        prompt=afferent_prompt,
+                        tokenizer=self.tokenizer,
+                        max_new_tokens=self.max_new_tokens,
+                        temperature=self.temperature,
+                        top_p=self.top_p,
+                        repetition_penalty=self.repetition_penalty,
+                        thinking_cycles=1,
+                        strict_act=False,
+                        return_parsed=True,
+                    )
+                    grounded_ans = grounded.get("answer") or grounded.get("raw") or ""
+                    if grounded_ans:
+                        parsed["answer"] = grounded_ans
 
         elapsed = time.time() - t0
         raw_text = parsed.get("raw", "")
         tok_count = max(1, len(self.tokenizer.encode(raw_text, add_special_tokens=False)))
         speed = tok_count / max(elapsed, 1e-4)
 
-        # Update conversational memory with clean answer
         answer = parsed.get("answer") or raw_text
         self.history.append({"user": user_text, "bot": answer})
 
         return parsed, elapsed, speed, tok_count
 
 
-def interactive_chat_loop(checkpoint_path: str, thinking_cycles: int = 4, temperature: float = 0.6, raw_prompt: bool = False):
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    tokenizer = build_tokenizer("data/tokenizer")
+def interactive_chat_loop(
+    checkpoint_path: str,
+    thinking_cycles: int = 4,
+    temperature: float = 0.6,
+    raw_prompt: bool = False,
+    dtype: str = "auto",
+    mp_size: int = 1,
+):
+    tok_dir = os.path.join(REPO_ROOT, "data", "tokenizer")
+    tokenizer = build_tokenizer(tok_dir if os.path.exists(tok_dir) else "llama")
 
-    model, cfg, step, loss, eval_loss = load_chat_engine(checkpoint_path, device)
+    engine, cfg, step, loss, eval_loss = load_chat_engine(checkpoint_path, dtype=dtype, mp_size=mp_size)
     session = CerebroChatSession(
-        model=model,
+        model=engine,
         tokenizer=tokenizer,
-        device=device,
         thinking_cycles=thinking_cycles,
         temperature=temperature,
         raw_prompt=raw_prompt,
     )
 
+    devs = jax.devices()
+    dev_desc = f"{jax.default_backend().upper()} x{len(devs)} ({devs[0].device_kind})" if devs else jax.default_backend().upper()
+
     print("\n" + "=" * 80)
-    print("🧠 CEREBROSPHEROID V5: INTERACTIVE LOCAL CHAT TERMINAL")
+    print("🧠 CEREBROSPHEROID V5: INTERACTIVE LOCAL CHAT TERMINAL (PURE JAX)")
     print("=" * 80)
     print(f"  • Model Checkpoint   : {os.path.basename(checkpoint_path)}")
     step_str = f"{step:,}" if isinstance(step, (int, float)) else str(step)
     print(f"  • Training Milestone : Step {step_str} | Loss: {loss:.4f} | Eval Loss: {eval_loss:.4f}")
     print(f"  • Spheroid Manifold  : {cfg.num_shells} concentric shells | Surface: {cfg.surface_dim}D | Radial: {cfg.radial_dim}D")
     print(f"  • Subconscious Passes: {session.thinking_cycles} cycles/token (Deliberation Engine)")
-    print(f"  • Hardware Device    : {device} ({torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'})")
+    print(f"  • JAX Device Mesh    : {dev_desc} (mp_size={mp_size})")
     print("-" * 80)
     print("Commands:")
     print("  /think [on|off]: Toggle deliberation scratchpad (<think>) display")
@@ -289,10 +267,10 @@ def interactive_chat_loop(checkpoint_path: str, thinking_cycles: int = 4, temper
                         print(f"⚙️ Deliberation scratchpad visibility: ENABLED | Thinking passes set to: {session.thinking_cycles} cycles/token")
                     elif arg in ("on", "true", "1", "show"):
                         session.show_thinking = True
-                        print(f"⚙️ Deliberation scratchpad visibility: ENABLED (Visible)")
+                        print("⚙️ Deliberation scratchpad visibility: ENABLED (Visible)")
                     elif arg in ("off", "false", "0", "hide"):
                         session.show_thinking = False
-                        print(f"⚙️ Deliberation scratchpad visibility: HIDDEN (Private scratchpad)")
+                        print("⚙️ Deliberation scratchpad visibility: HIDDEN (Private scratchpad)")
                 else:
                     session.show_thinking = not session.show_thinking
                     status_str = "ENABLED (Visible)" if session.show_thinking else "HIDDEN (Private scratchpad)"
@@ -343,14 +321,12 @@ def interactive_chat_loop(checkpoint_path: str, thinking_cycles: int = 4, temper
             else:
                 parsed, elapsed_sec, tok_speed, num_toks = session.generate_reply(user_input)
 
-            # 1. Deliberation Scratchpad (<think>)
             if session.show_thinking and parsed.get("thinking"):
                 print(f"\n┌─ 💭 Deliberation Scratchpad (<think>) {'─' * 39}")
                 for line in parsed["thinking"].splitlines():
                     print(f"│  {line}")
                 print(f"└{'─' * 79}")
 
-            # 2. Non-Conversational Action Execution (<act>: Coding, Calculator, SQL, Tools, Diagrams)
             act_category = "Action"
             if parsed.get("tool_calls"):
                 for act_idx, act in enumerate(parsed["tool_calls"]):
@@ -396,12 +372,10 @@ def interactive_chat_loop(checkpoint_path: str, thinking_cycles: int = 4, temper
                         print(f"│  ↳ 🔬 Result: {tool_res}")
                     print(f"└{'─' * 79}")
 
-            # 3. Main plain-text response (unbounded to EOS)
             answer = (parsed.get("answer") or parsed.get("raw") or "...").split("<|im_end|>")[0].strip() or "..."
             print(f"\n🧠 CerebroSpheroid V5 > {answer}")
             print(f"   ⏱️  {elapsed_sec*1000:.1f}ms | {tok_speed:.1f} tok/s | {num_toks} tokens | {session.thinking_cycles} thinking cycles")
 
-            # 4. Temporal Gating Route Display
             temporal_info = parsed.get("temporal_decisions", {})
             if temporal_info:
                 th_ok = temporal_info.get("think", False)
@@ -419,36 +393,58 @@ def interactive_chat_loop(checkpoint_path: str, thinking_cycles: int = 4, temper
             break
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Chat with CerebroSpheroid V5.")
+def _default_checkpoint_path() -> str:
     candidates = [
+        os.path.join(REPO_ROOT, "checkpoints", "v5_micro_sft", "v5_micro_sft_best.safetensors"),
+        os.path.join(REPO_ROOT, "checkpoints", "v5_micro_sft", "v5_micro_sft_latest.safetensors"),
+        os.path.join(REPO_ROOT, "checkpoints", "v5_micro_latest.safetensors"),
         os.path.join(REPO_ROOT, "checkpoints", "v5_micro_sft", "v5_micro_sft_best.pt"),
         os.path.join(REPO_ROOT, "checkpoints", "v5_micro_bioflo_latest.pt"),
-        os.path.join(REPO_ROOT, "checkpoints", "v5_small_sft_master_diverse.pt"),
+        os.path.join(REPO_ROOT, "checkpoints", "v5_small_sft_best.safetensors"),
         os.path.join(REPO_ROOT, "checkpoints", "v5_small_sft_best.pt"),
-        os.path.join(REPO_ROOT, "checkpoints", "v5_compact_bioflo_latest.pt"),
     ]
-    default_ckpt = next((p for p in candidates if os.path.exists(p)), candidates[0])
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return discover_latest_checkpoint(os.path.join(REPO_ROOT, "checkpoints"))[0] or candidates[0]
 
-    parser.add_argument("--checkpoint", type=str, default=default_ckpt, help="Path to checkpoint")
+
+def main():
+    parser = argparse.ArgumentParser(description="Chat with CerebroSpheroid V5 (Pure JAX).")
+    parser.add_argument("--checkpoint", type=str, default=_default_checkpoint_path(), help="Path to .safetensors, .safetensors.zip, or .pt checkpoint")
     parser.add_argument("--cycles", type=int, default=4, help="Subconscious deliberation cycles (1-8)")
     parser.add_argument("--temp", type=float, default=0.6, help="Sampling temperature")
+    parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="JAX compute dtype")
+    parser.add_argument("--mp-size", type=int, default=1, help="Tensor parallel shards across multiple TPUs/GPUs")
     parser.add_argument("--raw", action="store_true", help="Bypass ChatML formatting for base pretrained checkpoints")
     parser.add_argument("--once", type=str, default=None, help="Run a single prompt and exit")
     args = parser.parse_args()
 
     if args.once is not None:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model, cfg, step, loss, eval_loss = load_chat_engine(args.checkpoint, device)
-        tokenizer = build_tokenizer("llama")
-        session = CerebroChatSession(model=model, tokenizer=tokenizer, device=device, thinking_cycles=args.cycles, temperature=args.temp, raw_prompt=args.raw)
+        engine, cfg, step, loss, eval_loss = load_chat_engine(args.checkpoint, dtype=args.dtype, mp_size=args.mp_size)
+        tok_dir = os.path.join(REPO_ROOT, "data", "tokenizer")
+        tokenizer = build_tokenizer(tok_dir if os.path.exists(tok_dir) else "llama")
+        session = CerebroChatSession(
+            model=engine,
+            tokenizer=tokenizer,
+            thinking_cycles=args.cycles,
+            temperature=args.temp,
+            raw_prompt=args.raw,
+        )
         parsed, elapsed_sec, tok_speed, num_toks = session.generate_reply(args.once)
         ans = (parsed.get("answer") or parsed.get("raw") or "").split("<|im_end|>")[0].strip()
         print(f"🧠 CerebroSpheroid V5 > {ans}")
         print(f"   ⏱️  {elapsed_sec*1000:.1f}ms | {tok_speed:.1f} tok/s | {num_toks} tokens")
         return
 
-    interactive_chat_loop(args.checkpoint, thinking_cycles=args.cycles, temperature=args.temp, raw_prompt=args.raw)
+    interactive_chat_loop(
+        args.checkpoint,
+        thinking_cycles=args.cycles,
+        temperature=args.temp,
+        raw_prompt=args.raw,
+        dtype=args.dtype,
+        mp_size=args.mp_size,
+    )
 
 
 if __name__ == "__main__":

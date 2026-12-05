@@ -1,0 +1,377 @@
+"""
+CerebroSpheroid V5: Pure JAX Evaluation, Scoring & Fast Inference Runtime.
+
+Provides a unified, PyTorch-free JAX runtime (`JAXCerebroEngine`) for:
+  - Autoregressive text generation (single-TPU/GPU and multi-device Tensor Parallel)
+  - Simultaneous Tri-Head generation (`generate_tri_stream_jax`)
+  - Exact log-likelihood continuation scoring for industry benchmarks
+    (ARC, HellaSwag, MMLU, Winogrande, OpenBookQA)
+  - Direct loading of native `.safetensors`, compressed `.safetensors.zip` cloud
+    bundles, and legacy `.pt` checkpoints
+"""
+
+from __future__ import annotations
+
+import math
+import os
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+
+import jax
+import jax.numpy as jnp
+
+from src.corpus import clean_motor_response, format_stimulus_prompt, parse_model_output
+from src.v5_config import ModelConfigV5, PRESETS_V5
+from .checkpoint import (
+    infer_v5_config_from_checkpoint,
+    load_jax_checkpoint,
+)
+from .sharding import create_v5_mesh, resolve_valid_mp_size, shard_buffers, shard_params
+from .v5_model import (
+    build_fast_generate_fn,
+    generate_causal_prefill_jax,
+    generate_tri_stream_jax,
+    init_params_v5,
+    training_rollout,
+)
+
+
+def _resolve_eval_dtype(dtype: str = "auto"):
+    backend = jax.default_backend().lower()
+    if dtype == "auto":
+        if backend == "tpu":
+            return jnp.bfloat16
+        if backend == "gpu":
+            dev_kind = jax.devices()[0].device_kind.lower() if jax.devices() else ""
+            if any(tok in dev_kind for tok in ("a100", "h100", "h200", "l4", "l40", "b100", "b200", "rtx 30", "rtx 40", "rtx 50", "a10", "a6000")):
+                return jnp.bfloat16
+            return jnp.float32
+        return jnp.float32
+    d = dtype.lower()
+    if d in ("bf16", "bfloat16"):
+        return jnp.bfloat16
+    if d in ("fp16", "float16"):
+        return jnp.float16
+    return jnp.float32
+
+
+def count_jax_parameters(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Computes total, vocab lookup, and active compute parameter counts for a JAX param PyTree."""
+    total = int(sum(int(np.prod(v.shape)) for v in params.values()))
+    vocab = int(np.prod(params["sensory.embedding.weight"].shape)) if "sensory.embedding.weight" in params else 0
+    active = max(0, total - vocab)
+    pct = (float(active) / float(max(total, 1))) * 100.0
+    return {
+        "total_parameters": total,
+        "vocab_lookup": vocab,
+        "active_compute": active,
+        "active_compute_percent": pct,
+    }
+
+
+class JAXCerebroEngine:
+    """Unified pure-JAX inference, benchmark scoring, and evaluation engine for CerebroSpheroid V5."""
+
+    def __init__(
+        self,
+        params: Dict[str, jnp.ndarray],
+        buffers: Tuple[jnp.ndarray, jnp.ndarray],
+        config: ModelConfigV5,
+        meta: Optional[Dict[str, Any]] = None,
+        mesh: Optional[Any] = None,
+    ):
+        self.params = params
+        self.buffers = buffers
+        self.config = config
+        self.meta = meta or {}
+        self.mesh = mesh
+        self._fast_gen_fn = None
+        self._score_jit_cache: Dict[int, Any] = {}
+        self._rng = jax.random.PRNGKey(0)
+
+    @classmethod
+    def from_preset(
+        cls,
+        preset: str = "v5_small",
+        dtype: str = "auto",
+        seed: int = 42,
+        mp_size: int = 1,
+    ) -> "JAXCerebroEngine":
+        cfg_dict = dict(PRESETS_V5.get(preset, PRESETS_V5["v5_small"]))
+        cfg = ModelConfigV5(**cfg_dict)
+        target_dtype = _resolve_eval_dtype(dtype)
+        params, buffers = init_params_v5(jax.random.PRNGKey(seed), cfg)
+        params = {k: v.astype(target_dtype) if jnp.issubdtype(v.dtype, jnp.floating) else v for k, v in params.items()}
+        mesh = None
+        devices = jax.devices()
+        if len(devices) > 1 and mp_size > 1:
+            eff_mp = resolve_valid_mp_size(len(devices), requested_mp_size=mp_size, config=cfg)
+            if eff_mp > 1:
+                mesh = create_v5_mesh(devices[:eff_mp], mp_size=eff_mp)
+                params = shard_params(params, mesh)
+                buffers = shard_buffers(buffers, mesh)
+        return cls(params=params, buffers=buffers, config=cfg, meta={"preset": preset}, mesh=mesh)
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        ckpt_path: str,
+        default_preset: str = "v5_small",
+        dtype: str = "auto",
+        use_rope: Optional[bool] = None,
+        mp_size: int = 1,
+    ) -> "JAXCerebroEngine":
+        target_dtype = _resolve_eval_dtype(dtype)
+        cfg = infer_v5_config_from_checkpoint(ckpt_path, default_preset=default_preset)
+        if use_rope is not None:
+            cfg.use_rope = bool(use_rope)
+        params, buffers, cfg, meta = load_jax_checkpoint(
+            ckpt_path,
+            config=cfg,
+            target_dtype=target_dtype,
+            default_preset=default_preset,
+        )
+        mesh = None
+        devices = jax.devices()
+        if len(devices) > 1 and mp_size > 1:
+            eff_mp = resolve_valid_mp_size(len(devices), requested_mp_size=mp_size, config=cfg)
+            if eff_mp > 1:
+                mesh = create_v5_mesh(devices[:eff_mp], mp_size=eff_mp)
+                params = shard_params(params, mesh)
+                buffers = shard_buffers(buffers, mesh)
+        return cls(params=params, buffers=buffers, config=cfg, meta=meta, mesh=mesh)
+
+    def count_parameters(self) -> Dict[str, Any]:
+        return count_jax_parameters(self.params)
+
+    def _get_fast_generator(self):
+        if self._fast_gen_fn is None:
+            self._fast_gen_fn = build_fast_generate_fn(
+                config=self.config,
+                buffers=self.buffers,
+                mesh=self.mesh,
+                sample_params=self.params if self.mesh is not None else None,
+            )
+        return self._fast_gen_fn
+
+    def generate_ids(
+        self,
+        prompt_ids: Union[List[int], np.ndarray, jnp.ndarray],
+        max_new_tokens: int = 64,
+        temperature: float = 0.7,
+        repetition_penalty: float = 1.2,
+        pad_id: int = 0,
+        thinking_cycles: Optional[int] = None,
+    ) -> np.ndarray:
+        """Fast JAX autoregressive generation using pre-rotated unified KV cache."""
+        arr = np.asarray(prompt_ids, dtype=np.int32)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        self._rng, sub_key = jax.random.split(self._rng)
+        if thinking_cycles is not None and int(thinking_cycles) != int(self.config.thinking_cycles):
+            cfg_copy = ModelConfigV5(**{f.name: getattr(self.config, f.name) for f in self.config.__dataclass_fields__.values()})
+            cfg_copy.thinking_cycles = int(thinking_cycles)
+            gen_ids = generate_causal_prefill_jax(
+                params=self.params,
+                prompts=jnp.asarray(arr, dtype=jnp.int32),
+                buffers=self.buffers,
+                config=cfg_copy,
+                max_new_tokens=int(max_new_tokens),
+                temperature=float(temperature),
+                repetition_penalty=float(repetition_penalty),
+                rng_key=sub_key,
+                pad_id=int(pad_id),
+                mesh=self.mesh,
+            )
+            return np.asarray(jax.device_get(gen_ids), dtype=np.int32)
+
+        gen_fn = self._get_fast_generator()
+        gen_ids = gen_fn(
+            self.params,
+            arr,
+            max_new_tokens=int(max_new_tokens),
+            temperature=float(temperature),
+            repetition_penalty=float(repetition_penalty),
+            rng_key=sub_key,
+            pad_id=int(pad_id),
+        )
+        return np.asarray(jax.device_get(gen_ids), dtype=np.int32)
+
+    def generate_text(
+        self,
+        prompt: str,
+        tokenizer: Any,
+        max_new_tokens: int = 128,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+        repetition_penalty: float = 1.2,
+        strict_act: bool = False,
+        return_parsed: bool = False,
+        thinking_cycles: Optional[int] = None,
+        raw_prompt: bool = False,
+        **kwargs,
+    ) -> Union[str, Dict[str, Any]]:
+        """Generates text from a string prompt using pure JAX inference."""
+        del top_p, kwargs  # Reserved for API parity with PyTorch generate_text
+        pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
+        eos_id = getattr(tokenizer, "eos_token_id", 2) or 2
+        formatted = prompt if raw_prompt else format_stimulus_prompt(prompt)
+        prompt_ids = tokenizer.encode(formatted, add_special_tokens=False)
+        if not prompt_ids:
+            prompt_ids = [getattr(tokenizer, "bos_token_id", 1) or 1]
+
+        out_ids = self.generate_ids(
+            prompt_ids,
+            max_new_tokens=max_new_tokens,
+            temperature=temperature,
+            repetition_penalty=repetition_penalty,
+            pad_id=pad_id,
+            thinking_cycles=thinking_cycles,
+        )[0].tolist()
+
+        # Stop at EOS token
+        if eos_id in out_ids:
+            out_ids = out_ids[: out_ids.index(eos_id)]
+        decoded = tokenizer.decode(out_ids, skip_special_tokens=False)
+        if return_parsed:
+            return parse_model_output(decoded)
+        if strict_act:
+            return clean_motor_response(decoded)
+        return tokenizer.decode(out_ids, skip_special_tokens=True)
+
+    def generate_tri_stream(
+        self,
+        prompt: str,
+        tokenizer: Any,
+        max_new_tokens: int = 256,
+        temperature: float = 0.6,
+        repetition_penalty: float = 1.25,
+        phased: bool = True,
+        **kwargs,
+    ) -> Dict[str, Any]:
+        """Runs pure-JAX Tri-Head generation (Think / Act / Answer)."""
+        del kwargs
+        self._rng, sub_key = jax.random.split(self._rng)
+        return generate_tri_stream_jax(
+            params=self.params,
+            buffers=self.buffers,
+            config=self.config,
+            tokenizer=tokenizer,
+            prompt=prompt,
+            max_new_tokens=int(max_new_tokens),
+            temperature=float(temperature),
+            repetition_penalty=float(repetition_penalty),
+            rng_key=sub_key,
+            phased=phased,
+        )
+
+    def _get_scorer(self, prompt_len: int, target_len: int):
+        key = (int(prompt_len), int(target_len))
+        if key not in self._score_jit_cache:
+            cfg = self.config
+            bufs = self.buffers
+            mesh = self.mesh
+
+            @jax.jit
+            def _score_fn(p, q_ids, tgt_ids, fb_ids, pad_id_val):
+                # Returns mean cross-entropy loss over valid continuation tokens
+                return training_rollout(
+                    params=p,
+                    prompts=q_ids,
+                    target_len=target_len,
+                    buffers=bufs,
+                    config=cfg,
+                    feedback_tokens=fb_ids,
+                    feedback_is_shifted=True,
+                    pad_id=pad_id_val,
+                    targets=tgt_ids,
+                    remat=False,
+                    pure_teacher_forcing=True,
+                    repetition_penalty=1.0,
+                    mesh=mesh,
+                )
+
+            self._score_jit_cache[key] = _score_fn
+        return self._score_jit_cache[key]
+
+    def score_continuation(
+        self,
+        prompt_ids: Sequence[int],
+        continuation_ids: Sequence[int],
+        pad_id: int = 0,
+    ) -> Tuple[float, float]:
+        """Computes (sum_logprob, avg_logprob) of `continuation_ids` given `prompt_ids` in pure JAX.
+        Uses power-of-2 bucketed prompt and target lengths with `pad_id` / `-100` masking so XLA
+        compiles only a tiny fixed number of shapes across thousands of benchmark items.
+        """
+        cont = list(continuation_ids)
+        if not cont:
+            return -1e9, -1e9
+        p_ids = list(prompt_ids) or [1]
+
+        # Bucket continuation length
+        n_cont = len(cont)
+        tgt_bucket = 8
+        while tgt_bucket < n_cont and tgt_bucket < 512:
+            tgt_bucket <<= 1
+        if n_cont > tgt_bucket:
+            cont = cont[:tgt_bucket]
+            n_cont = tgt_bucket
+
+        # Left-keep prompt tail up to max context window and right-pad to power-of-2 bucket
+        max_p = max(16, int(self.config.max_phase_steps) - tgt_bucket - 2)
+        if len(p_ids) > max_p:
+            p_ids = p_ids[-max_p:]
+        p_bucket = 32
+        while p_bucket < len(p_ids) and p_bucket < max_p:
+            p_bucket <<= 1
+        p_bucket = min(p_bucket, max_p) if len(p_ids) <= max_p else max_p
+        if p_bucket < len(p_ids):
+            p_bucket = len(p_ids)
+
+        q_arr = np.full((1, p_bucket), int(pad_id), dtype=np.int32)
+        q_arr[0, : len(p_ids)] = p_ids
+
+        tgt_arr = np.full((1, tgt_bucket), -100, dtype=np.int32)
+        tgt_arr[0, :n_cont] = cont
+        # Shifted feedback: [-100 (silence at t=0), cont[0], cont[1], ..., cont[n_cont-2]]
+        fb_arr = np.full((1, tgt_bucket), -100, dtype=np.int32)
+        if n_cont > 1:
+            fb_arr[0, 1:n_cont] = cont[:-1]
+
+        score_fn = self._get_scorer(p_bucket, tgt_bucket)
+        mean_nll = float(jax.device_get(score_fn(self.params, q_arr, tgt_arr, fb_arr, int(pad_id))))
+        if not math.isfinite(mean_nll):
+            return -1e9, -1e9
+        avg_logprob = -mean_nll
+        sum_logprob = avg_logprob * float(n_cont)
+        return sum_logprob, avg_logprob
+
+    def compute_loss(
+        self,
+        prompts: Any,
+        targets: Any,
+        feedback_tokens: Optional[Any] = None,
+        pad_id: int = 0,
+    ) -> float:
+        """Evaluates teacher-forced cross-entropy loss directly in JAX."""
+        p_arr = jnp.asarray(prompts, dtype=jnp.int32)
+        t_arr = jnp.asarray(targets, dtype=jnp.int32)
+        fb_arr = jnp.asarray(feedback_tokens, dtype=jnp.int32) if feedback_tokens is not None else None
+        loss = training_rollout(
+            params=self.params,
+            prompts=p_arr,
+            target_len=int(t_arr.shape[1]),
+            buffers=self.buffers,
+            config=self.config,
+            feedback_tokens=fb_arr,
+            feedback_is_shifted=True,
+            pad_id=int(pad_id),
+            targets=t_arr,
+            remat=False,
+            pure_teacher_forcing=True,
+            repetition_penalty=1.0,
+            mesh=self.mesh,
+        )
+        return float(jax.device_get(loss))
