@@ -213,6 +213,45 @@ def get_sync_token(token: Optional[str] = None, fail_closed: bool = False) -> st
             except Exception:
                 pass
 
+    # Check Google Colab Secrets (userdata)
+    try:
+        from google.colab import userdata
+        for key in ("BIOFLO_SYNC_TOKEN", "CEREBRO_SYNC_TOKEN"):
+            try:
+                val = (userdata.get(key) or "").strip()
+                if val:
+                    os.environ["BIOFLO_SYNC_TOKEN"] = val
+                    os.environ["CEREBRO_SYNC_TOKEN"] = val
+                    return val
+            except Exception:
+                pass
+        try:
+            colab_pair = (userdata.get("BIOFLO_PAIR_CODE") or "").strip()
+            if colab_pair:
+                boot = bootstrap_tokens_from_website(pair_code=colab_pair)
+                if boot.get("sync_token"):
+                    return boot["sync_token"]
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+    # Check Kaggle Secrets
+    try:
+        from kaggle_secrets import UserSecretsClient
+        client = UserSecretsClient()
+        for key in ("BIOFLO_SYNC_TOKEN", "CEREBRO_SYNC_TOKEN"):
+            try:
+                val = (client.get_secret(key) or "").strip()
+                if val:
+                    os.environ["BIOFLO_SYNC_TOKEN"] = val
+                    os.environ["CEREBRO_SYNC_TOKEN"] = val
+                    return val
+            except Exception:
+                pass
+    except Exception:
+        pass
+
     if fail_closed:
         raise ValueError("Missing sync token: set BIOFLO_SYNC_TOKEN, BIOFLO_PAIR_CODE, .env, or ~/.bioflo_token.")
     return ""
