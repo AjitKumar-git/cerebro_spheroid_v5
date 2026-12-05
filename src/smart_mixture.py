@@ -48,7 +48,7 @@ def map_domain_label_to_tag(name: str) -> str:
     lower = str(name).lower()
     if "edu" in lower or "academic" in lower:
         return "edu_academic"
-    if "cosmo" in lower:
+    if "cosmo" in lower or "synth" in lower:
         return "cosmopedia"
     if "math" in lower:
         return "math"

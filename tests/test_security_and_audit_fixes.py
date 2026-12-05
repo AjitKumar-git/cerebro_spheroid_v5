@@ -589,7 +589,7 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
 
         with open(os.path.join(REPO_ROOT, "src", "elastic_window.py"), "r", encoding="utf-8") as f:
             ew_src = f.read()
-        self.assertIn("fineweb_edu_replay", ew_src)
+        self.assertIn("deepweb_replay", ew_src)
 
     def test_21_remat_false_default_invariants(self):
         """Verifies activation rematerialization defaults to False across trainers, launcher, model, and optimizers."""
@@ -622,8 +622,130 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
             self.assertIn("remat: bool = False", src, f"Expected remat: bool = False in {rel}")
             self.assertIsNone(re.search(r"\bremat\s*:\s*bool\s*=\s*True\b", src), f"Unexpected remat: bool = True in {rel}")
 
+    def test_22_deep_datasets_first_clean_loading_invariants(self):
+        """Verifies pretrain, midtrain, SFT, and eval loaders exclusively stream AjitKumar-Bio Deep/Cerebro datasets with shard shuffling and zero third-party fallbacks."""
+        with open(os.path.join(REPO_ROOT, "src", "rectified_streamer.py"), "r", encoding="utf-8") as f:
+            rs_src = f.read()
+        for deep_repo in (
+            "AjitKumar-Bio/DeepWeb",
+            "AjitKumar-Bio/DeepCode",
+            "AjitKumar-Bio/DeepMath",
+            "AjitKumar-Bio/DeepSynth",
+        ):
+            self.assertIn(deep_repo, rs_src)
+        self.assertIn("def _stream_deep_repo(", rs_src)
+        self.assertIn("ds.shuffle(seed=seed_val", rs_src)
+        for commercial_repo in (
+            "HuggingFaceFW/fineweb",
+            "HuggingFaceFW/fineweb-edu",
+            "bigcode/the-stack-dedup",
+            "ajibawa-2023/Python-Code-Large",
+            "HuggingFaceTB/finemath",
+            "HuggingFaceTB/cosmopedia-v2",
+            "HuggingFaceTB/smollm-corpus",
+        ):
+            self.assertNotIn(commercial_repo, rs_src, f"Unexpected third-party dataset {commercial_repo} in rectified_streamer.py")
+
+        with open(os.path.join(REPO_ROOT, "src", "elastic_window.py"), "r", encoding="utf-8") as f:
+            ew_src = f.read()
+        for own_repo in (
+            "AjitKumar-Bio/DeepWeb",
+            "AjitKumar-Bio/DeepCode",
+            "AjitKumar-Bio/DeepMath",
+            "AjitKumar-Bio/DeepSynth",
+            "AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k",
+            "AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft",
+            "AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy",
+        ):
+            self.assertIn(own_repo, ew_src)
+        # Ensure built-in streams (after _open_hf_stream) never invoke third-party/commercial datasets
+        stream_body = ew_src[ew_src.index("def build_online_dataset_iterator("):]
+        for commercial_call in (
+            '_open_hf_stream("HuggingFaceFW/',
+            '_open_hf_stream("HuggingFaceTB/',
+            '_open_hf_stream("bigcode/',
+            '_open_hf_stream("teknium/',
+            '_open_hf_stream("openai/',
+            '_open_hf_stream("ajibawa-2023/',
+        ):
+            self.assertNotIn(commercial_call, stream_body, f"Unexpected third-party stream call {commercial_call} in elastic_window.py")
+        self.assertIn('if row.get("formatted_output")', ew_src)
+
+    def test_23_eval_drift_canonical_tags_and_pt_zip_canonicalizer(self):
+        """Verifies eval shares_drifted uses canonical domain tags (preventing mid-training HF re-fetches)
+        and .pt ZIP canonicalization strips PyTorch LFH extra-field padding for libzip CHECKCONS compliance."""
+        import struct
+        import tempfile
+        import zipfile
+        from src.smart_mixture import map_domain_label_to_tag
+        from src.cloud_sync import _canonicalize_pt_zip
+
+        # 1. All 5 Deep dataset eval display names map to their canonical curriculum keys
+        self.assertEqual(map_domain_label_to_tag("Educational & Academic (AjitKumar-Bio/DeepWeb)"), "edu_academic")
+        self.assertEqual(map_domain_label_to_tag("Code Repositories (AjitKumar-Bio/DeepCode)"), "code")
+        self.assertEqual(map_domain_label_to_tag("Mathematics & Proofs (AjitKumar-Bio/DeepMath)"), "math")
+        self.assertEqual(map_domain_label_to_tag("Synthetic Textbooks (AjitKumar-Bio/DeepSynth)"), "cosmopedia")
+        self.assertEqual(map_domain_label_to_tag("Broad Web (AjitKumar-Bio/DeepWeb)"), "broad_web")
+
+        # 2. train_v5_tpu_jax.py normalizes eval_domains via map_domain_label_to_tag when checking shares_drifted
+        with open(os.path.join(REPO_ROOT, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            tpu_src = f.read()
+        self.assertIn("active_shares.get(map_domain_label_to_tag(d)", tpu_src)
+
+        # 3. Synthesize a PyTorch-like ZIP with LFH 'FB' extra padding (omitted in CDH) and verify canonicalization
+        with tempfile.TemporaryDirectory() as td:
+            pt_path = os.path.join(td, "v5_micro_latest.pt")
+            payload_a = b"\x80\x02}q\x00."
+            payload_b = bytes(range(256)) * 8
+            with zipfile.ZipFile(pt_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                zi_a = zipfile.ZipInfo("archive/data.pkl")
+                zi_a.extra = b"FB\x08\x00" + b"\x00" * 8
+                zf.writestr(zi_a, payload_a)
+                zi_b = zipfile.ZipInfo("archive/data/0")
+                zi_b.extra = b"FB\x10\x00" + b"\x00" * 16
+                zf.writestr(zi_b, payload_b)
+
+            self.assertTrue(_canonicalize_pt_zip(pt_path))
+            # Verify strict zero-extra-field, flag_bits=0, contiguous LFH==CDH layout and identical payloads
+            with zipfile.ZipFile(pt_path, "r") as zf:
+                infos = zf.infolist()
+                self.assertEqual([i.filename for i in infos], ["archive/data.pkl", "archive/data/0"])
+                self.assertEqual(zf.read("archive/data.pkl"), payload_a)
+                self.assertEqual(zf.read("archive/data/0"), payload_b)
+                expected_off = 0
+                with open(pt_path, "rb") as fh:
+                    for info in infos:
+                        self.assertEqual(info.extra, b"")
+                        self.assertEqual(info.flag_bits & 0x08, 0)
+                        self.assertEqual(info.header_offset, expected_off)
+                        fh.seek(info.header_offset)
+                        sig, _, flag, _, _, _, crc, csz, usz, fn_len, ex_len = struct.unpack("<4sHHHHHIIIHH", fh.read(30))
+                        self.assertEqual(sig, b"PK\x03\x04")
+                        self.assertEqual(flag & 0x08, 0)
+                        self.assertEqual(ex_len, 0)
+                        self.assertEqual(crc, info.CRC)
+                        self.assertEqual(csz, info.compress_size)
+                        self.assertEqual(usz, info.file_size)
+                        expected_off = info.header_offset + 30 + fn_len + csz
+
+            # Idempotent on already-canonical zip, and returns False on corrupted file
+            self.assertTrue(_canonicalize_pt_zip(pt_path))
+            bad_path = os.path.join(td, "corrupt.pt")
+            with open(bad_path, "wb") as bf:
+                bf.write(b"PK\x03\x04truncated")
+            self.assertFalse(_canonicalize_pt_zip(bad_path))
+
+        # 4. sync.php retains ZipArchive::CHECKCONS and falls back safely on ER_INCONS
+        with open(os.path.join(REPO_ROOT, "deploy", "bioflo", "sync.php"), "r", encoding="utf-8") as f:
+            php_src = f.read()
+        self.assertIn("ZipArchive::CHECKCONS", php_src)
+        self.assertIn("ZipArchive::ER_INCONS", php_src)
+        self.assertIn("ZipArchive::RDONLY", php_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
 
 

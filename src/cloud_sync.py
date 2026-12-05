@@ -17,8 +17,10 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
 import socket
 import ssl
+import struct
 import sys
 import threading
 import time
@@ -621,6 +623,64 @@ def _ensure_bfloat16_checkpoint(file_path: str) -> bool:
 _ensure_bare_bf16_checkpoint = _ensure_bfloat16_checkpoint
 
 
+def _canonicalize_pt_zip(file_path: str) -> bool:
+    """Re-packs PyTorch 2.x .pt ZIP archives into strict RFC-compliant ZIP_STORED format.
+
+    Strips non-standard Local File Header alignment padding ('FB' extra fields) that causes
+    PHP libzip ZipArchive::CHECKCONS to reject valid PyTorch checkpoints with ZIP_ER_INCONS.
+    """
+    if not file_path or not os.path.exists(file_path) or not zipfile.is_zipfile(file_path):
+        return False
+    try:
+        with zipfile.ZipFile(file_path, "r") as zin:
+            infos = zin.infolist()
+            if not infos:
+                return False
+            needs_repack = False
+            expected_offset = 0
+            for info in infos:
+                if info.extra or (info.flag_bits & 0x08) or info.header_offset != expected_offset:
+                    needs_repack = True
+                    break
+                expected_offset = info.header_offset + 30 + len(info.filename.encode("utf-8")) + info.compress_size
+            if not needs_repack:
+                with open(file_path, "rb") as fh:
+                    for info in infos:
+                        fh.seek(info.header_offset + 26)
+                        hdr_lens = fh.read(4)
+                        if len(hdr_lens) < 4:
+                            needs_repack = True
+                            break
+                        fn_len, ex_len = struct.unpack("<HH", hdr_lens)
+                        if ex_len != 0 or fn_len != len(info.filename.encode("utf-8")):
+                            needs_repack = True
+                            break
+            if not needs_repack:
+                return True
+
+            tmp_zip = f"{file_path}.canon.{os.getpid()}.{time.time_ns()}"
+            try:
+                with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zout:
+                    for info in infos:
+                        clean_info = zipfile.ZipInfo(filename=info.filename, date_time=(1980, 1, 1, 0, 0, 0))
+                        clean_info.compress_type = zipfile.ZIP_STORED
+                        force_z64 = info.file_size >= 0x7FFFFFFF
+                        with zin.open(info, "r") as src_f, zout.open(clean_info, "w", force_zip64=force_z64) as dst_f:
+                            shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+                if zipfile.is_zipfile(tmp_zip):
+                    os.replace(tmp_zip, file_path)
+                    return True
+            finally:
+                if os.path.exists(tmp_zip):
+                    try:
+                        os.remove(tmp_zip)
+                    except OSError:
+                        pass
+    except Exception:
+        return False
+    return False
+
+
 def _upload_single_chunk(
     upload_url: str,
     sync_token: str,
@@ -731,7 +791,11 @@ def push_checkpoint(
                 pass
         return False
 
-    # Pre-upload archive verification: never push a corrupted or truncated archive
+    # Pre-upload archive verification & canonicalization:
+    # Ensure strict RFC ZIP_STORED layout (no PyTorch LFH 'FB' extra-field mismatch with libzip CHECKCONS)
+    if file_path.endswith(".pt") and zipfile.is_zipfile(file_path):
+        _canonicalize_pt_zip(file_path)
+
     if not zipfile.is_zipfile(file_path):
         print(f"⚠️ [cloud_sync] Pre-upload verification failed: {file_path} is not a valid zip archive. Aborting push.")
         if ".upload." in file_path and os.path.exists(file_path):

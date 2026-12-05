@@ -1,22 +1,18 @@
 """
 Rectified Contiguous Pretraining Streamer for CerebroSpheroid V5
 =================================================================
-Implements the verified 70/15/7/5/3 token-budget pretraining mixture:
-1. 70% Broad Clean Web Text:
-   - HuggingFaceFW/fineweb (sample-10BT or default)
-2. 15% High-Quality Educational & Academic:
-   - HuggingFaceFW/fineweb-edu (score >= 3.0) + HuggingFaceTB/cosmopedia-v2
-3. 7% Software & Algorithmic Code:
-   - Indented clean Python / code repositories
-4. 5% Mathematical Web & Reasoning:
-   - HuggingFaceTB/finemath (finemath-4plus) / OpenWebMath
-5. 3% Long-Context Associative Retrieval:
-   - 4096-token documents containing associative key-value needles at varied depths
+Streams 100% loss-bearing contiguous token blocks exclusively from the
+AjitKumar-Bio Deep datasets on Hugging Face Hub:
+1. Web & Educational Prose : AjitKumar-Bio/DeepWeb
+2. Software & Code         : AjitKumar-Bio/DeepCode
+3. Mathematical Reasoning  : AjitKumar-Bio/DeepMath
+4. Synthetic Textbooks     : AjitKumar-Bio/DeepSynth
+5. Optional Retrieval      : Synthetic long-context key-value retrieval blocks
 
 Guarantees:
-- 100% loss-bearing tokens: Continuous 4096-token blocks.
-- Zero prompt slicing at paragraph boundaries.
-- Zero artificial "Study and comprehend..." prompt injection.
+- 100% loss-bearing tokens: Continuous unbroken sequence blocks.
+- Zero third-party/commercial dataset fallback contamination.
+- Shard-shuffled streaming with automatic mid-stream reconnection & backoff.
 - True token-budget enforcement: quotas tracked and enforced by token count.
 - Multi-threaded asynchronous prefetch queue to prevent TPU starvation.
 """
@@ -47,219 +43,13 @@ except ImportError:
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 
-# Comprehensive diverse offline fallbacks (multi-paragraph, high-entropy text per domain)
-# Replaces fragile single-sentence loops with rich, authentic corpora to prevent repetitive overfitting.
-DIVERSE_FALLBACKS: Dict[str, List[str]] = {
-    "broad_web": [
-        "The thermodynamics of non-equilibrium systems represents a critical bridge between statistical mechanics and macroscopic phenomenology. In open systems operating far from thermodynamic equilibrium, entropy production is not merely a dissipative byproduct but a driving force behind self-organizing dissipative structures, as articulated by Ilya Prigogine. The fluctuation theorem, derived by Evans, Cohen, and Morriss, generalizes the Second Law to finite microscopic systems observed over arbitrary time intervals. It establishes that the probability of observing an entropy-consuming trajectory decreases exponentially with system size and observation duration. In cellular biology, non-equilibrium steady states are maintained across cellular membranes through active ion pumping mechanisms such as the sodium-potassium ATPase (Na+/K+-ATPase). By consuming metabolic chemical potential in the form of ATP hydrolysis, cells sustain steep electrochemical gradients essential for action potential generation, secondary active transport of glucose and amino acids, and osmotic volume regulation.",
-        "The evolution of terrestrial ecosystems during the Carboniferous period (approximately 359 to 299 million years ago) exerted profound influences on Earth's lithospheric and atmospheric composition. Vast equatorial swamp forests dominated by arborescent lycophytes such as Lepidodendron and Sigillaria sequestered atmospheric carbon dioxide at unprecedented rates. The emergence of robust structural polymers, particularly lignin in vascular plant xylem, occurred prior to the evolutionary diversification of saprotrophic fungi capable of enzymatically decomposing complex phenylpropanoid networks. As unoxidized organic biomass accumulated in waterlogged, anoxic peat bogs, immense geological coal measures were laid down across modern North America, Europe, and Asia. Atmospheric oxygen concentrations climbed to an estimated 35 percent, permitting the expansion of gigantic terrestrial arthropods like Arthropleura and Meganeura, while simultaneous carbon drawdown triggered late Paleozoic icehouse conditions.",
-        "In classical and quantum electrodynamics, gauge symmetry serves as the bedrock principle dictating fundamental particle interactions. Under local U(1) phase transformations, invariance of the complex Dirac fermion Lagrangian mandates the introduction of a massless vector gauge boson—the electromagnetic photon—coupled through minimal substitution with covariant derivative D_mu = partial_mu - i e A_mu. The renormalization group framework formulated by Kenneth Wilson reveals how effective coupling constants scale logarithmically with energy or inverse distance. In quantum electrodynamics (QED), vacuum polarization produces screening effects where virtual electron-positron pairs reduce the effective bare electric charge at macroscopic distances, causing the fine-structure constant alpha to run from approximately 1/137 at zero momentum transfer to roughly 1/128 at the Z-boson mass scale (~91.2 GeV).",
-        "Plate tectonics governs the dynamic resurfacing and thermal convective dissipation of Earth's silicate mantle. At mid-ocean ridges (divergent boundaries), decompression melting of upwelling asthenospheric peridotite generates basaltic tholeiitic magma, which accretes along the rift axis to form new oceanic crust composed of layered pillow basalts, sheeted dikes, and plutonic gabbros. As oceanic lithosphere cools, conductive thermal contraction increases its density relative to the underlying asthenosphere. Eventually, aged cold slabs become gravitationally unstable and founder back into the mantle along subduction zones (convergent boundaries). Slab pull constitutes the primary tectonic driving force, dragging the descending slab down through the mantle transition zone toward the core-mantle boundary (D'' layer).",
-        "Algorithmic information theory and computational complexity provide deep insights into the limits of formal mathematical deduction and inductive learning. Andrey Kolmogorov and Ray Solomonoff independently founded algorithmic probability by defining the descriptive complexity of a finite binary string as the length of the shortest computer program that outputs the string on a universal Turing machine. Solomonoff induction formalizes Occam's razor: given sequential observational data, hypotheses are assigned a priori probabilities proportional to 2^(-K(M)), favoring computationally parsimonious hypotheses. Because Kolmogorov complexity is mathematically incomputable due to the undecidability of the halting problem, practical compression algorithms like Lempel-Ziv-Welch and byte-pair encoding serve as tractable approximations.",
-    ],
-    "edu_academic": [
-        "Cellular respiration is the foundational metabolic pathway through which eukaryotic cells extract biochemical energy from nutrients. In the mitochondrial matrix, pyruvate derived from glycolysis undergoes decarboxylation to form acetyl-CoA, feeding the citric acid cycle to generate high-energy electron carriers (NADH and FADH2). These electrons are sequentially transferred through complexes I-IV of the inner mitochondrial membrane electron transport chain, pumping protons into the intermembrane space. The resulting electrochemical proton gradient drives ATP synthase via chemiosmosis to produce approximately 30 to 32 ATP molecules per oxidized glucose molecule, providing the thermodynamic currency that enabled multicellular complexity.",
-        "Manifold learning is a branch of non-linear dimensionality reduction predicated on the manifold hypothesis, which posits that high-dimensional real-world observation vectors frequently lie embedded along a lower-dimensional smooth Riemannian sub-manifold. While linear methods like Principal Component Analysis (PCA) preserve global Euclidean variance, non-linear algorithms such as Isomap, Locally Linear Embedding (LLE), and UMAP capture non-Euclidean geodesic topological distances. By computing local neighborhood graphs and constructing distance-preserving coordinate charts, manifold learning maps high-dimensional sensory topologies into compact latent coordinates while preserving intrinsic geometric invariants.",
-        "Computational complexity classes categorize decision problems based on the asymptotic resource bounds required for solution and verification on a deterministic Turing machine. Class P encompasses problems decidable in polynomial time O(n^k). Class NP comprises problems whose candidate certificates can be verified in deterministic polynomial time, or equivalently solved in polynomial time by a non-deterministic Turing machine. A problem L is NP-hard if every problem in NP polynomial-time Karp-reduces to L. When an NP-hard problem is itself an element of NP, it is classified as NP-Complete (e.g., Boolean Satisfiability / 3-SAT by the Cook-Levin theorem).",
-        "The multi-head self-attention mechanism maps input token representations into scaled dot-product query (Q), key (K), and value (V) projections across h distinct linear attention heads: Attention(Q, K, V) = softmax(Q K^T / sqrt(d_k)) V. The denominator scaling factor sqrt(d_k) counteracts extreme magnitude growth in high-dimensional inner products, preventing softmax gradients from vanishing. Multi-head projection allows the network to jointly attend to information from different representation subspaces at different token positions simultaneously, synthesizing long-range syntactic and semantic relational graphs with O(1) sequential operation count.",
-    ],
-    "code": [
-        """import asyncio
-import collections
-import time
-from typing import Any, Dict, List, Optional, Tuple, TypeVar, Generic
-
-T = TypeVar("T")
-
-class AsyncTokenBucketLimiter:
-    \"\"\"Thread-safe asynchronous token bucket rate limiter for distributed microservices.\"\"\"
-    def __init__(self, capacity: float, refill_rate: float):
-        self.capacity: float = float(capacity)
-        self.tokens: float = float(capacity)
-        self.refill_rate: float = float(refill_rate)
-        self.last_update: float = time.monotonic()
-        self._lock = asyncio.Lock()
-
-    async def acquire(self, tokens_required: float = 1.0) -> bool:
-        async with self._lock:
-            now = time.monotonic()
-            elapsed = now - self.last_update
-            self.last_update = now
-            self.tokens = min(self.capacity, self.tokens + elapsed * self.refill_rate)
-            if self.tokens >= tokens_required:
-                self.tokens -= tokens_required
-                return True
-            return False
-
-class AsyncFIFOCache(Generic[T]):
-    \"\"\"High-throughput generic asynchronous cache with TTL eviction.\"\"\"
-    def __init__(self, maxsize: int = 1024, ttl_seconds: float = 300.0):
-        self.maxsize = maxsize
-        self.ttl = ttl_seconds
-        self._storage: collections.OrderedDict[str, Tuple[float, T]] = collections.OrderedDict()
-        self._lock = asyncio.Lock()
-
-    async def get(self, key: str) -> Optional[T]:
-        async with self._lock:
-            if key not in self._storage:
-                return None
-            ts, val = self._storage[key]
-            if time.monotonic() - ts > self.ttl:
-                del self._storage[key]
-                return None
-            return val
-
-    async def set(self, key: str, value: T) -> None:
-        async with self._lock:
-            now = time.monotonic()
-            if key in self._storage:
-                del self._storage[key]
-            elif len(self._storage) >= self.maxsize:
-                self._storage.popitem(last=False)
-            self._storage[key] = (now, value)
-""",
-        """import math
-from typing import List, Optional, Tuple
-
-class AVLNode:
-    \"\"\"Self-balancing AVL tree node with balance factor tracking.\"\"\"
-    def __init__(self, key: int, value: str):
-        self.key: int = key
-        self.value: str = value
-        self.height: int = 1
-        self.left: Optional[\"AVLNode\"] = None
-        self.right: Optional[\"AVLNode\"] = None
-
-class AVLTree:
-    \"\"\"Thread-safe AVL balanced binary search tree implementation.\"\"\"
-    def __init__(self):
-        self.root: Optional[AVLNode] = None
-
-    def _get_height(self, node: Optional[AVLNode]) -> int:
-        return node.height if node else 0
-
-    def _get_balance(self, node: Optional[AVLNode]) -> int:
-        return self._get_height(node.left) - self._get_height(node.right) if node else 0
-
-    def _rotate_right(self, y: AVLNode) -> AVLNode:
-        x = y.left
-        assert x is not None
-        t2 = x.right
-        x.right = y
-        y.left = t2
-        y.height = 1 + max(self._get_height(y.left), self._get_height(y.right))
-        x.height = 1 + max(self._get_height(x.left), self._get_height(x.right))
-        return x
-
-    def _rotate_left(self, x: AVLNode) -> AVLNode:
-        y = x.right
-        assert y is not None
-        t2 = y.left
-        y.left = x
-        x.right = t2
-        x.height = 1 + max(self._get_height(x.left), self._get_height(x.right))
-        y.height = 1 + max(self._get_height(y.left), self._get_height(y.right))
-        return y
-
-    def insert(self, key: int, value: str) -> None:
-        def _insert(node: Optional[AVLNode], k: int, v: str) -> AVLNode:
-            if not node:
-                return AVLNode(k, v)
-            if k < node.key:
-                node.left = _insert(node.left, k, v)
-            elif k > node.key:
-                node.right = _insert(node.right, k, v)
-            else:
-                node.value = v
-                return node
-            node.height = 1 + max(self._get_height(node.left), self._get_height(node.right))
-            balance = self._get_balance(node)
-            if balance > 1 and node.left and k < node.left.key:
-                return self._rotate_right(node)
-            if balance < -1 and node.right and k > node.right.key:
-                return self._rotate_left(node)
-            if balance > 1 and node.left and k > node.left.key:
-                node.left = self._rotate_left(node.left)
-                return self._rotate_right(node)
-            if balance < -1 and node.right and k < node.right.key:
-                node.right = self._rotate_right(node.right)
-                return self._rotate_left(node)
-            return node
-        self.root = _insert(self.root, key, value)
-""",
-        """import numpy as np
-from typing import Callable, Dict, List, Set, Tuple
-
-class ComputationalGraphNode:
-    \"\"\"Node in an automatic differentiation topological compute DAG.\"\"\"
-    def __init__(self, data: np.ndarray, parents: Tuple[\"ComputationalGraphNode\", ...] = (), op: str = \"\"):
-        self.data: np.ndarray = np.asarray(data, dtype=np.float32)
-        self.grad: Optional[np.ndarray] = None
-        self.parents: Tuple[\"ComputationalGraphNode\", ...] = parents
-        self.op: str = op
-        self._backward: Callable[[], None] = lambda: None
-
-    def __add__(self, other: \"ComputationalGraphNode\") -> \"ComputationalGraphNode\":
-        other_node = other if isinstance(other, ComputationalGraphNode) else ComputationalGraphNode(other)
-        out = ComputationalGraphNode(self.data + other_node.data, (self, other_node), \"+\")
-        def _backward():
-            if self.grad is None:
-                self.grad = np.zeros_like(self.data)
-            if other_node.grad is None:
-                other_node.grad = np.zeros_like(other_node.data)
-            self.grad += out.grad
-            other_node.grad += out.grad
-        out._backward = _backward
-        return out
-
-    def backward(self) -> None:
-        topo: List[ComputationalGraphNode] = []
-        visited: Set[ComputationalGraphNode] = set()
-        def build_topo(v: ComputationalGraphNode):
-            if v not in visited:
-                visited.add(v)
-                for p in v.parents:
-                    build_topo(p)
-                topo.append(v)
-        build_topo(self)
-        self.grad = np.ones_like(self.data)
-        for node in reversed(topo):
-            node._backward()
-""",
-        """import heapq
-from typing import Any, Generic, List, Optional, Tuple, TypeVar
-
-T = TypeVar("T")
-
-class PrioritizedTaskQueue(Generic[T]):
-    \"\"\"Thread-safe binary heap priority queue with O(log N) push and pop.\"\"\"
-    def __init__(self):
-        self._heap: List[Tuple[float, int, T]] = []
-        self._counter: int = 0
-
-    def push(self, item: T, priority: float) -> None:
-        heapq.heappush(self._heap, (priority, self._counter, item))
-        self._counter += 1
-
-    def pop(self) -> T:
-        if not self._heap:
-            raise IndexError("pop from empty priority queue")
-        priority, _, item = heapq.heappop(self._heap)
-        return item
-
-    def peek(self) -> Optional[T]:
-        return self._heap[0][2] if self._heap else None
-
-    def __len__(self) -> int:
-        return len(self._heap)
-""",
-    ],
-    "math": [
-        "Let V and W be vector spaces over field F with V finite-dimensional. The Rank-Nullity Theorem states that for any linear map T: V -> W, dim(V) = dim(ker(T)) + dim(im(T)). Proof: Let {u_1, ..., u_k} be a basis for ker(T), so nullity(T) = k. By the basis extension theorem, extend this to a basis of V: {u_1, ..., u_k, v_1, ..., v_r}, so dim(V) = k + r. We claim {T(v_1), ..., T(v_r)} is a basis for im(T). First, any w in im(T) has w = T(v) for v in V. Writing v = sum a_i u_i + sum b_j v_j, T(v) = sum a_i T(u_i) + sum b_j T(v_j) = sum b_j T(v_j), spanning im(T). Second, if sum c_j T(v_j) = 0, then T(sum c_j v_j) = 0, so sum c_j v_j is in ker(T), implying all c_j = 0 by linear independence of the extended basis. Thus rank(T) = r, completing the proof.",
-        "Taylor's Theorem with Lagrange remainder: Let f be (n+1) times continuously differentiable on [a, b]. Then f(b) = sum_{k=0}^n (f^(k)(a)/k!) (b-a)^k + R_n(b), where R_n(b) = (f^(n+1)(xi)/(n+1)!) (b-a)^(n+1) for some xi in (a, b). The proof constructs an auxiliary function g(t) = f(b) - sum_{k=0}^n (f^(k)(t)/k!) (b-t)^k - M (b-t)^(n+1), choosing M such that g(a) = 0. Since g(b) = 0 as well, Rolle's Theorem guarantees a point xi in (a, b) where g'(xi) = 0. Differentiating g(t) via product rule causes telescoping cancellation of all intermediate derivatives, leaving - (f^(n+1)(xi)/n!) (b-xi)^n + (n+1)M (b-xi)^n = 0, yielding the exact Lagrange form for M.",
-        "Bayes' Theorem formalizes rational belief updating under uncertain evidence: P(A|B) = P(B|A) P(A) / P(B). By definition of conditional probability, P(A and B) = P(A|B) P(B) = P(B|A) P(A). Dividing by P(B) produces the identity. By the law of total probability across mutually exclusive exhaustive partitions {A_i}, the marginal evidence is P(B) = sum_i P(B|A_i) P(A_i). In statistical inference, P(A) represents the prior distribution, P(B|A) is the likelihood function, and P(A|B) is the posterior distribution.",
-        "The Cauchy-Schwarz Inequality states that for any vectors u, v in an inner product space, |<u, v>|^2 <= <u, u> <v, v>. Proof: If v = 0, the inequality trivially holds as 0 <= 0. For v != 0, consider the scalar projection lambda = <u, v> / <v, v> and the orthogonal component z = u - lambda v. By non-negativity of inner products, 0 <= <z, z> = <u - lambda v, u - lambda v> = <u, u> - conj(lambda) <u, v> - lambda <v, u> + |lambda|^2 <v, v>. Substituting lambda yields 0 <= <u, u> - |<u, v>|^2 / <v, v>. Multiplying both sides by the positive scalar <v, v> directly establishes |<u, v>|^2 <= <u, u> <v, v>, with equality holding if and only if u and v are linearly dependent.",
-    ],
+# Canonical Hugging Face Deep pretraining corpora (owned & curated under AjitKumar-Bio)
+DEEP_DATASETS: Dict[str, str] = {
+    "broad_web": "AjitKumar-Bio/DeepWeb",
+    "edu_academic": "AjitKumar-Bio/DeepWeb",
+    "code": "AjitKumar-Bio/DeepCode",
+    "math": "AjitKumar-Bio/DeepMath",
+    "cosmopedia": "AjitKumar-Bio/DeepSynth",
 }
 
 
@@ -391,6 +181,8 @@ class RectifiedContiguousPretrainStreamer:
         reasoning_weight: float = 1.0,
         filter_model_leaks: bool = True,
         vocab_size: int = 32000,
+        shuffle_seed: Optional[int] = None,
+        shuffle_buffer: int = 1000,
     ):
         self.tokenizer = tokenizer
         self.batch_size = batch_size
@@ -417,6 +209,8 @@ class RectifiedContiguousPretrainStreamer:
         self.total_steps = max(1, int(total_steps))
         self.tokens_getter = tokens_getter
         self.target_tokens = max(1, int(target_tokens))
+        self.shuffle_seed = int(shuffle_seed) if shuffle_seed is not None else ((int(time.time() * 1000) ^ os.getpid()) & 0x7FFFFFFF)
+        self.shuffle_buffer = max(0, int(shuffle_buffer))
         self.dynamic_curriculum = target_shares is None
         self.running = True
         self.fatal_error: Optional[Exception] = None
@@ -455,17 +249,17 @@ class RectifiedContiguousPretrainStreamer:
         d2 = (p2_end - p1_end) / 1e9
         d3 = (tgt - p2_end) / 1e9
         summary = (
-            f"90/10 Edu ({d0:.1f}B) -> 75/20/5 Edu ({d1:.1f}B) -> "
-            f"70/20/10 Edu ({d2:.1f}B) -> 58/24/14/4 Edu ({d3:.1f}B)"
+            f"90/10 DeepWeb/DeepCode ({d0:.1f}B) -> 75/20/5 DeepWeb/Code/Math ({d1:.1f}B) -> "
+            f"70/20/10 DeepWeb/Code/Math ({d2:.1f}B) -> 58/24/14/4 DeepWeb/Code/Math/Synth ({d3:.1f}B)"
         )
         if cur_tokens < p0_end:
-            active = f"Phase 0 (0-{p0_end/1e9:.1f}B: 90% FineWeb-Edu / 10% Code)"
+            active = f"Phase 0 (0-{p0_end/1e9:.1f}B: 90% DeepWeb / 10% DeepCode)"
         elif cur_tokens < p1_end:
-            active = f"Phase 1 ({p0_end/1e9:.1f}B-{p1_end/1e9:.1f}B: 75% FineWeb-Edu / 20% Code / 5% Math)"
+            active = f"Phase 1 ({p0_end/1e9:.1f}B-{p1_end/1e9:.1f}B: 75% DeepWeb / 20% DeepCode / 5% DeepMath)"
         elif cur_tokens < p2_end:
-            active = f"Phase 2 ({p1_end/1e9:.1f}B-{p2_end/1e9:.1f}B: 70% FineWeb-Edu / 20% Code / 10% Math)"
+            active = f"Phase 2 ({p1_end/1e9:.1f}B-{p2_end/1e9:.1f}B: 70% DeepWeb / 20% DeepCode / 10% DeepMath)"
         else:
-            active = f"Phase 3 ({p2_end/1e9:.1f}B-{tgt/1e9:.1f}B: 58% FineWeb-Edu / 24% Code / 14% Math / 4% Cosmo)"
+            active = f"Phase 3 ({p2_end/1e9:.1f}B-{tgt/1e9:.1f}B: 58% DeepWeb / 24% DeepCode / 14% DeepMath / 4% DeepSynth)"
         return summary, active
 
     def _smollm2_shares(self) -> Dict[str, float]:
@@ -569,187 +363,108 @@ class RectifiedContiguousPretrainStreamer:
             yield corpus[idx % n]
             idx += 1
 
-    def _open_fineweb_stream(self) -> Iterator[str]:
-        """Streams broad clean web text from AjitKumar-Bio/DeepWeb (fallback: HuggingFaceFW/fineweb)."""
+    def _stream_deep_repo(
+        self,
+        repo_id: str,
+        domain: str,
+        min_chars: int = 150,
+        emoji: str = "🌐",
+        text_fields: Tuple[str, ...] = ("text",),
+        max_consecutive_failures: int = 8,
+    ) -> Iterator[str]:
+        """Streams cleanly and exclusively from an AjitKumar-Bio Deep dataset with shard shuffling and automatic reconnection."""
         from datasets import load_dataset
         from src.hf_utils import get_hf_token
 
-        candidates = [
-            ("AjitKumar-Bio/DeepWeb", None),
-            ("HuggingFaceFW/fineweb", "sample-10BT"),
-        ]
-        err_msg = "Unknown error"
-        for repo, config in candidates:
-            for attempt in range(2):
-                try:
-                    hf_tok = get_hf_token()
-                    kw = {"split": "train", "streaming": True}
-                    if config:
-                        kw["name"] = config
-                    if hf_tok and attempt == 0:
-                        kw["token"] = hf_tok
-                    print(f"🌐 [Streamer] Connecting to {repo}...")
-                    ds = load_dataset(repo, **kw)
-                    for row in ds:
-                        text = row.get("text", "")
-                        if text and len(text) > 200:
-                            yield text
-                    return
-                except Exception as e:
-                    err_msg = str(e)
-                    if attempt == 0:
-                        time.sleep(1.0)
+        domain_offset = sum(ord(ch) for ch in domain) * 997
+        epoch = 0
+        consecutive_failures = 0
+        last_err: Optional[Exception] = None
 
-        raise RuntimeError(
-            f"❌ [Streamer Fatal] 'broad_web' online stream failed: {err_msg}. "
-            f"Cleanly stopping training without falling back to mock data."
-        )
-
-    def _open_edu_stream(self) -> Iterator[str]:
-        """Streams academic/web text from AjitKumar-Bio/DeepWeb (fallback: HuggingFaceFW/fineweb-edu)."""
-        from datasets import load_dataset
-        from src.hf_utils import get_hf_token
-
-        candidates = [
-            ("AjitKumar-Bio/DeepWeb", None, False),
-            ("HuggingFaceFW/fineweb-edu", "sample-10BT", True),
-        ]
-        err_msg = "Unknown error"
-        for repo, config, filter_score in candidates:
-            for attempt in range(2):
-                try:
-                    hf_tok = get_hf_token()
-                    kw = {"split": "train", "streaming": True}
-                    if config:
-                        kw["name"] = config
-                    if hf_tok and attempt == 0:
-                        kw["token"] = hf_tok
-                    print(f"📚 [Streamer] Connecting to {repo}...")
-                    ds = load_dataset(repo, **kw)
-                    for row in ds:
-                        if filter_score:
-                            score = float(row.get("score", 0.0) or 0.0)
-                            if score <= self.min_edu_score:
-                                continue
-                        text = row.get("text", "")
-                        if text and len(text) > 200:
-                            yield text
-                    return
-                except Exception as e:
-                    err_msg = str(e)
-                    if attempt == 0:
-                        time.sleep(1.0)
-
-        raise RuntimeError(
-            f"❌ [Streamer Fatal] 'edu_academic' online stream failed: {err_msg}. "
-            f"Cleanly stopping training without falling back to mock data."
-        )
-
-    def _open_code_stream(self) -> Iterator[str]:
-        """Streams code from AjitKumar-Bio/DeepCode (fallback: the-stack-dedup / Python-Code-Large)."""
-        from datasets import load_dataset
-        from src.hf_utils import get_hf_token
-
-        err_msg = "Unknown error"
-        hf_tok = get_hf_token()
-        candidates = [
-            ("AjitKumar-Bio/DeepCode", {}),
-            ("bigcode/the-stack-dedup", {"data_dir": "data/python"}),
-            ("ajibawa-2023/Python-Code-Large", {}),
-        ]
-        for repo, extra_kw in candidates:
+        while self.running:
             try:
-                kw = {"split": "train", "streaming": True, **extra_kw}
+                hf_tok = get_hf_token()
+                kw: Dict[str, Any] = {"split": "train", "streaming": True}
                 if hf_tok:
                     kw["token"] = hf_tok
-                print(f"💻 [Streamer] Connecting to {repo}...")
-                ds = load_dataset(repo, **kw)
-                for row in ds:
-                    c = (
-                        row.get("text", "")
-                        or row.get("content", "")
-                        or row.get("code", "")
-                        or row.get("python", "")
-                    )
-                    if c and len(c) > 100:
-                        yield c
-                return
-            except Exception as e:
-                err_msg = str(e)
-                print(f"⚠️ [Streamer] {repo} code stream notice: {e}.")
+                if epoch == 0 and consecutive_failures == 0:
+                    print(f"{emoji} [Streamer] Connecting to {repo_id}...", flush=True)
+                else:
+                    print(f"🔄 [Streamer] Reconnecting to {repo_id} (epoch={epoch}, retry={consecutive_failures})...", flush=True)
+                ds = load_dataset(repo_id, **kw)
+                if self.shuffle_buffer > 0 and hasattr(ds, "shuffle"):
+                    seed_val = (self.shuffle_seed + domain_offset + epoch * 7919 + consecutive_failures * 313) & 0x7FFFFFFF
+                    try:
+                        ds = ds.shuffle(seed=seed_val, buffer_size=self.shuffle_buffer)
+                    except Exception:
+                        pass
 
-        raise RuntimeError(
-            f"❌ [Streamer Fatal] 'code' online stream failed: {err_msg}. "
-            f"Cleanly stopping training without falling back to mock data."
+                yielded_any = False
+                for row in ds:
+                    if not self.running:
+                        return
+                    text = ""
+                    if isinstance(row, dict):
+                        for field in text_fields:
+                            val = row.get(field)
+                            if val and isinstance(val, str):
+                                text = val
+                                break
+                    elif isinstance(row, str):
+                        text = row
+                    if text and len(text) > min_chars:
+                        consecutive_failures = 0
+                        yielded_any = True
+                        yield text
+
+                # Completed full epoch cleanly; cycle with a fresh shuffle seed
+                epoch += 1
+                if not yielded_any:
+                    consecutive_failures += 1
+                    if consecutive_failures >= max_consecutive_failures:
+                        raise RuntimeError(f"Dataset {repo_id} returned 0 valid rows across {max_consecutive_failures} attempts.")
+                    time.sleep(min(15.0, 1.5 * consecutive_failures))
+            except Exception as e:
+                last_err = e
+                consecutive_failures += 1
+                if consecutive_failures >= max_consecutive_failures:
+                    raise RuntimeError(
+                        f"❌ [Streamer Fatal] '{domain}' stream from {repo_id} failed after {max_consecutive_failures} consecutive retries: {last_err}. "
+                        f"Cleanly stopping training without falling back to third-party or mock data."
+                    ) from last_err
+                wait_s = min(30.0, (2.0 ** min(5, consecutive_failures - 1)) + random.uniform(0.5, 1.5))
+                print(
+                    f"⚠️ [Streamer] Transient interruption on {repo_id} ({e}). "
+                    f"Reconnecting in {wait_s:.1f}s ({consecutive_failures}/{max_consecutive_failures})...",
+                    flush=True,
+                )
+                time.sleep(wait_s)
+
+    def _open_fineweb_stream(self) -> Iterator[str]:
+        """Streams broad clean web text exclusively from AjitKumar-Bio/DeepWeb."""
+        return self._stream_deep_repo(DEEP_DATASETS["broad_web"], domain="broad_web", min_chars=200, emoji="🌐")
+
+    def _open_edu_stream(self) -> Iterator[str]:
+        """Streams educational/academic web text exclusively from AjitKumar-Bio/DeepWeb."""
+        return self._stream_deep_repo(DEEP_DATASETS["edu_academic"], domain="edu_academic", min_chars=200, emoji="📚")
+
+    def _open_code_stream(self) -> Iterator[str]:
+        """Streams clean code exclusively from AjitKumar-Bio/DeepCode."""
+        return self._stream_deep_repo(
+            DEEP_DATASETS["code"],
+            domain="code",
+            min_chars=100,
+            emoji="💻",
+            text_fields=("text", "content", "code"),
         )
 
     def _open_math_stream(self) -> Iterator[str]:
-        """Streams mathematical text from AjitKumar-Bio/DeepMath (fallback: HuggingFaceTB/finemath)."""
-        from datasets import load_dataset
-        from src.hf_utils import get_hf_token
-
-        candidates = [
-            ("AjitKumar-Bio/DeepMath", None),
-            ("HuggingFaceTB/finemath", "finemath-4plus"),
-        ]
-        err_msg = "Unknown error"
-        for repo, config in candidates:
-            for attempt in range(2):
-                try:
-                    hf_tok = get_hf_token()
-                    kw = {"split": "train", "streaming": True}
-                    if config:
-                        kw["name"] = config
-                    if hf_tok and attempt == 0:
-                        kw["token"] = hf_tok
-                    print(f"📐 [Streamer] Connecting to {repo}...")
-                    ds = load_dataset(repo, **kw)
-                    for row in ds:
-                        t = row.get("text", "")
-                        if t and len(t) > 150:
-                            yield t
-                    return
-                except Exception as e:
-                    err_msg = str(e)
-                    if attempt == 0:
-                        time.sleep(1.0)
-
-        raise RuntimeError(
-            f"❌ [Streamer Fatal] 'math' online stream failed: {err_msg}. "
-            f"Cleanly stopping training without falling back to mock data."
-        )
+        """Streams mathematical text exclusively from AjitKumar-Bio/DeepMath."""
+        return self._stream_deep_repo(DEEP_DATASETS["math"], domain="math", min_chars=150, emoji="📐")
 
     def _open_cosmopedia_stream(self) -> Iterator[str]:
-        """Streams synthetic textbook text from AjitKumar-Bio/DeepSynth (fallback: cosmopedia-v2)."""
-        from datasets import load_dataset
-        from src.hf_utils import get_hf_token
-
-        candidates = [
-            ("AjitKumar-Bio/DeepSynth", None),
-            ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2"),
-            ("HuggingFaceTB/cosmopedia-v2", "cosmopedia-v2"),
-        ]
-        last_error = None
-        for repo, config in candidates:
-            try:
-                kwargs = {"split": "train", "streaming": True}
-                if config:
-                    kwargs["name"] = config
-                hf_tok = get_hf_token()
-                if hf_tok:
-                    kwargs["token"] = hf_tok
-                ds = load_dataset(repo, **kwargs)
-                for row in ds:
-                    text = row.get("text", "")
-                    if text and len(text) > 150:
-                        yield text
-                return
-            except Exception as exc:
-                last_error = exc
-
-        raise RuntimeError(
-            f"Cosmopedia v2 stream failed after configured candidates: {last_error}"
-        )
+        """Streams synthetic textbook text exclusively from AjitKumar-Bio/DeepSynth."""
+        return self._stream_deep_repo(DEEP_DATASETS["cosmopedia"], domain="cosmopedia", min_chars=150, emoji="🧪")
 
     def _open_retrieval_stream(self) -> Iterator[str]:
         """Generates continuous long-context associative retrieval documents."""
@@ -948,7 +663,14 @@ class RectifiedContiguousPretrainStreamer:
         snap = self.quota_mgr.get_snapshot()
         total_m = snap["total_tokens"] / 1e6
         parts = []
-        label_map = {"broad_web": "Web", "edu_academic": "Edu", "code": "Code", "math": "Math", "retrieval": "Retr"}
+        label_map = {
+            "broad_web": "DeepWeb",
+            "edu_academic": "DeepWeb",
+            "code": "DeepCode",
+            "math": "DeepMath",
+            "cosmopedia": "DeepSynth",
+            "retrieval": "Retr",
+        }
         for k in self.shares.keys():
             pct = snap.get(k, {}).get("actual_pct", 0.0)
             lbl = label_map.get(k, k)

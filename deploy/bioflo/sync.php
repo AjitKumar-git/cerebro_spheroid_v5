@@ -1870,8 +1870,25 @@ if ($action === 'upload_chunk') {
             $za = new ZipArchive();
             $res = $za->open($part_file, ZipArchive::CHECKCONS);
             if ($res === true) {
-                $is_valid_zip = true;
+                $is_valid_zip = ($za->numFiles > 0);
                 $za->close();
+            } elseif ($res === ZipArchive::ER_INCONS) {
+                // PyTorch 2.x torch.save() pads Local File Header extra fields ('FB') to 64-byte
+                // boundaries without duplicating them in Central Directory headers, which trips
+                // libzip's strict CHECKCONS with ER_INCONS even on intact .pt checkpoints.
+                $za2 = new ZipArchive();
+                $res2 = $za2->open($part_file, ZipArchive::RDONLY);
+                if ($res2 === true) {
+                    $num = $za2->numFiles;
+                    $has_entries = ($num > 0 && $za2->statIndex(0) !== false && $za2->statIndex($num - 1) !== false);
+                    $za2->close();
+                    $fh = fopen($part_file, 'rb');
+                    $head = $fh ? fread($fh, 4) : '';
+                    if ($fh) fclose($fh);
+                    if ($has_entries && $head === "PK\x03\x04") {
+                        $is_valid_zip = true;
+                    }
+                }
             }
         } else {
             $part_size = filesize($part_file);

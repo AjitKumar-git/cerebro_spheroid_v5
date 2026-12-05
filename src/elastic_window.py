@@ -156,6 +156,13 @@ def extract_prompt_response_pair(row: Any) -> Tuple[str, str]:
             if q_txt and r_txt:
                 return q_txt, _normalize_3tier_response(r_txt, q_txt)
 
+        # 0b. CerebroSpheroid V5 Agentic SFT schema (preserves <think>, <tool_call>, and answer)
+        if row.get("formatted_output") and (row.get("prompt") or row.get("formatted_input")):
+            q_txt = str(row.get("prompt") or row.get("formatted_input") or "").strip()
+            r_txt = str(row.get("formatted_output") or "").strip()
+            if q_txt and r_txt:
+                return q_txt, _normalize_3tier_response(r_txt, q_txt)
+
         # 1. OpenHermes / ShareGPT format (Preserving Complete Multi-Turn History)
         convs = row.get("conversations", [])
         if convs:
@@ -304,15 +311,13 @@ def _open_hf_stream(
     world_size: int = 1,
     revision: Optional[str] = None,
     max_retries: int = 6,
+    shuffle_seed: Optional[int] = None,
+    shuffle_buffer: int = 0,
 ) -> Iterator[Any]:
-    """Open a HuggingFace streaming dataset with robust token authentication, exponential backoff, and 429 recovery."""
+    """Open a HuggingFace streaming dataset with token auth, optional shard shuffling, exponential backoff, and 429 recovery."""
     import os
     import time
     import random
-
-    # Redirect legacy script-based gsm8k repo to official Parquet dataset to prevent 429 rate limit stalls
-    if repo == "gsm8k":
-        repo = "openai/gsm8k"
 
     effective_config = config_name if config_name is not None else _DEFAULT_DATASET_CONFIGS.get(repo)
 
@@ -326,6 +331,22 @@ def _open_hf_stream(
 
     effective_revision = revision if revision is not None else _DEFAULT_DATASET_REVISIONS.get(repo)
 
+    def _finalize_stream(ds: Any) -> Iterator[Any]:
+        if world_size > 1:
+            try:
+                from datasets.distributed import split_dataset_by_node
+                ds = split_dataset_by_node(ds, rank=rank, world_size=world_size)
+            except Exception:
+                if rank > 0 and hasattr(ds, "skip"):
+                    ds = ds.skip(rank * 256)
+        if shuffle_buffer > 0 and hasattr(ds, "shuffle"):
+            seed_val = int(shuffle_seed) if shuffle_seed is not None else ((int(time.time() * 1000) ^ os.getpid() ^ (rank * 7919)) & 0x7FFFFFFF)
+            try:
+                ds = ds.shuffle(seed=seed_val, buffer_size=int(shuffle_buffer))
+            except Exception:
+                pass
+        return iter(ds)
+
     for attempt in range(max_retries):
         kwargs: Dict[str, Any] = {"split": split, "streaming": True}
         if effective_revision is not None:
@@ -334,39 +355,18 @@ def _open_hf_stream(
         token = _get_hf_token()
         if token:
             kwargs["token"] = token
-            try:
-                from huggingface_hub import login
-                login(token=token, add_to_git_credential=False)
-            except Exception:
-                pass
 
         try:
             ds = load_dataset(repo, effective_config, **kwargs) if effective_config else load_dataset(repo, **kwargs)
-            if world_size > 1:
-                try:
-                    from datasets.distributed import split_dataset_by_node
-                    ds = split_dataset_by_node(ds, rank=rank, world_size=world_size)
-                except Exception:
-                    if rank > 0 and hasattr(ds, "skip"):
-                        ds = ds.skip(rank * 256)
-            return iter(ds)
+            return _finalize_stream(ds)
 
         except TypeError:
             # Backward compatibility for older datasets library versions lacking token or revision kwargs
-            if "revision" in kwargs:
-                kwargs.pop("revision", None)
-            if "token" in kwargs:
-                kwargs.pop("token", None)
+            kwargs.pop("revision", None)
+            kwargs.pop("token", None)
             try:
                 ds = load_dataset(repo, effective_config, **kwargs) if effective_config else load_dataset(repo, **kwargs)
-                if world_size > 1:
-                    try:
-                        from datasets.distributed import split_dataset_by_node
-                        ds = split_dataset_by_node(ds, rank=rank, world_size=world_size)
-                    except Exception:
-                        if rank > 0 and hasattr(ds, "skip"):
-                            ds = ds.skip(rank * 256)
-                return iter(ds)
+                return _finalize_stream(ds)
             except Exception as e:
                 err_str = str(e).lower()
                 if "no (supported) data files" in err_str or "not found" in err_str or "does not exist" in err_str:
@@ -389,13 +389,13 @@ def _open_hf_stream(
                 print(f"⚠️ [DataStreamer] Dataset stream notice on {repo} ({e}). Retrying in {wait_t:.1f}s...")
             time.sleep(wait_t)
 
-    # Final attempt fallback
+    # Final attempt
     kwargs = {"split": split, "streaming": True}
     token = _get_hf_token()
     if token:
         kwargs["token"] = token
     ds = load_dataset(repo, effective_config, **kwargs) if effective_config else load_dataset(repo, **kwargs)
-    return iter(ds)
+    return _finalize_stream(ds)
 
 
 def build_online_dataset_iterator(
@@ -654,66 +654,18 @@ def build_online_dataset_iterator(
         math_it: Optional[Iterator[Any]] = None
         cosmo_it: Optional[Iterator[Any]] = None
 
-        # Strict zero-fallback directive: prioritized verified pretraining corpora
+        # Exclusively stream AjitKumar-Bio Deep datasets (zero commercial/third-party fallbacks)
         def _open_english_web_stream():
-            candidates = [
-                ("AjitKumar-Bio/DeepWeb", None),
-                ("HuggingFaceFW/fineweb-edu", "sample-10BT"),
-                ("HuggingFaceFW/fineweb", "sample-10BT"),
-                ("HuggingFaceFW/fineweb", "sample-350BT"),
-                ("HuggingFaceFW/fineweb", "default"),
-            ]
-            for c_repo, c_cfg in candidates:
-                try:
-                    return _open_hf_stream(c_repo, c_cfg, rank=rank, world_size=world_size)
-                except Exception:
-                    continue
-            return _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size)
+            return _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
 
         def _open_code_stream():
-            candidates = [
-                ("AjitKumar-Bio/DeepCode", None),
-                ("bigcode/the-stack-dedup", "data/python"),
-                ("HuggingFaceTB/smollm-corpus", "starcoder"),
-                ("ajibawa-2023/Python-Code-Large", None),
-                ("bigcode/the-stack-smol", "data/python"),
-            ]
-            for c_repo, c_cfg in candidates:
-                try:
-                    return _open_hf_stream(c_repo, c_cfg, rank=rank, world_size=world_size)
-                except Exception:
-                    continue
-            return _open_hf_stream("AjitKumar-Bio/DeepCode", None, rank=rank, world_size=world_size)
+            return _open_hf_stream("AjitKumar-Bio/DeepCode", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
 
         def _open_math_stream():
-            candidates = [
-                ("AjitKumar-Bio/DeepMath", None),
-                ("HuggingFaceTB/finemath", "finemath-4plus"),
-                ("HuggingFaceTB/finemath", "finemath-3plus"),
-                ("Infi-MM/InfiMM-WebMath-40B", None),
-                ("open-web-math/open-web-math", None),
-            ]
-            for c_repo, c_cfg in candidates:
-                try:
-                    return _open_hf_stream(c_repo, c_cfg, rank=rank, world_size=world_size)
-                except Exception:
-                    continue
-            return _open_hf_stream("AjitKumar-Bio/DeepMath", None, rank=rank, world_size=world_size)
+            return _open_hf_stream("AjitKumar-Bio/DeepMath", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
 
         def _open_cosmo_stream():
-            candidates = [
-                ("AjitKumar-Bio/DeepSynth", None),
-                ("AjitKumar-Bio/cosmopedia-v2-digested", None),
-                ("HuggingFaceTB/cosmopedia-v2", "cosmopedia-v2"),
-                ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2"),
-                ("AjitKumar-Bio/cerebro-spheroid-v5-digested-pretrain", None),
-            ]
-            for c_repo, c_cfg in candidates:
-                try:
-                    return _open_hf_stream(c_repo, c_cfg, rank=rank, world_size=world_size)
-                except Exception:
-                    continue
-            return _open_hf_stream("AjitKumar-Bio/DeepSynth", None, rank=rank, world_size=world_size)
+            return _open_hf_stream("AjitKumar-Bio/DeepSynth", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
 
         def _get_step_val() -> int:
             val = 0
@@ -935,20 +887,20 @@ def build_online_dataset_iterator(
         return _wrap_with_retrieval_injection(_chat_thinking_gen())
 
     if source == "conversational_sft":
-        # Specialized Layman Conversational & Step-by-Step CoT Reasoning Mixture:
-        # Zero unsupervised web crawl, zero raw textbook physics/calculus drift.
-        #   30% SmolTalk everyday-conversations (natural dialogue, greetings, small talk, assistance)
-        #   25% SmolTalk openhermes-100k (broad world knowledge, clear explanations, definitions)
-        #   20% Local Layman Conversational CoT ('what is earth', 'pixle', 'port', capitals, math with <think>)
-        #   15% SmolTalk self-oss-instruct (clean, functional Python coding with step-by-step logic)
-        #   10% GSM8K + Master Diverse Slot QA (elementary arithmetic, word problems, direct factual QA)
-        everyday_it: Optional[Iterator[Any]] = None
-        openhermes_it: Optional[Iterator[Any]] = None
-        code_it: Optional[Iterator[Any]] = None
-        gsm_it: Optional[Iterator[Any]] = None
+        # Curated AjitKumar-Bio SFT & Deep Replay Mixture (zero third-party/commercial datasets):
+        #   35% AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k (reasoning, coding, math, QA, tools)
+        #   30% AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft (structured <think>, <tool_call>, direct answers)
+        #   15% AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy (grounded conversational honesty)
+        #   10% AjitKumar-Bio/DeepWeb + AjitKumar-Bio/DeepSynth replay (anti-forgetting knowledge anchor)
+        #   10% Local Layman Conversational CoT (or AjitKumar-Bio/DeepMath + DeepCode if local file absent)
+        frontier_it: Optional[Iterator[Any]] = None
+        agentic_it: Optional[Iterator[Any]] = None
+        antisyc_it: Optional[Iterator[Any]] = None
+        deepweb_it: Optional[Iterator[Any]] = None
+        deepsynth_it: Optional[Iterator[Any]] = None
+        deepmath_it: Optional[Iterator[Any]] = None
+        deepcode_it: Optional[Iterator[Any]] = None
         layman_it: Optional[Iterator[Any]] = None
-        diverse_it: Optional[Iterator[Any]] = None
-        edu_replay_it: Optional[Iterator[Any]] = None
 
         def _open_local_cyclic_jsonl(filepath: str) -> Iterator[Dict[str, Any]]:
             import json, os, time
@@ -975,92 +927,104 @@ def build_online_dataset_iterator(
         if not os.path.exists(layman_path):
             layman_path = os.path.join(os.getcwd(), "data", "layman_conversational_cot.jsonl")
 
-        diverse_path = os.path.join(REPO_ROOT, "data", "diverse_sft_corpus_25k.jsonl")
-        if not os.path.exists(diverse_path):
-            diverse_path = os.path.join(os.getcwd(), "data", "diverse_sft_corpus_25k.jsonl")
-
         def _conversational_gen():
-            nonlocal everyday_it, openhermes_it, code_it, gsm_it, layman_it, diverse_it, edu_replay_it
+            nonlocal frontier_it, agentic_it, antisyc_it, deepweb_it, deepsynth_it, deepmath_it, deepcode_it, layman_it
             turn = 0
             while True:
-                mod10 = turn % 10
+                mod20 = turn % 20
                 try:
-                    if mod10 in (0, 3, 6):
-                        # 30% SmolTalk Everyday Conversations
-                        row, everyday_it = _next_or_reopen(
-                            everyday_it, lambda: _open_hf_stream("HuggingFaceTB/smoltalk", "everyday-conversations", rank=rank, world_size=world_size)
+                    if mod20 in (0, 3, 6, 9, 12, 15, 18):
+                        # 35% Frontier Reasoning, QA, Coding & Tools
+                        row, frontier_it = _next_or_reopen(
+                            frontier_it,
+                            lambda: _open_hf_stream(
+                                "AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k",
+                                rank=rank,
+                                world_size=world_size,
+                                shuffle_buffer=1000,
+                            ),
                         )
-                        ds_name = "smoltalk_everyday"
                         if isinstance(row, dict):
-                            row["_dataset"] = ds_name
+                            row["_dataset"] = "cerebro_frontier_100k"
                         yield row
 
-                    elif mod10 in (1, 4):
-                        # 20% SmolTalk OpenHermes 100k / Smol-Magpie-Ultra (Definitions, World Knowledge & Multi-Turn Reasoning)
-                        if (turn // 10) % 2 == 0:
-                            row, openhermes_it = _next_or_reopen(
-                                openhermes_it, lambda: _open_hf_stream("HuggingFaceTB/smoltalk", "openhermes-100k", rank=rank, world_size=world_size)
+                    elif mod20 in (1, 4, 7, 10, 13, 16):
+                        # 30% Agentic SFT (structured deliberation, tool calls, answers)
+                        row, agentic_it = _next_or_reopen(
+                            agentic_it,
+                            lambda: _open_hf_stream(
+                                "AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft",
+                                rank=rank,
+                                world_size=world_size,
+                                shuffle_buffer=1000,
+                            ),
+                        )
+                        if isinstance(row, dict):
+                            row["_dataset"] = "cerebro_agentic_sft"
+                        yield row
+
+                    elif mod20 in (2, 8, 14):
+                        # 15% Anti-Sycophancy & Grounded Dialogue Alignment
+                        row, antisyc_it = _next_or_reopen(
+                            antisyc_it,
+                            lambda: _open_hf_stream(
+                                "AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy",
+                                rank=rank,
+                                world_size=world_size,
+                                shuffle_buffer=512,
+                            ),
+                        )
+                        if isinstance(row, dict):
+                            row["_dataset"] = "cerebro_anti_sycophancy"
+                        yield row
+
+                    elif mod20 in (5, 11):
+                        # 10% DeepWeb + DeepSynth Replay (Anti-forgetting knowledge anchor during SFT)
+                        if mod20 == 5:
+                            row, deepweb_it = _next_or_reopen(
+                                deepweb_it,
+                                lambda: _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=1000),
                             )
-                            ds_name = "openhermes_100k"
+                            if isinstance(row, dict):
+                                row["_dataset"] = "deepweb_replay"
                         else:
-                            row, openhermes_it = _next_or_reopen(
-                                openhermes_it, lambda: _open_hf_stream("HuggingFaceTB/smoltalk", "smol-magpie-ultra", rank=rank, world_size=world_size)
+                            row, deepsynth_it = _next_or_reopen(
+                                deepsynth_it,
+                                lambda: _open_hf_stream("AjitKumar-Bio/DeepSynth", None, rank=rank, world_size=world_size, shuffle_buffer=1000),
                             )
-                            ds_name = "smol_magpie_ultra"
-                        if isinstance(row, dict):
-                            row["_dataset"] = ds_name
-                        yield row
-
-                    elif mod10 == 2:
-                        # 10% Local Layman Conversational & CoT (earth, pixel, port, capitals, greetings, math with <think>)
-                        if layman_it is None:
-                            layman_it = _open_local_cyclic_jsonl(layman_path)
-                        try:
-                            row = next(layman_it)
-                        except Exception:
-                            layman_it = _open_local_cyclic_jsonl(layman_path)
-                            row = next(layman_it)
-                        if isinstance(row, dict):
-                            row["_dataset"] = "layman_cot"
-                        yield row
-
-                    elif mod10 == 7:
-                        # 10% FineWeb-Edu Replay (Anti-forgetting knowledge anchor during SFT)
-                        row, edu_replay_it = _next_or_reopen(
-                            edu_replay_it, lambda: _open_hf_stream("HuggingFaceFW/fineweb-edu", "sample-350BT", rank=rank, world_size=world_size)
-                        )
-                        if isinstance(row, dict):
-                            row["_dataset"] = "fineweb_edu_replay"
-                        yield row
-
-                    elif mod10 in (5, 8):
-                        # 20% Python Software & Algorithm Synthesis (Self-OSS-Instruct)
-                        row, code_it = _next_or_reopen(
-                            code_it, lambda: _open_hf_stream("HuggingFaceTB/smoltalk", "self-oss-instruct", rank=rank, world_size=world_size)
-                        )
-                        if isinstance(row, dict):
-                            row["_dataset"] = "self_oss_instruct"
+                            if isinstance(row, dict):
+                                row["_dataset"] = "deepsynth_replay"
                         yield row
 
                     else:
-                        # 10% GSM8K Arithmetic Reasoning & Master Diverse Slot QA
-                        if os.path.exists(diverse_path) and (turn // 10) % 2 == 0:
-                            if diverse_it is None:
-                                diverse_it = _open_local_cyclic_jsonl(diverse_path)
+                        # 10% Local Layman Conversational CoT (or DeepMath/DeepCode replay if local file unavailable)
+                        if os.path.exists(layman_path) and mod20 == 17:
+                            if layman_it is None:
+                                layman_it = _open_local_cyclic_jsonl(layman_path)
                             try:
-                                row = next(diverse_it)
+                                row = next(layman_it)
                             except Exception:
-                                diverse_it = _open_local_cyclic_jsonl(diverse_path)
-                                row = next(diverse_it)
-                            ds_name = "master_diverse_slot"
-                        else:
-                            row, gsm_it = _next_or_reopen(
-                                gsm_it, lambda: _open_hf_stream("openai/gsm8k", "main", rank=rank, world_size=world_size)
+                                layman_it = _open_local_cyclic_jsonl(layman_path)
+                                row = next(layman_it)
+                            if isinstance(row, dict):
+                                row["_dataset"] = "layman_cot"
+                            yield row
+                        elif (turn // 20) % 2 == 0:
+                            row, deepmath_it = _next_or_reopen(
+                                deepmath_it,
+                                lambda: _open_hf_stream("AjitKumar-Bio/DeepMath", None, rank=rank, world_size=world_size, shuffle_buffer=1000),
                             )
-                            ds_name = "gsm8k_cot"
-                        if isinstance(row, dict):
-                            row["_dataset"] = ds_name
-                        yield row
+                            if isinstance(row, dict):
+                                row["_dataset"] = "deepmath_replay"
+                            yield row
+                        else:
+                            row, deepcode_it = _next_or_reopen(
+                                deepcode_it,
+                                lambda: _open_hf_stream("AjitKumar-Bio/DeepCode", None, rank=rank, world_size=world_size, shuffle_buffer=1000),
+                            )
+                            if isinstance(row, dict):
+                                row["_dataset"] = "deepcode_replay"
+                            yield row
 
                 except Exception:
                     time.sleep(0.5)
@@ -1069,30 +1033,33 @@ def build_online_dataset_iterator(
         return _wrap_with_retrieval_injection(_conversational_gen())
 
     if source == "dense_edu":
-        cosmo_it: Optional[Iterator[Any]] = None
-        fw_it: Optional[Iterator[Any]] = None
+        synth_it: Optional[Iterator[Any]] = None
+        web_it: Optional[Iterator[Any]] = None
 
         def _dense_gen():
-            nonlocal cosmo_it, fw_it
+            nonlocal synth_it, web_it
             turn = 0
             while True:
                 mod2 = turn % 2
                 try:
                     if mod2 == 0:
-                        # 50% FineWeb-Edu (Educational Score >= 3.0)
-                        row, fw_it = _next_filtered_fineweb(
-                            fw_it, lambda: _open_hf_stream("HuggingFaceFW/fineweb-edu", "sample-350BT", rank=rank, world_size=world_size), min_score=3.0
+                        # 50% AjitKumar-Bio/DeepWeb
+                        row, web_it = _next_or_reopen(
+                            web_it, lambda: _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
                         )
+                        if not _is_valid_doc(str(row.get("text", "") if isinstance(row, dict) else row), min_chars=150):
+                            turn += 1
+                            continue
                         if isinstance(row, dict):
-                            row["_dataset"] = "fineweb_edu"
+                            row["_dataset"] = "deepweb"
                         yield row
                     else:
-                        # 50% High-Density Pedagogical Textbooks (Cosmopedia v2)
-                        row, cosmo_it = _next_or_reopen(
-                            cosmo_it, lambda: _open_hf_stream("HuggingFaceTB/cosmopedia-v2", "cosmopedia-v2", rank=rank, world_size=world_size)
+                        # 50% AjitKumar-Bio/DeepSynth
+                        row, synth_it = _next_or_reopen(
+                            synth_it, lambda: _open_hf_stream("AjitKumar-Bio/DeepSynth", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
                         )
                         if isinstance(row, dict):
-                            row["_dataset"] = "cosmopedia_v2"
+                            row["_dataset"] = "deepsynth"
                         yield row
                 except Exception:
                     time.sleep(0.5)
@@ -1101,32 +1068,44 @@ def build_online_dataset_iterator(
         return _wrap_with_retrieval_injection(_dense_gen())
 
     if source in ("conversation_sft", "code"):
-        smol_it: Optional[Iterator[Any]] = None
-        cosmo_it: Optional[Iterator[Any]] = None
-        oh_it: Optional[Iterator[Any]] = None
+        agentic_it: Optional[Iterator[Any]] = None
+        frontier_it: Optional[Iterator[Any]] = None
+        antisyc_it: Optional[Iterator[Any]] = None
+        deepcode_it: Optional[Iterator[Any]] = None
 
         def _conv_gen():
-            nonlocal smol_it, cosmo_it, oh_it
+            nonlocal agentic_it, frontier_it, antisyc_it, deepcode_it
             turn = 0
             while True:
                 mod10 = turn % 10
                 try:
-                    if mod10 < 5:
-                        row, smol_it = _next_or_reopen(
-                            smol_it, lambda: _open_hf_stream("HuggingFaceTB/smoltalk", "all", rank=rank, world_size=world_size)
+                    if source == "code":
+                        row, deepcode_it = _next_or_reopen(
+                            deepcode_it, lambda: _open_hf_stream("AjitKumar-Bio/DeepCode", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
                         )
+                        if isinstance(row, dict):
+                            row["_dataset"] = "deepcode"
                         yield row
-                    elif mod10 < 8 and source != "code":
-                        row, cosmo_it = _next_or_reopen(
-                            cosmo_it, lambda: _open_hf_stream("HuggingFaceTB/cosmopedia-v2", "cosmopedia-v2", rank=rank, world_size=world_size)
+                    elif mod10 < 5:
+                        row, agentic_it = _next_or_reopen(
+                            agentic_it, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft", rank=rank, world_size=world_size, shuffle_buffer=1000)
                         )
-                        p = (row.get("prompt") or "Explain the concept:").strip()
-                        r = (row.get("text") or "").strip()
-                        yield {"conversations": [{"from": "human", "value": p}, {"from": "gpt", "value": r}]}
+                        if isinstance(row, dict):
+                            row["_dataset"] = "cerebro_agentic_sft"
+                        yield row
+                    elif mod10 < 8:
+                        row, frontier_it = _next_or_reopen(
+                            frontier_it, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k", rank=rank, world_size=world_size, shuffle_buffer=1000)
+                        )
+                        if isinstance(row, dict):
+                            row["_dataset"] = "cerebro_frontier_100k"
+                        yield row
                     else:
-                        row, oh_it = _next_or_reopen(
-                            oh_it, lambda: _open_hf_stream("teknium/OpenHermes-2.5", rank=rank, world_size=world_size)
+                        row, antisyc_it = _next_or_reopen(
+                            antisyc_it, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy", rank=rank, world_size=world_size, shuffle_buffer=512)
                         )
+                        if isinstance(row, dict):
+                            row["_dataset"] = "cerebro_anti_sycophancy"
                         yield row
                 except Exception:
                     time.sleep(0.5)
@@ -1136,84 +1115,50 @@ def build_online_dataset_iterator(
 
     if source == "reasoning_anneal":
         # Mid-training / Deep Reasoning Mixture: STRICTLY ZERO SFT CONTAMINATION
-        # Exclusively 100% loss-bearing contiguous pretraining on advanced STEM, mathematical proofs,
-        # algorithmic code, and academic textbooks.
-        finemath_it: Optional[Iterator[Any]] = None
-        cosmo_it: Optional[Iterator[Any]] = None
-        code_it: Optional[Iterator[Any]] = None
-        edu_it: Optional[Iterator[Any]] = None
+        # Exclusively streams AjitKumar-Bio Deep datasets: 40% DeepWeb, 30% DeepMath, 15% DeepSynth, 15% DeepCode
+        deepmath_it: Optional[Iterator[Any]] = None
+        deepsynth_it: Optional[Iterator[Any]] = None
+        deepcode_it: Optional[Iterator[Any]] = None
+        deepweb_it: Optional[Iterator[Any]] = None
 
         def _open_midtrain_math():
-            candidates = [
-                ("HuggingFaceTB/finemath", "finemath-4plus"),
-                ("HuggingFaceTB/finemath", "finemath-3plus"),
-                ("open-web-math/open-web-math", None),
-            ]
-            for c_repo, c_cfg in candidates:
-                try:
-                    return _open_hf_stream(c_repo, c_cfg, rank=rank, world_size=world_size)
-                except Exception:
-                    continue
-            return _open_hf_stream("HuggingFaceTB/finemath", "finemath-4plus", rank=rank, world_size=world_size)
+            return _open_hf_stream("AjitKumar-Bio/DeepMath", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
 
-        def _open_midtrain_cosmo():
-            candidates = [
-                ("AjitKumar-Bio/cosmopedia-v2-digested", None),
-                ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2"),
-                ("HuggingFaceTB/cosmopedia-v2", "cosmopedia-v2"),
-            ]
-            for c_repo, c_cfg in candidates:
-                try:
-                    return _open_hf_stream(c_repo, c_cfg, rank=rank, world_size=world_size)
-                except Exception:
-                    continue
-            return _open_hf_stream("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", rank=rank, world_size=world_size)
+        def _open_midtrain_synth():
+            return _open_hf_stream("AjitKumar-Bio/DeepSynth", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
 
         def _open_midtrain_code():
-            candidates = [
-                ("bigcode/the-stack-dedup", "data/python"),
-                ("ajibawa-2023/Python-Code-Large", None),
-            ]
-            for c_repo, c_cfg in candidates:
-                try:
-                    return _open_hf_stream(c_repo, c_cfg, rank=rank, world_size=world_size)
-                except Exception:
-                    continue
-            return _open_hf_stream("ajibawa-2023/Python-Code-Large", None, rank=rank, world_size=world_size)
+            return _open_hf_stream("AjitKumar-Bio/DeepCode", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
 
-        def _open_midtrain_edu():
-            return _open_hf_stream("HuggingFaceFW/fineweb-edu", "sample-10BT", rank=rank, world_size=world_size)
+        def _open_midtrain_web():
+            return _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
 
         def _reason_gen():
-            nonlocal finemath_it, cosmo_it, code_it, edu_it
+            nonlocal deepmath_it, deepsynth_it, deepcode_it, deepweb_it
             turn = 0
             while True:
-                # 40% FineWeb-Edu, 30% Math, 15% Cosmopedia, 15% Code (Cycle of 20: 8 Edu, 6 Math, 3 Cosmo, 3 Code)
+                # 40% DeepWeb, 30% DeepMath, 15% DeepSynth, 15% DeepCode (Cycle of 20: 8 Web, 6 Math, 3 Synth, 3 Code)
                 mod20 = turn % 20
                 try:
                     if mod20 < 8:
-                        # 40% Academic Scientific Prose (FineWeb-Edu score >= 3.5)
-                        row, edu_it = _next_filtered_fineweb(edu_it, _open_midtrain_edu, min_score=3.5)
+                        row, deepweb_it = _next_or_reopen(deepweb_it, _open_midtrain_web)
                         if isinstance(row, dict):
-                            row["_dataset"] = "fineweb_edu_stem"
+                            row["_dataset"] = "deepweb"
                         yield row
                     elif mod20 < 14:
-                        # 30% Advanced Mathematical Deductions & Proofs (FineMath)
-                        row, finemath_it = _next_or_reopen(finemath_it, _open_midtrain_math)
+                        row, deepmath_it = _next_or_reopen(deepmath_it, _open_midtrain_math)
                         if isinstance(row, dict):
-                            row["_dataset"] = "finemath"
+                            row["_dataset"] = "deepmath"
                         yield row
                     elif mod20 < 17:
-                        # 15% Pedagogical Textbooks (Cosmopedia v2)
-                        row, cosmo_it = _next_or_reopen(cosmo_it, _open_midtrain_cosmo)
+                        row, deepsynth_it = _next_or_reopen(deepsynth_it, _open_midtrain_synth)
                         if isinstance(row, dict):
-                            row["_dataset"] = "cosmopedia_v2"
+                            row["_dataset"] = "deepsynth"
                         yield row
                     else:
-                        # 15% Algorithmic & Software Python Code
-                        row, code_it = _next_or_reopen(code_it, _open_midtrain_code)
+                        row, deepcode_it = _next_or_reopen(deepcode_it, _open_midtrain_code)
                         if isinstance(row, dict):
-                            row["_dataset"] = "code_python"
+                            row["_dataset"] = "deepcode"
                         yield row
                 except Exception:
                     time.sleep(0.5)
@@ -1250,21 +1195,23 @@ def build_online_dataset_iterator(
 
         return _wrap_with_retrieval_injection(_consol_gen())
 
-    # Fallback: OpenHermes-2.5
-    oh_it: Optional[Iterator[Any]] = None
+    # Default fallback: AjitKumar-Bio/DeepWeb
+    dw_it: Optional[Iterator[Any]] = None
 
-    def _oh_gen():
-        nonlocal oh_it
+    def _dw_gen():
+        nonlocal dw_it
         while True:
             try:
-                row, oh_it = _next_or_reopen(
-                    oh_it, lambda: _open_hf_stream("teknium/OpenHermes-2.5", rank=rank, world_size=world_size)
+                row, dw_it = _next_or_reopen(
+                    dw_it, lambda: _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
                 )
+                if isinstance(row, dict):
+                    row["_dataset"] = "deepweb"
                 yield row
             except Exception:
                 time.sleep(0.5)
 
-    return _wrap_with_retrieval_injection(_oh_gen())
+    return _wrap_with_retrieval_injection(_dw_gen())
 
 
 def sample_window(
@@ -1819,59 +1766,37 @@ def build_canonical_eval_split(
         ],
     }
 
-    def _open_cosmo_stream():
-        candidate_streams = [
-            ("AjitKumar-Bio/cosmopedia-v2-digested", None),
-            ("HuggingFaceTB/cosmopedia-v2", "cosmopedia-v2"),
-            ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2"),
-        ]
-        for c_repo, c_cfg in candidate_streams:
-            try:
-                return _open_hf_stream(c_repo, c_cfg)
-            except Exception:
-                continue
-        return _open_hf_stream("HuggingFaceTB/cosmopedia-v2", "cosmopedia-v2")
-
-    def _open_math_stream():
-        try:
-            return _open_hf_stream("openai/gsm8k", "main", split="test")
-        except Exception:
-            return _open_hf_stream("HuggingFaceTB/finemath", "finemath-4plus")
-
-    def _open_code_stream():
-        try:
-            return _open_hf_stream("HuggingFaceTB/smoltalk", "self-oss-instruct")
-        except Exception:
-            return _open_hf_stream("ajibawa-2023/Python-Code-Large", None)
+    def _open_deep_eval(repo: str, split_name: str = "train", seed: int = 999999):
+        return _open_hf_stream(repo, None, split=split_name, max_retries=2, shuffle_seed=seed, shuffle_buffer=256)
 
     domain_configs = [
         (
-            "Educational Prose (FineWeb-Edu)",
-            lambda: _open_hf_stream("HuggingFaceFW/fineweb-edu", "sample-350BT"),
+            "Educational Prose (AjitKumar-Bio/DeepWeb)",
+            lambda: _open_deep_eval("AjitKumar-Bio/DeepWeb", "train", seed=999991),
             "fineweb_edu",
-            4.0,
+            0.0,
         ),
         (
-            "Textbook Concepts (Cosmopedia v2)",
-            _open_cosmo_stream,
+            "Textbook Concepts (AjitKumar-Bio/DeepSynth)",
+            lambda: _open_deep_eval("AjitKumar-Bio/DeepSynth", "train", seed=999992),
             "cosmopedia",
             0.0,
         ),
         (
-            "Mathematical Proofs (FineMath & GSM8K)",
-            _open_math_stream,
+            "Mathematical Proofs (AjitKumar-Bio/DeepMath)",
+            lambda: _open_deep_eval("AjitKumar-Bio/DeepMath", "train", seed=999993),
             "finemath",
             0.0,
         ),
         (
-            "Algorithmic Python (Code Large & Self-OSS)",
-            _open_code_stream,
+            "Algorithmic Code (AjitKumar-Bio/DeepCode)",
+            lambda: _open_deep_eval("AjitKumar-Bio/DeepCode", "train", seed=999994),
             "python_code",
             0.0,
         ),
         (
-            "Commonsense Dialogue (SmolTalk)",
-            lambda: _open_hf_stream("HuggingFaceTB/smoltalk", "everyday-conversations"),
+            "Agentic & Dialogue Validation (AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft)",
+            lambda: _open_deep_eval("AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft", "validation", seed=999995),
             "smoltalk",
             0.0,
         ),
@@ -2071,74 +1996,40 @@ def build_pretrain_eval_split(
         ],
     }
 
-    def _open_fineweb_stream():
-        for r, c in [("AjitKumar-Bio/DeepWeb", None), ("HuggingFaceFW/fineweb-edu", "sample-10BT"), ("HuggingFaceFW/fineweb", "sample-10BT")]:
-            try:
-                return _open_hf_stream(r, c, max_retries=1)
-            except Exception:
-                continue
-        return iter([])
-
-    def _open_code_stream():
-        for r, c in [("AjitKumar-Bio/DeepCode", None), ("bigcode/the-stack-dedup", "data/python"), ("ajibawa-2023/Python-Code-Large", None)]:
-            try:
-                return _open_hf_stream(r, c, max_retries=1)
-            except Exception:
-                continue
-        return iter([])
-
-    def _open_math_stream():
-        for r, c in [("AjitKumar-Bio/DeepMath", None), ("HuggingFaceTB/finemath", "finemath-4plus")]:
-            try:
-                return _open_hf_stream(r, c, max_retries=1)
-            except Exception:
-                continue
-        return iter([])
-
-    def _open_cosmopedia_stream():
-        for r, c in [("AjitKumar-Bio/DeepSynth", None), ("HuggingFaceTB/cosmopedia-v2", "cosmopedia-v2"), ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2")]:
-            try:
-                return _open_hf_stream(r, c, max_retries=1)
-            except Exception:
-                continue
-        return iter([])
-
-    def _open_edu_stream():
-        for r, c in [("AjitKumar-Bio/DeepWeb", None), ("HuggingFaceFW/fineweb-edu", "sample-10BT")]:
-            try:
-                return _open_hf_stream(r, c, max_retries=1)
-            except Exception:
-                continue
-        return iter([])
+    def _open_deep_eval_stream(repo: str, seed: int):
+        try:
+            return _open_hf_stream(repo, None, max_retries=2, shuffle_seed=seed, shuffle_buffer=256)
+        except Exception:
+            return iter([])
 
     all_domain_configs = [
         (
-            "Broad Web (FineWeb sample-10BT)",
-            _open_fineweb_stream,
+            "Broad Web (AjitKumar-Bio/DeepWeb)",
+            lambda: _open_deep_eval_stream("AjitKumar-Bio/DeepWeb", 999901),
             "broad_web",
             0.40,
         ),
         (
-            "Code Repositories (The Stack v2)",
-            _open_code_stream,
+            "Code Repositories (AjitKumar-Bio/DeepCode)",
+            lambda: _open_deep_eval_stream("AjitKumar-Bio/DeepCode", 999902),
             "code",
             0.20,
         ),
         (
-            "Mathematics & Proofs (FineMath)",
-            _open_math_stream,
+            "Mathematics & Proofs (AjitKumar-Bio/DeepMath)",
+            lambda: _open_deep_eval_stream("AjitKumar-Bio/DeepMath", 999903),
             "math",
             0.15,
         ),
         (
-            "Synthetic Textbooks (Cosmopedia v2)",
-            _open_cosmopedia_stream,
+            "Synthetic Textbooks (AjitKumar-Bio/DeepSynth)",
+            lambda: _open_deep_eval_stream("AjitKumar-Bio/DeepSynth", 999904),
             "cosmopedia",
             0.15,
         ),
         (
-            "Educational & Academic (FineWeb-Edu)",
-            _open_edu_stream,
+            "Educational & Academic (AjitKumar-Bio/DeepWeb)",
+            lambda: _open_deep_eval_stream("AjitKumar-Bio/DeepWeb", 999905),
             "edu_academic",
             0.10,
         ),

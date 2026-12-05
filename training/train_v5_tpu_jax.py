@@ -424,9 +424,19 @@ def build_data_stream(
     except ImportError:
         pass
 
-    # 100% Loss-Bearing Rectified Contiguous Pretraining Streamer
-    is_deepweb_only = dataset_source.lower() in ("deepweb", "ajitkumar-bio/deepweb")
-    if is_deepweb_only or dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain", "midtrain", "midtraining", "deep_reasoning"):
+    # 100% Loss-Bearing Rectified Contiguous Pretraining Streamer (AjitKumar-Bio Deep datasets)
+    _single_deep_map = {
+        "deepweb": ("edu_academic", "AjitKumar-Bio/DeepWeb"),
+        "ajitkumar-bio/deepweb": ("edu_academic", "AjitKumar-Bio/DeepWeb"),
+        "deepcode": ("code", "AjitKumar-Bio/DeepCode"),
+        "ajitkumar-bio/deepcode": ("code", "AjitKumar-Bio/DeepCode"),
+        "deepmath": ("math", "AjitKumar-Bio/DeepMath"),
+        "ajitkumar-bio/deepmath": ("math", "AjitKumar-Bio/DeepMath"),
+        "deepsynth": ("cosmopedia", "AjitKumar-Bio/DeepSynth"),
+        "ajitkumar-bio/deepsynth": ("cosmopedia", "AjitKumar-Bio/DeepSynth"),
+    }
+    single_deep = _single_deep_map.get(dataset_source.lower())
+    if single_deep is not None or dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain", "midtrain", "midtraining", "deep_reasoning"):
         if not HAS_DATASETS:
             raise RuntimeError(
                 f"❌ [DataStreamer Fatal] 'datasets' library is required for online pretraining dataset '{dataset_source}', "
@@ -437,10 +447,10 @@ def build_data_stream(
         is_mid = dataset_source in ("midtrain", "midtraining", "deep_reasoning")
         stage_name = "midtrain" if is_mid else "pretrain"
         print(f"\n📦 Initializing 100% Loss-Bearing Rectified Contiguous Streamer [{dataset_source.upper()}]...")
-        if is_deepweb_only:
-            print("   • Data Mixture (Static)     : 100% AjitKumar-Bio/DeepWeb [Contiguous Pretraining]")
+        if single_deep is not None:
+            print(f"   • Data Mixture (Static)     : 100% {single_deep[1]} [Contiguous Pretraining]")
         elif is_mid:
-            print(f"   • Data Mixture (Static)     : 40% FineWeb-Edu (>=3.5) | 30% FineMath | 15% Cosmopedia v2 | 15% Code [ZERO SFT]")
+            print("   • Data Mixture (Static)     : 40% DeepWeb | 30% DeepMath | 15% DeepSynth | 15% DeepCode [ZERO SFT]")
         else:
             tgt_tok_val = float(target_tokens or 41_400_000_000)
             cur_tok_val = float(tokens_getter()) if tokens_getter is not None else 0.0
@@ -448,7 +458,7 @@ def build_data_stream(
             phases_summary, phase_str = RectifiedContiguousPretrainStreamer.describe_pretrain_phases(
                 tgt_tok_val, cur_tok_val
             )
-            print(f"   • Data Mixture (Token-Based): 4-phase schedule ({tgt_tok_val/1e9:.2f}B token budget)")
+            print(f"   • Data Mixture (Token-Based): 4-phase Deep schedule ({tgt_tok_val/1e9:.2f}B token budget)")
             print(f"     - Phases: {phases_summary}")
             print(f"     - Active: {phase_str} @ {cur_tok_val/1e9:.3f}B/{tgt_tok_val/1e9:.2f}B tokens ({cur_pct:.1f}%)")
         print(f"   • Input Window (Step-Based) : {total_window} tokens (contiguous unbroken next-token loss)")
@@ -458,7 +468,7 @@ def build_data_stream(
             batch_size=batch_size,
             block_size=total_window,
             stage=stage_name,
-            target_shares={"edu_academic": 1.0} if is_deepweb_only else None,
+            target_shares={single_deep[0]: 1.0} if single_deep is not None else None,
             queue_size=max(16, int(prefetch_queue_size)),
             progress_getter=step_getter,
             total_steps=total_steps,
@@ -1801,7 +1811,18 @@ def main(args=None):
     eval_batches = []
     eval_domains = []
     eval_weights = []
-    is_pretrain_source = args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain") or args.dataset_source.lower() in ("deepweb", "ajitkumar-bio/deepweb")
+    _single_deep_eval_map = {
+        "deepweb": ("edu_academic", "DeepWeb 100% (AjitKumar-Bio/DeepWeb)"),
+        "ajitkumar-bio/deepweb": ("edu_academic", "DeepWeb 100% (AjitKumar-Bio/DeepWeb)"),
+        "deepcode": ("code", "DeepCode 100% (AjitKumar-Bio/DeepCode)"),
+        "ajitkumar-bio/deepcode": ("code", "DeepCode 100% (AjitKumar-Bio/DeepCode)"),
+        "deepmath": ("math", "DeepMath 100% (AjitKumar-Bio/DeepMath)"),
+        "ajitkumar-bio/deepmath": ("math", "DeepMath 100% (AjitKumar-Bio/DeepMath)"),
+        "deepsynth": ("cosmopedia", "DeepSynth 100% (AjitKumar-Bio/DeepSynth)"),
+        "ajitkumar-bio/deepsynth": ("cosmopedia", "DeepSynth 100% (AjitKumar-Bio/DeepSynth)"),
+    }
+    _ds_lower = getattr(args, "dataset_source", "").lower()
+    is_pretrain_source = args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain") or (_ds_lower in _single_deep_eval_map)
 
     def generate_held_out_split(stage_name: str, target_length: int):
         nonlocal eval_batches, eval_domains, eval_weights
@@ -1810,18 +1831,18 @@ def main(args=None):
         try:
             from src.elastic_window import build_pretrain_eval_split
             eval_prompt_len = 1
-            is_deepweb_eval = getattr(args, "dataset_source", "").lower() in ("deepweb", "ajitkumar-bio/deepweb")
+            single_deep_eval = _single_deep_eval_map.get(getattr(args, "dataset_source", "").lower())
             is_mid = stage_name in ("midtrain", "midtraining") or getattr(args, "dataset_source", "") in ("midtrain", "midtraining")
             is_reasoning = stage_name in ("deep_reasoning", "reasoning", "stage2", "stage_2")
-            if is_deepweb_eval:
-                weights_req = {"edu_academic": 1.0}
-                desc = "DeepWeb 100% (AjitKumar-Bio/DeepWeb)"
+            if single_deep_eval is not None:
+                weights_req = {single_deep_eval[0]: 1.0}
+                desc = single_deep_eval[1]
             elif is_reasoning:
                 weights_req = {"math": 0.35, "cosmopedia": 0.35, "code": 0.20, "edu_academic": 0.10}
-                desc = "Stage 2: Deep Reasoning (Math 35%, Cosmopedia 35%, Code 20%, Edu 10%)"
+                desc = "Stage 2: Deep Reasoning (DeepMath 35%, DeepSynth 35%, DeepCode 20%, DeepWeb 10%)"
             elif is_mid:
                 weights_req = {"edu_academic": 0.40, "math": 0.30, "cosmopedia": 0.15, "code": 0.15}
-                desc = "Mid-Training (Edu 40%, Math 30%, Cosmopedia 15%, Code 15%)"
+                desc = "Mid-Training (DeepWeb 40%, DeepMath 30%, DeepSynth 15%, DeepCode 15%)"
             else:
                 if local_streamer is not None and hasattr(local_streamer, "_refresh_curriculum_shares"):
                     try:
@@ -2697,9 +2718,10 @@ def main(args=None):
                     first_mb = eval_batches[0][0] if isinstance(eval_batches[0], list) else eval_batches[0]
                     shares_drifted = False
                     if is_pretrain_source and local_streamer is not None and hasattr(local_streamer, "shares") and local_streamer.shares:
+                        from src.smart_mixture import map_domain_label_to_tag
                         active_shares = dict(local_streamer.shares)
                         if len(eval_domains) != len(active_shares) or any(
-                            abs(float(w) - float(active_shares.get(d, -1.0))) > 0.01
+                            abs(float(w) - float(active_shares.get(map_domain_label_to_tag(d), active_shares.get(d, -1.0)))) > 0.01
                             for d, w in zip(eval_domains, eval_weights)
                         ):
                             shares_drifted = True
