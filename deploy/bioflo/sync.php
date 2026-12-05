@@ -192,6 +192,7 @@ if (in_array($action, $mutating_actions, true) && strtoupper($_SERVER['REQUEST_M
 function normalize_model_name($model) {
     if (empty($model)) return '';
     $clean = preg_replace('/[^a-zA-Z0-9_\-]/', '', strtolower($model));
+    if ($clean === 'micro' || $clean === 'v5_micro') return 'v5_micro';
     if ($clean === 'small' || $clean === 'v5_small') return 'v5_small';
     if ($clean === 'compact' || $clean === 'v5_compact') return 'v5_compact';
     if ($clean === 'base' || $clean === 'v5_base') return 'v5_base';
@@ -327,7 +328,7 @@ if ($action === 'status') {
         $manifest = [];
     }
 
-    $models = ['v5_small', 'v5_compact', 'v5_base'];
+    $models = ['v5_micro', 'v5_small', 'v5_compact', 'v5_base'];
     $model_status = [];
     foreach ($models as $m) {
         $l_file = $storage_dir . '/' . $m . '_latest.pt';
@@ -977,6 +978,7 @@ if ($action === 'dashboard' || $action === 'tracker' || $action === 'view') {
         </header>
 
         <div class="model-tabs">
+            <a href="?action=dashboard&model=v5_micro" class="model-tab <?php echo ($model === 'v5_micro' ? 'active' : ''); ?>">v5_micro (41.3M)</a>
             <a href="?action=dashboard&model=v5_small" class="model-tab <?php echo ($model === 'v5_small' ? 'active' : ''); ?>">v5_small (101.96M)</a>
             <a href="?action=dashboard&model=v5_compact" class="model-tab <?php echo ($model === 'v5_compact' ? 'active' : ''); ?>">v5_compact (244M)</a>
             <a href="?action=dashboard&model=v5_base" class="model-tab <?php echo ($model === 'v5_base' ? 'active' : ''); ?>">v5_base (617M)</a>
