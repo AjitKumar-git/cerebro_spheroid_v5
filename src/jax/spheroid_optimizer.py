@@ -154,8 +154,9 @@ def init_spheroid_opt_state(params: Dict[str, jnp.ndarray], key: Optional[jax.Ar
     for k, p in params.items():
         if not jnp.issubdtype(p.dtype, jnp.inexact):
             continue
-        # Store master weights and moments in float32 to prevent BF16 ULP update freezing
-        master_p[k] = p.astype(jnp.float32)
+        # Store float32 master weights only as an independent buffer copy (never alias float32 `p`,
+        # which would fail XLA `donate_argnums=(0, 1)` with duplicate buffer donation).
+        master_p[k] = jnp.copy(p.astype(jnp.float32))
         opt_m[k] = jnp.zeros(p.shape, dtype=jnp.float32)
         if not is_manifold_operator(k, p):
             opt_v[k] = jnp.zeros(p.shape, dtype=jnp.float32)
@@ -365,7 +366,8 @@ def _apply_spheroid_grads(
 
     def _apply_step():
         cur_step = opt_s["step"] + 1
-        has_master = "master_p" in opt_s
+        opt_master_dict = opt_s.get("master_p")
+        has_master = isinstance(opt_master_dict, dict) and len(opt_master_dict) > 0
         new_params = {}
         new_m = {}
         new_v = {}
@@ -390,7 +392,8 @@ def _apply_spheroid_grads(
 
             g = clipped_grads[k].astype(jnp.float32)
             m_prev = opt_s["m"][k].astype(jnp.float32)
-            p_f32 = opt_s["master_p"][k] if has_master else param.astype(jnp.float32)
+            has_k_master = has_master and (k in opt_master_dict)
+            p_f32 = opt_master_dict[k] if has_k_master else param.astype(jnp.float32)
 
             if is_manifold_operator(k, param):
                 m_new = 0.95 * m_prev + 0.05 * g
@@ -413,7 +416,8 @@ def _apply_spheroid_grads(
                 sq_diff_m = sq_diff_m + jnp.sum(jnp.square(p_updated - p_f32))
                 sq_norm_m = sq_norm_m + jnp.sum(jnp.square(p_f32))
 
-                new_master_p[k] = p_updated.astype(jnp.float32)
+                if has_k_master:
+                    new_master_p[k] = p_updated.astype(jnp.float32)
                 new_params[k] = p_updated.astype(param.dtype)
 
             elif k in VOCAB_KEYS:
@@ -432,7 +436,8 @@ def _apply_spheroid_grads(
                 sq_diff_v = sq_diff_v + jnp.sum(jnp.square(p_updated - p_f32))
                 sq_norm_v = sq_norm_v + jnp.sum(jnp.square(p_f32))
 
-                new_master_p[k] = p_updated.astype(jnp.float32)
+                if has_k_master:
+                    new_master_p[k] = p_updated.astype(jnp.float32)
                 new_params[k] = p_updated.astype(param.dtype)
 
             else:
@@ -464,19 +469,21 @@ def _apply_spheroid_grads(
                 sq_diff_1d = sq_diff_1d + jnp.sum(jnp.square(p_updated - p_f32))
                 sq_norm_1d = sq_norm_1d + jnp.sum(jnp.square(p_f32))
 
-                new_master_p[k] = p_updated.astype(jnp.float32)
+                if has_k_master:
+                    new_master_p[k] = p_updated.astype(jnp.float32)
                 new_params[k] = p_updated.astype(param.dtype)
 
             if param_masks is not None and k in param_masks:
                 mask = param_masks[k]
-                p_updated = jnp.where(mask > 0.0, new_master_p[k], p_f32)
+                p_updated = jnp.where(mask > 0.0, p_updated, p_f32)
                 m_new = jnp.where(mask > 0.0, new_m[k], m_prev)
                 new_m[k] = m_new.astype(opt_s["m"][k].dtype)
                 if k in opt_s["v"]:
                     v_prev = opt_s["v"][k].astype(jnp.float32)
                     v_new = jnp.where(mask > 0.0, new_v[k], v_prev)
                     new_v[k] = v_new.astype(opt_s["v"][k].dtype)
-                new_master_p[k] = p_updated.astype(jnp.float32)
+                if has_k_master:
+                    new_master_p[k] = p_updated.astype(jnp.float32)
                 new_params[k] = p_updated.astype(param.dtype)
 
         params_finite = jnp.all(jnp.array([jnp.all(jnp.isfinite(np_)) for np_ in new_params.values()]))
@@ -512,9 +519,9 @@ def _apply_spheroid_grads(
             "power_v": safe_power_v,
             "diag": step_diag,
         })
-        if has_master:
+        if has_master and new_master_p:
             new_opt_state["master_p"] = jax.tree_util.tree_map(
-                lambda nmp, omp: jnp.where(params_finite, nmp, omp), new_master_p, opt_s["master_p"]
+                lambda nmp, omp: jnp.where(params_finite, nmp, omp), new_master_p, opt_master_dict
             )
         return safe_params, new_opt_state
 
@@ -920,9 +927,44 @@ def build_spmd_train_step_spheroid(
     eff_margin = neg_cov_margin if neg_cov_margin is not None else scmer_margin
     eff_pairs = neg_cov_pair_samples if neg_cov_pair_samples is not None else scmer_pair_samples
 
+    def _strip_redundant_f32_master_p(p_dict: Dict[str, Any], opt_dict: Dict[str, Any]) -> Tuple[Dict[str, Any], Tuple[str, ...]]:
+        """
+        Omits float32 `master_p` entries across the `jax.jit(..., donate_argnums=(0, 1))`
+        boundary. When `p[k].dtype == jnp.float32` (e.g., Tesla T4 FP32 mode or 1D norms),
+        `p[k]` already has full float32 precision; keeping a duplicate float32 `master_p[k]`
+        allows XLA output aliasing to point both `new_p[k]` and `new_opt["master_p"][k]`
+        at the same PJRT buffer, triggering `Attempt to donate the same buffer twice` on the next step.
+        """
+        orig_mp = opt_dict.get("master_p")
+        if not isinstance(orig_mp, dict) or not orig_mp:
+            return opt_dict, ()
+        kept_mp: Dict[str, Any] = {}
+        stripped: list = []
+        for mk, mv in orig_mp.items():
+            pv = p_dict.get(mk)
+            if pv is not None and getattr(pv, "dtype", None) == jnp.float32:
+                stripped.append(mk)
+            else:
+                kept_mp[mk] = mv
+        if not stripped:
+            return opt_dict, ()
+        clean_opt = dict(opt_dict)
+        clean_opt["master_p"] = kept_mp
+        return clean_opt, tuple(stripped)
+
+    def _is_donation_conflict_error(exc: BaseException) -> bool:
+        msg = str(exc or "").lower()
+        return (
+            "donate the same buffer twice" in msg
+            or "attempt to donate" in msg
+            or "buffer is already donated" in msg
+            or "aliased by another" in msg
+        )
+
     fsdp_size, _ = get_mesh_axis_sizes(mesh)
     p_shard = build_param_sharding_tree(sample_params, mesh)
-    opt_shard = build_opt_state_sharding_tree(sample_opt_state, mesh)
+    sample_opt_jit, _ = _strip_redundant_f32_master_p(sample_params, sample_opt_state)
+    opt_shard = build_opt_state_sharding_tree(sample_opt_jit, mesh)
     replicated = NamedSharding(mesh, PartitionSpec())
     sharded_buffers = shard_buffers(buffers, mesh)
 
@@ -933,6 +975,7 @@ def build_spmd_train_step_spheroid(
         batch_shard = get_batch_sharding(mesh, ndim=2)
 
     compiled_variants: Dict[Tuple[bool, bool, bool, bool], Callable] = {}
+    donation_disabled_variants: Set[Tuple[bool, bool, bool]] = set()
 
     def _get_variant(pure_tf: bool, has_fb: bool, has_weights: bool, allow_donate: bool) -> Callable:
         ckey = (pure_tf, has_fb, has_weights, allow_donate)
@@ -1072,19 +1115,40 @@ def build_spmd_train_step_spheroid(
         pure_tf = _is_pure_teacher_forcing(sampling_p, deliberation_mode)
         has_fb = feedback_tokens is not None
         has_w = target_weights is not None
-        allow_don = donate if use_donation is None else bool(use_donation)
+        vkey = (pure_tf, has_fb, has_w)
+        allow_don = (donate if use_donation is None else bool(use_donation)) and (vkey not in donation_disabled_variants)
         fn = _get_variant(pure_tf, has_fb, has_w, allow_don)
+
+        opt_jit, stripped_mp_keys = _strip_redundant_f32_master_p(p, opt_s)
 
         q_dev = jax.device_put(q_batch, batch_shard)
         r_dev = jax.device_put(r_batch, batch_shard)
-        args_list = [p, opt_s, q_dev, r_dev, jnp.asarray(base_lr, dtype=jnp.float32)]
+        args_list = [p, opt_jit, q_dev, r_dev, jnp.asarray(base_lr, dtype=jnp.float32)]
         if has_fb:
             args_list.append(jax.device_put(feedback_tokens, batch_shard))
         args_list.append(jnp.asarray(sampling_p, dtype=jnp.float32))
         args_list.append(jnp.asarray(encephalization_alpha, dtype=jnp.float32))
         if has_w:
             args_list.append(jax.device_put(target_weights, batch_shard))
-        return fn(*args_list)
+
+        try:
+            new_p, new_opt, loss_v = fn(*args_list)
+        except Exception as exc:
+            if allow_don and _is_donation_conflict_error(exc):
+                donation_disabled_variants.add(vkey)
+                safe_fn = _get_variant(pure_tf, has_fb, has_w, False)
+                new_p, new_opt, loss_v = safe_fn(*args_list)
+            else:
+                raise
+
+        if stripped_mp_keys:
+            rehydrated_mp = dict(new_opt.get("master_p", {}))
+            for mk in stripped_mp_keys:
+                if mk in new_p:
+                    rehydrated_mp[mk] = new_p[mk]
+            new_opt = dict(new_opt)
+            new_opt["master_p"] = rehydrated_mp
+        return new_p, new_opt, loss_v
 
     return spmd_step
 

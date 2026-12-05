@@ -1201,10 +1201,244 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
             tpu_src.index("local_streamer, elastic_batcher = build_data_stream("),
         )
 
+    def test_29_spmd_float32_master_p_donation_conflict_invariants(self):
+        """Regression test for Tesla T4 FP32 SPMD `Attempt to donate the same buffer twice in Execute()`
+        (e.g. flattened argument 227 aliasing params index 1 `audio_stem.norm.weight`):
+        1) init_spheroid_opt_state copies float32 master_p so it never aliases params at init;
+        2) build_spmd_train_step_spheroid strips redundant float32 master_p keys across
+           donate_argnums=(0, 1) while keeping BF16 master_p keys intact;
+        3) spmd_step rehydrates stripped float32 master_p keys on return for checkpoint compatibility;
+        4) Donation conflict errors automatically disable donation for that variant and retry safely.
+        """
+        import importlib.util
+        import sys
+        import types
+        from unittest import mock
+
+        opt_path = os.path.join(REPO_ROOT, "src", "jax", "spheroid_optimizer.py")
+        with open(opt_path, "r", encoding="utf-8") as f:
+            opt_src = f.read()
+
+        # 1. Source invariants
+        self.assertIn("master_p[k] = jnp.copy(p.astype(jnp.float32))", opt_src)
+        self.assertIn("def _strip_redundant_f32_master_p(", opt_src)
+        self.assertIn("def _is_donation_conflict_error(", opt_src)
+        self.assertIn("donation_disabled_variants", opt_src)
+        self.assertIn("donate_argnums = (0, 1) if allow_donate else ()", opt_src)
+
+        # 2. Functional test with lightweight mocked JAX/jnp/sharding modules (container is stdlib-only)
+        class _FakeDtype:
+            def __init__(self, name: str, itemsize: int):
+                self.name = name
+                self.itemsize = itemsize
+
+            def __eq__(self, other):
+                return isinstance(other, _FakeDtype) and self.name == other.name
+
+            def __repr__(self):
+                return f"dtype({self.name})"
+
+        f32_dt = _FakeDtype("float32", 4)
+        bf16_dt = _FakeDtype("bfloat16", 2)
+
+        class _FakeArray:
+            def __init__(self, shape, dtype, tag=""):
+                self.shape = tuple(shape)
+                self.dtype = dtype
+                self.tag = tag
+
+        class _FakePartitionSpec:
+            def __init__(self, *args):
+                self.args = args
+
+        class _FakeNamedSharding:
+            def __init__(self, mesh, spec):
+                self.mesh = mesh
+                self.spec = spec
+
+        donate_calls = []
+        simulate_conflict = {"enabled": False}
+
+        def _fake_jit(fn, in_shardings=None, out_shardings=None, donate_argnums=()):
+            def _wrapped(*args):
+                donate_calls.append((tuple(donate_argnums), dict(args[1].get("master_p", {}))))
+                if simulate_conflict["enabled"] and donate_argnums == (0, 1):
+                    raise ValueError(
+                        "INVALID_ARGUMENT: Attempt to donate the same buffer twice in Execute() "
+                        "(flattened argument 227, replica 0, partition 0, first use: 1)."
+                    )
+                p_in = args[0]
+                opt_in = args[1]
+                new_p = {k: _FakeArray(v.shape, v.dtype, tag=f"updated:{k}") for k, v in p_in.items()}
+                new_mp = {k: _FakeArray(v.shape, f32_dt, tag=f"mp:{k}") for k, v in opt_in.get("master_p", {}).items()}
+                new_opt = dict(opt_in)
+                new_opt["master_p"] = new_mp
+                return new_p, new_opt, _FakeArray((), f32_dt, tag="loss")
+
+            return _wrapped
+
+        def _tree_map(fn, tree, *rest):
+            if isinstance(tree, dict):
+                return {k: _tree_map(fn, tree[k], *(r[k] for r in rest)) for k in tree}
+            return fn(tree, *rest)
+
+        fake_jnp = types.SimpleNamespace(
+            float32=f32_dt,
+            bfloat16=bf16_dt,
+            ndarray=_FakeArray,
+            int32="int32",
+            asarray=lambda x, dtype=None: _FakeArray(getattr(x, "shape", ()), dtype or f32_dt),
+            copy=lambda x: _FakeArray(x.shape, x.dtype, tag="copy"),
+        )
+        fake_jax = types.SimpleNamespace(
+            Array=_FakeArray,
+            jit=_fake_jit,
+            device_put=lambda x, sh=None: x,
+            numpy=fake_jnp,
+            lax=types.SimpleNamespace(),
+            tree_util=types.SimpleNamespace(tree_map=_tree_map),
+            sharding=types.SimpleNamespace(
+                Mesh=object, NamedSharding=_FakeNamedSharding, PartitionSpec=_FakePartitionSpec
+            ),
+        )
+        fake_v5_model = types.SimpleNamespace(
+            ModelConfigV5=object,
+            training_rollout=lambda **kw: None,
+            apply_repetition_penalty_to_logits=lambda x, **kw: x,
+        )
+        fake_scmer = types.SimpleNamespace(compute_scmer_step=lambda *a, **kw: _FakeArray((), f32_dt))
+        fake_neg_cov = types.SimpleNamespace(compute_negative_covariance_step=lambda *a, **kw: _FakeArray((), f32_dt))
+
+        # Ensure src.jax.sharding loads cleanly against fake_jax/fake_jnp
+        fake_src_pkg = types.ModuleType("src")
+        fake_src_jax_pkg = types.ModuleType("src.jax")
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "jax": fake_jax,
+                "jax.numpy": fake_jnp,
+                "jax.lax": fake_jax.lax,
+                "jax.tree_util": fake_jax.tree_util,
+                "jax.sharding": fake_jax.sharding,
+                "src": fake_src_pkg,
+                "src.jax": fake_src_jax_pkg,
+                "src.jax.v5_model": fake_v5_model,
+                "src.jax.scmer": fake_scmer,
+                "src.jax.negative_covariance": fake_neg_cov,
+            },
+        ):
+            sh_spec = importlib.util.spec_from_file_location(
+                "src.jax.sharding", os.path.join(REPO_ROOT, "src", "jax", "sharding.py")
+            )
+            sh_mod = importlib.util.module_from_spec(sh_spec)
+            sys.modules["src.jax.sharding"] = sh_mod
+            sh_spec.loader.exec_module(sh_mod)
+
+            opt_spec = importlib.util.spec_from_file_location("src.jax.spheroid_optimizer", opt_path)
+            opt_mod = importlib.util.module_from_spec(opt_spec)
+            sys.modules["src.jax.spheroid_optimizer"] = opt_mod
+            opt_spec.loader.exec_module(opt_mod)
+
+            mesh = types.SimpleNamespace(shape={"fsdp": 2, "mp": 1})
+
+            # Case A: Mixed BF16 + FP32 params (e.g. TPU mixed precision where 1D norm is float32)
+            sample_p_mixed = {
+                "audio_stem.norm.weight": _FakeArray((512,), f32_dt, "p_norm"),
+                "core.proj.weight": _FakeArray((384, 384), bf16_dt, "p_proj"),
+            }
+            sample_opt_mixed = {
+                "step": _FakeArray((), f32_dt),
+                "m": {k: _FakeArray(v.shape, bf16_dt) for k, v in sample_p_mixed.items()},
+                "v": {k: _FakeArray(v.shape, f32_dt) for k, v in sample_p_mixed.items()},
+                "master_p": {
+                    "audio_stem.norm.weight": _FakeArray((512,), f32_dt, "mp_norm"),
+                    "core.proj.weight": _FakeArray((384, 384), f32_dt, "mp_proj"),
+                },
+                "power_v": {},
+                "diag": {},
+            }
+
+            spmd_step = opt_mod.build_spmd_train_step_spheroid(
+                config=object(),
+                buffers=(_FakeArray((4,), "int32"), _FakeArray((4,), "int32")),
+                mesh=mesh,
+                sample_params=sample_p_mixed,
+                sample_opt_state=sample_opt_mixed,
+                grad_accum=1,
+                donate=True,
+            )
+
+            donate_calls.clear()
+            new_p, new_opt, _ = spmd_step(
+                sample_p_mixed,
+                sample_opt_mixed,
+                _FakeArray((4, 1), "int32"),
+                _FakeArray((4, 16), "int32"),
+                1e-4,
+            )
+            self.assertEqual(len(donate_calls), 1)
+            donated_argnums, mp_sent_to_jit = donate_calls[0]
+            self.assertEqual(donated_argnums, (0, 1))
+            self.assertNotIn("audio_stem.norm.weight", mp_sent_to_jit)
+            self.assertIn("core.proj.weight", mp_sent_to_jit)
+            # Rehydrated on return so checkpointing sees all keys
+            self.assertEqual(set(new_opt["master_p"].keys()), set(sample_p_mixed.keys()))
+            self.assertIs(new_opt["master_p"]["audio_stem.norm.weight"], new_p["audio_stem.norm.weight"])
+
+            # Case B: Pure FP32 (Tesla T4) -> ALL float32 master_p stripped across JIT, rehydrated on return,
+            # and simulated donation error triggers safe automatic fallback to donate_argnums=().
+            sample_p_f32 = {
+                "audio_stem.norm.weight": _FakeArray((512,), f32_dt, "p_norm"),
+                "core.proj.weight": _FakeArray((384, 384), f32_dt, "p_proj"),
+            }
+            sample_opt_f32 = {
+                "step": _FakeArray((), f32_dt),
+                "m": {k: _FakeArray(v.shape, f32_dt) for k, v in sample_p_f32.items()},
+                "v": {k: _FakeArray(v.shape, f32_dt) for k, v in sample_p_f32.items()},
+                "master_p": {
+                    "audio_stem.norm.weight": _FakeArray((512,), f32_dt, "mp_norm"),
+                    "core.proj.weight": _FakeArray((384, 384), f32_dt, "mp_proj"),
+                },
+                "power_v": {},
+                "diag": {},
+            }
+
+            spmd_step_f32 = opt_mod.build_spmd_train_step_spheroid(
+                config=object(),
+                buffers=(_FakeArray((4,), "int32"), _FakeArray((4,), "int32")),
+                mesh=mesh,
+                sample_params=sample_p_f32,
+                sample_opt_state=sample_opt_f32,
+                grad_accum=1,
+                donate=True,
+            )
+
+            donate_calls.clear()
+            simulate_conflict["enabled"] = True
+            new_p2, new_opt2, _ = spmd_step_f32(
+                sample_p_f32,
+                sample_opt_f32,
+                _FakeArray((4, 1), "int32"),
+                _FakeArray((4, 16), "int32"),
+                1e-4,
+            )
+            # First attempt with (0, 1) raised conflict, second succeeded with ()
+            self.assertEqual([c[0] for c in donate_calls], [(0, 1), ()])
+            self.assertEqual(donate_calls[0][1], {})
+            self.assertEqual(set(new_opt2["master_p"].keys()), set(sample_p_f32.keys()))
+
+            # Subsequent call stays on safe non-donating variant directly
+            donate_calls.clear()
+            spmd_step_f32(
+                new_p2,
+                new_opt2,
+                _FakeArray((4, 1), "int32"),
+                _FakeArray((4, 16), "int32"),
+                1e-4,
+            )
+            self.assertEqual([c[0] for c in donate_calls], [()])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-
-
-
-
