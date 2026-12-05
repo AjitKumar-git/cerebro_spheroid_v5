@@ -186,7 +186,7 @@ def parse_args(args_list: Optional[List[str]] = None):
                         help="Deliberation mode (default: teacher_forcing for maximum throughput)")
     parser.add_argument("--dtype", type=str, default="bf16", choices=["bf16", "fp32", "fp16"],
                         help="Matrix execution precision (default: bf16 for TPU MXU)")
-    parser.add_argument("--remat", action=argparse.BooleanOptionalAction, default=True,
+    parser.add_argument("--remat", action=argparse.BooleanOptionalAction, default=False,
                         help="Enable activation rematerialization for memory efficiency")
     parser.add_argument("--scmer-lambda", "--scmer_lambda", dest="scmer_lambda", type=float, default=0.05,
                         help="Selective Cosine-Margin Embedding Regularization strength (default: 0.05)")

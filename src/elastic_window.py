@@ -948,6 +948,7 @@ def build_online_dataset_iterator(
         gsm_it: Optional[Iterator[Any]] = None
         layman_it: Optional[Iterator[Any]] = None
         diverse_it: Optional[Iterator[Any]] = None
+        edu_replay_it: Optional[Iterator[Any]] = None
 
         def _open_local_cyclic_jsonl(filepath: str) -> Iterator[Dict[str, Any]]:
             import json, os, time
@@ -979,7 +980,7 @@ def build_online_dataset_iterator(
             diverse_path = os.path.join(os.getcwd(), "data", "diverse_sft_corpus_25k.jsonl")
 
         def _conversational_gen():
-            nonlocal everyday_it, openhermes_it, code_it, gsm_it, layman_it, diverse_it
+            nonlocal everyday_it, openhermes_it, code_it, gsm_it, layman_it, diverse_it, edu_replay_it
             turn = 0
             while True:
                 mod10 = turn % 10
@@ -995,7 +996,7 @@ def build_online_dataset_iterator(
                         yield row
 
                     elif mod10 in (1, 4):
-                        # 25% SmolTalk OpenHermes 100k (Definitions, World Knowledge & Explanation)
+                        # 20% SmolTalk OpenHermes 100k / Smol-Magpie-Ultra (Definitions, World Knowledge & Multi-Turn Reasoning)
                         if (turn // 10) % 2 == 0:
                             row, openhermes_it = _next_or_reopen(
                                 openhermes_it, lambda: _open_hf_stream("HuggingFaceTB/smoltalk", "openhermes-100k", rank=rank, world_size=world_size)
@@ -1010,8 +1011,8 @@ def build_online_dataset_iterator(
                             row["_dataset"] = ds_name
                         yield row
 
-                    elif mod10 in (2, 7):
-                        # 20% Local Layman Conversational & CoT (earth, pixel, port, capitals, greetings, math with <think>)
+                    elif mod10 == 2:
+                        # 10% Local Layman Conversational & CoT (earth, pixel, port, capitals, greetings, math with <think>)
                         if layman_it is None:
                             layman_it = _open_local_cyclic_jsonl(layman_path)
                         try:
@@ -1023,8 +1024,17 @@ def build_online_dataset_iterator(
                             row["_dataset"] = "layman_cot"
                         yield row
 
+                    elif mod10 == 7:
+                        # 10% FineWeb-Edu Replay (Anti-forgetting knowledge anchor during SFT)
+                        row, edu_replay_it = _next_or_reopen(
+                            edu_replay_it, lambda: _open_hf_stream("HuggingFaceFW/fineweb-edu", "sample-350BT", rank=rank, world_size=world_size)
+                        )
+                        if isinstance(row, dict):
+                            row["_dataset"] = "fineweb_edu_replay"
+                        yield row
+
                     elif mod10 in (5, 8):
-                        # 15% Python Software & Algorithm Synthesis (Self-OSS-Instruct)
+                        # 20% Python Software & Algorithm Synthesis (Self-OSS-Instruct)
                         row, code_it = _next_or_reopen(
                             code_it, lambda: _open_hf_stream("HuggingFaceTB/smoltalk", "self-oss-instruct", rank=rank, world_size=world_size)
                         )

@@ -38,7 +38,7 @@ def parse_args():
         "--preset",
         type=str,
         default="auto",
-        choices=["auto", "v5_small", "v5_compact", "v5_base", "tpu_v5e_1", "tpu_v6e_1"],
+        choices=["auto", "v5_micro", "v5_small", "v5_compact", "v5_base", "tpu_v5e_1", "tpu_v6e_1"],
         help="Architecture preset (default: auto -> auto-detects tpu_v6e_1 / tpu_v5e_1 / v5_small)",
     )
     parser.add_argument(
@@ -64,6 +64,31 @@ def parse_args():
         action="store_true",
         default=False,
         help="Resume an existing SFT run from {preset}_sft_latest.pt",
+    )
+    parser.add_argument(
+        "--fresh-sft",
+        "--fresh_sft",
+        dest="fresh_sft",
+        action="store_true",
+        default=False,
+        help="Start fresh SFT from pre-trained base checkpoint, ignoring prior SFT checkpoints",
+    )
+    parser.add_argument(
+        "--dataset-source",
+        "--dataset_source",
+        "--data-source",
+        dest="dataset_source",
+        type=str,
+        default="conversational_sft",
+        help="SFT streaming dataset mixture (default: conversational_sft)",
+    )
+    parser.add_argument(
+        "--hf-token",
+        "--hf_token",
+        dest="hf_token",
+        type=str,
+        default=None,
+        help="Optional Hugging Face API token for authenticated dataset streaming",
     )
     parser.add_argument(
         "--total-steps",
@@ -110,8 +135,8 @@ def parse_args():
         "--prompt_len",
         dest="prompt_len",
         type=int,
-        default=1024,
-        help="Sensory context prompt length (default: 1024 tokens)",
+        default=512,
+        help="Sensory context prompt length (default: 512 tokens)",
     )
     parser.add_argument(
         "--seq-len",
@@ -297,8 +322,8 @@ def main():
     print(f"  Context Budget      : Prompt={args.prompt_len} tok | Target={args.seq_len} tok")
     print(f"  SFT Learning Rate   : {args.lr:g} -> {args.min_lr:g} (cosine cooldown)")
     print(f"  Target Effective BS : {args.effective_batch_size}")
-    print(f"  Loss Masking Mode   : Strict instruction masking (sensory stimuli masked with -100)")
-    print(f"  Data Blend          : 30% SmolTalk + 25% Magpie/Tools + 20% GSM8K + 15% Code + 10% Edu")
+    print(f"  Loss Masking Mode   : Strict instruction & target-pad masking (-100)")
+    print(f"  Dataset Source      : {args.dataset_source}")
     print(f"  Live Generation     : Every {args.probe_interval} steps")
     print(f"  Cloud Sync          : {args.cloud_sync} (bioflo.in)")
     print(f"  Checkpoints Dir     : {args.checkpoint_dir}")
@@ -322,6 +347,9 @@ def main():
         sft_model_name=sft_model_name,
         pretrained_checkpoint=args.pretrained_checkpoint,
         resume_sft=args.resume_sft,
+        fresh_sft=args.fresh_sft,
+        dataset_source=args.dataset_source,
+        hf_token=args.hf_token,
         total_steps=args.total_steps,
         target_tokens=args.target_tokens,
         batch_size=args.batch_size,

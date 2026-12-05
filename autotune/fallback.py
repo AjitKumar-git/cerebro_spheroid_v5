@@ -258,7 +258,7 @@ class TrainingOOMHandler:
         initial_batch_size: int,
         effective_batch_size: Optional[int] = None,
         initial_grad_accum: int = 1,
-        remat: bool = True,
+        remat: bool = False,
         min_batch_size: int = 1,
         next_batch_fn: Optional[Callable[[], Tuple[Any, ...]]] = None,
         verbose: bool = True,

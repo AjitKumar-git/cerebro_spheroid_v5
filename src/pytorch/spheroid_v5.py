@@ -72,21 +72,43 @@ def precompute_rope_freqs(dim: int, max_seq_len: int = 32768, theta: float = 500
     return cos, sin
 
 
-def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, offset: int = 0, theta: float = 500000.0) -> torch.Tensor:
+def apply_rope(
+    x: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    offset: Union[int, torch.Tensor] = 0,
+    theta: float = 500000.0,
+) -> torch.Tensor:
     """
     Applies Rotary Position Embedding to x shaped [B, H, L, D] or [B, H, 1, D].
-    offset indexes into the precomputed rotary frequencies. Dynamically extends
+    offset may be a scalar int or a 1D per-sample tensor [B]. Dynamically extends
     frequencies if sequence length exceeds the precomputed cache.
     """
     L = x.shape[2]
-    if offset + L > cos.shape[0]:
-        new_max = max(offset + L + 1024, cos.shape[0] * 2)
-        dim = x.shape[-1]
-        cos, sin = precompute_rope_freqs(dim, max_seq_len=new_max, theta=theta)
-        cos = cos.to(device=x.device, dtype=x.dtype)
-        sin = sin.to(device=x.device, dtype=x.dtype)
-    c = cos[offset : offset + L].to(device=x.device, dtype=x.dtype).unsqueeze(0).unsqueeze(0)  # [1, 1, L, D]
-    s = sin[offset : offset + L].to(device=x.device, dtype=x.dtype).unsqueeze(0).unsqueeze(0)
+    if isinstance(offset, torch.Tensor) and offset.dim() >= 1:
+        pos_ids = torch.arange(L, device=x.device, dtype=torch.long).unsqueeze(0) + offset.to(device=x.device, dtype=torch.long).unsqueeze(1)  # [B, L]
+        max_pos = int(pos_ids.max().item()) + 1 if pos_ids.numel() > 0 else L
+        if max_pos > cos.shape[0]:
+            new_max = max(max_pos + 1024, cos.shape[0] * 2)
+            dim = x.shape[-1]
+            cos, sin = precompute_rope_freqs(dim, max_seq_len=new_max, theta=theta)
+            cos = cos.to(device=x.device, dtype=x.dtype)
+            sin = sin.to(device=x.device, dtype=x.dtype)
+        else:
+            cos = cos.to(device=x.device, dtype=x.dtype)
+            sin = sin.to(device=x.device, dtype=x.dtype)
+        c = cos[pos_ids].unsqueeze(1)  # [B, 1, L, D]
+        s = sin[pos_ids].unsqueeze(1)
+    else:
+        off_int = int(offset.item()) if isinstance(offset, torch.Tensor) else int(offset)
+        if off_int + L > cos.shape[0]:
+            new_max = max(off_int + L + 1024, cos.shape[0] * 2)
+            dim = x.shape[-1]
+            cos, sin = precompute_rope_freqs(dim, max_seq_len=new_max, theta=theta)
+            cos = cos.to(device=x.device, dtype=x.dtype)
+            sin = sin.to(device=x.device, dtype=x.dtype)
+        c = cos[off_int : off_int + L].to(device=x.device, dtype=x.dtype).unsqueeze(0).unsqueeze(0)  # [1, 1, L, D]
+        s = sin[off_int : off_int + L].to(device=x.device, dtype=x.dtype).unsqueeze(0).unsqueeze(0)
     x1 = x[..., 0::2]
     x2 = x[..., 1::2]
     x_rot = torch.stack([-x2, x1], dim=-1).flatten(-2)
@@ -203,7 +225,7 @@ class SensoryTransformerBlock(nn.Module):
         self,
         x: torch.Tensor,
         is_causal: bool = False,
-        pos_offset: int = 0,
+        pos_offset: Union[int, torch.Tensor] = 0,
         attn_mask: Optional[torch.Tensor] = None,
         rope_cos: Optional[torch.Tensor] = None,
         rope_sin: Optional[torch.Tensor] = None,
@@ -327,7 +349,7 @@ class SensoryInputDNNV5(nn.Module):
         self,
         input_ids_or_emb: torch.Tensor,
         is_causal: bool = False,
-        pos_offset: int = 0,
+        pos_offset: Union[int, torch.Tensor] = 0,
         attn_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """
@@ -350,7 +372,11 @@ class SensoryInputDNNV5(nn.Module):
 
         B, L, D = x.shape
         max_p = self.pos_embed.num_embeddings
-        raw_pos = torch.arange(L, device=x.device, dtype=torch.long) + pos_offset
+        if isinstance(pos_offset, torch.Tensor) and pos_offset.dim() >= 1:
+            raw_pos = torch.arange(L, device=x.device, dtype=torch.long).unsqueeze(0) + pos_offset.to(device=x.device, dtype=torch.long).unsqueeze(1)  # [B, L]
+        else:
+            off_val = int(pos_offset.item()) if isinstance(pos_offset, torch.Tensor) else int(pos_offset)
+            raw_pos = torch.arange(L, device=x.device, dtype=torch.long) + off_val  # [L]
         if (raw_pos >= max_p).any():
             # Never alias 0 with 1024/2048/... .  Long-context runs rely on
             # RoPE past this learned absolute table; unseen absolute vectors
@@ -361,7 +387,9 @@ class SensoryInputDNNV5(nn.Module):
         else:
             pos_ids = raw_pos.clamp(0, max_p - 1)
             pos_enc = self.pos_embed(pos_ids)
-        x = x + pos_enc.unsqueeze(0).to(x.dtype)
+        if pos_enc.dim() == 2:
+            pos_enc = pos_enc.unsqueeze(0)
+        x = x + pos_enc.to(x.dtype)
         h = self.norm_in(x)
         h = x + self.dropout(self.swiglu(h))
         flux = self.norm_out(h)
@@ -2009,6 +2037,9 @@ class CerebroSpheroidV5(nn.Module):
                 combined_mask = torch.cat([vis_mask, txt_mask], dim=1)
                 prompt_valid_mask = combined_mask.bool()
                 prompt_centroid = self._recency_weighted_pool(sensory_flux, combined_mask)
+                p_pos_idx = torch.arange(combined_mask.shape[1], device=dev, dtype=torch.long).unsqueeze(0)
+                last_vp = torch.where(prompt_valid_mask, p_pos_idx, torch.zeros_like(p_pos_idx)).max(dim=1).values
+                prompt_pos_offset = torch.where(prompt_valid_mask.any(dim=1), last_vp + 1, torch.zeros_like(last_vp))
             else:
                 combined_emb = torch.cat([vis_flux, prompts], dim=1)
                 sensory_flux, sensory_kv = self.sensory_dnn(combined_emb)
@@ -2024,6 +2055,9 @@ class CerebroSpheroidV5(nn.Module):
                 sensory_flux, sensory_kv = self.sensory_dnn(prompts, attn_mask=prompt_attn_mask)
                 mask = prompt_valid_mask.float()
                 prompt_centroid = self._recency_weighted_pool(sensory_flux, mask)
+                p_pos_idx = torch.arange(prompts.shape[1], device=dev, dtype=torch.long).unsqueeze(0)
+                last_vp = torch.where(prompt_valid_mask, p_pos_idx, torch.zeros_like(p_pos_idx)).max(dim=1).values
+                prompt_pos_offset = torch.where(prompt_valid_mask.any(dim=1), last_vp + 1, torch.zeros_like(last_vp))
             else:
                 sensory_flux, sensory_kv = self.sensory_dnn(prompts)
                 prompt_valid_mask = None

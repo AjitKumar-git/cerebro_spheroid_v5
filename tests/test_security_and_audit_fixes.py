@@ -556,7 +556,74 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertIn("fb_attn_mask = torch.where(row_has_any, comb_mask, diag_mask)", pt_src)
         self.assertIn("safe_feedback, is_causal=True, pos_offset=prompt_pos_offset, attn_mask=fb_attn_mask", pt_src)
 
+    def test_20_sft_masking_position_parity_and_launcher_invariants(self):
+        """Verifies SFT masks target padding with -100, aligns response positions across padded/unpadded prompts, uses multi-corpus replay default, and supports v5_micro."""
+        with open(os.path.join(REPO_ROOT, "training", "train_v5_sft.py"), "r", encoding="utf-8") as f:
+            sft_src = f.read()
+        self.assertIn("target_pad_id=-100", sft_src)
+        self.assertIn('"v5_micro"', sft_src)
+        self.assertIn('default="conversational_sft"', sft_src)
+        self.assertIn("start_cumulative_tokens = int(ckpt.get(\"cumulative_tokens\", 0))", sft_src)
+        self.assertNotIn("p_padded = raw_ids + [0] * (prompt_len - len(raw_ids))", sft_src)
+
+        with open(os.path.join(REPO_ROOT, "scripts", "run_sft_training.py"), "r", encoding="utf-8") as f:
+            launcher_src = f.read()
+        self.assertIn('"v5_micro"', launcher_src)
+        self.assertIn("default=512", launcher_src)
+        self.assertIn('default="conversational_sft"', launcher_src)
+        self.assertIn("fresh_sft=args.fresh_sft", launcher_src)
+        self.assertIn("dataset_source=args.dataset_source", launcher_src)
+
+        with open(os.path.join(REPO_ROOT, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            jax_src = f.read()
+        self.assertIn("resp_pos_offset = jnp.where(has_valid_p, last_valid_pos[:, 0].astype(jnp.int32) + 1, 0)", jax_src)
+        self.assertIn("pos_offset=resp_pos_offset", jax_src)
+        self.assertIn("pos_offset=resp_pos_offset + 1", jax_src)
+        self.assertIn("safe_feed[:, 1:]", jax_src)
+        self.assertIn("use_remat: bool = False", jax_src)
+        self.assertIn("resp_pos_offset + step_idx + 1", jax_src)
+
+        with open(os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_v5.py"), "r", encoding="utf-8") as f:
+            pt_src = f.read()
+        self.assertIn("prompt_pos_offset = torch.where(prompt_valid_mask.any(dim=1), last_vp + 1, torch.zeros_like(last_vp))", pt_src)
+
+        with open(os.path.join(REPO_ROOT, "src", "elastic_window.py"), "r", encoding="utf-8") as f:
+            ew_src = f.read()
+        self.assertIn("fineweb_edu_replay", ew_src)
+
+    def test_21_remat_false_default_invariants(self):
+        """Verifies activation rematerialization defaults to False across trainers, launcher, model, and optimizers."""
+        with open(os.path.join(REPO_ROOT, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            tpu_src = f.read()
+        self.assertIn('parser.add_argument("--remat", type=str, default="false"', tpu_src)
+        self.assertIn('require_tuned_remat = (remat_arg == "true")', tpu_src)
+        self.assertNotIn("requires activation rematerialization. Enabling remat=True.", tpu_src)
+
+        with open(os.path.join(REPO_ROOT, "training", "train_v5_sft.py"), "r", encoding="utf-8") as f:
+            sft_src = f.read()
+        self.assertIn('parser.add_argument("--remat", type=str, default="false"', sft_src)
+        self.assertIn('if str(args.remat).lower() == "auto":', sft_src)
+
+        with open(os.path.join(REPO_ROOT, "scripts", "train_v5_small_colab_tpu.py"), "r", encoding="utf-8") as f:
+            colab_src = f.read()
+        self.assertIn('parser.add_argument("--remat", action=argparse.BooleanOptionalAction, default=False', colab_src)
+
+        for rel in (
+            os.path.join("src", "jax", "v5_model.py"),
+            os.path.join("src", "jax", "spheroid_optimizer.py"),
+            os.path.join("src", "jax", "scmer_optimizer.py"),
+            os.path.join("autotune", "adapters", "v5.py"),
+            os.path.join("autotune", "auto_tuner.py"),
+            os.path.join("autotune", "benchmark.py"),
+            os.path.join("autotune", "fallback.py"),
+        ):
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as f:
+                src = f.read()
+            self.assertIn("remat: bool = False", src, f"Expected remat: bool = False in {rel}")
+            self.assertIsNone(re.search(r"\bremat\s*:\s*bool\s*=\s*True\b", src), f"Unexpected remat: bool = True in {rel}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 

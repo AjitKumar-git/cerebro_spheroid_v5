@@ -32,7 +32,7 @@ def clear_v5_adapter_cache() -> None:
 def benchmark_v5_pytorch_model(
     preset: str = "v5_small",
     batch_size: int = 32,
-    remat: bool = True,
+    remat: bool = False,
     seq_len: int = 512,
     num_steps: int = 2,
     dtype: str = "auto",
@@ -172,7 +172,7 @@ def benchmark_v5_pytorch_model(
 def benchmark_v5_model(
     preset: str = "v5_small",
     batch_size: int = 32,
-    remat: bool = True,
+    remat: bool = False,
     seq_len: int = 512,
     num_steps: int = 2,
     dtype: str = "auto",

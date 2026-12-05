@@ -263,7 +263,7 @@ def parse_args(args_list=None):
     parser.add_argument("--preset", type=str, default="auto", choices=["auto", "v5_micro", "v5_small", "v5_compact", "v5_base", "v5_test", "tpu_v5e_1", "tpu_v6e_1", "tpu_v6e"], help="Model preset (default: auto -> auto-detects tpu_v6e_1 / tpu_v5e_1)")
     parser.add_argument("--vocab-size", "--vocab_size", dest="vocab_size", type=int, default=None, help="Optional model vocabulary size override (default: preset vocab_size)")
     parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="Matrix execution precision ('auto' selects bf16 on TPU)")
-    parser.add_argument("--remat", type=str, default="true", choices=["true", "false", "auto"], help="Activation remat scan to minimize HBM footprint (default: true)")
+    parser.add_argument("--remat", type=str, default="false", choices=["true", "false", "auto"], help="Activation remat scan to minimize HBM footprint (default: false)")
     parser.add_argument("--auto_tune", "--auto-tune", dest="auto_tune", action=argparse.BooleanOptionalAction, default=True, help="Micro-benchmark candidate batch sizes at startup to maximize steps/s, tok/s, and HBM/VRAM utilization (default: True)")
     parser.add_argument("--force-tune", "--force_tune", dest="force_tune", action="store_true", default=False, help="Force re-running auto-tuner benchmarks even if cached config exists on bioflo.in")
     parser.add_argument(
@@ -1181,14 +1181,11 @@ def main(args=None):
         args.seq_len = args.total_window
 
     # 6. Hardware Optimization & Auto-Tuning
-    remat_choice = True if args.remat.lower() == "true" else False
+    remat_arg = str(args.remat).lower()
+    remat_choice = (remat_arg == "true")
     max_bs = getattr(args, "max_batch_size", None)
     worst_case_seq = max(args.seq_len, args.total_window, getattr(args, "target_seq_len", 0) or 0)
-    require_tuned_remat = (
-        args.seq_len >= 1024
-        or args.total_window >= 1024
-        or getattr(args, "context_curriculum", False)
-    )
+    require_tuned_remat = (remat_arg == "true")
 
     if args.auto_tune:
         best_cfg = run_auto_tuner(
@@ -1211,7 +1208,10 @@ def main(args=None):
         )
         if not getattr(args, "batch_size_explicit", False):
             args.batch_size = best_cfg["batch_size"]
-        remat_choice = best_cfg["remat"]
+        if remat_arg == "auto":
+            remat_choice = bool(best_cfg["remat"])
+        else:
+            remat_choice = (remat_arg == "true")
         print(f"\n⚡ Applying Tuned Hyperparameters: batch_size={args.batch_size}, remat={remat_choice}")
         if "tok_per_sec" in best_cfg and best_cfg["tok_per_sec"] > 0:
             m_type = best_cfg.get("memory_type", "HBM" if ("tpu" in dev_kind or "tpu" in backend.lower()) else "VRAM")
@@ -1226,9 +1226,7 @@ def main(args=None):
     elif max_bs is not None:
         args.batch_size = min(int(args.batch_size), int(max_bs))
 
-    # Strict HBM Safety Enforcement for Long-Context Horizons (respects explicit --remat=false)
-    if require_tuned_remat and not remat_choice and not getattr(args, "remat_explicit", False):
-        print(f"🛡️ [HBM Safety Guard] Sequence window {max(args.seq_len, args.total_window)} >= 1024 requires activation rematerialization. Enabling remat=True.")
+    if require_tuned_remat and not remat_choice:
         remat_choice = True
 
     # Scale micro-batch if necessary to keep micro-batch tokens bounded

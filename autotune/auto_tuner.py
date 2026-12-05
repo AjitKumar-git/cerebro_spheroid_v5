@@ -100,7 +100,7 @@ def resolve_jax_compute_dtype(dtype: str = "auto") -> Tuple[Any, str]:
 def benchmark_config(
     preset: str = "v5_small",
     batch_size: int = 32,
-    remat: bool = True,
+    remat: bool = False,
     seq_len: int = 512,
     num_steps: int = 3,
     dtype: str = "auto",

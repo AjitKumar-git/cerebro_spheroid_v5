@@ -97,7 +97,7 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
         description="CerebroSpheroid V5 Supervised Fine-Tuning (SFT) & Conversational Alignment Engine"
     )
     parser.add_argument("--hf-token", "--hf_token", dest="hf_token", type=str, default=None, help="Hugging Face API token for authenticated dataset streaming")
-    parser.add_argument("--preset", type=str, default="auto", choices=["auto", "v5_small", "v5_compact", "v5_base", "tpu_v5e_1", "tpu_v6e_1"], help="Architecture preset")
+    parser.add_argument("--preset", type=str, default="auto", choices=["auto", "v5_micro", "v5_small", "v5_compact", "v5_base", "tpu_v5e_1", "tpu_v6e_1"], help="Architecture preset")
     parser.add_argument("--sft_model_name", "--sft-model-name", dest="sft_model_name", type=str, default=None, help="Cloud sync and checkpoint model name (default: {preset}_sft)")
     parser.add_argument("--pretrained_checkpoint", "--pretrained-checkpoint", dest="pretrained_checkpoint", type=str, default=None, help="Path to pre-trained base checkpoint (auto-discovered if None)")
     parser.add_argument("--resume_sft", "--resume-sft", dest="resume_sft", action="store_true", default=False, help="Resume an in-progress SFT run from {preset}_sft_latest.pt")
@@ -143,7 +143,7 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--tune_objective", "--tune-objective", dest="tune_objective", type=str, default="tok_per_sec", choices=["tok_per_sec", "tokens/sec", "balanced", "steps_per_sec", "steps/s", "loss_reduction_per_sec", "loss_reduction_sec", "loss reduction/sec"], help="AutoTuner objective: 'tok_per_sec' (throughput), 'steps_per_sec' (update rate), 'loss_reduction_per_sec' (dLoss/dt), or 'balanced'")
     parser.add_argument("--target_eval_loss", "--target-eval-loss", dest="target_eval_loss", type=float, default=0.60, help="Target held-out evaluation loss for convergence (default: 0.60)")
     parser.add_argument("--consistent_eval_threshold", "--consistent-eval-threshold", dest="consistent_eval_threshold", type=int, default=3, help="Consecutive evaluations required <= target-eval-loss to confirm convergence (default: 3)")
-    parser.add_argument("--dataset_source", "--data-source", dest="dataset_source", type=str, default="chat_thinking", help="SFT streaming dataset mixture ('chat_thinking' for database-augmented chat, CoT, math, SQL, code)")
+    parser.add_argument("--dataset_source", "--data-source", dest="dataset_source", type=str, default="conversational_sft", help="SFT streaming dataset mixture ('conversational_sft' for SmolTalk/OpenHermes/Self-OSS/GSM8K/Edu replay, or 'chat_thinking' for local offline 15k CoT)")
     parser.add_argument("--loss_window_governor", "--loss-window-governor", dest="loss_window_governor", action=argparse.BooleanOptionalAction, default=True, help="Automatically damp LR when loss climbs")
     parser.add_argument("--loss_ceiling", "--loss-ceiling", dest="loss_ceiling", type=float, default=2.50, help="Loss ceiling threshold for governor")
     parser.add_argument("--loss_floor", "--loss-floor", dest="loss_floor", type=float, default=0.40, help="Loss floor threshold for governor")
@@ -189,10 +189,11 @@ def run_live_probe(
         if len(raw_ids) > prompt_len:
             prefix_len = min(32, prompt_len // 4)
             suffix_len = prompt_len - prefix_len
-            p_padded = raw_ids[:prefix_len] + raw_ids[-suffix_len:]
+            p_trimmed = raw_ids[:prefix_len] + raw_ids[-suffix_len:]
         else:
-            p_padded = raw_ids + [0] * (prompt_len - len(raw_ids))
-        p_arr = jnp.asarray([p_padded], dtype=jnp.int32)
+            p_trimmed = raw_ids if raw_ids else [0]
+        # Pass unpadded prompt identically to generate_text_jax chat inference
+        p_arr = jnp.asarray([p_trimmed], dtype=jnp.int32)
 
         try:
             # Autoregressive generation rollout (targets=None, feedback_tokens=None)
@@ -295,7 +296,10 @@ def main(args=None):
             max_batch_size=max_bs,
         )
         args.batch_size = best_cfg["batch_size"]
-        remat_choice = best_cfg["remat"]
+        if str(args.remat).lower() == "auto":
+            remat_choice = bool(best_cfg["remat"])
+        else:
+            remat_choice = (str(args.remat).lower() == "true")
         print(f"\n⚡ Applying Tuned Hyperparameters for SFT: batch_size={args.batch_size}, remat={remat_choice}")
         if "tok_per_sec" in best_cfg and best_cfg["tok_per_sec"] > 0:
             m_type = best_cfg.get("memory_type", "HBM" if is_tpu else "VRAM")
@@ -375,6 +379,7 @@ def main(args=None):
 
     # 2. Base Checkpoint Loading or SFT Resumption
     start_step = 0
+    start_cumulative_tokens = 0
     best_eval_loss = float("inf")
     loaded_source = None
 
@@ -434,6 +439,7 @@ def main(args=None):
         print(f"\n🔄 [SFT Resume] Resuming in-progress SFT from: {sft_resume_path}")
         ckpt = safe_torch_load(sft_resume_path, map_location="cpu", weights_only=True)
         start_step = int(ckpt.get("step", 0))
+        start_cumulative_tokens = int(ckpt.get("cumulative_tokens", 0))
         best_eval_loss = float(ckpt.get("eval_loss", float("inf")))
         restored, buffers = adapt_and_load_checkpoint_weights(ckpt, params, target_dtype, config, buffers=buffers, apply_net2net=False)
         print(f"✓ Resumed SFT Step {start_step:,} (Eval Loss: {best_eval_loss:.4f}, Restored: {restored}/{len(params)} arrays)")
@@ -553,8 +559,16 @@ def main(args=None):
         sft_chain_iter = sft_data_iter
 
     buckets = [("sft_static", args.prompt_len, args.seq_len)]
+    # Strictly mask trailing SFT target padding and slot-0 feedback with -100 so loss only backprops on real response tokens
     batcher = ElasticBucketBatcher(
-        tokenizer, sft_chain_iter, batch_size=args.batch_size, total_window=args.prompt_len + args.seq_len, buckets=buckets, framework="numpy", return_feedback=True
+        tokenizer,
+        sft_chain_iter,
+        batch_size=args.batch_size,
+        total_window=args.prompt_len + args.seq_len,
+        buckets=buckets,
+        framework="numpy",
+        target_pad_id=-100,
+        return_feedback=True,
     )
     prefetched_sft = PrefetchedBatcher(batcher, queue_size=16)
 
@@ -628,7 +642,7 @@ def main(args=None):
     t_last_log = time.time()
     step_window_tokens = 0
     step_window_count = 0
-    cumulative_tokens = 0
+    cumulative_tokens = start_cumulative_tokens
     last_eval_loss = float("inf")
     ema_loss: Optional[float] = None
     consecutive_target_evals = 0

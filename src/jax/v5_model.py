@@ -72,12 +72,18 @@ def apply_rope(
     if dim % 2:
         raise ValueError(f"RoPE head dimension must be even, got {dim}")
     inv_freq = 1.0 / (theta ** (jnp.arange(0, dim, 2, dtype=jnp.float32) / dim))
-    angles = jnp.asarray(positions, dtype=jnp.float32)[..., None] * inv_freq
+    pos_arr = jnp.asarray(positions, dtype=jnp.float32)
+    angles = pos_arr[..., None] * inv_freq
     cos = jnp.cos(angles).astype(x.dtype)
     sin = jnp.sin(angles).astype(x.dtype)
-    # Positions are scalar for one-token decoding and [L] for block training.
-    cos = cos.reshape((1,) * (x.ndim - 2) + cos.shape)
-    sin = sin.reshape((1,) * (x.ndim - 2) + sin.shape)
+    if pos_arr.ndim == 2:
+        # Per-sample positions [B, L] -> [B, 1, L, D//2] for [B, H, L, D]
+        cos = cos[:, None, :, :]
+        sin = sin[:, None, :, :]
+    else:
+        # Positions are scalar () for one-token decoding or [L] for shared block training.
+        cos = cos.reshape((1,) * (x.ndim - 2) + cos.shape)
+        sin = sin.reshape((1,) * (x.ndim - 2) + sin.shape)
     x_even, x_odd = x[..., 0::2], x[..., 1::2]
     return jnp.stack((x_even * cos - x_odd * sin, x_even * sin + x_odd * cos), axis=-1).reshape(x.shape)
 
@@ -492,6 +498,7 @@ def encode_sensory(
     pos_offset: Union[int, jnp.ndarray] = 0,
     is_causal: bool = False,
     attn_mask: Optional[jnp.ndarray] = None,
+    use_remat: bool = False,
 ):
     """Encodes sensory input tokens into Arcuate KV pairs and position-aware representations."""
     w_emb = params["sensory.embedding.weight"]
@@ -508,17 +515,25 @@ def encode_sensory(
     num_heads = config.num_heads if config is not None else 8
     head_dim = D // num_heads
 
+    pos_off_arr = jnp.asarray(pos_offset, dtype=jnp.int32)
+    sens_pos = (
+        jnp.arange(L, dtype=jnp.int32)[None, :] + pos_off_arr[:, None]
+        if pos_off_arr.ndim == 1
+        else jnp.arange(L, dtype=jnp.int32) + pos_off_arr
+    )
+
     # Additive zero-init positional encoding (preserves legacy weights identically at step 0 of transfer)
     if "sensory.pos_embed.weight" in params:
         pos_tbl = params["sensory.pos_embed.weight"]
         max_p = pos_tbl.shape[0]
-        raw_pos = jnp.arange(L) + pos_offset
         # Do not alias position 0 with 1024, 2048, ... .  RoPE supplies
         # position information outside this learned-table training range.
-        pos_ids = jnp.clip(raw_pos, 0, max_p - 1)
-        in_table = (raw_pos < max_p).astype(pos_tbl.dtype)[:, None]
+        pos_ids = jnp.clip(sens_pos, 0, max_p - 1)
+        in_table = (sens_pos < max_p).astype(pos_tbl.dtype)[..., None]
         pos_enc = pos_tbl[pos_ids] * in_table
-        x = x + pos_enc[None, :, :].astype(x.dtype)
+        if pos_enc.ndim == 2:
+            pos_enc = pos_enc[None, :, :]
+        x = x + pos_enc.astype(x.dtype)
 
     h = rms_norm(x, params["sensory.norm_in.weight"])
     h_swiglu = swiglu(
@@ -541,7 +556,6 @@ def encode_sensory(
         v_s = jnp.swapaxes(v_s, 1, 2)  # [B, H, L, head_dim]
 
         if config is not None and getattr(config, "use_rope", True):
-            sens_pos = jnp.arange(L) + pos_offset
             q_s = apply_rope(q_s, sens_pos, theta=config.rope_theta)
             k_s = apply_rope(k_s, sens_pos, theta=config.rope_theta)
 
@@ -550,47 +564,56 @@ def encode_sensory(
             attn_mask=attn_mask,
             is_causal=is_causal,
             query_pos_offset=0,
+            chunk_size=256 if use_remat else 512,
+            use_remat=use_remat,
         )
         flux = flux + jnp.matmul(ctx, params["sensory.out_self.weight"].T)
 
     # Stacked extra sensory layers (if num_sensory_layers > 1)
     num_sens_layers = getattr(config, "num_sensory_layers", 1) if config is not None else 1
     if L > 1 and num_sens_layers > 1:
+        use_rope_extra = bool(config is not None and getattr(config, "use_rope", True))
+        rope_theta_extra = config.rope_theta if config is not None else 500000.0
+        use_swiglu_extra = getattr(config, "use_swiglu", True)
         for idx in range(num_sens_layers - 1):
             pfx = f"sensory_dnn.extra_layers.{idx}."
             if f"{pfx}norm1.weight" not in params:
                 pfx = f"sensory.extra_layers.{idx}."
             if f"{pfx}norm1.weight" in params:
-                h_l = rms_norm(flux, params[f"{pfx}norm1.weight"])
-                q_l = jnp.matmul(h_l, params[f"{pfx}q_proj.weight"].T).reshape(B, L, num_heads, head_dim)
-                q_l = jnp.swapaxes(q_l, 1, 2)
-                k_l = jnp.matmul(h_l, params[f"{pfx}k_proj.weight"].T).reshape(B, L, num_heads, head_dim)
-                k_l = jnp.swapaxes(k_l, 1, 2)
-                v_l = jnp.matmul(h_l, params[f"{pfx}v_proj.weight"].T).reshape(B, L, num_heads, head_dim)
-                v_l = jnp.swapaxes(v_l, 1, 2)
+                def _extra_layer(flx, _pfx=pfx):
+                    h_l = rms_norm(flx, params[f"{_pfx}norm1.weight"])
+                    q_l = jnp.matmul(h_l, params[f"{_pfx}q_proj.weight"].T).reshape(B, L, num_heads, head_dim)
+                    q_l = jnp.swapaxes(q_l, 1, 2)
+                    k_l = jnp.matmul(h_l, params[f"{_pfx}k_proj.weight"].T).reshape(B, L, num_heads, head_dim)
+                    k_l = jnp.swapaxes(k_l, 1, 2)
+                    v_l = jnp.matmul(h_l, params[f"{_pfx}v_proj.weight"].T).reshape(B, L, num_heads, head_dim)
+                    v_l = jnp.swapaxes(v_l, 1, 2)
 
-                if config is not None and getattr(config, "use_rope", True):
-                    sens_pos = jnp.arange(L) + pos_offset
-                    q_l = apply_rope(q_l, sens_pos, theta=config.rope_theta)
-                    k_l = apply_rope(k_l, sens_pos, theta=config.rope_theta)
+                    if use_rope_extra:
+                        q_l = apply_rope(q_l, sens_pos, theta=rope_theta_extra)
+                        k_l = apply_rope(k_l, sens_pos, theta=rope_theta_extra)
 
-                ctx_l = _chunked_mha_jax(
-                    q_l, k_l, v_l,
-                    attn_mask=attn_mask,
-                    is_causal=is_causal,
-                    query_pos_offset=0,
-                )
-                flux = flux + jnp.matmul(ctx_l, params[f"{pfx}out_proj.weight"].T)
+                    ctx_l = _chunked_mha_jax(
+                        q_l, k_l, v_l,
+                        attn_mask=attn_mask,
+                        is_causal=is_causal,
+                        query_pos_offset=0,
+                        chunk_size=256 if use_remat else 512,
+                        use_remat=use_remat,
+                    )
+                    flx = flx + jnp.matmul(ctx_l, params[f"{_pfx}out_proj.weight"].T)
 
-                h2 = rms_norm(flux, params[f"{pfx}norm2.weight"])
-                h2_swiglu = swiglu(
-                    h2,
-                    params[f"{pfx}swiglu.fc_gate.weight"],
-                    params[f"{pfx}swiglu.fc_val.weight"],
-                    params[f"{pfx}swiglu.fc_down.weight"],
-                    use_swiglu=getattr(config, "use_swiglu", True),
-                )
-                flux = flux + h2_swiglu
+                    h2 = rms_norm(flx, params[f"{_pfx}norm2.weight"])
+                    h2_swiglu = swiglu(
+                        h2,
+                        params[f"{_pfx}swiglu.fc_gate.weight"],
+                        params[f"{_pfx}swiglu.fc_val.weight"],
+                        params[f"{_pfx}swiglu.fc_down.weight"],
+                        use_swiglu=use_swiglu_extra,
+                    )
+                    return flx + h2_swiglu
+
+                flux = jax.checkpoint(_extra_layer)(flux) if use_remat else _extra_layer(flux)
         flux = rms_norm(flux, params["sensory.norm_out.weight"])
 
     k = jnp.matmul(flux, params["sensory.k_proj.weight"].T).reshape(B, L, num_heads, head_dim)
@@ -1168,7 +1191,7 @@ def training_rollout(
     pad_id: int = 0,
     repetition_penalty: float = 1.25,
     targets: Optional[jnp.ndarray] = None,
-    remat: bool = True,
+    remat: bool = False,
     persona_id: Optional[int] = None,
     feedback_is_shifted: bool = True,
     pure_teacher_forcing: Optional[bool] = None,
@@ -1243,6 +1266,7 @@ def training_rollout(
         return 0.5 * loss_tf + 0.5 * loss_delib
 
     target_dtype = params["sensory.embedding.weight"].dtype
+    use_remat = remat and (targets is not None)
 
     # 1. Sensory Ingestion (Multimodal Images, Audio, Perceptual Flux or Text)
     sensory_tokens_list = []
@@ -1263,7 +1287,7 @@ def training_rollout(
         if prompts.ndim == 2 and prompts.dtype in (jnp.int32, jnp.int64):
             txt_emb = w_emb[prompts]
             combined_emb = jnp.concatenate([vis_flux, txt_emb], axis=1)
-            sensory_flux, sensory_kv = encode_sensory(params, combined_emb, config=config, pos_offset=0)
+            sensory_flux, sensory_kv = encode_sensory(params, combined_emb, config=config, pos_offset=0, use_remat=use_remat)
             vis_mask = jnp.ones((B_vis, P_vis), dtype=jnp.float32)
             txt_mask = (prompts != pad_id).astype(jnp.float32)
             combined_mask = jnp.concatenate([vis_mask, txt_mask], axis=1)
@@ -1276,9 +1300,11 @@ def training_rollout(
                 jnp.sum(sensory_flux.astype(jnp.float32) * recency_weights[:, :, None], axis=1) / weight_sum
             ).astype(target_dtype)
             prompt_valid = (combined_mask > 0.0)[:, None, None, :]
+            has_valid_p = jnp.any(combined_mask > 0.0, axis=1)
+            resp_pos_offset = jnp.where(has_valid_p, last_valid_pos[:, 0].astype(jnp.int32) + 1, 0)
         else:
             combined_emb = jnp.concatenate([vis_flux, prompts], axis=1)
-            sensory_flux, sensory_kv = encode_sensory(params, combined_emb, config=config, pos_offset=0)
+            sensory_flux, sensory_kv = encode_sensory(params, combined_emb, config=config, pos_offset=0, use_remat=use_remat)
             total_prompt_L = combined_emb.shape[1]
             pos_idx = jnp.arange(total_prompt_L, dtype=jnp.float32)[None, :]
             recency_weights = jnp.exp(0.05 * (pos_idx - float(max(total_prompt_L - 1, 0))))
@@ -1287,12 +1313,15 @@ def training_rollout(
                 jnp.sum(sensory_flux.astype(jnp.float32) * recency_weights[:, :, None], axis=1) / weight_sum
             ).astype(target_dtype)
             prompt_valid = jnp.ones((B_vis, 1, 1, total_prompt_L), dtype=bool)
+            resp_pos_offset = total_prompt_L
         B = B_vis
     else:
         B, L = prompts.shape
         total_prompt_L = L
         prompt_valid = (prompts != pad_id)[:, None, None, :]
-        sensory_flux, sensory_kv = encode_sensory(params, prompts, config=config, pos_offset=0, attn_mask=prompt_valid)
+        sensory_flux, sensory_kv = encode_sensory(
+            params, prompts, config=config, pos_offset=0, attn_mask=prompt_valid, use_remat=use_remat
+        )
         mask_2d = (prompts != pad_id).astype(jnp.float32)  # [B, L]
         pos_idx = jnp.arange(L, dtype=jnp.float32)[None, :]  # [1, L]
         last_valid_pos = jnp.max(jnp.where(mask_2d > 0.0, pos_idx, 0.0), axis=1, keepdims=True)
@@ -1301,6 +1330,9 @@ def training_rollout(
         prompt_flux = (
             jnp.sum(sensory_flux.astype(jnp.float32) * recency_weights[:, :, None], axis=1) / weight_sum
         ).astype(target_dtype)
+        # Per-sample response position offset equals actual non-pad prompt length so right-padded SFT matches unpadded chat inference
+        has_valid_p = jnp.any(mask_2d > 0.0, axis=1)
+        resp_pos_offset = jnp.where(has_valid_p, last_valid_pos[:, 0].astype(jnp.int32) + 1, 0)
 
     num_shells = config.num_shells if config is not None else 32
     surface_dim = config.surface_dim if config is not None else 768
@@ -1417,10 +1449,37 @@ def training_rollout(
         safe_feed = jnp.maximum(prev_tokens, 0)
         valid_feed = (prev_tokens >= 0)[:, :, None].astype(target_dtype)
         target_valid = (prev_tokens >= 0)[:, None, None, :]  # [B, 1, 1, target_len]
-        # Mask invalid/dummy slot-0 (-100) keys inside causal sensory self-attention for exact decode parity
-        tf_flux, (tf_k, tf_v) = encode_sensory(
-            params, safe_feed, config=config, pos_offset=total_prompt_L, is_causal=True, attn_mask=target_valid
-        )
+        if feedback_tokens is None or (not feedback_is_shifted):
+            # Slot 0 is statically -100 (silence). Encoding safe_feed[:, 1:] with attn_mask=None
+            # prevents slot-0 contamination while preserving fused zero-HBM TPU dot_product_attention.
+            if target_len > 1:
+                tf_flux_tail, (tf_k_tail, tf_v_tail) = encode_sensory(
+                    params,
+                    safe_feed[:, 1:],
+                    config=config,
+                    pos_offset=resp_pos_offset + 1,
+                    is_causal=True,
+                    attn_mask=None,
+                    use_remat=use_remat,
+                )
+                tf_flux = jnp.concatenate([jnp.zeros((B, 1, surface_dim), dtype=tf_flux_tail.dtype), tf_flux_tail], axis=1)
+                tf_k = jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=tf_k_tail.dtype), tf_k_tail], axis=2)
+                tf_v = jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=tf_v_tail.dtype), tf_v_tail], axis=2)
+            else:
+                tf_flux = jnp.zeros((B, 1, surface_dim), dtype=target_dtype)
+                tf_k = jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype)
+                tf_v = jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype)
+        else:
+            # Shifted feedback (e.g. SFT / continuation chunks): mask invalid keys with rematted chunked MHA
+            tf_flux, (tf_k, tf_v) = encode_sensory(
+                params,
+                safe_feed,
+                config=config,
+                pos_offset=resp_pos_offset,
+                is_causal=True,
+                attn_mask=target_valid,
+                use_remat=use_remat,
+            )
         tf_flux = (tf_flux * valid_feed).astype(target_dtype)
 
         # Causal Key/Value Accumulation:
@@ -1581,7 +1640,7 @@ def training_rollout(
             tok_flux, (new_k, new_v), nxt_sens_k, nxt_sens_v = _encode_sensory_cached_step(
                 params,
                 tok_idx[:, None],
-                total_prompt_L + step_idx + 1,
+                resp_pos_offset + step_idx + 1,
                 sens_k_buf,
                 sens_v_buf,
                 sens_mask,
@@ -2118,12 +2177,19 @@ def _encode_sensory_cached_step(
     num_heads = config.num_heads if config is not None else 8
     head_dim = D // num_heads
 
+    pos_off_arr = jnp.asarray(pos_offset, dtype=jnp.int32)
+    rope_pos = pos_off_arr[:, None] if pos_off_arr.ndim == 1 else pos_off_arr
+
     if "sensory.pos_embed.weight" in params:
         pos_tbl = params["sensory.pos_embed.weight"]
         max_p = pos_tbl.shape[0]
-        pos_id = jnp.clip(pos_offset, 0, max_p - 1)
-        in_table = (pos_offset < max_p).astype(pos_tbl.dtype)
-        x = x + (pos_tbl[pos_id] * in_table)[None, None, :].astype(x.dtype)
+        pos_id = jnp.clip(pos_off_arr, 0, max_p - 1)
+        in_table = (pos_off_arr < max_p).astype(pos_tbl.dtype)
+        if pos_off_arr.ndim == 1:
+            pos_vec = (pos_tbl[pos_id] * in_table[:, None])[:, None, :]
+        else:
+            pos_vec = (pos_tbl[pos_id] * in_table)[None, None, :]
+        x = x + pos_vec.astype(x.dtype)
 
     h = rms_norm(x, params["sensory.norm_in.weight"])
     h_swiglu = swiglu(
@@ -2136,7 +2202,8 @@ def _encode_sensory_cached_step(
     flux = rms_norm(x + h_swiglu, params["sensory.norm_out.weight"])
     use_rope_cfg = bool(config is not None and getattr(config, "use_rope", True))
     rope_theta = config.rope_theta if config is not None else 500000.0
-    slot = jnp.clip(pos_offset if cache_slot is None else cache_slot, 0, sens_k_buf.shape[3] - 1)
+    slot_raw = pos_off_arr if cache_slot is None else jnp.asarray(cache_slot, dtype=jnp.int32)
+    slot = jnp.clip(slot_raw, 0, sens_k_buf.shape[3] - 1)
 
     if "sensory.out_self.weight" in params and getattr(config, "use_sensory_self_attn", True):
         h_ctx = rms_norm(flux, params["sensory.ctx_norm.weight"])
@@ -2144,8 +2211,8 @@ def _encode_sensory_cached_step(
         k_s = jnp.swapaxes(jnp.matmul(h_ctx, params["sensory.k_self.weight"].T).reshape(B, 1, num_heads, head_dim), 1, 2)
         v_s = jnp.swapaxes(jnp.matmul(h_ctx, params["sensory.v_self.weight"].T).reshape(B, 1, num_heads, head_dim), 1, 2)
         if use_rope_cfg:
-            q_s = apply_rope(q_s, pos_offset, theta=rope_theta)
-            k_s = apply_rope(k_s, pos_offset, theta=rope_theta)
+            q_s = apply_rope(q_s, rope_pos, theta=rope_theta)
+            k_s = apply_rope(k_s, rope_pos, theta=rope_theta)
         kb0 = lax.dynamic_update_slice(sens_k_buf[0], k_s.astype(sens_k_buf.dtype), (0, 0, slot, 0))
         vb0 = lax.dynamic_update_slice(sens_v_buf[0], v_s.astype(sens_v_buf.dtype), (0, 0, slot, 0))
         sens_k_buf = sens_k_buf.at[0].set(kb0)
@@ -2168,8 +2235,8 @@ def _encode_sensory_cached_step(
                 k_l = jnp.swapaxes(jnp.matmul(h_l, params[f"{pfx}k_proj.weight"].T).reshape(B, 1, num_heads, head_dim), 1, 2)
                 v_l = jnp.swapaxes(jnp.matmul(h_l, params[f"{pfx}v_proj.weight"].T).reshape(B, 1, num_heads, head_dim), 1, 2)
                 if use_rope_cfg:
-                    q_l = apply_rope(q_l, pos_offset, theta=rope_theta)
-                    k_l = apply_rope(k_l, pos_offset, theta=rope_theta)
+                    q_l = apply_rope(q_l, rope_pos, theta=rope_theta)
+                    k_l = apply_rope(k_l, rope_pos, theta=rope_theta)
                 kbi = lax.dynamic_update_slice(sens_k_buf[idx + 1], k_l.astype(sens_k_buf.dtype), (0, 0, slot, 0))
                 vbi = lax.dynamic_update_slice(sens_v_buf[idx + 1], v_l.astype(sens_v_buf.dtype), (0, 0, slot, 0))
                 sens_k_buf = sens_k_buf.at[idx + 1].set(kbi)
