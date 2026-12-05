@@ -2110,10 +2110,16 @@ class CerebroSpheroidV5(nn.Module):
 
         if prev_tokens is not None:
             safe_feedback = torch.clamp(prev_tokens, min=0)
-            tf_flux, (tf_keys, tf_values) = self.sensory_dnn(
-                safe_feedback, is_causal=True, pos_offset=prompt_pos_offset
-            )
             fb_valid_mask = prev_tokens >= 0
+            fb_len = safe_feedback.shape[1]
+            causal_2d = torch.tril(torch.ones((fb_len, fb_len), dtype=torch.bool, device=dev))
+            comb_mask = causal_2d.unsqueeze(0).unsqueeze(0) & fb_valid_mask.unsqueeze(1).unsqueeze(2)
+            row_has_any = comb_mask.any(dim=-1, keepdim=True)
+            diag_mask = torch.eye(fb_len, dtype=torch.bool, device=dev).unsqueeze(0).unsqueeze(0)
+            fb_attn_mask = torch.where(row_has_any, comb_mask, diag_mask)
+            tf_flux, (tf_keys, tf_values) = self.sensory_dnn(
+                safe_feedback, is_causal=True, pos_offset=prompt_pos_offset, attn_mask=fb_attn_mask
+            )
             tf_flux = tf_flux * fb_valid_mask.unsqueeze(-1).to(tf_flux.dtype)
         else:
             tf_flux = None

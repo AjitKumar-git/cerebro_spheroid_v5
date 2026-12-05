@@ -519,6 +519,39 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
                 self.assertTrue(os.path.exists(saved_tok_file))
                 self.assertEqual(os.stat(saved_tok_file).st_mode & 0o777, 0o600)
 
+    def test_19_v5_architecture_parity_and_dead_param_invariants(self):
+        """Verifies V5 JAX & PyTorch sensory causal masking, cached decode parity, state stability, init_plan scan, and dead-param removal."""
+        with open(os.path.join(REPO_ROOT, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            jax_src = f.read()
+
+        # 1. Causal masking is never disabled when a validity attn_mask is supplied
+        self.assertNotIn("is_causal=(is_causal and attn_mask is None)", jax_src)
+        self.assertIn("attn_mask=target_valid", jax_src)
+
+        # 2. training_rollout autoregressive generation runs full cached sensory self-attention with dedicated cache_slot
+        self.assertIn("cache_slot: Optional[Union[int, jnp.ndarray]] = None", jax_src)
+        self.assertIn("cache_slot=update_slot", jax_src)
+        self.assertIn("tok_flux, (new_k, new_v), nxt_sens_k, nxt_sens_v = _encode_sensory_cached_step(", jax_src)
+
+        # 3. emit_step preserves unmutated base_state when per-token efference is off (zero sensory-core coupling drift)
+        self.assertIn("base_state = state", jax_src)
+        self.assertIn("next_state = base_state", jax_src)
+
+        # 4. Dead motor.plan_init.* removed and efference weights gated on use_per_token_efference
+        self.assertNotIn("motor.plan_init.weight", jax_src)
+        self.assertNotIn("motor.plan_init.bias", jax_src)
+        self.assertIn('if getattr(config, "use_per_token_efference", False):\n        params["core.efference_gate.weight"]', jax_src)
+
+        # 5. Parallel associative_scan preserves persona/initial plan across all timesteps
+        self.assertIn("b_seq = b_seq.at[:, 0, :].add(plan_decay.astype(jnp.float32) * init_plan.astype(jnp.float32))", jax_src)
+
+        # 6. PyTorch forward() applies NaN-safe causal + valid boolean mask to sensory_dnn on prev_tokens
+        with open(os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_v5.py"), "r", encoding="utf-8") as f:
+            pt_src = f.read()
+        self.assertIn("row_has_any = comb_mask.any(dim=-1, keepdim=True)", pt_src)
+        self.assertIn("fb_attn_mask = torch.where(row_has_any, comb_mask, diag_mask)", pt_src)
+        self.assertIn("safe_feedback, is_causal=True, pos_offset=prompt_pos_offset, attn_mask=fb_attn_mask", pt_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -213,7 +213,6 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
         "core.w_radial_out": jax.random.normal(keys[10], (K - 1, r_dim, r_dim)) * (1.0 / math.sqrt(r_dim)),
         "core.shortcut_weight": jax.random.normal(keys[11], (T, s_dim, s_dim)) * (0.05 / math.sqrt(s_dim)),
         "core.shortcut_gate": jnp.zeros(T, dtype=jnp.float32),
-        "core.efference_gate.weight": jax.random.normal(keys[12], (s_dim, s_dim)) * (1.0 / math.sqrt(s_dim)),
 
         # 3. Premotor Motor Decoder with Affine-Tied Head
         "motor.phase_embed.weight": jax.random.normal(keys[13], (config.max_phase_steps, s_dim)) * 0.02,
@@ -234,8 +233,6 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
         "motor.norm_mid.weight": jnp.ones(s_dim, dtype=jnp.float32),
 
         # Recurrent Plan
-        "motor.plan_init.weight": jax.random.normal(keys[20], (s_dim, s_dim * 2)) * (1.0 / math.sqrt(s_dim * 2)),
-        "motor.plan_init.bias": jnp.zeros(s_dim, dtype=jnp.float32),
         "motor.plan_gate.weight": jax.random.normal(keys[21], (s_dim, s_dim * 2)) * (1.0 / math.sqrt(s_dim * 2)),
         "motor.plan_gate.bias": jnp.zeros(s_dim, dtype=jnp.float32),
         "motor.plan_update.weight": jax.random.normal(keys[22], (s_dim, s_dim * 2)) * (1.0 / math.sqrt(s_dim * 2)),
@@ -252,7 +249,6 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
         "motor.temporal_router.weight": jax.random.normal(keys[38], (3, s_dim)) * 0.01,
         "motor.temporal_router.bias": jnp.array([0.5, -0.8, 1.0], dtype=jnp.float32),
         "motor.temperature_scale": jnp.array(1.0, dtype=jnp.float32),
-        "motor.efference_proj.weight": jax.random.normal(keys[23], (s_dim, s_dim)) * (1.0 / math.sqrt(s_dim)),
         "motor.refractory_decay": jnp.array(0.75, dtype=jnp.float32),
         "motor.refractory_strength": jnp.array(1.2, dtype=jnp.float32),
 
@@ -260,6 +256,11 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
         "motor.persona_embeddings": jax.random.normal(keys[37], (4, s_dim)) * 0.05,
         "motor.persona_scale": jnp.array(0.5, dtype=jnp.float32),
     }
+
+    # Optional per-token motor efference feedback projections (only initialized when enabled)
+    if getattr(config, "use_per_token_efference", False):
+        params["core.efference_gate.weight"] = jax.random.normal(keys[12], (s_dim, s_dim)) * (1.0 / math.sqrt(s_dim))
+        params["motor.efference_proj.weight"] = jax.random.normal(keys[23], (s_dim, s_dim)) * (1.0 / math.sqrt(s_dim))
 
     # Optional untied vocabulary output projection
     if not getattr(config, "use_tied_embeddings", True):
@@ -547,7 +548,7 @@ def encode_sensory(
         ctx = _chunked_mha_jax(
             q_s, k_s, v_s,
             attn_mask=attn_mask,
-            is_causal=(is_causal and attn_mask is None),
+            is_causal=is_causal,
             query_pos_offset=0,
         )
         flux = flux + jnp.matmul(ctx, params["sensory.out_self.weight"].T)
@@ -576,7 +577,7 @@ def encode_sensory(
                 ctx_l = _chunked_mha_jax(
                     q_l, k_l, v_l,
                     attn_mask=attn_mask,
-                    is_causal=(is_causal and attn_mask is None),
+                    is_causal=is_causal,
                     query_pos_offset=0,
                 )
                 flux = flux + jnp.matmul(ctx_l, params[f"{pfx}out_proj.weight"].T)
@@ -587,6 +588,7 @@ def encode_sensory(
                     params[f"{pfx}swiglu.fc_gate.weight"],
                     params[f"{pfx}swiglu.fc_val.weight"],
                     params[f"{pfx}swiglu.fc_down.weight"],
+                    use_swiglu=getattr(config, "use_swiglu", True),
                 )
                 flux = flux + h2_swiglu
         flux = rms_norm(flux, params["sensory.norm_out.weight"])
@@ -965,9 +967,10 @@ def emit_step(
     """Single motor emission step with affine-tied dictionary projection and progressive encephalization."""
     B, K, D = state.shape
     st_dtype = state.dtype
+    base_state = state
     if getattr(config, "use_sensory_core_coupling", False) and auditory_feedback is not None:
         rad_prof = (jnp.arange(1, K + 1, dtype=jnp.float32) / float(K))[None, :, None].astype(st_dtype)
-        coupled_s = state + (0.1 * auditory_feedback[:, None, :].astype(st_dtype) * rad_prof)
+        coupled_s = base_state + (0.1 * auditory_feedback[:, None, :].astype(st_dtype) * rad_prof)
         state = deliberate_step(params, coupled_s, buffers, config=config)
     core = state[:, 0, :]
     if K > 16:
@@ -1096,7 +1099,7 @@ def emit_step(
         adapted_logits, next_trace = raw_logits, None
 
     # 8. Vectorized Depth-Decayed Efference Update across all concentric shells (O(1) overhead)
-    if getattr(config, "use_per_token_efference", False):
+    if getattr(config, "use_per_token_efference", False) and ("motor.efference_proj.weight" in params) and ("core.efference_gate.weight" in params):
         efference = jnp.matmul(h, params["motor.efference_proj.weight"].T)
         eff_projected = jnp.matmul(jax.nn.silu(efference), params["core.efference_gate.weight"].T)
         eff_normed = rms_norm(eff_projected, params["core.radial_norm.weight"]).astype(st_dtype)
@@ -1115,7 +1118,9 @@ def emit_step(
             new_core = (0.85 * core + 0.15 * eff_normed).astype(st_dtype)
             next_state = state.at[:, 0, :].set(new_core)
     else:
-        next_state = state
+        # Preserve unmutated base_state when sensory-core coupling is used without per-token efference
+        # so autoregressive decode matches parallel teacher-forcing (zero multi-token state drift).
+        next_state = base_state
 
     if return_hidden:
         return adapted_logits, next_state, next_trace, next_plan, h
@@ -1411,7 +1416,11 @@ def training_rollout(
     if prev_tokens is not None:
         safe_feed = jnp.maximum(prev_tokens, 0)
         valid_feed = (prev_tokens >= 0)[:, :, None].astype(target_dtype)
-        tf_flux, (tf_k, tf_v) = encode_sensory(params, safe_feed, config=config, pos_offset=total_prompt_L, is_causal=True)
+        target_valid = (prev_tokens >= 0)[:, None, None, :]  # [B, 1, 1, target_len]
+        # Mask invalid/dummy slot-0 (-100) keys inside causal sensory self-attention for exact decode parity
+        tf_flux, (tf_k, tf_v) = encode_sensory(
+            params, safe_feed, config=config, pos_offset=total_prompt_L, is_causal=True, attn_mask=target_valid
+        )
         tf_flux = (tf_flux * valid_feed).astype(target_dtype)
 
         # Causal Key/Value Accumulation:
@@ -1419,7 +1428,6 @@ def training_rollout(
         causal_keys = jnp.concatenate([prompt_k, tf_k], axis=2)
         causal_values = jnp.concatenate([prompt_v, tf_v], axis=2)
 
-        target_valid = (prev_tokens >= 0)[:, None, None, :]  # [B, 1, 1, target_len]
         all_valid = jnp.concatenate([prompt_valid, target_valid], axis=-1)  # [B, 1, 1, total_prompt_L + target_len]
     else:
         causal_keys, causal_values = prompt_k, prompt_v
@@ -1499,10 +1507,14 @@ def training_rollout(
 
         return (nxt_s, nxt_t, nxt_p, nxt_thought), logits
 
-    # Autoregressive Generation Engine with Dynamic Causal KV Cache (when no targets or feedback provided)
+    # Autoregressive Generation Engine with Dynamic Causal Motor + Sensory KV Cache
     if targets is None and feedback_tokens is None:
+        num_sens_layers = max(1, int(getattr(config, "num_sensory_layers", 1))) if config is not None else 1
         init_k_buf = jnp.zeros((B, num_heads, target_len, head_dim), dtype=target_dtype)
         init_v_buf = jnp.zeros((B, num_heads, target_len, head_dim), dtype=target_dtype)
+        init_sens_k_buf = jnp.zeros((num_sens_layers, B, num_heads, target_len, head_dim), dtype=target_dtype)
+        init_sens_v_buf = jnp.zeros((num_sens_layers, B, num_heads, target_len, head_dim), dtype=target_dtype)
+        init_sens_valid = jnp.zeros((B, 1, 1, target_len), dtype=bool)
         # Align with prev_tokens: slot 0 is the step-0 silence placeholder (masked out)
         target_gen_valid = jnp.concatenate(
             [jnp.zeros((B, 1, 1, 1), dtype=bool), jnp.ones((B, 1, 1, max(0, target_len - 1)), dtype=bool)], axis=-1
@@ -1510,7 +1522,7 @@ def training_rollout(
         gen_valid = jnp.concatenate([prompt_valid, target_gen_valid], axis=-1)
 
         def _emit_gen(carry, step_idx):
-            cur_state, cur_trace, cur_plan, prev_thought, k_buf, v_buf, mode_th, mode_ac = carry
+            cur_state, cur_trace, cur_plan, prev_thought, k_buf, v_buf, sens_k_buf, sens_v_buf, sens_valid, mode_th, mode_ac = carry
             internal_feed = jnp.where(step_idx == 0, 0.0, prev_thought)
 
             cur_all_k = jnp.concatenate([prompt_k, k_buf], axis=2)
@@ -1562,26 +1574,61 @@ def training_rollout(
                     jnp.asarray(seed_token_id, dtype=tok_idx.dtype),
                     tok_idx,
                 )
-            tok_flux, (new_k, new_v) = encode_sensory(
-                params, tok_idx[:, None], config=config, pos_offset=total_prompt_L + step_idx + 1
+            # Insert at slot step_idx + 1 to align 1:1 with prev_tokens[1..] and run full cached sensory self-attention
+            update_slot = jnp.minimum(step_idx + 1, target_len - 1)
+            nxt_sens_valid = sens_valid.at[:, :, :, update_slot].set(True)
+            sens_mask = nxt_sens_valid & (jnp.arange(target_len, dtype=jnp.int32)[None, None, None, :] <= update_slot)
+            tok_flux, (new_k, new_v), nxt_sens_k, nxt_sens_v = _encode_sensory_cached_step(
+                params,
+                tok_idx[:, None],
+                total_prompt_L + step_idx + 1,
+                sens_k_buf,
+                sens_v_buf,
+                sens_mask,
+                config=config,
+                cache_slot=update_slot,
             )
             nxt_thought = lax.stop_gradient(tok_flux[:, 0, :]).astype(target_dtype)
             new_k = lax.stop_gradient(new_k).astype(target_dtype)
             new_v = lax.stop_gradient(new_v).astype(target_dtype)
+            nxt_sens_k = lax.stop_gradient(nxt_sens_k).astype(target_dtype)
+            nxt_sens_v = lax.stop_gradient(nxt_sens_v).astype(target_dtype)
 
-            # Insert at slot step_idx + 1 to align 1:1 with prev_tokens[1..]
-            update_slot = jnp.minimum(step_idx + 1, target_len - 1)
             nxt_k_buf = lax.dynamic_update_slice(k_buf, new_k, (0, 0, update_slot, 0))
             nxt_v_buf = lax.dynamic_update_slice(v_buf, new_v, (0, 0, update_slot, 0))
 
             nxt_mode_th = (mode_th | (tok_idx == th_start)) & (tok_idx != th_end)
             nxt_mode_ac = (mode_ac | (tok_idx == act_start)) & (tok_idx != act_end)
 
-            return (nxt_s.astype(target_dtype), nxt_t, nxt_p.astype(target_dtype), nxt_thought, nxt_k_buf, nxt_v_buf, nxt_mode_th, nxt_mode_ac), (logits, tok_idx)
+            return (
+                nxt_s.astype(target_dtype),
+                nxt_t,
+                nxt_p.astype(target_dtype),
+                nxt_thought,
+                nxt_k_buf,
+                nxt_v_buf,
+                nxt_sens_k,
+                nxt_sens_v,
+                nxt_sens_valid,
+                nxt_mode_th,
+                nxt_mode_ac,
+            ), (logits, tok_idx)
 
         _, (all_logits, all_toks) = lax.scan(
             _emit_gen,
-            (state, init_refractory, init_plan, init_thought, init_k_buf, init_v_buf, prompt_th_unclosed, prompt_ac_unclosed),
+            (
+                state,
+                init_refractory,
+                init_plan,
+                init_thought,
+                init_k_buf,
+                init_v_buf,
+                init_sens_k_buf,
+                init_sens_v_buf,
+                init_sens_valid,
+                prompt_th_unclosed,
+                prompt_ac_unclosed,
+            ),
             jnp.arange(target_len, dtype=jnp.int32),
         )
         if return_tokens:
@@ -1760,12 +1807,14 @@ def training_rollout(
         plan_decay = jnp.clip(params["motor.plan_decay"].astype(jnp.float32), 0.0, 0.92).astype(target_dtype)
         plan_write = params["motor.plan_write"].astype(target_dtype)
         plan_update_w_t = params["motor.plan_update.weight"].T
-        eff_proj_t = params["motor.efference_proj.weight"].T
-        eff_gate_t = params["core.efference_gate.weight"].T
+        eff_proj_w = params.get("motor.efference_proj.weight")
+        eff_gate_w = params.get("core.efference_gate.weight")
+        eff_proj_t = eff_proj_w.T if eff_proj_w is not None else None
+        eff_gate_t = eff_gate_w.T if eff_gate_w is not None else None
         radial_norm_w = params["core.radial_norm.weight"]
         use_plan = getattr(config, "use_plan", True)
         use_swiglu_motor = getattr(config, "use_swiglu", True)
-        use_per_tok_eff = getattr(config, "use_per_token_efference", False)
+        use_per_tok_eff = bool(getattr(config, "use_per_token_efference", False)) and (eff_proj_t is not None) and (eff_gate_t is not None)
 
         def _tf_motor_step(carry, xs):
             cur_state, cur_plan = carry
@@ -1841,6 +1890,8 @@ def training_rollout(
                 p_upd = jnp.matmul(plan_in, plan_update_w_t)
                 b_seq = (plan_write * p_gate * p_upd).astype(jnp.float32)
                 a_seq = jnp.broadcast_to(plan_decay.astype(jnp.float32), b_seq.shape)
+                # Fold plan_decay * init_plan into step 0 so associative_scan preserves persona/initial plan across all steps
+                b_seq = b_seq.at[:, 0, :].add(plan_decay.astype(jnp.float32) * init_plan.astype(jnp.float32))
 
                 def _assoc_op(left, right):
                     a1, b1 = left
@@ -2058,6 +2109,7 @@ def _encode_sensory_cached_step(
     sens_v_buf: jnp.ndarray,
     valid_mask: jnp.ndarray,
     config: Optional[ModelConfigV5] = None,
+    cache_slot: Optional[Union[int, jnp.ndarray]] = None,
 ) -> Tuple[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray, jnp.ndarray]:
     """Single-token sensory forward pass with causal KV cache over prior sensory tokens."""
     w_emb = params["sensory.embedding.weight"]
@@ -2084,7 +2136,7 @@ def _encode_sensory_cached_step(
     flux = rms_norm(x + h_swiglu, params["sensory.norm_out.weight"])
     use_rope_cfg = bool(config is not None and getattr(config, "use_rope", True))
     rope_theta = config.rope_theta if config is not None else 500000.0
-    slot = jnp.clip(pos_offset, 0, sens_k_buf.shape[3] - 1)
+    slot = jnp.clip(pos_offset if cache_slot is None else cache_slot, 0, sens_k_buf.shape[3] - 1)
 
     if "sensory.out_self.weight" in params and getattr(config, "use_sensory_self_attn", True):
         h_ctx = rms_norm(flux, params["sensory.ctx_norm.weight"])
@@ -2133,6 +2185,7 @@ def _encode_sensory_cached_step(
                     params[f"{pfx}swiglu.fc_gate.weight"],
                     params[f"{pfx}swiglu.fc_val.weight"],
                     params[f"{pfx}swiglu.fc_down.weight"],
+                    use_swiglu=getattr(config, "use_swiglu", True),
                 )
         flux = rms_norm(flux, params["sensory.norm_out.weight"])
 
