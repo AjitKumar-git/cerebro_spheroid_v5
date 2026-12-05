@@ -1047,8 +1047,9 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertIn("clear_v5_adapter_cache()", tpu_src)
         self.assertIn("clear_v5_adapter_cache()", sft_src)
 
-        # NCCL async error handling, GPU backend passed to should_auto_use_spmd, and SPMD-aware grad_accum scaling
+        # NCCL async error handling, dual-T4 P2P/IB guard, GPU backend passed to should_auto_use_spmd, and SPMD-aware grad_accum scaling
         self.assertIn('os.environ.setdefault("NCCL_ASYNC_ERROR_HANDLING", "1")', tpu_src)
+        self.assertIn('os.environ.setdefault("NCCL_P2P_DISABLE", "1")', tpu_src)
         self.assertIn("backend=backend", tpu_src)
         self.assertIn("args.grad_accum = max(1, eff_target // max(1, args.batch_size * spmd_dp))", tpu_src)
         self.assertIn("eff_batch_size = args.batch_size * spmd_dp * getattr(args, \"grad_accum\", 1)", tpu_src)

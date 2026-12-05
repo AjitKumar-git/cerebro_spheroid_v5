@@ -51,6 +51,24 @@ except Exception:
 # Configure non-blocking NCCL async error handling before JAX initialization on multi-GPU hosts
 os.environ.setdefault("NCCL_ASYNC_ERROR_HANDLING", "1")
 os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+if (
+    not os.environ.get("TPU_NAME")
+    and not os.environ.get("COLAB_TPU_ADDR")
+    and os.environ.get("PJRT_DEVICE", "").upper() != "TPU"
+    and shutil.which("nvidia-smi")
+):
+    try:
+        import subprocess as _subp
+        _gpu_out = _subp.check_output(
+            ["nvidia-smi", "-L"], stderr=_subp.DEVNULL, text=True, timeout=2.0
+        )
+        _t4_count = sum(1 for _ln in _gpu_out.splitlines() if "t4" in _ln.lower())
+        if _t4_count >= 2:
+            # Dual PCIe Tesla T4 nodes (no NVLink) can stall in NCCL Acquire clique unless P2P/IB are disabled
+            os.environ.setdefault("NCCL_P2P_DISABLE", "1")
+            os.environ.setdefault("NCCL_IB_DISABLE", "1")
+    except Exception:
+        pass
 
 # Claim TPU for JAX first before importing PyTorch so torch/torch_xla cannot steal TPU devices
 import jax
@@ -1863,7 +1881,7 @@ def main(args=None):
                 dummy_targets = np.zeros((grad_accum, spmd_bs, dummy_target_len), dtype=np.int32)
                 dummy_feedback = (
                     np.full((grad_accum, spmd_bs, dummy_target_len), dummy_fb_fill, dtype=np.int32)
-                    if (elastic_batcher is not None or is_pretrain_source)
+                    if (elastic_batcher is not None)
                     else None
                 )
                 dummy_weights = (
@@ -1876,7 +1894,7 @@ def main(args=None):
                 dummy_targets = np.zeros((spmd_bs, dummy_target_len), dtype=np.int32)
                 dummy_feedback = (
                     np.full((spmd_bs, dummy_target_len), dummy_fb_fill, dtype=np.int32)
-                    if (elastic_batcher is not None or is_pretrain_source)
+                    if (elastic_batcher is not None)
                     else None
                 )
                 dummy_weights = (
