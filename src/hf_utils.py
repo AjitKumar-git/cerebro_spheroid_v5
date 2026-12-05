@@ -54,7 +54,7 @@ def fetch_hf_token_from_website(url: Optional[str] = None, sync_token: Optional[
     import urllib.request
     import json
     try:
-        from src.cloud_sync import get_sync_token, DEFAULT_URL, _safe_urlopen
+        from src.cloud_sync import get_sync_token, DEFAULT_URL, DEFAULT_USER_AGENT, _safe_urlopen
         endpoint = url or DEFAULT_URL
         parsed = urllib.parse.urlparse(endpoint)
         if parsed.scheme not in ("https", "http") or not parsed.netloc:
@@ -69,12 +69,16 @@ def fetch_hf_token_from_website(url: Optional[str] = None, sync_token: Optional[
         req_url = f"{endpoint}?action=get_config&model=v5_small&device=backup_hf_token"
         req = urllib.request.Request(
             req_url,
-            headers={"Authorization": f"Bearer {token}", "User-Agent": "CerebroV5HFUtils/1.0"}
+            headers={"Authorization": f"Bearer {token}", "User-Agent": DEFAULT_USER_AGENT}
         )
         with _safe_urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            hf_tok = data.get("config", {}).get("dtype", "")
-            return _clean_token(hf_tok)
+            cfg = data.get("config", {})
+            if isinstance(cfg, dict) and cfg.get("device") in (None, "backup_hf_token"):
+                hf_tok = _clean_token(cfg.get("dtype", ""))
+                if hf_tok and hf_tok.lower() not in ("auto", "bfloat16", "float16", "float32", "fp16", "bf16", "fp32"):
+                    return hf_tok
+            return None
     except Exception:
         return None
 

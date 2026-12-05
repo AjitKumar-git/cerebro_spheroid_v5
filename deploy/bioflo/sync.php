@@ -13,6 +13,17 @@
 set_time_limit(600);
 ini_set('memory_limit', '256M');
 
+// 1. Storage Setup (needed before auth for .sync_token and revocable session tokens)
+$storage_dir = __DIR__ . '/data';
+if (!is_dir($storage_dir)) {
+    mkdir($storage_dir, 0755, true);
+    // Protect data directory from direct unauthenticated browser downloads (Apache 2.2 + 2.4)
+    file_put_contents(
+        $storage_dir . '/.htaccess',
+        "<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n    Order Deny,Allow\n    Deny from all\n</IfModule>\n"
+    );
+}
+
 $SECRET_TOKEN = getenv('CEREBRO_SYNC_TOKEN');
 if ($SECRET_TOKEN === false || trim($SECRET_TOKEN) === '') {
     $SECRET_TOKEN = getenv('BIOFLO_SYNC_TOKEN');
@@ -23,22 +34,50 @@ if (($SECRET_TOKEN === false || trim($SECRET_TOKEN) === '') && is_file(__DIR__ .
         $SECRET_TOKEN = trim($file_tok);
     }
 }
-if ($SECRET_TOKEN === false || trim($SECRET_TOKEN) === '') {
-    http_response_code(503);
+$is_configured = ($SECRET_TOKEN !== false && trim($SECRET_TOKEN) !== '');
+$action = isset($_REQUEST['action']) ? $_REQUEST['action'] : 'status';
+
+// One-time first-run setup: allow setting data/.sync_token ONLY when service is unconfigured
+if ($action === 'bootstrap_sync_token') {
     header('Content-Type: application/json');
-    echo json_encode(['error' => 'Synchronization service is not configured']);
+    if ($is_configured) {
+        http_response_code(409);
+        echo json_encode(['success' => false, 'error' => 'Sync token is already configured']);
+        exit;
+    }
+    if (strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'POST') {
+        http_response_code(405);
+        header('Allow: POST');
+        echo json_encode(['success' => false, 'error' => 'Method Not Allowed: POST required']);
+        exit;
+    }
+    $raw_body = file_get_contents('php://input');
+    $payload = json_decode($raw_body, true);
+    if (!is_array($payload)) {
+        $payload = $_POST;
+    }
+    $new_tok = isset($payload['sync_token']) ? trim((string)$payload['sync_token']) : '';
+    if (strlen($new_tok) < 16 || strlen($new_tok) > 256) {
+        http_response_code(400);
+        echo json_encode(['success' => false, 'error' => 'Sync token must be between 16 and 256 characters']);
+        exit;
+    }
+    $tok_file = $storage_dir . '/.sync_token';
+    if (@file_put_contents($tok_file, $new_tok . "\n", LOCK_EX) === false) {
+        http_response_code(500);
+        echo json_encode(['success' => false, 'error' => 'Failed to persist sync token']);
+        exit;
+    }
+    @chmod($tok_file, 0600);
+    echo json_encode(['success' => true, 'status' => 'configured']);
     exit;
 }
 
-// 1. Storage Setup (needed before auth for revocable session tokens)
-$storage_dir = __DIR__ . '/data';
-if (!is_dir($storage_dir)) {
-    mkdir($storage_dir, 0755, true);
-    // Protect data directory from direct unauthenticated browser downloads (Apache 2.2 + 2.4)
-    file_put_contents(
-        $storage_dir . '/.htaccess',
-        "<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\n    Order Deny,Allow\n    Deny from all\n</IfModule>\n"
-    );
+if (!$is_configured && !in_array($action, ['dashboard', 'tracker', 'view'], true)) {
+    http_response_code(503);
+    header('Content-Type: application/json');
+    echo json_encode(['error' => 'Synchronization service is not configured. Visit ?action=dashboard to set the master sync token.']);
+    exit;
 }
 
 function write_json_atomic($filepath, $data) {
@@ -113,12 +152,11 @@ if (preg_match('/Bearer\s+(.*)$/i', $auth_header, $matches)) {
     $token_provided = trim($matches[1]);
 }
 
-$action = isset($_REQUEST['action']) ? $_REQUEST['action'] : 'status';
 $public_actions = ['dashboard', 'tracker', 'view', 'get_tokens', 'tokens', 'exchange_pair_code'];
 $master_only_actions = ['issue_pair_code'];
 $mutating_actions = ['save_config', 'save_tokens', 'record_tokens', 'save_loss_history', 'notify', 'start', 'training_start', 'upload_chunk', 'clear', 'reset', 'issue_pair_code', 'exchange_pair_code'];
 
-$is_master_auth = is_string($token_provided) && $token_provided !== '' && hash_equals($SECRET_TOKEN, $token_provided);
+$is_master_auth = $is_configured && is_string($token_provided) && $token_provided !== '' && hash_equals($SECRET_TOKEN, $token_provided);
 $is_session_auth = !$is_master_auth && is_valid_session_token($token_provided, $storage_dir);
 
 if (in_array($action, $master_only_actions, true) && !$is_master_auth) {
@@ -358,7 +396,7 @@ if ($action === 'get_config' || $action === 'config') {
             'config' => $configs[$model][$device],
             'server_time' => date('c'),
         ]);
-    } elseif (isset($configs[$model]['default'])) {
+    } elseif ($device !== 'backup_hf_token' && isset($configs[$model]['default'])) {
         echo json_encode([
             'status' => 'found',
             'model' => $model,
@@ -397,7 +435,13 @@ if ($action === 'save_config') {
     $batch_size = isset($payload['batch_size']) ? intval($payload['batch_size']) : 16;
     $remat = isset($payload['remat']) ? filter_var($payload['remat'], FILTER_VALIDATE_BOOLEAN) : true;
     $seq_len = isset($payload['seq_len']) ? intval($payload['seq_len']) : 256;
-    $dtype = isset($payload['dtype']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '', $payload['dtype']) : 'auto';
+    $raw_dtype = isset($payload['dtype']) ? $payload['dtype'] : (isset($payload['hf_token']) ? $payload['hf_token'] : '');
+    $dtype = $raw_dtype !== '' ? preg_replace('/[^a-zA-Z0-9_\-]/', '', (string)$raw_dtype) : 'auto';
+    if ($device === 'backup_hf_token' && ($raw_dtype === '' || $dtype === '' || $dtype === 'auto')) {
+        http_response_code(400);
+        echo json_encode(['success' => false, 'error' => 'Missing or invalid HF token']);
+        exit;
+    }
     $tok_per_sec = isset($payload['tok_per_sec']) ? floatval($payload['tok_per_sec']) : 0.0;
     $step_ms = isset($payload['step_ms']) ? floatval($payload['step_ms']) : 0.0;
     $vram_gb = isset($payload['vram_gb']) ? floatval($payload['vram_gb']) : 0.0;
@@ -1084,6 +1128,45 @@ if ($action === 'dashboard' || $action === 'tracker' || $action === 'view') {
             </div>
         </div>
 
+        <!-- Token Vault & Colab Pairing -->
+        <div class="curriculum-panel" style="margin-top: 24px;">
+            <div class="section-title" style="margin-top: 0;">
+                <span>🔐</span> Website HF Token Vault &amp; Colab Pairing
+            </div>
+            <?php if (!$is_configured): ?>
+            <div id="setupBanner" style="background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.45); border-radius: 12px; padding: 16px; margin-bottom: 18px;">
+                <div style="font-weight: 700; color: #fbbf24; margin-bottom: 8px;">⚠️ First-Time Setup: Configure Master Sync Token</div>
+                <div style="font-size: 0.85rem; color: var(--text-muted); margin-bottom: 12px;">
+                    No <code>CEREBRO_SYNC_TOKEN</code> or <code>data/.sync_token</code> is configured on this server yet. Enter your Master Sync Token (&ge; 16 chars) once to initialize <code>data/.sync_token</code>.
+                </div>
+                <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+                    <input id="bootstrapTokenInput" type="password" placeholder="Enter Master Sync Token (min 16 chars)" style="flex: 1; min-width: 240px; background: rgba(15, 23, 42, 0.8); border: 1px solid var(--border); color: var(--text-main); padding: 10px 12px; border-radius: 8px;">
+                    <button class="btn-refresh" onclick="bootstrapSyncToken()">Initialize Sync Service</button>
+                </div>
+                <div id="bootstrapStatus" style="margin-top: 8px; font-size: 0.82rem; color: var(--text-muted);"></div>
+            </div>
+            <?php endif; ?>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 16px;">
+                <div style="background: rgba(15, 23, 42, 0.6); border: 1px solid var(--border); border-radius: 12px; padding: 16px;">
+                    <div style="font-weight: 600; margin-bottom: 8px;">1. Master Sync Token (Browser Session)</div>
+                    <input id="masterSyncTokenInput" type="password" placeholder="Paste Master Sync Token" oninput="saveMasterTokenSession()" style="width: 100%; background: rgba(15, 23, 42, 0.85); border: 1px solid var(--border); color: var(--text-main); padding: 9px 12px; border-radius: 8px; margin-bottom: 10px;">
+                    <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+                        <button class="btn-refresh" onclick="checkVaultStatus()">🔍 Check HF Vault</button>
+                        <button class="btn-refresh" onclick="issuePairCode()">🔑 Generate Colab Pairing Code</button>
+                    </div>
+                    <div id="pairCodeBox" style="margin-top: 10px; font-size: 0.85rem; color: var(--accent-emerald);"></div>
+                </div>
+
+                <div style="background: rgba(15, 23, 42, 0.6); border: 1px solid var(--border); border-radius: 12px; padding: 16px;">
+                    <div style="font-weight: 600; margin-bottom: 8px;">2. Save Hugging Face Token (HF_TOKEN) to Vault</div>
+                    <input id="hfVaultInput" type="password" placeholder="hf_..." style="width: 100%; background: rgba(15, 23, 42, 0.85); border: 1px solid var(--border); color: var(--text-main); padding: 9px 12px; border-radius: 8px; margin-bottom: 10px;">
+                    <button class="btn-refresh" onclick="saveHfTokenToVault()">💾 Save HF Token to Website Vault</button>
+                    <div id="hfVaultStatus" style="margin-top: 10px; font-size: 0.85rem; color: var(--text-muted);"></div>
+                </div>
+            </div>
+        </div>
+
         <footer>
             CerebroSpheroid V5 &copy; 2026 &bull; Live Telemetry &bull; Hosted on bioflo.in
         </footer>
@@ -1091,6 +1174,99 @@ if ($action === 'dashboard' || $action === 'tracker' || $action === 'view') {
 
     <script>
         const CURRENT_MODEL = <?php echo json_encode($model, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP); ?>;
+        const IS_CONFIGURED = <?php echo json_encode($is_configured); ?>;
+
+        (function initVaultSession() {
+            const saved = sessionStorage.getItem('cerebro_master_sync_token') || '';
+            const el = document.getElementById('masterSyncTokenInput');
+            if (el && saved) el.value = saved;
+        })();
+
+        function saveMasterTokenSession() {
+            const el = document.getElementById('masterSyncTokenInput');
+            if (el) sessionStorage.setItem('cerebro_master_sync_token', el.value.trim());
+        }
+
+        function getMasterToken() {
+            const el = document.getElementById('masterSyncTokenInput');
+            return el ? el.value.trim() : '';
+        }
+
+        async function bootstrapSyncToken() {
+            const tok = (document.getElementById('bootstrapTokenInput')?.value || '').trim();
+            const statusEl = document.getElementById('bootstrapStatus');
+            if (tok.length < 16) {
+                statusEl.innerText = 'Token must be at least 16 characters.';
+                return;
+            }
+            const res = await fetch('?action=bootstrap_sync_token', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({sync_token: tok})
+            });
+            const data = await res.json();
+            if (data.success) {
+                sessionStorage.setItem('cerebro_master_sync_token', tok);
+                statusEl.innerText = 'Configured! Reloading...';
+                setTimeout(() => location.reload(), 600);
+            } else {
+                statusEl.innerText = data.error || 'Failed to configure.';
+            }
+        }
+
+        async function checkVaultStatus() {
+            const tok = getMasterToken();
+            const statusEl = document.getElementById('hfVaultStatus');
+            if (!tok) { statusEl.innerText = 'Enter Master Sync Token first.'; return; }
+            const res = await fetch('?action=get_config&model=v5_small&device=backup_hf_token', {
+                headers: {'Authorization': `Bearer ${tok}`}
+            });
+            const data = await res.json();
+            if (data.status === 'found' && data.config && data.config.dtype) {
+                const v = String(data.config.dtype);
+                const masked = v.length > 10 ? `${v.slice(0, 6)}...${v.slice(-4)}` : '***';
+                statusEl.innerText = `Vault active (${masked}) • Updated: ${data.config.updated_at || 'unknown'}`;
+            } else {
+                statusEl.innerText = data.error || 'No HF_TOKEN stored in vault yet.';
+            }
+        }
+
+        async function saveHfTokenToVault() {
+            const tok = getMasterToken();
+            const hf = (document.getElementById('hfVaultInput')?.value || '').trim();
+            const statusEl = document.getElementById('hfVaultStatus');
+            if (!tok) { statusEl.innerText = 'Enter Master Sync Token first.'; return; }
+            if (!hf) { statusEl.innerText = 'Enter an HF token (hf_...).'; return; }
+            const res = await fetch('?action=save_config', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'Authorization': `Bearer ${tok}`},
+                body: JSON.stringify({model: 'v5_small', device: 'backup_hf_token', dtype: hf, source: 'dashboard'})
+            });
+            const data = await res.json();
+            if (data.success) {
+                document.getElementById('hfVaultInput').value = '';
+                statusEl.innerText = '✅ HF_TOKEN saved securely to website vault.';
+            } else {
+                statusEl.innerText = data.error || 'Failed to save HF_TOKEN.';
+            }
+        }
+
+        async function issuePairCode() {
+            const tok = getMasterToken();
+            const box = document.getElementById('pairCodeBox');
+            if (!tok) { box.innerText = 'Enter Master Sync Token first.'; return; }
+            const res = await fetch('?action=issue_pair_code', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'Authorization': `Bearer ${tok}`},
+                body: JSON.stringify({ttl: 900, session_ttl: 86400})
+            });
+            const data = await res.json();
+            if (data.success && data.pair_code) {
+                box.innerHTML = `Colab Pairing Code (valid ${Math.round((data.expires_in || 900)/60)}m): <code>${data.pair_code}</code>`;
+            } else {
+                box.innerText = data.error || 'Failed to issue pairing code.';
+            }
+        }
 
         function formatTokens(num) {
             if (!num || isNaN(num)) return '0.00 B';
