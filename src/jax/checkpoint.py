@@ -423,6 +423,8 @@ def adapt_and_load_checkpoint_weights(
         # Tied embedding projections
         ("motor_decoder.head.weight", "sensory.embedding.weight"),
         ("motor.head.weight", "sensory.embedding.weight"),
+        # Sensory extra layers prefix normalization (legacy sensory.extra_layers.* -> sensory_dnn.extra_layers.*)
+        ("sensory.extra_layers.", "sensory_dnn.extra_layers."),
         # General module prefixes (evaluated after specific prefixes above)
         ("sensory_dnn.", "sensory."),
         ("volumetric_core.", "core."),
@@ -433,10 +435,23 @@ def adapt_and_load_checkpoint_weights(
         v = _to_numpy(raw_v)
         target_k = raw_k
         if target_k not in target_params:
-            for old_p, new_p in key_translations:
-                if target_k.startswith(old_p):
-                    target_k = target_k.replace(old_p, new_p, 1)
-                    break
+            if target_k.startswith("mtp_heads."):
+                # PyTorch mtp_heads.{0..M-2}.{swiglu.fc_*,norm_out.weight,affine_scale} -> JAX motor.mtp.{1..M-1}.*
+                parts = target_k.split(".", 2)
+                if len(parts) == 3 and parts[1].isdigit():
+                    m_jax = int(parts[1]) + 1
+                    rest = parts[2]
+                    if rest.startswith("swiglu."):
+                        target_k = f"motor.mtp.{m_jax}.{rest[len('swiglu.'):]}"
+                    elif rest == "norm_out.weight":
+                        target_k = f"motor.mtp.{m_jax}.norm.weight"
+                    elif rest == "affine_scale":
+                        target_k = f"motor.mtp.{m_jax}.affine_scale"
+            if target_k not in target_params:
+                for old_p, new_p in key_translations:
+                    if target_k.startswith(old_p):
+                        target_k = target_k.replace(old_p, new_p, 1)
+                        break
 
         if target_k in target_params and target_k not in restored_keys:
             t_shape = target_params[target_k].shape
@@ -529,12 +544,13 @@ def adapt_and_load_checkpoint_weights(
     if "sensory.out_self.weight" in target_params and "sensory.out_self.weight" not in restored_keys:
         target_params["sensory.out_self.weight"] = jnp.zeros_like(target_params["sensory.out_self.weight"])
 
-    # Tri-head transferability: if checkpoint has motor.affine_scale, initialize tri-heads
+    # Tri-head transferability: missing tri-head modulators default to identity (1.0) because
+    # logits multiply affine_scale * affine_{think,act,answer}; copying base_affine would square affine_scale.
     if "motor.affine_scale" in target_params:
         base_affine = target_params["motor.affine_scale"]
         for tri_k in ("motor.affine_think", "motor.affine_act", "motor.affine_answer"):
             if tri_k in target_params and tri_k not in restored_keys:
-                target_params[tri_k] = base_affine
+                target_params[tri_k] = jnp.ones_like(base_affine)
                 restored_keys.add(tri_k)
 
     # Temporal Router transferability: canonical zero weight and [0.5, -0.8, 1.0] bias initialization

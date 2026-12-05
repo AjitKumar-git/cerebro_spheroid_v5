@@ -468,6 +468,7 @@ class VolumetricSpheroidCoreV5(nn.Module):
         use_sequential_cascade: bool = False,
         use_bidirectional_tracts: bool = False,
         use_sync_inward_cascade: bool = False,
+        use_per_token_efference: bool = False,
     ):
         super().__init__()
         self.num_shells = num_shells
@@ -479,6 +480,7 @@ class VolumetricSpheroidCoreV5(nn.Module):
         self.use_laminar_transport = use_laminar_transport
         self.use_sequential_cascade = use_sequential_cascade
         self.use_sync_inward_cascade = use_sync_inward_cascade
+        self.use_per_token_efference = use_per_token_efference
 
         # Mixture-of-Axonal-Tracts (MoT) dynamic routing gate
         if use_sparse_mot:
@@ -524,8 +526,8 @@ class VolumetricSpheroidCoreV5(nn.Module):
         self.shortcut_weight = nn.Parameter(torch.randn(num_shortcut_tracts, surface_dim, surface_dim) * (0.05 / math.sqrt(surface_dim)))
         self.shortcut_gate = nn.Parameter(torch.zeros(num_shortcut_tracts))
 
-        # Efference copy projection from motor area back into subcortical core (Shell 0)
-        self.efference_gate = nn.Linear(surface_dim, surface_dim, bias=False)
+        # Efference copy projection from motor area back into subcortical core (only when enabled, matching JAX)
+        self.efference_gate = nn.Linear(surface_dim, surface_dim, bias=False) if use_per_token_efference else None
         self.dropout = nn.Dropout(dropout)
 
         # Synchronous inward cascade connectors: M_k(x) = alpha_k * [beta_k * x + (1 - beta_k) * Phi_k(RMSNorm(x))]
@@ -749,16 +751,20 @@ class VolumetricSpheroidCoreV5(nn.Module):
         return state_next
 
     def step_efference_fast(self, state: torch.Tensor, efference: torch.Tensor) -> torch.Tensor:
-        """Vectorized depth-decayed efference feedback across all concentric shells."""
+        """Vectorized depth-decayed efference feedback across all concentric shells (exact JAX parity)."""
+        if self.efference_gate is None:
+            return state
         eff_projected = self.efference_gate(F.silu(efference))
         eff_normed = self.radial_norm(eff_projected).to(state.dtype)
         K = state.shape[1]
         if K > 1:
             gamma_0 = 0.15
             gamma_end = 0.02
-            decay_rate = math.exp(math.log(gamma_end / gamma_0) / float(K - 1))
-            gammas = gamma_0 * (decay_rate ** torch.arange(K, device=state.device, dtype=torch.float32))
-            gammas = gammas.view(1, K, 1).to(state.dtype)
+            decay_rate = math.exp(math.log(gamma_end / gamma_0) / float(max(K - 2, 1)))
+            gamma_vals = [gamma_0 * (decay_rate ** k) for k in range(K - 1)] + [0.0]
+            if K > 16:
+                gamma_vals[15] = 0.0
+            gammas = torch.tensor(gamma_vals, device=state.device, dtype=torch.float32).view(1, K, 1).to(state.dtype)
             return (1.0 - gammas) * state + gammas * eff_normed.unsqueeze(1)
         else:
             new_shell0 = 0.85 * state[:, 0, :] + 0.15 * eff_normed
@@ -766,6 +772,8 @@ class VolumetricSpheroidCoreV5(nn.Module):
 
     def inject_efference_copy(self, state: torch.Tensor, efference: torch.Tensor) -> torch.Tensor:
         """Injects motor efference copy directly into Shell 0 out-of-place."""
+        if self.efference_gate is None:
+            return state
         eff_projected = self.efference_gate(F.silu(efference)).unsqueeze(1)  # [B, 1, D]
         state_new = torch.cat([state[:, :1, :] + eff_projected, state[:, 1:, :]], dim=1)
         return state_new
@@ -865,6 +873,7 @@ class PremotorMotorDecoderV5(nn.Module):
         use_centralized_readout: bool = True,
         use_spectral_core_readout: bool = True,
         spectral_band_splits: Optional[Tuple[int, int, int]] = None,
+        use_parallel_plan_scan: bool = False,
     ):
         super().__init__()
         self.num_shells = num_shells
@@ -877,11 +886,13 @@ class PremotorMotorDecoderV5(nn.Module):
         self.use_plan = use_plan
         self.use_shell_tap = use_shell_tap
         self.use_rope = use_rope
+        self.rope_theta = rope_theta
         self.top_k_resonance = top_k_resonance
         self.use_tied_embeddings = use_tied_embeddings
         self.use_per_token_efference = use_per_token_efference
         self.use_centralized_readout = use_centralized_readout
         self.use_spectral_core_readout = use_spectral_core_readout
+        self.use_parallel_plan_scan = use_parallel_plan_scan
 
         if spectral_band_splits is not None and sum(spectral_band_splits) == surface_dim:
             self.spectral_band_splits = spectral_band_splits
@@ -948,7 +959,7 @@ class PremotorMotorDecoderV5(nn.Module):
                 self.temporal_router.weight.zero_()
                 self.temporal_router.bias.copy_(torch.tensor([0.5, -0.8, 1.0]))
             self.head = None
-            self.efference_proj = nn.Linear(surface_dim, surface_dim, bias=False)
+            self.efference_proj = nn.Linear(surface_dim, surface_dim, bias=False) if use_per_token_efference else None
             plan_in_dim = surface_dim * 2
         else:
             # Untied head mode (standalone output projection)
@@ -960,12 +971,11 @@ class PremotorMotorDecoderV5(nn.Module):
             self.affine_think = None
             self.affine_act = None
             self.affine_answer = None
-            self.efference_proj = nn.Linear(surface_dim * 2, surface_dim, bias=False)
+            self.efference_proj = nn.Linear(surface_dim * 2, surface_dim, bias=False) if use_per_token_efference else None
             plan_in_dim = surface_dim * 3
 
-        # Recurrent Executive Plan synthesis
+        # Recurrent Executive Plan synthesis (dead plan_init removed for exact JAX parity)
         if use_plan:
-            self.plan_init = nn.Linear(surface_dim * 2, surface_dim, bias=True)
             self.plan_gate = nn.Linear(plan_in_dim, surface_dim, bias=True)
             self.plan_update = nn.Linear(plan_in_dim, surface_dim, bias=False)
             self.plan_decay = nn.Parameter(torch.tensor(0.85))
@@ -1032,8 +1042,8 @@ class PremotorMotorDecoderV5(nn.Module):
 
         q = self.q_proj(motor_surface).view(B, T_q, self.num_heads, self.head_dim).transpose(1, 2)
         if self.use_rope:
-            q_att = apply_rope(q, self.rope_cos, self.rope_sin, offset=L_prompt + chunk_offset)
-            k_att = apply_rope(all_k, self.rope_cos, self.rope_sin, offset=0)
+            q_att = apply_rope(q, self.rope_cos, self.rope_sin, offset=L_prompt + chunk_offset, theta=self.rope_theta)
+            k_att = apply_rope(all_k, self.rope_cos, self.rope_sin, offset=0, theta=self.rope_theta)
         else:
             q_att, k_att = q, all_k
 
@@ -1159,9 +1169,9 @@ class PremotorMotorDecoderV5(nn.Module):
             q = self.q_proj(query_surface).view(B, self.num_heads, 1, self.head_dim)
 
             if self.use_rope:
-                q_offset = min(int(prompt_len_k + int(step_idx)), self.rope_cos.shape[0] - 1)
-                q_rot = apply_rope(q, self.rope_cos, self.rope_sin, offset=q_offset)
-                k_rot = apply_rope(keys, self.rope_cos, self.rope_sin, offset=0)
+                q_offset = int(prompt_len_k + int(step_idx))
+                q_rot = apply_rope(q, self.rope_cos, self.rope_sin, offset=q_offset, theta=self.rope_theta)
+                k_rot = apply_rope(keys, self.rope_cos, self.rope_sin, offset=0, theta=self.rope_theta)
             else:
                 q_rot, k_rot = q, keys
 
@@ -1207,7 +1217,8 @@ class PremotorMotorDecoderV5(nn.Module):
         else:
             shell_pool = torch.zeros_like(core)
 
-        # 4. Deep Motor Integration via SwiGLU
+        # 4. Deep Motor Integration via SwiGLU (exact parity with JAX emit_step for parallel & sequential plan modes)
+        use_par_plan = bool(getattr(self, "use_parallel_plan_scan", False)) and not bool(getattr(self, "use_per_token_efference", False))
         gate = torch.clamp(self.input_gate, -5.0, 5.0).to(motor_surface.dtype)
         fused_components = [
             motor_surface * gate[0],
@@ -1216,25 +1227,27 @@ class PremotorMotorDecoderV5(nn.Module):
             shell_pool * gate[3],
         ]
         if self.use_plan and plan is not None:
-            fused_components.append(plan * gate[4])
+            fused_components.append(torch.zeros_like(plan) if use_par_plan else (plan * gate[4]))
 
         fused = self.fused_norm(torch.cat(fused_components, dim=-1))
         if self.use_tied_embeddings:
-            h = self.norm_mid(self.motor_swiglu(fused))
+            h_pre = self.norm_mid(self.motor_swiglu(fused))
         else:
-            h = self.norm_mid(F.silu(self.fc_gate(fused)) * self.fc_val(fused))
-        h = self.dropout(h)
+            h_pre = self.norm_mid(F.silu(self.fc_gate(fused)) * self.fc_val(fused))
+        h_pre = self.dropout(h_pre)
 
         # 5. Premotor Recurrent Executive Plan Update
         if self.use_plan and plan is not None:
             phase_batch = p_scaled.unsqueeze(0).expand(B, -1)
-            plan_input = torch.cat([h, phase_batch], dim=-1)
+            plan_input = torch.cat([h_pre, phase_batch], dim=-1)
             p_gate = torch.sigmoid(self.plan_gate(plan_input))
             p_decay = torch.clamp(self.plan_decay.float(), 0.0, 0.92).to(motor_surface.dtype)
             p_update = self.plan_update(plan_input)
             next_plan = torch.clamp(p_decay * plan + self.plan_write.to(motor_surface.dtype) * p_gate * p_update, -50.0, 50.0)
+            h = self.norm_mid(h_pre + gate[4] * plan) if use_par_plan else h_pre
         else:
             next_plan = plan if plan is not None else torch.zeros(B, D, device=state.device, dtype=state.dtype)
+            h = h_pre
 
         # 6. Motor Verbalization Emission Head
         temp = torch.clamp(self.temperature_scale.float(), 0.1, 5.0).to(motor_surface.dtype)
@@ -1267,7 +1280,7 @@ class PremotorMotorDecoderV5(nn.Module):
         else:
             adapted_logits, next_trace = raw_logits, None
 
-        efference = self.efference_proj(h)
+        efference = self.efference_proj(h) if self.efference_proj is not None else torch.zeros_like(h)
         if return_hidden:
             return adapted_logits, efference, next_trace, next_plan, h
         return adapted_logits, efference, next_trace, next_plan
@@ -1286,9 +1299,9 @@ class PremotorMotorDecoderV5(nn.Module):
         """
         tau = temp if temp is not None else float(torch.clamp(self.temperature_scale, 0.1, 5.0).item())
         if self.use_tied_embeddings:
-            aff_th = self.affine_think if self.affine_think is not None else self.affine_scale
-            aff_ac = self.affine_act if self.affine_act is not None else self.affine_scale
-            aff_an = self.affine_answer if self.affine_answer is not None else self.affine_scale
+            aff_th = self.affine_scale * self.affine_think if self.affine_think is not None else self.affine_scale
+            aff_ac = self.affine_scale * self.affine_act if self.affine_act is not None else self.affine_scale
+            aff_an = self.affine_scale * self.affine_answer if self.affine_answer is not None else self.affine_scale
 
             h_think = (h * aff_th.to(h.dtype)) / tau
             h_act = (h * aff_ac.to(h.dtype)) / tau
@@ -1339,7 +1352,7 @@ class PremotorMotorDecoderV5(nn.Module):
         target_feedback: torch.Tensor,
         target_kv: Optional[Tuple[torch.Tensor, torch.Tensor]],
         tied_embedding_weight: torch.Tensor,
-        efference_gate: nn.Linear,
+        efference_gate: Optional[nn.Linear],
         radial_norm: RMSNorm,
         plan: Optional[torch.Tensor] = None,
         target_kv_mask: Optional[torch.Tensor] = None,
@@ -1349,6 +1362,7 @@ class PremotorMotorDecoderV5(nn.Module):
         surface_all: Optional[torch.Tensor] = None,
         shell_pool_all: Optional[torch.Tensor] = None,
         use_parallel_plan_scan: bool = False,
+        per_token_affine: Optional[torch.Tensor] = None,
     ) -> Union[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]], Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]]:
         """
         Vectorized Cross-Resonance + Exact Per-Token Core/Plan Motor Recurrence:
@@ -1440,6 +1454,9 @@ class PremotorMotorDecoderV5(nn.Module):
                 pd = torch.clamp(self.plan_decay.float(), 0.0, 0.92)
                 pw = self.plan_write.to(dt)
                 b_seq = (pw * p_gate * p_upd).float()
+                # Preserve initial/persona executive plan across all timesteps (exact JAX associative_scan parity)
+                if T_seq > 0:
+                    b_seq = torch.cat([b_seq[:, :1, :] + (pd * cur_plan.float()).unsqueeze(1), b_seq[:, 1:, :]], dim=1)
                 a_seq = pd.expand_as(b_seq).clone()
                 # Parallel Hillis-Steele associative scan over time (O(log2 T) depth)
                 stride = 1
@@ -1486,8 +1503,9 @@ class PremotorMotorDecoderV5(nn.Module):
             pw = self.plan_write.to(dt)
             w_down = self.motor_swiglu.fc_down.weight.to(dt)
             nw_mid = self.norm_mid.weight.float()
-            eff_w = self.efference_proj.weight.to(dt)
-            eg_w = efference_gate.weight.to(dt)
+            use_eff = getattr(self, "use_per_token_efference", False) and (self.efference_proj is not None) and (efference_gate is not None)
+            eff_w = self.efference_proj.weight.to(dt) if use_eff else torch.empty((0, 0), device=state.device, dtype=dt)
+            eg_w = efference_gate.weight.to(dt) if use_eff else torch.empty((0, 0), device=state.device, dtype=dt)
             rn_w = radial_norm.weight.float()
 
             block_size = 8
@@ -1495,7 +1513,6 @@ class PremotorMotorDecoderV5(nn.Module):
             compiled_fn = _get_compiled_motor_recur_block() if use_cuda_compile else _motor_recur_block
 
             h_chunks = []
-            use_eff = getattr(self, "use_per_token_efference", False)
             for cs in range(0, T_seq, block_size):
                 ce = min(cs + block_size, T_seq)
                 blk_fn = compiled_fn if (ce - cs == block_size) else _motor_recur_block
@@ -1540,7 +1557,7 @@ class PremotorMotorDecoderV5(nn.Module):
                 if self.use_plan and cur_plan is not None:
                     p_in = torch.cat([h_t, p_scaled[t].unsqueeze(0).expand(B, -1)], dim=-1)
                     cur_plan = torch.clamp(pd * cur_plan + pw * torch.sigmoid(self.plan_gate(p_in)) * self.plan_update(p_in), -50.0, 50.0)
-                if getattr(self, "use_per_token_efference", False):
+                if getattr(self, "use_per_token_efference", False) and self.efference_proj is not None and efference_gate is not None:
                     eff_proj = efference_gate(F.silu(self.efference_proj(h_t)))
                     eff_normed = radial_norm(eff_proj).to(dt)
                     cur_core = 0.85 * cur_core + 0.15 * eff_normed
@@ -1548,7 +1565,8 @@ class PremotorMotorDecoderV5(nn.Module):
 
         temp = torch.clamp(self.temperature_scale.float(), 0.1, 5.0).to(dt)
         if self.use_tied_embeddings:
-            H_scaled = (H * self.affine_scale.to(dt).view(1, 1, -1)) / temp
+            active_aff = per_token_affine.to(dt) if per_token_affine is not None else self.affine_scale.to(dt).view(1, 1, -1)
+            H_scaled = (H * active_aff) / temp
             logits = F.linear(H_scaled, tied_embedding_weight.to(dt))
         else:
             logits = self.head(H) / temp
@@ -1635,7 +1653,7 @@ class PremotorMotorDecoderV5(nn.Module):
         else:
             logits = self.head(h) / temp
 
-        efference = self.efference_proj(h)  # [B, T_chunk, surface_dim]
+        efference = self.efference_proj(h) if self.efference_proj is not None else torch.zeros_like(h)
         if return_hidden:
             return logits, efference, h, plan
         return logits, efference, plan
@@ -1703,6 +1721,7 @@ class CerebroSpheroidV5(nn.Module):
             use_sequential_cascade=getattr(self.config, "use_sequential_cascade", False),
             use_bidirectional_tracts=getattr(self.config, "use_bidirectional_tracts", False),
             use_sync_inward_cascade=getattr(self.config, "use_sync_inward_cascade", False),
+            use_per_token_efference=getattr(self.config, "use_per_token_efference", False),
         )
 
         # 3. Premotor Motor Decoder with Affine-Tied Head
@@ -1725,6 +1744,7 @@ class CerebroSpheroidV5(nn.Module):
             use_centralized_readout=getattr(self.config, "use_centralized_readout", True),
             use_spectral_core_readout=getattr(self.config, "use_spectral_core_readout", True),
             spectral_band_splits=getattr(self.config, "spectral_band_splits", None),
+            use_parallel_plan_scan=getattr(self.config, "use_parallel_plan_scan", False),
         )
 
         # 4. Deliberative Episodic Memory Probing (Subconscious sensory recall)
@@ -2051,7 +2071,8 @@ class CerebroSpheroidV5(nn.Module):
             prompt_pos_offset = prompts.shape[1]
             if prompts.dim() == 2:
                 prompt_valid_mask = (prompts != pad_id)
-                prompt_attn_mask = prompt_valid_mask.unsqueeze(1).unsqueeze(2)  # [B, 1, 1, L]
+                safe_p_valid = torch.where(prompt_valid_mask.any(dim=1, keepdim=True), prompt_valid_mask, torch.ones_like(prompt_valid_mask))
+                prompt_attn_mask = safe_p_valid.unsqueeze(1).unsqueeze(2)  # [B, 1, 1, L]
                 sensory_flux, sensory_kv = self.sensory_dnn(prompts, attn_mask=prompt_attn_mask)
                 mask = prompt_valid_mask.float()
                 prompt_centroid = self._recency_weighted_pool(sensory_flux, mask)
@@ -2178,6 +2199,41 @@ class CerebroSpheroidV5(nn.Module):
         has_mtp = len(self.mtp_heads) > 0 and targets is not None
         need_hidden = has_mtp or return_hidden_states
 
+        # Compute non-leaking tri-head per-token affine scale modulation (1:1 parity with JAX training_rollout)
+        per_token_affine = None
+        if (
+            self.motor_decoder.use_tied_embeddings
+            and self.motor_decoder.affine_scale is not None
+            and self.motor_decoder.affine_think is not None
+            and self.motor_decoder.affine_act is not None
+            and self.motor_decoder.affine_answer is not None
+        ):
+            th_start = getattr(self.config, "think_token_id", None) or 29
+            th_end = getattr(self.config, "think_end_token_id", None) or 30
+            act_start = getattr(self.config, "tool_token_id", None) or getattr(self.config, "act_token_id", None) or 31
+            act_end = getattr(self.config, "tool_end_token_id", None) or getattr(self.config, "act_end_token_id", None) or 32
+            aff_base = self.motor_decoder.affine_scale.to(state.dtype).view(1, 1, -1)
+            if prev_tokens is not None:
+                if prompts is not None and prompts.dim() == 2:
+                    prompt_th_unclosed = (prompts == th_start).sum(dim=-1) > (prompts == th_end).sum(dim=-1)
+                    prompt_ac_unclosed = (prompts == act_start).sum(dim=-1) > (prompts == act_end).sum(dim=-1)
+                else:
+                    prompt_th_unclosed = torch.zeros((B,), dtype=torch.bool, device=dev)
+                    prompt_ac_unclosed = torch.zeros((B,), dtype=torch.bool, device=dev)
+                th_depth = torch.cumsum((prev_tokens == th_start).int() - (prev_tokens == th_end).int(), dim=-1) + prompt_th_unclosed.unsqueeze(1).int()
+                ac_depth = torch.cumsum((prev_tokens == act_start).int() - (prev_tokens == act_end).int(), dim=-1) + prompt_ac_unclosed.unsqueeze(1).int()
+                in_th = th_depth > 0
+                in_ac = ac_depth > 0
+                in_an = (~in_th) & (~in_ac)
+                head_mod = (
+                    in_th.unsqueeze(-1).to(state.dtype) * self.motor_decoder.affine_think.to(state.dtype).view(1, 1, -1)
+                    + in_ac.unsqueeze(-1).to(state.dtype) * self.motor_decoder.affine_act.to(state.dtype).view(1, 1, -1)
+                    + in_an.unsqueeze(-1).to(state.dtype) * self.motor_decoder.affine_answer.to(state.dtype).view(1, 1, -1)
+                )
+                per_token_affine = aff_base * head_mod
+            else:
+                per_token_affine = aff_base * self.motor_decoder.affine_answer.to(state.dtype).view(1, 1, -1)
+
         if use_fast_tf:
             eff_core_all, surface_all, shell_pool_all = None, None, None
             if getattr(self.config, "use_sensory_core_coupling", False):
@@ -2228,6 +2284,7 @@ class CerebroSpheroidV5(nn.Module):
                     surface_all=surface_all,
                     shell_pool_all=shell_pool_all,
                     use_parallel_plan_scan=use_par_plan,
+                    per_token_affine=per_token_affine,
                 )
             else:
                 logits_stacked, state, plan = self.motor_decoder.forward_sequence(
@@ -2246,6 +2303,7 @@ class CerebroSpheroidV5(nn.Module):
                     surface_all=surface_all,
                     shell_pool_all=shell_pool_all,
                     use_parallel_plan_scan=use_par_plan,
+                    per_token_affine=per_token_affine,
                 )
                 H = None
         else:
@@ -2256,6 +2314,8 @@ class CerebroSpheroidV5(nn.Module):
             all_logits = []
             all_h = [] if need_hidden else None
             pred_loss_total = torch.tensor(0.0, device=dev)
+            use_core_coupling = bool(getattr(self.config, "use_sensory_core_coupling", False))
+            rad_prof_seq = radial_profile.to(state.dtype)
 
             for t in range(t_len):
                 if tf_flux is not None:
@@ -2293,9 +2353,20 @@ class CerebroSpheroidV5(nn.Module):
                     causal_kv = (tf_keys[:, :, : t + 1, :], tf_values[:, :, : t + 1, :])
                     causal_kv_mask = fb_valid_mask[:, : t + 1] if fb_valid_mask is not None else None
 
+                step_state = state
+                if use_core_coupling and auditory_in is not None:
+                    coupled_s = state + (0.1 * auditory_in.unsqueeze(1).to(state.dtype) * rad_prof_seq)
+                    step_state = self.volumetric_core.deliberate_step(coupled_s)
+
+                step_aff = (
+                    per_token_affine[:, t, :]
+                    if (per_token_affine is not None and per_token_affine.shape[1] > 1)
+                    else (per_token_affine[:, 0, :] if per_token_affine is not None else None)
+                )
+
                 if need_hidden:
                     logits, efference, refractory, plan, h_t = self.motor_decoder(
-                        state=state,
+                        state=step_state,
                         sensory_kv=sensory_kv,
                         tied_embedding_weight=tied_w,
                         plan=plan,
@@ -2307,11 +2378,12 @@ class CerebroSpheroidV5(nn.Module):
                         causal_kv_mask=causal_kv_mask,
                         prompt_valid_mask=prompt_valid_mask,
                         return_hidden=True,
+                        affine_scale_override=step_aff,
                     )
                     all_h.append(h_t)
                 else:
                     logits, efference, refractory, plan = self.motor_decoder(
-                        state=state,
+                        state=step_state,
                         sensory_kv=sensory_kv,
                         tied_embedding_weight=tied_w,
                         plan=plan,
@@ -2323,6 +2395,7 @@ class CerebroSpheroidV5(nn.Module):
                         causal_kv_mask=causal_kv_mask,
                         prompt_valid_mask=prompt_valid_mask,
                         return_hidden=False,
+                        affine_scale_override=step_aff,
                     )
                 all_logits.append(logits)
 
@@ -2566,16 +2639,43 @@ class CerebroSpheroidV5(nn.Module):
         causal_mask_list = []
 
         L_prompt = sensory_kv[0].shape[2] if sensory_kv is not None else L
+        if prompt_valid_mask is not None:
+            p_pos_idx = torch.arange(prompt_valid_mask.shape[1], device=dev, dtype=torch.long).unsqueeze(0)
+            last_vp = torch.where(prompt_valid_mask, p_pos_idx, torch.zeros_like(p_pos_idx)).max(dim=1).values
+            prompt_pos_offset = torch.where(prompt_valid_mask.any(dim=1), last_vp + 1, torch.zeros_like(last_vp))
+        else:
+            prompt_pos_offset = L_prompt
 
         # Prepend silence/BOS slot 0 to match teacher-forcing layout (masked out from attention)
         dummy_pad = torch.zeros((B, 1), dtype=torch.long, device=dev)
-        _, (sil_k, sil_v) = self.sensory_dnn(dummy_pad, pos_offset=L_prompt, is_causal=True)
+        _, (sil_k, sil_v) = self.sensory_dnn(dummy_pad, pos_offset=prompt_pos_offset, is_causal=True)
         causal_keys_list.append(sil_k)
         causal_values_list.append(sil_v)
         causal_mask_list.append(torch.zeros((B, 1), dtype=torch.bool, device=dev))
 
         finished = torch.zeros(B, dtype=torch.bool, device=dev)
         tied_w = self.sensory_dnn.embedding.weight
+        fb_history: Optional[torch.Tensor] = None
+        use_core_coupling = bool(getattr(self.config, "use_sensory_core_coupling", False))
+        rad_prof_gen = radial_profile.to(state.dtype)
+
+        th_start = getattr(self.config, "think_token_id", None) or 29
+        th_end = getattr(self.config, "think_end_token_id", None) or 30
+        act_start = getattr(self.config, "tool_token_id", None) or getattr(self.config, "act_token_id", None) or 31
+        act_end = getattr(self.config, "tool_end_token_id", None) or getattr(self.config, "act_end_token_id", None) or 32
+        if prompt_ids.dim() == 2 and prompt_ids.dtype in (torch.int32, torch.int64):
+            mode_th = (prompt_ids == th_start).sum(dim=-1) > (prompt_ids == th_end).sum(dim=-1)
+            mode_ac = (prompt_ids == act_start).sum(dim=-1) > (prompt_ids == act_end).sum(dim=-1)
+        else:
+            mode_th = torch.zeros((B,), dtype=torch.bool, device=dev)
+            mode_ac = torch.zeros((B,), dtype=torch.bool, device=dev)
+        has_tri_aff = (
+            self.motor_decoder.use_tied_embeddings
+            and self.motor_decoder.affine_scale is not None
+            and self.motor_decoder.affine_think is not None
+            and self.motor_decoder.affine_act is not None
+            and self.motor_decoder.affine_answer is not None
+        )
 
         stop_ids = tuple(
             int(s)
@@ -2589,8 +2689,26 @@ class CerebroSpheroidV5(nn.Module):
             causal_kv = (torch.cat(causal_keys_list, dim=2), torch.cat(causal_values_list, dim=2))
             causal_kv_mask = torch.cat(causal_mask_list, dim=1)
 
+            step_state = state
+            if use_core_coupling and auditory_in is not None:
+                coupled_s = state + (0.1 * auditory_in.unsqueeze(1).to(state.dtype) * rad_prof_gen)
+                step_state = self.volumetric_core.deliberate_step(coupled_s)
+
+            step_aff = None
+            if has_tri_aff:
+                head_mod = torch.where(
+                    mode_th.unsqueeze(-1),
+                    self.motor_decoder.affine_think.to(state.dtype).unsqueeze(0),
+                    torch.where(
+                        mode_ac.unsqueeze(-1),
+                        self.motor_decoder.affine_act.to(state.dtype).unsqueeze(0),
+                        self.motor_decoder.affine_answer.to(state.dtype).unsqueeze(0),
+                    ),
+                )
+                step_aff = self.motor_decoder.affine_scale.to(state.dtype).unsqueeze(0) * head_mod
+
             logits, efference, refractory, plan = self.motor_decoder(
-                state=state,
+                state=step_state,
                 sensory_kv=sensory_kv,
                 tied_embedding_weight=tied_w,
                 plan=plan,
@@ -2601,6 +2719,7 @@ class CerebroSpheroidV5(nn.Module):
                 causal_kv=causal_kv,
                 causal_kv_mask=causal_kv_mask,
                 prompt_valid_mask=prompt_valid_mask,
+                affine_scale_override=step_aff,
             )
 
             if t == 0 and seed_token_id is not None:
@@ -2628,13 +2747,19 @@ class CerebroSpheroidV5(nn.Module):
             generated_tokens.append(next_tok)
             flat_tok = next_tok.squeeze(-1)
 
-            # Thought re-afference & update causal KV buffer at position L_prompt + t + 1
-            prev_thought, (tok_k, tok_v) = self.sensory_dnn(
-                flat_tok, pos_offset=L_prompt + t + 1, is_causal=True
+            # Thought re-afference with full causal sensory self-attention + extra_layers (exact JAX parity)
+            tok_col = flat_tok.unsqueeze(1)
+            fb_history = tok_col if fb_history is None else torch.cat([fb_history, tok_col], dim=1)
+            prev_thought_seq, (tok_k_all, tok_v_all) = self.sensory_dnn(
+                fb_history, pos_offset=prompt_pos_offset + 1, is_causal=True
             )
-            causal_keys_list.append(tok_k)
-            causal_values_list.append(tok_v)
+            prev_thought = prev_thought_seq[:, -1, :]
+            causal_keys_list.append(tok_k_all[:, :, -1:, :])
+            causal_values_list.append(tok_v_all[:, :, -1:, :])
             causal_mask_list.append(torch.ones((B, 1), dtype=torch.bool, device=dev))
+
+            mode_th = (mode_th | (flat_tok == th_start)) & (flat_tok != th_end)
+            mode_ac = (mode_ac | (flat_tok == act_start)) & (flat_tok != act_end)
 
             for sid in stop_ids:
                 finished = finished | (flat_tok == sid)
@@ -2726,7 +2851,19 @@ class CerebroSpheroidV5(nn.Module):
         causal_mask_list: List[torch.Tensor] = []
         generated_tokens: List[torch.Tensor] = []
         tied_w = self.sensory_dnn.embedding.weight
-        eff_aff_ans = self.motor_decoder.affine_scale * self.motor_decoder.affine_answer if hasattr(self.motor_decoder, "affine_answer") else self.motor_decoder.affine_scale
+        th_start = getattr(self.config, "think_token_id", None) or 29
+        th_end = getattr(self.config, "think_end_token_id", None) or 30
+        act_start = getattr(self.config, "tool_token_id", None) or getattr(self.config, "act_token_id", None) or 31
+        act_end = getattr(self.config, "tool_end_token_id", None) or getattr(self.config, "act_end_token_id", None) or 32
+        mode_th = (bos.squeeze(-1) == th_start) & (bos.squeeze(-1) != th_end)
+        mode_ac = (bos.squeeze(-1) == act_start) & (bos.squeeze(-1) != act_end)
+        has_tri_aff = (
+            self.motor_decoder.use_tied_embeddings
+            and self.motor_decoder.affine_scale is not None
+            and self.motor_decoder.affine_think is not None
+            and self.motor_decoder.affine_act is not None
+            and self.motor_decoder.affine_answer is not None
+        )
         stop_ids = tuple(int(s) for s in (stop_token_ids if stop_token_ids is not None else (eos_token_id,)) if s is not None)
         finished = torch.zeros(B, dtype=torch.bool, device=dev)
         fb_history: Optional[torch.Tensor] = None
@@ -2742,6 +2879,19 @@ class CerebroSpheroidV5(nn.Module):
                 coupled_s = state + (0.1 * prev_thought.unsqueeze(1).to(state.dtype) * rad_prof_cpl)
                 step_state = self.volumetric_core.deliberate_step(coupled_s)
 
+            step_aff = None
+            if has_tri_aff:
+                head_mod = torch.where(
+                    mode_th.unsqueeze(-1),
+                    self.motor_decoder.affine_think.to(state.dtype).unsqueeze(0),
+                    torch.where(
+                        mode_ac.unsqueeze(-1),
+                        self.motor_decoder.affine_act.to(state.dtype).unsqueeze(0),
+                        self.motor_decoder.affine_answer.to(state.dtype).unsqueeze(0),
+                    ),
+                )
+                step_aff = self.motor_decoder.affine_scale.to(state.dtype).unsqueeze(0) * head_mod
+
             logits, efference, refractory, plan = self.motor_decoder(
                 state=step_state,
                 sensory_kv=sensory_kv,
@@ -2754,7 +2904,7 @@ class CerebroSpheroidV5(nn.Module):
                 causal_kv=causal_kv,
                 causal_kv_mask=causal_kv_mask,
                 prompt_valid_mask=prompt_valid_mask,
-                affine_scale_override=eff_aff_ans,
+                affine_scale_override=step_aff,
             )
 
             if t < L - 1:
@@ -2790,6 +2940,9 @@ class CerebroSpheroidV5(nn.Module):
             causal_keys_list.append(tok_k_all[:, :, -1:, :])
             causal_values_list.append(tok_v_all[:, :, -1:, :])
             causal_mask_list.append(torch.ones((B, 1), dtype=torch.bool, device=dev))
+
+            mode_th = (mode_th | (flat_tok == th_start)) & (flat_tok != th_end)
+            mode_ac = (mode_ac | (flat_tok == act_start)) & (flat_tok != act_end)
 
             if getattr(self.config, "use_per_token_efference", False):
                 state = self.volumetric_core.step_efference_fast(state, efference)
@@ -3491,6 +3644,40 @@ def _adapt_jax_state_to_torch(raw_state: Dict[str, Any], target_sd: Dict[str, to
                     mapped[f"volumetric_core.intra_shell_swiglu.{idx}.{proj_name}.weight"] = t[idx].transpose(-2, -1).contiguous()
                 continue
 
+        if k.startswith("core.sync_inward_phi.") and t.ndim == 3:
+            suffix = k.split(".")[-1]
+            proj_name = {"w_gate": "fc_gate", "w_val": "fc_val", "w_down": "fc_down"}.get(suffix)
+            if proj_name is not None:
+                for idx in range(t.shape[0]):
+                    mapped[f"volumetric_core.sync_inward_phi.{idx}.{proj_name}.weight"] = t[idx].transpose(-2, -1).contiguous()
+                continue
+
+        if k.startswith("perceptual."):
+            perc_map = {
+                "perceptual.norm_in.weight": "perceptual_projector.0.weight",
+                "perceptual.linear.weight": "perceptual_projector.1.weight",
+                "perceptual.swiglu.fc_gate.weight": "perceptual_projector.2.fc_gate.weight",
+                "perceptual.swiglu.fc_val.weight": "perceptual_projector.2.fc_val.weight",
+                "perceptual.swiglu.fc_down.weight": "perceptual_projector.2.fc_down.weight",
+                "perceptual.norm_out.weight": "perceptual_projector.3.weight",
+            }
+            if k in perc_map:
+                mapped[perc_map[k]] = t
+                continue
+
+        if k.startswith("motor.mtp."):
+            parts = k.split(".")
+            if len(parts) >= 4 and parts[2].isdigit():
+                m_idx = int(parts[2]) - 1
+                rest = ".".join(parts[3:])
+                if rest in ("fc_gate.weight", "fc_val.weight", "fc_down.weight"):
+                    mapped[f"mtp_heads.{m_idx}.swiglu.{rest}"] = t
+                elif rest == "norm.weight":
+                    mapped[f"mtp_heads.{m_idx}.norm_out.weight"] = t
+                else:
+                    mapped[f"mtp_heads.{m_idx}.{rest}"] = t
+                continue
+
         if k.startswith("sensory."):
             dst_k = "sensory_dnn." + k[len("sensory.") :]
         elif k.startswith("core."):
@@ -3516,7 +3703,7 @@ def _adapt_jax_state_to_torch(raw_state: Dict[str, Any], target_sd: Dict[str, to
         base_affine = mapped["motor_decoder.affine_scale"]
         for tri_k in ("motor_decoder.affine_think", "motor_decoder.affine_act", "motor_decoder.affine_answer"):
             if tri_k not in mapped:
-                mapped[tri_k] = base_affine.clone()
+                mapped[tri_k] = torch.ones_like(base_affine)
 
     return mapped
 
@@ -3539,7 +3726,7 @@ def load_v5_checkpoint_into_torch(
         base_affine = adapted["motor_decoder.affine_scale"]
         for tri_k in ("motor_decoder.affine_think", "motor_decoder.affine_act", "motor_decoder.affine_answer"):
             if tri_k not in adapted and tri_k in target_sd:
-                adapted[tri_k] = base_affine.clone()
+                adapted[tri_k] = torch.ones_like(base_affine)
 
     filtered: Dict[str, torch.Tensor] = {}
     skipped: List[str] = []

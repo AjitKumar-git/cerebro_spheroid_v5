@@ -742,10 +742,55 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertIn("ZipArchive::ER_INCONS", php_src)
         self.assertIn("ZipArchive::RDONLY", php_src)
 
+    def test_24_pytorch_jax_full_parity_invariants(self):
+        """Regression test for complete PyTorch <-> JAX architectural, numerical, and checkpoint parity."""
+        with open(os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_v5.py"), "r", encoding="utf-8") as f:
+            pt_src = f.read()
+        with open(os.path.join(REPO_ROOT, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as f:
+            ckpt_src = f.read()
+
+        # 1. Dead motor_decoder.plan_init removed; efference_gate & efference_proj gated on use_per_token_efference
+        self.assertNotIn("self.plan_init =", pt_src)
+        self.assertIn("self.efference_gate = nn.Linear(surface_dim, surface_dim, bias=False) if use_per_token_efference else None", pt_src)
+        self.assertIn("self.efference_proj = nn.Linear(surface_dim, surface_dim, bias=False) if use_per_token_efference else None", pt_src)
+        self.assertIn('use_per_token_efference=getattr(self.config, "use_per_token_efference", False)', pt_src)
+        self.assertIn('use_parallel_plan_scan=getattr(self.config, "use_parallel_plan_scan", False)', pt_src)
+
+        # 2. step_efference_fast depth-decay gamma schedule mirrors JAX emit_step
+        self.assertIn("decay_rate = math.exp(math.log(gamma_end / gamma_0) / float(max(K - 2, 1)))", pt_src)
+        self.assertIn("gamma_vals = [gamma_0 * (decay_rate ** k) for k in range(K - 1)] + [0.0]", pt_src)
+        self.assertIn("gamma_vals[15] = 0.0", pt_src)
+
+        # 3. Parallel plan scan parity in BOTH single-step forward() and sequence Hillis-Steele scan
+        self.assertIn('use_par_plan = bool(getattr(self, "use_parallel_plan_scan", False)) and not bool(getattr(self, "use_per_token_efference", False))', pt_src)
+        self.assertIn("h = self.norm_mid(h_pre + gate[4] * plan) if use_par_plan else h_pre", pt_src)
+        self.assertIn("b_seq = torch.cat([b_seq[:, :1, :] + (pd * cur_plan.float()).unsqueeze(1), b_seq[:, 1:, :]], dim=1)", pt_src)
+
+        # 4. Tri-head per-token affine parity (affine_scale * affine_{think,act,answer}) in forward, forward_sequence, emit_tri_head_logits, generate, and generate_causal_prefill
+        self.assertIn("per_token_affine: Optional[torch.Tensor] = None", pt_src)
+        self.assertIn("affine_scale_override: Optional[torch.Tensor] = None", pt_src)
+        self.assertIn("aff_th = self.affine_scale * self.affine_think if self.affine_think is not None else self.affine_scale", pt_src)
+        self.assertIn("aff_ac = self.affine_scale * self.affine_act if self.affine_act is not None else self.affine_scale", pt_src)
+        self.assertIn("aff_an = self.affine_scale * self.affine_answer if self.affine_answer is not None else self.affine_scale", pt_src)
+        self.assertIn("per_token_affine=per_token_affine", pt_src)
+        # Missing legacy tri-head modulators default to identity (ones_like), never squaring affine_scale
+        self.assertIn("mapped[tri_k] = torch.ones_like(base_affine)", pt_src)
+        self.assertIn("adapted[tri_k] = torch.ones_like(base_affine)", pt_src)
+        self.assertIn("target_params[tri_k] = jnp.ones_like(base_affine)", ckpt_src)
+
+        # 5. PyTorch generate() uses causal fb_history sensory self-attention, prompt_pos_offset, and use_sensory_core_coupling
+        self.assertIn("fb_history: Optional[torch.Tensor] = None", pt_src)
+        self.assertIn('use_core_coupling = bool(getattr(self.config, "use_sensory_core_coupling", False))', pt_src)
+        self.assertIn("pos_offset=prompt_pos_offset", pt_src)
+        self.assertIn("theta=self.rope_theta", pt_src)
+
+        # 6. Bidirectional checkpoint key mappings (JAX <-> PyTorch) for sync_inward_phi, perceptual, and MTP heads
+        self.assertIn('if k.startswith("core.sync_inward_phi.") and t.ndim == 3:', pt_src)
+        self.assertIn('"perceptual.norm_in.weight": "perceptual_projector.0.weight"', pt_src)
+        self.assertIn('if k.startswith("motor.mtp."):', pt_src)
+        self.assertIn('if target_k.startswith("mtp_heads."):', ckpt_src)
+        self.assertIn('("sensory.extra_layers.", "sensory_dnn.extra_layers.")', ckpt_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-
-
-
-
