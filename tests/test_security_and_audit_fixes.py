@@ -304,12 +304,12 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         # Reject file:// scheme
         self.assertIsNone(fetch_hf_token_from_website(url="file:///etc/passwd", sync_token="tok"))
 
-        # Short-circuit without network when sync_token is empty
+        # Gracefully returns None on network/empty vault response without sync_token
         with patch.dict(os.environ, {}, clear=True):
-            with patch("os.path.exists", return_value=False):
-                with patch("src.cloud_sync._safe_urlopen") as mock_open:
+            with patch("src.cloud_sync.get_sync_token", return_value=""):
+                with patch("src.cloud_sync._safe_urlopen", side_effect=OSError("offline")) as mock_open:
                     self.assertIsNone(fetch_hf_token_from_website())
-                    mock_open.assert_not_called()
+                    mock_open.assert_called_once()
 
         # Verify setup_hf_token populates HUGGINGFACE_HUB_TOKEN and does not print token characters
         buf = io.StringIO()

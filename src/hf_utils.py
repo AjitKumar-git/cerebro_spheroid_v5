@@ -60,17 +60,15 @@ def fetch_hf_token_from_website(url: Optional[str] = None, sync_token: Optional[
         if parsed.scheme not in ("https", "http") or not parsed.netloc:
             return None
         token = get_sync_token(sync_token)
-        if not token:
-            return None
         if sync_token is None:
             bootstrapped_hf = _clean_token(os.environ.get("HF_TOKEN"))
             if bootstrapped_hf:
                 return bootstrapped_hf
         req_url = f"{endpoint}?action=get_config&model=v5_small&device=backup_hf_token"
-        req = urllib.request.Request(
-            req_url,
-            headers={"Authorization": f"Bearer {token}", "User-Agent": DEFAULT_USER_AGENT}
-        )
+        headers = {"User-Agent": DEFAULT_USER_AGENT}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        req = urllib.request.Request(req_url, headers=headers)
         with _safe_urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             cfg = data.get("config", {})

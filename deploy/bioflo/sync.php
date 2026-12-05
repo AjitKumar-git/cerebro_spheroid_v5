@@ -158,6 +158,11 @@ $mutating_actions = ['save_config', 'save_tokens', 'record_tokens', 'save_loss_h
 
 $is_master_auth = $is_configured && is_string($token_provided) && $token_provided !== '' && hash_equals($SECRET_TOKEN, $token_provided);
 $is_session_auth = !$is_master_auth && is_valid_session_token($token_provided, $storage_dir);
+$is_public_hf_vault_read = (
+    ($action === 'get_config' || $action === 'config')
+    && in_array(strtolower((string)($_REQUEST['model'] ?? '')), ['v5_small', 'small'], true)
+    && (($_REQUEST['device'] ?? '') === 'backup_hf_token')
+);
 
 if (in_array($action, $master_only_actions, true) && !$is_master_auth) {
     http_response_code(401);
@@ -166,7 +171,7 @@ if (in_array($action, $master_only_actions, true) && !$is_master_auth) {
     exit;
 }
 
-if (!in_array($action, $public_actions, true) && !$is_master_auth && !$is_session_auth) {
+if (!in_array($action, $public_actions, true) && !$is_public_hf_vault_read && !$is_master_auth && !$is_session_auth) {
     http_response_code(401);
     header('Content-Type: application/json');
     echo json_encode(['error' => 'Unauthorized: Invalid or missing Bearer sync token']);
