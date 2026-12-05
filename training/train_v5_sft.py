@@ -153,7 +153,17 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--loss_floor", "--loss-floor", dest="loss_floor", type=float, default=0.40, help="Loss floor threshold for governor")
     parser.add_argument("--encephalization_warmup_steps", "--encephalization-warmup-steps", dest="encephalization_warmup_steps", type=int, default=1000, help="Steps to smoothly transition motor surface readout from core to outer mantle")
 
-    return parser.parse_args(args_list)
+    parsed = parser.parse_args(args_list)
+    raw_args = args_list if args_list is not None else sys.argv[1:]
+    parsed.remat_explicit = any(
+        arg == "--remat" or arg.startswith("--remat=")
+        for arg in raw_args
+    )
+    parsed.batch_size_explicit = any(
+        arg in ("--batch_size", "--batch-size") or arg.startswith(("--batch_size=", "--batch-size="))
+        for arg in raw_args
+    )
+    return parsed
 
 
 # Interactive test prompts for live generation probing during SFT
@@ -299,11 +309,21 @@ def main(args=None):
             prompt_len=args.prompt_len,
             max_batch_size=max_bs,
         )
-        args.batch_size = best_cfg["batch_size"]
+        if not getattr(args, "batch_size_explicit", False) or args.batch_size is None:
+            args.batch_size = best_cfg["batch_size"]
         if str(args.remat).lower() == "auto":
             remat_choice = bool(best_cfg["remat"])
+        elif not getattr(args, "remat_explicit", False) and bool(best_cfg.get("remat", False)):
+            remat_choice = True
         else:
             remat_choice = (str(args.remat).lower() == "true")
+        try:
+            from autotune.adapters.v5 import clear_v5_adapter_cache
+            clear_v5_adapter_cache()
+            jax.clear_caches()
+            gc.collect()
+        except Exception:
+            pass
         print(f"\n⚡ Applying Tuned Hyperparameters for SFT: batch_size={args.batch_size}, remat={remat_choice}")
         if "tok_per_sec" in best_cfg and best_cfg["tok_per_sec"] > 0:
             m_type = best_cfg.get("memory_type", "HBM" if is_tpu else "VRAM")
@@ -337,6 +357,7 @@ def main(args=None):
         initial_batch_size=args.batch_size,
         effective_batch_size=eff_batch_size,
         initial_grad_accum=args.grad_accum,
+        remat=remat_choice,
         min_batch_size=1,
         verbose=True,
     )

@@ -48,6 +48,10 @@ try:
 except Exception:
     pass
 
+# Configure non-blocking NCCL async error handling before JAX initialization on multi-GPU hosts
+os.environ.setdefault("NCCL_ASYNC_ERROR_HANDLING", "1")
+os.environ.setdefault("TORCH_NCCL_ASYNC_ERROR_HANDLING", "1")
+
 # Claim TPU for JAX first before importing PyTorch so torch/torch_xla cannot steal TPU devices
 import jax
 import jax.numpy as jnp
@@ -382,11 +386,11 @@ def parse_args(args_list=None):
     raw_args = args_list if args_list is not None else sys.argv[1:]
     parsed.local_steps_explicit = any(
         arg == "--local-steps" or arg == "--local_steps" or arg.startswith("--local-steps=") or arg.startswith("--local_steps=")
-        for arg in args_list
+        for arg in raw_args
     )
     parsed.remat_explicit = any(
         arg == "--remat" or arg.startswith("--remat=")
-        for arg in args_list
+        for arg in raw_args
     )
     parsed.batch_size_explicit = any(
         arg == "--batch-size" or arg == "--batch_size" or arg.startswith("--batch-size=") or arg.startswith("--batch_size=")
@@ -1246,8 +1250,19 @@ def main(args=None):
             args.batch_size = best_cfg["batch_size"]
         if remat_arg == "auto":
             remat_choice = bool(best_cfg["remat"])
+        elif not getattr(args, "remat_explicit", False) and bool(best_cfg.get("remat", False)):
+            remat_choice = True
+            print("   🛡️ [AutoTuner Remat Guard] Applying activation rematerialization (remat=True) verified by AutoTuner to prevent OOM.")
         else:
             remat_choice = (remat_arg == "true")
+        try:
+            from autotune.adapters.v5 import clear_v5_adapter_cache
+            clear_v5_adapter_cache()
+            jax.clear_caches()
+            import gc as _gc
+            _gc.collect()
+        except Exception:
+            pass
         print(f"\n⚡ Applying Tuned Hyperparameters: batch_size={args.batch_size}, remat={remat_choice}")
         if "tok_per_sec" in best_cfg and best_cfg["tok_per_sec"] > 0:
             m_type = best_cfg.get("memory_type", "HBM" if ("tpu" in dev_kind or "tpu" in backend.lower()) else "VRAM")
@@ -1256,7 +1271,8 @@ def main(args=None):
             sps = best_cfg.get("steps_per_sec", 0.0)
             sps_str = f"{sps:.2f} steps/s | " if sps and sps > 0 else ""
             print(f"⚡ Advisory Single-Device Benchmark Speed: {sps_str}{best_cfg['tok_per_sec']:,.0f} tok/s ({m_type}: {v_gb:.1f} GB, {v_pct:.1f}% utilization)")
-            print(f"   ℹ️ [Notice] Throughput is an advisory single-device micro-benchmark proxy. Production multi-device rate is governed by Multi-TPU Local-SGD execution.")
+            exec_desc = "Multi-GPU FSDP/SPMD" if ("gpu" in backend.lower() and num_devices > 1) else f"Multi-{backend} Local-SGD / SPMD"
+            print(f"   ℹ️ [Notice] Throughput is an advisory single-device micro-benchmark proxy. Production multi-device rate is governed by {exec_desc} execution.")
             if getattr(args, "context_curriculum", False):
                 print(f"   ℹ️ [Curriculum Notice] Benchmark measured initial stage ({args.seq_len} tokens). Worst-case memory ceiling was guarded at {worst_case_seq} tokens.")
     elif max_bs is not None:
@@ -1286,10 +1302,52 @@ def main(args=None):
         max_micro_tokens = 32768 if int(args.seq_len) >= 4096 else 65536
         print(f"🛡️ [HBM Safety Guard] Scaling micro batch size {old_bs} -> {args.batch_size} for sequence length {args.seq_len} (caps micro tokens at {args.batch_size * args.seq_len:,} <= {max_micro_tokens:,})")
 
+    # Resolve multi-accelerator parallelism topology (2D FSDP/SPMD vs Local-SGD) BEFORE batch scaling
+    # so effective batch size and grad_accum accurately account for FSDP data-parallel shard count.
+    multi_mode = getattr(args, "multi_tpu", "auto")
+    total_param_count_spmd = sum(int(np.prod(v.shape)) for v in params.values())
+    hw_dev_gb = 16.0
+    try:
+        if devices and hasattr(devices[0], "memory_stats"):
+            _dev_stats = devices[0].memory_stats()
+            if _dev_stats and _dev_stats.get("bytes_limit", 0) > 0:
+                hw_dev_gb = float(_dev_stats["bytes_limit"]) / (1024.0 ** 3)
+    except Exception:
+        pass
+    auto_spmd, auto_mp = should_auto_use_spmd(
+        total_param_count_spmd,
+        num_devices,
+        device_hbm_gb=hw_dev_gb,
+        backend=backend,
+    )
+    use_multi_tpu_spmd = (
+        (num_devices > 1)
+        and (args.optimizer in ("spheroid", "scmer"))
+        and (multi_mode in ("fsdp", "spmd") or (multi_mode == "auto" and auto_spmd))
+    )
+    use_multi_tpu_local_sgd = (
+        (num_devices > 1)
+        and (args.optimizer in ("spheroid", "scmer"))
+        and (not use_multi_tpu_spmd)
+        and (multi_mode != "single")
+    )
+    if num_devices > 1 and args.optimizer not in ("spheroid", "scmer"):
+        print(f"ℹ️ [Multi-Device Dispatch] Multi-device pmap Local-SGD / SPMD is specialized for the SCMER / Spheroid optimizer (polar NS-5 + spectral clamp). Running {args.optimizer.upper()} in standard single-accelerator JIT mode.")
+    eff_num_devices = num_devices if (use_multi_tpu_local_sgd or use_multi_tpu_spmd) else 1
+
+    spmd_mesh = None
+    spmd_fsdp_size = 1
+    spmd_mp_size = 1
+    if use_multi_tpu_spmd:
+        req_mp = 1 if multi_mode == "fsdp" else (int(args.mp_size) if int(getattr(args, "mp_size", 0)) > 0 else (auto_mp if multi_mode == "auto" else 0))
+        spmd_mesh = create_v5_mesh(devices=devices, mp_size=req_mp, config=config)
+        spmd_fsdp_size, spmd_mp_size = get_mesh_axis_sizes(spmd_mesh)
+    spmd_dp = spmd_fsdp_size if use_multi_tpu_spmd else 1
+
     # 7. Effective Batch Size & Target Token Budget Scheduling
     if getattr(args, "effective_batch_size_explicit", False) and args.effective_batch_size > 0:
         eff_target = args.effective_batch_size
-        if eff_target == 126:
+        if eff_target == 126 and spmd_dp == 1:
             if args.batch_size > 126:
                 args.batch_size = 126
                 args.grad_accum = 1
@@ -1299,13 +1357,16 @@ def main(args=None):
                 args.batch_size = 126
                 args.grad_accum = 1
         else:
-            if args.batch_size > eff_target:
-                args.batch_size = eff_target
-            args.grad_accum = max(1, eff_target // max(1, args.batch_size))
-        eff_bs = args.batch_size * args.grad_accum
-        print(f"⚡ [Batch Scaling] Target Effective Batch Size: {eff_bs} (Micro Batch: {args.batch_size} × Grad Accum: {args.grad_accum})")
+            if (args.batch_size * spmd_dp) > eff_target:
+                args.batch_size = max(1, eff_target // max(1, spmd_dp))
+            args.grad_accum = max(1, eff_target // max(1, args.batch_size * spmd_dp))
+        eff_bs = args.batch_size * spmd_dp * args.grad_accum
+        if spmd_dp > 1:
+            print(f"⚡ [Batch Scaling] Target Effective Batch Size: {eff_bs} (Micro Batch: {args.batch_size}/FSDP-shard × FSDP: {spmd_dp} × Grad Accum: {args.grad_accum})")
+        else:
+            print(f"⚡ [Batch Scaling] Target Effective Batch Size: {eff_bs} (Micro Batch: {args.batch_size} × Grad Accum: {args.grad_accum})")
 
-    eff_batch_size = args.batch_size * getattr(args, "grad_accum", 1)
+    eff_batch_size = args.batch_size * spmd_dp * getattr(args, "grad_accum", 1)
 
     # Honest token slot accounting:
     # In pretraining (RectifiedContiguousPretrainStreamer), prompts are 1 token (BOS seed)
@@ -1371,29 +1432,12 @@ def main(args=None):
     grad_accum = max(1, int(getattr(args, "grad_accum", 1)))
     oom_handler = TrainingOOMHandler(
         initial_batch_size=args.batch_size,
-        effective_batch_size=eff_batch_size,
+        effective_batch_size=max(1, eff_batch_size // max(1, spmd_dp)),
         initial_grad_accum=grad_accum,
         remat=remat_choice,
         min_batch_size=1,
         verbose=True,
     )
-    multi_mode = getattr(args, "multi_tpu", "auto")
-    total_param_count_spmd = sum(int(np.prod(v.shape)) for v in params.values())
-    auto_spmd, auto_mp = should_auto_use_spmd(total_param_count_spmd, num_devices)
-    use_multi_tpu_spmd = (
-        (num_devices > 1)
-        and (args.optimizer in ("spheroid", "scmer"))
-        and (multi_mode in ("fsdp", "spmd") or (multi_mode == "auto" and auto_spmd))
-    )
-    use_multi_tpu_local_sgd = (
-        (num_devices > 1)
-        and (args.optimizer in ("spheroid", "scmer"))
-        and (not use_multi_tpu_spmd)
-        and (multi_mode != "single")
-    )
-    if num_devices > 1 and args.optimizer not in ("spheroid", "scmer"):
-        print(f"ℹ️ [Multi-Device Dispatch] Multi-device pmap Local-SGD / SPMD is specialized for the SCMER / Spheroid optimizer (polar NS-5 + spectral clamp). Running {args.optimizer.upper()} in standard single-accelerator JIT mode.")
-    eff_num_devices = num_devices if (use_multi_tpu_local_sgd or use_multi_tpu_spmd) else 1
     base_local_steps = max(1, int(getattr(args, "local_steps", 4)))
     if use_multi_tpu_local_sgd and num_devices >= 8 and not getattr(args, "local_steps_explicit", False):
         base_local_steps = max(base_local_steps, 8)
@@ -1406,9 +1450,6 @@ def main(args=None):
     param_masks = None
 
     pmap_round_fn = None
-    spmd_mesh = None
-    spmd_fsdp_size = 1
-    spmd_mp_size = 1
     spmd_train_step_anneal = None
     spmd_train_step_frozen = None
     rep_params = None
@@ -1431,13 +1472,10 @@ def main(args=None):
         else:
             opt_state = init_spheroid_opt_state(params)
         if use_multi_tpu_spmd:
-            req_mp = 1 if multi_mode == "fsdp" else (int(args.mp_size) if int(getattr(args, "mp_size", 0)) > 0 else (auto_mp if multi_mode == "auto" else 0))
-            spmd_mesh = create_v5_mesh(devices=devices, mp_size=req_mp, config=config)
-            spmd_fsdp_size, spmd_mp_size = get_mesh_axis_sizes(spmd_mesh)
             mem_info = estimate_sharded_memory_summary(params, spmd_mesh)
             print(
-                f"🧩 [Multi-TPU 2D SPMD] Active Mesh: (fsdp={spmd_fsdp_size}, mp={spmd_mp_size}) across {num_devices} TPUs | "
-                f"Per-TPU Weights+Opt: {mem_info['per_device_mb']:.1f} MB (vs {mem_info['total_mb']:.1f} MB replicated) | "
+                f"🧩 [Multi-{backend} 2D SPMD] Active Mesh: (fsdp={spmd_fsdp_size}, mp={spmd_mp_size}) across {num_devices} devices | "
+                f"Per-Device Weights+Opt: {mem_info['per_device_mb']:.1f} MB (vs {mem_info['total_mb']:.1f} MB replicated) | "
                 f"Global Micro-Batch: {args.batch_size * spmd_fsdp_size} ({args.batch_size}/FSDP-shard) x GradAccum: {grad_accum}"
             )
             params = shard_params(params, spmd_mesh)
@@ -1812,53 +1850,104 @@ def main(args=None):
         return batch_tuple[0], batch_tuple[1], None, None
 
     # 10. XLA Ahead-Of-Time Compilation (non-mutating warmup matching real feedback signature)
-    print("\n⚡ Compiling XLA computation graph on TPU...")
+    print(f"\n⚡ Compiling XLA computation graph on {backend}...")
     t0_compile = time.time()
     dummy_prompt_len = 1 if is_pretrain_source else args.prompt_len
     dummy_target_len = args.total_window if is_pretrain_source else args.seq_len
     dummy_fb_fill = pad_id if is_pretrain_source else -100
     if use_multi_tpu_spmd:
-        spmd_bs = args.batch_size * spmd_fsdp_size
-        if grad_accum > 1:
-            dummy_prompts = np.zeros((grad_accum, spmd_bs, dummy_prompt_len), dtype=np.int32)
-            dummy_targets = np.zeros((grad_accum, spmd_bs, dummy_target_len), dtype=np.int32)
-            dummy_feedback = (
-                np.full((grad_accum, spmd_bs, dummy_target_len), dummy_fb_fill, dtype=np.int32)
-                if (elastic_batcher is not None or is_pretrain_source)
-                else None
-            )
-            dummy_weights = (
-                np.ones((grad_accum, spmd_bs, dummy_target_len), dtype=np.float32)
-                if is_pretrain_source
-                else None
-            )
-        else:
-            dummy_prompts = np.zeros((spmd_bs, dummy_prompt_len), dtype=np.int32)
-            dummy_targets = np.zeros((spmd_bs, dummy_target_len), dtype=np.int32)
-            dummy_feedback = (
-                np.full((spmd_bs, dummy_target_len), dummy_fb_fill, dtype=np.int32)
-                if (elastic_batcher is not None or is_pretrain_source)
-                else None
-            )
-            dummy_weights = (
-                np.ones((spmd_bs, dummy_target_len), dtype=np.float32)
-                if is_pretrain_source
-                else None
-            )
-        _warm_p, _warm_opt, initial_loss = spmd_train_step_anneal(
-            params,
-            opt_state,
-            dummy_prompts,
-            dummy_targets,
-            args.lr,
-            feedback_tokens=dummy_feedback,
-            sampling_p=args.min_sampling_p,
-            target_weights=dummy_weights,
-            use_donation=False,
-        )
-        jax.block_until_ready(initial_loss)
-        init_loss_val = float(initial_loss)
-        del _warm_p, _warm_opt
+        while True:
+            spmd_bs = args.batch_size * spmd_fsdp_size
+            if grad_accum > 1:
+                dummy_prompts = np.zeros((grad_accum, spmd_bs, dummy_prompt_len), dtype=np.int32)
+                dummy_targets = np.zeros((grad_accum, spmd_bs, dummy_target_len), dtype=np.int32)
+                dummy_feedback = (
+                    np.full((grad_accum, spmd_bs, dummy_target_len), dummy_fb_fill, dtype=np.int32)
+                    if (elastic_batcher is not None or is_pretrain_source)
+                    else None
+                )
+                dummy_weights = (
+                    np.ones((grad_accum, spmd_bs, dummy_target_len), dtype=np.float32)
+                    if is_pretrain_source
+                    else None
+                )
+            else:
+                dummy_prompts = np.zeros((spmd_bs, dummy_prompt_len), dtype=np.int32)
+                dummy_targets = np.zeros((spmd_bs, dummy_target_len), dtype=np.int32)
+                dummy_feedback = (
+                    np.full((spmd_bs, dummy_target_len), dummy_fb_fill, dtype=np.int32)
+                    if (elastic_batcher is not None or is_pretrain_source)
+                    else None
+                )
+                dummy_weights = (
+                    np.ones((spmd_bs, dummy_target_len), dtype=np.float32)
+                    if is_pretrain_source
+                    else None
+                )
+            try:
+                _warm_p, _warm_opt, initial_loss = spmd_train_step_anneal(
+                    params,
+                    opt_state,
+                    dummy_prompts,
+                    dummy_targets,
+                    args.lr,
+                    feedback_tokens=dummy_feedback,
+                    sampling_p=args.min_sampling_p,
+                    target_weights=dummy_weights,
+                    use_donation=False,
+                )
+                jax.block_until_ready(initial_loss)
+                init_loss_val = float(initial_loss)
+                del _warm_p, _warm_opt
+                break
+            except Exception as e_warm_spmd:
+                if not is_oom_error(e_warm_spmd) or (args.batch_size <= 1 and remat_choice):
+                    raise
+                args.batch_size, grad_accum = oom_handler.handle_oom(
+                    e_warm_spmd, step=0, current_remat=remat_choice
+                )
+                remat_choice = oom_handler.remat
+                oom_handler.update_streamer(elastic_batcher or local_streamer)
+                spmd_train_step_anneal = build_spmd_train_step_spheroid(
+                    config,
+                    buffers,
+                    spmd_mesh,
+                    params,
+                    opt_state,
+                    pad_id=pad_id,
+                    weight_decay=args.weight_decay,
+                    repetition_penalty=args.repetition_penalty,
+                    remat=remat_choice,
+                    grad_accum=grad_accum,
+                    deliberation_mode=args.deliberation_mode,
+                    param_masks=None,
+                    scmer_lambda=eff_scmer_lambda,
+                    scmer_subsample=eff_scmer_subsample,
+                    scmer_interval=eff_scmer_interval,
+                    scmer_margin=eff_scmer_margin,
+                    scmer_pair_samples=eff_scmer_pairs,
+                    donate=True,
+                )
+                spmd_train_step_frozen = build_spmd_train_step_spheroid(
+                    config,
+                    buffers,
+                    spmd_mesh,
+                    params,
+                    opt_state,
+                    pad_id=pad_id,
+                    weight_decay=args.weight_decay,
+                    repetition_penalty=args.repetition_penalty,
+                    remat=remat_choice,
+                    grad_accum=grad_accum,
+                    deliberation_mode=args.deliberation_mode,
+                    param_masks=param_masks,
+                    scmer_lambda=eff_scmer_lambda,
+                    scmer_subsample=eff_scmer_subsample,
+                    scmer_interval=eff_scmer_interval,
+                    scmer_margin=eff_scmer_margin,
+                    scmer_pair_samples=eff_scmer_pairs,
+                    donate=True,
+                ) if param_masks is not None else spmd_train_step_anneal
     elif use_multi_tpu_local_sgd:
         dummy_prompts = np.zeros((eff_num_devices, eff_local_steps, args.batch_size, dummy_prompt_len), dtype=np.int32)
         dummy_targets = np.zeros((eff_num_devices, eff_local_steps, args.batch_size, dummy_target_len), dtype=np.int32)
@@ -2204,12 +2293,14 @@ def main(args=None):
     # 11. High-Throughput Training Loop
     print("\n" + "=" * 80)
     print(f"🚀 Training {args.total_steps:,} Steps (Resuming Step {start_step:,})")
-    print(f"   • Batch Size       : {args.batch_size} per TPU")
-    if use_multi_tpu_local_sgd:
-        print(f"   • Multi-TPU Engine : Local-SGD ({eff_num_devices} TPUs x {eff_local_steps} local steps = +{step_stride} steps/round)")
+    print(f"   • Batch Size       : {args.batch_size} per {backend} shard")
+    if use_multi_tpu_spmd:
+        print(f"   • Multi-{backend} Engine: 2D SPMD (fsdp={spmd_fsdp_size}, mp={spmd_mp_size}, grad_accum={grad_accum})")
+    elif use_multi_tpu_local_sgd:
+        print(f"   • Multi-{backend} Engine: Local-SGD ({eff_num_devices} devices x {eff_local_steps} local steps = +{step_stride} steps/round)")
     print(f"   • Sequence Length  : {args.seq_len}")
     print(f"   • Deliberation Mode: {args.deliberation_mode} (Sampling P: {args.min_sampling_p})")
-    print(f"   • Async Checkpoint : 0ms TPU Pause (Latest: every {args.save_interval} steps)")
+    print(f"   • Async Checkpoint : 0ms {backend} Pause (Latest: every {args.save_interval} steps)")
     print("=" * 80 + "\n")
 
     def _next_batch():
@@ -2292,11 +2383,13 @@ def main(args=None):
         _multi_tpu_queue = _py_queue.Queue(maxsize=3)
         _multi_tpu_stop = _py_threading.Event()
 
+        _pmap_prefetch_device_put = ("TPU" in backend)
+
         def _multi_tpu_prefetch_worker():
             while not _multi_tpu_stop.is_set():
                 try:
                     q_a, r_a, fb_a, wt_a = _build_multi_tpu_round()
-                    if _pmap_batch_sharding is not None:
+                    if _pmap_prefetch_device_put and _pmap_batch_sharding is not None:
                         q_a = jax.device_put(q_a, _pmap_batch_sharding)
                         r_a = jax.device_put(r_a, _pmap_batch_sharding)
                         if fb_a is not None:
@@ -2325,7 +2418,15 @@ def main(args=None):
             item = _multi_tpu_queue.get()
             if isinstance(item, Exception):
                 raise item
-            return item
+            q_a, r_a, fb_a, wt_a = item
+            if ("TPU" not in backend) and (_pmap_batch_sharding is not None):
+                q_a = jax.device_put(q_a, _pmap_batch_sharding)
+                r_a = jax.device_put(r_a, _pmap_batch_sharding)
+                if fb_a is not None:
+                    fb_a = jax.device_put(fb_a, _pmap_batch_sharding)
+                if wt_a is not None:
+                    wt_a = jax.device_put(wt_a, _pmap_batch_sharding)
+            return q_a, r_a, fb_a, wt_a
         return _build_multi_tpu_round()
 
     def _next_spmd_batch():
@@ -3348,7 +3449,15 @@ def run_training(**kwargs):
         attr = k.replace("-", "_")
         if attr in ("effective_batch_size", "effective_batch"):
             args.effective_batch_size_explicit = True
-        if hasattr(args, attr):
+        elif attr == "batch_size":
+            args.batch_size_explicit = True
+        elif attr == "local_steps":
+            args.local_steps_explicit = True
+        elif attr == "remat":
+            args.remat_explicit = True
+        if attr == "remat":
+            setattr(args, "remat", str(v).lower())
+        elif hasattr(args, attr):
             setattr(args, attr, v)
         elif hasattr(args, k):
             setattr(args, k, v)

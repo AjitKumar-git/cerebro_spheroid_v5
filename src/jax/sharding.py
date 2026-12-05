@@ -422,10 +422,16 @@ def should_auto_use_spmd(
     total_params: int,
     num_devices: int,
     device_hbm_gb: float = 16.0,
+    backend: str = "tpu",
 ) -> Tuple[bool, int]:
     """
     Decides whether `--multi_tpu auto` should automatically switch from replicated Local-SGD
-    to sharded FSDP/SPMD based on estimated model+optimizer HBM vs single-TPU HBM.
+    to sharded FSDP/SPMD based on estimated model+optimizer memory vs single-accelerator memory
+    and accelerator backend.
+
+    On multi-GPU hosts (`backend` in gpu/cuda/rocm), single-controller FSDP SPMD (`jax.jit`)
+    is preferred over multi-thread `jax.pmap` Local-SGD so weights/optimizer states are sharded
+    across GPUs and per-device NCCL host-thread clique rendezvous stalls are avoided.
 
     Returns:
         (use_spmd: bool, recommended_mp_size: int)
@@ -434,6 +440,11 @@ def should_auto_use_spmd(
         return False, 1
     # Weight (2B bf16) + master_p (4B) + m/v (~6B) + workspace (~4B) ≈ 16 bytes/param replicated
     est_replicated_gb = (float(total_params) * 16.0) / (1024.0 ** 3)
+    if str(backend or "").lower() in ("gpu", "cuda", "rocm"):
+        mp = 2 if (est_replicated_gb > 0.90 * float(device_hbm_gb) and num_devices >= 4) else 1
+        if est_replicated_gb > 1.80 * float(device_hbm_gb) and num_devices >= 8:
+            mp = 4
+        return True, mp
     if est_replicated_gb > 0.45 * float(device_hbm_gb):
         # Very large model: shard across FSDP, and add MP when single-layer activations/vocab are huge
         mp = 2 if (est_replicated_gb > 0.90 * float(device_hbm_gb) and num_devices >= 4) else 1
@@ -441,3 +452,4 @@ def should_auto_use_spmd(
             mp = 4
         return True, mp
     return False, 1
+

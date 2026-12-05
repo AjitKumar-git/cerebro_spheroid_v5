@@ -1002,8 +1002,66 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertIn("safetensors", req_src)
         self.assertNotIn("\ntorch>=2.0.0\n", req_src)
 
+    def test_27_autotuner_remat_respect_and_multi_gpu_spmd_invariants(self):
+        """Regression test for T4/multi-GPU OOM & NCCL rendezvous fixes:
+        1) AutoTuner remat=True is honored unless --remat false was explicitly passed;
+        2) AutoTuner clears single-device VRAM/HBM caches after tuning;
+        3) Multi-GPU auto mode selects single-controller FSDP SPMD over pmap Local-SGD;
+        4) Batch scaling divides eff_target by spmd_fsdp_size before computing grad_accum.
+        """
+        import importlib.util
+
+        sharding_path = os.path.join(REPO_ROOT, "src", "jax", "sharding.py")
+        spec = importlib.util.spec_from_file_location("v5_sharding_gpu_unit", sharding_path)
+        sharding_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sharding_mod)
+
+        # 1. Multi-GPU (e.g. 2x Tesla T4 with v5_micro) automatically prefers FSDP SPMD; TPU behavior unchanged
+        use_gpu_spmd, gpu_mp = sharding_mod.should_auto_use_spmd(40_699_228, num_devices=2, device_hbm_gb=10.9, backend="GPU")
+        self.assertTrue(use_gpu_spmd)
+        self.assertEqual(gpu_mp, 1)
+        use_tpu_spmd, tpu_mp = sharding_mod.should_auto_use_spmd(40_699_228, num_devices=8, device_hbm_gb=16.0, backend="TPU")
+        self.assertFalse(use_tpu_spmd)
+        self.assertEqual(tpu_mp, 1)
+
+        # 2. Check trainer invariants (parsing remat_explicit from raw_args, honoring AutoTuner remat, clearing cache, SPMD batch scaling)
+        with open(os.path.join(REPO_ROOT, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            tpu_src = f.read()
+        with open(os.path.join(REPO_ROOT, "training", "train_v5_sft.py"), "r", encoding="utf-8") as f:
+            sft_src = f.read()
+        with open(os.path.join(REPO_ROOT, "autotune", "engine.py"), "r", encoding="utf-8") as f:
+            engine_src = f.read()
+
+        # parse_args / parse_sft_args inspect raw_args rather than crashing on args_list=None
+        self.assertIn("for arg in raw_args", tpu_src)
+        self.assertNotIn("for arg in args_list", tpu_src)
+        self.assertIn("parsed.remat_explicit", tpu_src)
+        self.assertIn("parsed.remat_explicit", sft_src)
+
+        # Non-explicit --remat honors AutoTuner remat=True in both trainers while keeping test_21 defaults
+        self.assertIn('elif not getattr(args, "remat_explicit", False) and bool(best_cfg.get("remat", False)):', tpu_src)
+        self.assertIn('elif not getattr(args, "remat_explicit", False) and bool(best_cfg.get("remat", False)):', sft_src)
+
+        # AutoTuner cache clearing runs after tuning
+        self.assertIn("clear_v5_adapter_cache()", engine_src)
+        self.assertIn("clear_v5_adapter_cache()", tpu_src)
+        self.assertIn("clear_v5_adapter_cache()", sft_src)
+
+        # NCCL async error handling, GPU backend passed to should_auto_use_spmd, and SPMD-aware grad_accum scaling
+        self.assertIn('os.environ.setdefault("NCCL_ASYNC_ERROR_HANDLING", "1")', tpu_src)
+        self.assertIn("backend=backend", tpu_src)
+        self.assertIn("args.grad_accum = max(1, eff_target // max(1, args.batch_size * spmd_dp))", tpu_src)
+        self.assertIn("eff_batch_size = args.batch_size * spmd_dp * getattr(args, \"grad_accum\", 1)", tpu_src)
+        self.assertIn('_pmap_prefetch_device_put = ("TPU" in backend)', tpu_src)
+        # Topology is resolved BEFORE Step 7 batch scaling
+        self.assertLess(
+            tpu_src.index("use_multi_tpu_spmd = ("),
+            tpu_src.index("# 7. Effective Batch Size & Target Token Budget Scheduling"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
 
 

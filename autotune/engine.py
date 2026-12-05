@@ -629,81 +629,99 @@ class AutoTuner:
             num_steps if num_steps is not None else (2 if (is_tpu or is_gpu) else 1)
         )
 
-        # Execution mode: Bisection vs Linear
-        if strategy == "bisection" and not is_custom_candidates:
-            results, best_config = self._tune_bisection(
-                preset=preset,
-                candidates=candidates,
-                runner=runner,
-                ladder=ladder,
-                dtype=dtype,
-                seq_len=seq_len,
-                prompt_len=prompt_len,
-                benchmark_steps=benchmark_steps,
-                obj_name=obj_name,
-                verbose=verbose,
-                mem_type=mem_type,
-                required_remat=True if require_remat else None,
-                **runner_kwargs,
-            )
-        else:
-            results = []
-            best_config = None
-            best_score = -1.0
-
-            for idx, c in enumerate(candidates, 1):
-                b = c["batch_size"]
-                r = c.get("remat", True)
-
-                # Smart branch pruning & plateau early-stopping
-                if ladder.should_skip(b, r):
-                    continue
-
-                if verbose:
-                    print(f"[{idx}/{len(candidates)}] Testing: Batch {b:3d} | Remat: {str(r):5s} ... ", end="", flush=True)
-
-                res = runner.run(
+        try:
+            # Execution mode: Bisection vs Linear
+            if strategy == "bisection" and not is_custom_candidates:
+                results, best_config = self._tune_bisection(
                     preset=preset,
-                    batch_size=b,
-                    remat=r,
-                    seq_len=seq_len,
-                    num_steps=benchmark_steps,
+                    candidates=candidates,
+                    runner=runner,
+                    ladder=ladder,
                     dtype=dtype,
+                    seq_len=seq_len,
                     prompt_len=prompt_len,
+                    benchmark_steps=benchmark_steps,
+                    obj_name=obj_name,
+                    verbose=verbose,
+                    mem_type=mem_type,
+                    required_remat=True if require_remat else None,
                     **runner_kwargs,
                 )
-                results.append(res)
-                ladder.record_result(
-                    b, r, res.get("status", "FAIL"), tok_per_sec=res.get("tok_per_sec", 0.0)
-                )
+            else:
+                results = []
+                best_config = None
+                best_score = -1.0
 
-                if res.get("status") == "PASS":
-                    tok_s = res.get("tok_per_sec", 0.0)
-                    steps_s = res.get("steps_per_sec", 0.0)
-                    m_gb = res.get("memory_gb", res.get("vram_gb", 0))
-                    m_pct = res.get("memory_utilization_pct", res.get("vram_utilization_pct", 0))
-                    loss_v = res.get("loss_reduction_per_sec", 0.0)
-                    loss_str = f" | dLoss/s: {loss_v:6.4f}" if loss_v > 0 else ""
+                for idx, c in enumerate(candidates, 1):
+                    b = c["batch_size"]
+                    r = c.get("remat", True)
+
+                    # Smart branch pruning & plateau early-stopping
+                    if ladder.should_skip(b, r):
+                        continue
 
                     if verbose:
-                        print(
-                            f"✓ {steps_s:5.2f} steps/s | {tok_s:8,.0f} tok/s | "
-                            f"{mem_type}: {m_gb:4.1f} GB ({m_pct:4.1f}%){loss_str} | Latency: {res.get('step_ms', 0):6.1f}ms"
-                        )
-                    score = score_benchmark_result(res, obj_name)
-                    if score > best_score:
-                        best_score = score
-                        best_config = res
-                else:
-                    if verbose:
-                        print(f"❌ {res.get('status')}")
+                        print(f"[{idx}/{len(candidates)}] Testing: Batch {b:3d} | Remat: {str(r):5s} ... ", end="", flush=True)
 
-                if ladder.stopped_due_to_plateau and verbose:
-                    print(
-                        f"🛑 [AutoTuner] Peak throughput reached ({ladder.peak_throughput:,.0f} tok/s at Batch {ladder.peak_batch}). "
-                        f"Early-stopping search ladder to save time."
+                    res = runner.run(
+                        preset=preset,
+                        batch_size=b,
+                        remat=r,
+                        seq_len=seq_len,
+                        num_steps=benchmark_steps,
+                        dtype=dtype,
+                        prompt_len=prompt_len,
+                        **runner_kwargs,
                     )
-                    break
+                    results.append(res)
+                    ladder.record_result(
+                        b, r, res.get("status", "FAIL"), tok_per_sec=res.get("tok_per_sec", 0.0)
+                    )
+
+                    if res.get("status") == "PASS":
+                        tok_s = res.get("tok_per_sec", 0.0)
+                        steps_s = res.get("steps_per_sec", 0.0)
+                        m_gb = res.get("memory_gb", res.get("vram_gb", 0))
+                        m_pct = res.get("memory_utilization_pct", res.get("vram_utilization_pct", 0))
+                        loss_v = res.get("loss_reduction_per_sec", 0.0)
+                        loss_str = f" | dLoss/s: {loss_v:6.4f}" if loss_v > 0 else ""
+
+                        if verbose:
+                            print(
+                                f"✓ {steps_s:5.2f} steps/s | {tok_s:8,.0f} tok/s | "
+                                f"{mem_type}: {m_gb:4.1f} GB ({m_pct:4.1f}%){loss_str} | Latency: {res.get('step_ms', 0):6.1f}ms"
+                            )
+                        score = score_benchmark_result(res, obj_name)
+                        if score > best_score:
+                            best_score = score
+                            best_config = res
+                    else:
+                        if verbose:
+                            print(f"❌ {res.get('status')}")
+
+                    if ladder.stopped_due_to_plateau and verbose:
+                        print(
+                            f"🛑 [AutoTuner] Peak throughput reached ({ladder.peak_throughput:,.0f} tok/s at Batch {ladder.peak_batch}). "
+                            f"Early-stopping search ladder to save time."
+                        )
+                        break
+        finally:
+            try:
+                from autotune.adapters.v5 import clear_v5_adapter_cache
+                clear_v5_adapter_cache()
+            except Exception:
+                pass
+            try:
+                import jax
+                if hasattr(jax, "clear_caches"):
+                    jax.clear_caches()
+            except Exception:
+                pass
+            try:
+                import gc
+                gc.collect()
+            except Exception:
+                pass
 
         if verbose:
             print("\n" + "=" * 92)
