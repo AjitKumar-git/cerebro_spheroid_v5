@@ -14,6 +14,23 @@ from .v5_model import (
     training_rollout,
     compute_manifold_diagnostics_jax,
     generate_text_jax,
+    build_fast_generate_fn,
+)
+
+from .sharding import (
+    create_v5_mesh,
+    resolve_valid_mp_size,
+    get_mesh_axis_sizes,
+    get_param_partition_tuple,
+    get_param_partition_spec,
+    build_param_sharding_tree,
+    build_opt_state_sharding_tree,
+    shard_params,
+    shard_opt_state,
+    shard_buffers,
+    unshard_to_host,
+    estimate_sharded_memory_summary,
+    should_auto_use_spmd,
 )
 
 from .spheroid_optimizer import (
@@ -22,6 +39,8 @@ from .spheroid_optimizer import (
     init_spheroid_opt_state,
     build_spheroid_train_engine,
     build_train_step_spheroid,
+    build_spmd_train_step_spheroid,
+    build_spmd_eval_step,
 )
 
 from .scmer_optimizer import (
@@ -56,11 +75,27 @@ __all__ = [
     "training_rollout",
     "compute_manifold_diagnostics_jax",
     "generate_text_jax",
+    "build_fast_generate_fn",
+    "create_v5_mesh",
+    "resolve_valid_mp_size",
+    "get_mesh_axis_sizes",
+    "get_param_partition_tuple",
+    "get_param_partition_spec",
+    "build_param_sharding_tree",
+    "build_opt_state_sharding_tree",
+    "shard_params",
+    "shard_opt_state",
+    "shard_buffers",
+    "unshard_to_host",
+    "estimate_sharded_memory_summary",
+    "should_auto_use_spmd",
     "zeropower_via_newtonschulz5_jax",
     "clamp_spectral_norm_jax",
     "init_spheroid_opt_state",
     "build_spheroid_train_engine",
     "build_train_step_spheroid",
+    "build_spmd_train_step_spheroid",
+    "build_spmd_eval_step",
     "save_jax_to_torch_pt",
     "load_torch_pt_to_jax",
     "adapt_and_load_checkpoint_weights",

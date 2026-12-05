@@ -85,7 +85,18 @@ from src.jax.spheroid_optimizer import (
     build_spheroid_train_engine,
     build_train_step_spheroid,
     build_pmap_local_sgd_step_spheroid,
+    build_spmd_train_step_spheroid,
+    build_spmd_eval_step,
     replicate_for_pmap,
+)
+from src.jax.sharding import (
+    create_v5_mesh,
+    get_mesh_axis_sizes,
+    shard_params,
+    shard_opt_state,
+    unshard_to_host,
+    estimate_sharded_memory_summary,
+    should_auto_use_spmd,
 )
 from src.jax.checkpoint import (
     save_jax_to_torch_pt,
@@ -222,7 +233,8 @@ def parse_args(args_list=None):
     parser.add_argument("--batch-size", "--batch_size", dest="batch_size", type=int, default=128, help="Per-device batch size (default: 128 for TPU v5e-1)")
     parser.add_argument("--max-batch-size", "--max_batch_size", dest="max_batch_size", type=int, default=None, help="Optional cap on auto-tuned per-TPU batch size (e.g., 64)")
     parser.add_argument("--grad-accum", "--grad_accum", dest="grad_accum", type=int, default=1, help="Gradient accumulation micro-steps per optimizer update")
-    parser.add_argument("--multi-tpu", "--multi_tpu", dest="multi_tpu", type=str, default="auto", choices=["auto", "local_sgd", "single"], help="Multi-TPU execution mode ('auto'/'local_sgd' uses all TPUs with 1 step per TPU)")
+    parser.add_argument("--multi-tpu", "--multi_tpu", dest="multi_tpu", type=str, default="auto", choices=["auto", "local_sgd", "fsdp", "spmd", "single"], help="Multi-TPU execution mode: 'auto' (local_sgd for small models, FSDP/SPMD for large models), 'local_sgd', 'fsdp' (ZeRO-3 weight+opt sharding), 'spmd' (2D FSDP x Tensor Parallel), or 'single'")
+    parser.add_argument("--mp-size", "--mp_size", dest="mp_size", type=int, default=0, help="Tensor/model-parallel shard count across 'mp' axis for --multi_tpu spmd (0=auto, 1=pure FSDP, 2/4/8=2D hybrid)")
     parser.add_argument("--local-steps", "--local_steps", dest="local_steps", type=int, default=2, help="Sequential local optimizer steps per TPU before pmean parameter merge (default: 2)")
     parser.add_argument("--seq-len", "--target_len", dest="seq_len", type=int, default=2048, help="Target response sequence length (default: 2048)")
     parser.add_argument("--target-seq-len", "--target_seq_len", dest="target_seq_len", type=int, default=None, help="Target sequence length to transition toward (e.g. 2048)")
@@ -1352,15 +1364,27 @@ def main(args=None):
         verbose=True,
     )
     multi_mode = getattr(args, "multi_tpu", "auto")
-    use_multi_tpu_local_sgd = (num_devices > 1) and (args.optimizer in ("spheroid", "scmer")) and (multi_mode != "single")
+    total_param_count_spmd = sum(int(np.prod(v.shape)) for v in params.values())
+    auto_spmd, auto_mp = should_auto_use_spmd(total_param_count_spmd, num_devices)
+    use_multi_tpu_spmd = (
+        (num_devices > 1)
+        and (args.optimizer in ("spheroid", "scmer"))
+        and (multi_mode in ("fsdp", "spmd") or (multi_mode == "auto" and auto_spmd))
+    )
+    use_multi_tpu_local_sgd = (
+        (num_devices > 1)
+        and (args.optimizer in ("spheroid", "scmer"))
+        and (not use_multi_tpu_spmd)
+        and (multi_mode != "single")
+    )
     if num_devices > 1 and args.optimizer not in ("spheroid", "scmer"):
-        print(f"ℹ️ [Multi-Device Dispatch] Multi-device pmap Local-SGD is specialized for the SCMER / Spheroid optimizer (polar NS-5 + spectral clamp). Running {args.optimizer.upper()} in standard single-accelerator JIT mode.")
-    eff_num_devices = num_devices if use_multi_tpu_local_sgd else 1
+        print(f"ℹ️ [Multi-Device Dispatch] Multi-device pmap Local-SGD / SPMD is specialized for the SCMER / Spheroid optimizer (polar NS-5 + spectral clamp). Running {args.optimizer.upper()} in standard single-accelerator JIT mode.")
+    eff_num_devices = num_devices if (use_multi_tpu_local_sgd or use_multi_tpu_spmd) else 1
     base_local_steps = max(1, int(getattr(args, "local_steps", 4)))
     if use_multi_tpu_local_sgd and num_devices >= 8 and not getattr(args, "local_steps_explicit", False):
         base_local_steps = max(base_local_steps, 8)
     eff_local_steps = max(1, base_local_steps * grad_accum) if use_multi_tpu_local_sgd else 1
-    step_stride = eff_num_devices * eff_local_steps
+    step_stride = (eff_num_devices * eff_local_steps) if use_multi_tpu_local_sgd else 1
 
     # Multi-TPU rounds select a single elastic bucket and bypass the async
     # prefetch wrapper, which otherwise mixes shapes within a pmap scan.
@@ -1368,6 +1392,11 @@ def main(args=None):
     param_masks = None
 
     pmap_round_fn = None
+    spmd_mesh = None
+    spmd_fsdp_size = 1
+    spmd_mp_size = 1
+    spmd_train_step_anneal = None
+    spmd_train_step_frozen = None
     rep_params = None
     rep_opt_state = None
     apply_opt_step_frozen = None
@@ -1387,7 +1416,60 @@ def main(args=None):
             opt_state = restore_spheroid_opt_state(discovered_ckpt, params)
         else:
             opt_state = init_spheroid_opt_state(params)
-        if use_multi_tpu_local_sgd:
+        if use_multi_tpu_spmd:
+            req_mp = 1 if multi_mode == "fsdp" else (int(args.mp_size) if int(getattr(args, "mp_size", 0)) > 0 else (auto_mp if multi_mode == "auto" else 0))
+            spmd_mesh = create_v5_mesh(devices=devices, mp_size=req_mp, config=config)
+            spmd_fsdp_size, spmd_mp_size = get_mesh_axis_sizes(spmd_mesh)
+            mem_info = estimate_sharded_memory_summary(params, spmd_mesh)
+            print(
+                f"🧩 [Multi-TPU 2D SPMD] Active Mesh: (fsdp={spmd_fsdp_size}, mp={spmd_mp_size}) across {num_devices} TPUs | "
+                f"Per-TPU Weights+Opt: {mem_info['per_device_mb']:.1f} MB (vs {mem_info['total_mb']:.1f} MB replicated) | "
+                f"Global Micro-Batch: {args.batch_size * spmd_fsdp_size} ({args.batch_size}/FSDP-shard) x GradAccum: {grad_accum}"
+            )
+            params = shard_params(params, spmd_mesh)
+            opt_state = shard_opt_state(opt_state, spmd_mesh)
+            spmd_train_step_anneal = build_spmd_train_step_spheroid(
+                config,
+                buffers,
+                spmd_mesh,
+                params,
+                opt_state,
+                pad_id=pad_id,
+                weight_decay=args.weight_decay,
+                repetition_penalty=args.repetition_penalty,
+                remat=remat_choice,
+                grad_accum=grad_accum,
+                deliberation_mode=args.deliberation_mode,
+                param_masks=None,
+                scmer_lambda=eff_scmer_lambda,
+                scmer_subsample=eff_scmer_subsample,
+                scmer_interval=eff_scmer_interval,
+                scmer_margin=eff_scmer_margin,
+                scmer_pair_samples=eff_scmer_pairs,
+                donate=True,
+            )
+            spmd_train_step_frozen = build_spmd_train_step_spheroid(
+                config,
+                buffers,
+                spmd_mesh,
+                params,
+                opt_state,
+                pad_id=pad_id,
+                weight_decay=args.weight_decay,
+                repetition_penalty=args.repetition_penalty,
+                remat=remat_choice,
+                grad_accum=grad_accum,
+                deliberation_mode=args.deliberation_mode,
+                param_masks=param_masks,
+                scmer_lambda=eff_scmer_lambda,
+                scmer_subsample=eff_scmer_subsample,
+                scmer_interval=eff_scmer_interval,
+                scmer_margin=eff_scmer_margin,
+                scmer_pair_samples=eff_scmer_pairs,
+                donate=True,
+            ) if param_masks is not None else spmd_train_step_anneal
+            compute_grad_step, apply_opt_step, train_step_fn = None, None, None
+        elif use_multi_tpu_local_sgd:
             pmap_round_fn = build_pmap_local_sgd_step_spheroid(
                 config,
                 buffers,
@@ -1694,7 +1776,7 @@ def main(args=None):
         total_steps=args.total_steps,
         tokens_getter=lambda: cumulative_tokens_holder[0],
         target_tokens=int(getattr(args, "target_tokens", 41_400_000_000) or 41_400_000_000),
-        prefetch=not use_multi_tpu_local_sgd,
+        prefetch=not (use_multi_tpu_local_sgd or use_multi_tpu_spmd),
         dataset_config=args.dataset_config,
         dataset_revision=args.dataset_revision,
         retrieval_injection=args.retrieval_injection,
@@ -1721,7 +1803,49 @@ def main(args=None):
     dummy_prompt_len = 1 if is_pretrain_source else args.prompt_len
     dummy_target_len = args.total_window if is_pretrain_source else args.seq_len
     dummy_fb_fill = pad_id if is_pretrain_source else -100
-    if use_multi_tpu_local_sgd:
+    if use_multi_tpu_spmd:
+        spmd_bs = args.batch_size * spmd_fsdp_size
+        if grad_accum > 1:
+            dummy_prompts = np.zeros((grad_accum, spmd_bs, dummy_prompt_len), dtype=np.int32)
+            dummy_targets = np.zeros((grad_accum, spmd_bs, dummy_target_len), dtype=np.int32)
+            dummy_feedback = (
+                np.full((grad_accum, spmd_bs, dummy_target_len), dummy_fb_fill, dtype=np.int32)
+                if (elastic_batcher is not None or is_pretrain_source)
+                else None
+            )
+            dummy_weights = (
+                np.ones((grad_accum, spmd_bs, dummy_target_len), dtype=np.float32)
+                if is_pretrain_source
+                else None
+            )
+        else:
+            dummy_prompts = np.zeros((spmd_bs, dummy_prompt_len), dtype=np.int32)
+            dummy_targets = np.zeros((spmd_bs, dummy_target_len), dtype=np.int32)
+            dummy_feedback = (
+                np.full((spmd_bs, dummy_target_len), dummy_fb_fill, dtype=np.int32)
+                if (elastic_batcher is not None or is_pretrain_source)
+                else None
+            )
+            dummy_weights = (
+                np.ones((spmd_bs, dummy_target_len), dtype=np.float32)
+                if is_pretrain_source
+                else None
+            )
+        _warm_p, _warm_opt, initial_loss = spmd_train_step_anneal(
+            params,
+            opt_state,
+            dummy_prompts,
+            dummy_targets,
+            args.lr,
+            feedback_tokens=dummy_feedback,
+            sampling_p=args.min_sampling_p,
+            target_weights=dummy_weights,
+            use_donation=False,
+        )
+        jax.block_until_ready(initial_loss)
+        init_loss_val = float(initial_loss)
+        del _warm_p, _warm_opt
+    elif use_multi_tpu_local_sgd:
         dummy_prompts = np.zeros((eff_num_devices, eff_local_steps, args.batch_size, dummy_prompt_len), dtype=np.int32)
         dummy_targets = np.zeros((eff_num_devices, eff_local_steps, args.batch_size, dummy_target_len), dtype=np.int32)
         dummy_feedback = (
@@ -1970,24 +2094,34 @@ def main(args=None):
 
     eval_config = dataclasses.replace(config, use_selective_loss=False, z_loss_weight=0.0) if dataclasses.is_dataclass(config) else config
 
-    @jax.jit
-    def eval_step_loss(p, q_b, r_b, fb_b=None, enc_alpha: float = 1.0):
-        return training_rollout(
-            params=p,
-            prompts=q_b,
-            target_len=r_b.shape[1],
-            buffers=buffers,
-            config=eval_config,
-            feedback_tokens=fb_b,
-            feedback_is_shifted=True,
+    if use_multi_tpu_spmd and spmd_mesh is not None:
+        eval_step_loss = build_spmd_eval_step(
+            eval_config,
+            buffers,
+            spmd_mesh,
+            params,
             pad_id=pad_id,
-            targets=r_b,
-            remat=False,
-            pure_teacher_forcing=True,
             deliberation_mode=args.deliberation_mode,
-            repetition_penalty=1.0,
-            encephalization_alpha=enc_alpha,
         )
+    else:
+        @jax.jit
+        def eval_step_loss(p, q_b, r_b, fb_b=None, enc_alpha: float = 1.0):
+            return training_rollout(
+                params=p,
+                prompts=q_b,
+                target_len=r_b.shape[1],
+                buffers=buffers,
+                config=eval_config,
+                feedback_tokens=fb_b,
+                feedback_is_shifted=True,
+                pad_id=pad_id,
+                targets=r_b,
+                remat=False,
+                pure_teacher_forcing=True,
+                deliberation_mode=args.deliberation_mode,
+                repetition_penalty=1.0,
+                encephalization_alpha=enc_alpha,
+            )
 
     # 10. Learning Rate & Scheduled Sampling Schedules
     def get_learning_rate(
@@ -2180,14 +2314,62 @@ def main(args=None):
             return item
         return _build_multi_tpu_round()
 
+    def _next_spmd_batch():
+        """Assembles a global batch [B*fsdp, L] (or [grad_accum, B*fsdp, L]) with uniform elastic bucket shape."""
+        forced_bucket = None
+        if elastic_batcher is not None and hasattr(elastic_batcher, "sample_bucket"):
+            forced_bucket = elastic_batcher.sample_bucket()
+
+        def _fetch_one_global_micro():
+            q_parts, r_parts, fb_parts, wt_parts = [], [], [], []
+            for _ in range(spmd_fsdp_size):
+                if forced_bucket is not None and elastic_batcher is not None and hasattr(elastic_batcher, "get_batch_for_bucket"):
+                    raw_b = elastic_batcher.get_batch_for_bucket(forced_bucket)
+                else:
+                    raw_b = oom_handler.slicer.get_micro_batch(args.batch_size, _next_batch)
+                qb, rb, fbb, wtb = _unpack_batch(raw_b)
+                q_parts.append(np.asarray(qb))
+                r_parts.append(np.asarray(rb))
+                if fbb is not None:
+                    fb_parts.append(np.asarray(fbb))
+                if wtb is not None:
+                    wt_parts.append(np.asarray(wtb))
+            q_g = np.concatenate(q_parts, axis=0)
+            r_g = np.concatenate(r_parts, axis=0)
+            fb_g = np.concatenate(fb_parts, axis=0) if len(fb_parts) == spmd_fsdp_size else None
+            wt_g = np.concatenate(wt_parts, axis=0) if len(wt_parts) == spmd_fsdp_size else None
+            return q_g, r_g, fb_g, wt_g
+
+        if grad_accum <= 1:
+            return _fetch_one_global_micro()
+        qs, rs, fbs, wts = [], [], [], []
+        for _ in range(grad_accum):
+            qg, rg, fbg, wtg = _fetch_one_global_micro()
+            qs.append(qg)
+            rs.append(rg)
+            if fbg is not None:
+                fbs.append(fbg)
+            if wtg is not None:
+                wts.append(wtg)
+        return (
+            np.stack(qs, axis=0),
+            np.stack(rs, axis=0),
+            np.stack(fbs, axis=0) if len(fbs) == grad_accum else None,
+            np.stack(wts, axis=0) if len(wts) == grad_accum else None,
+        )
+
     def _get_host_params():
         if use_multi_tpu_local_sgd:
             return jax.tree_util.tree_map(lambda x: jax.device_get(x[0]), rep_params)
+        if use_multi_tpu_spmd:
+            return unshard_to_host(params)
         return params
 
     def _get_host_opt_state():
         if use_multi_tpu_local_sgd and rep_opt_state is not None:
             return jax.tree_util.tree_map(lambda x: jax.device_get(x[0]), rep_opt_state)
+        if use_multi_tpu_spmd and opt_state is not None:
+            return unshard_to_host(opt_state)
         return opt_state
 
     def _count_real_tokens(prompts: Any, targets: Any) -> Tuple[int, int, int, int]:
@@ -2403,7 +2585,28 @@ def main(args=None):
                 prompt_b, target_b, feedback_b, weights_b = None, None, None, None
                 consumed_micro_batches: List[Tuple[Any, ...]] = []
                 try:
-                    if use_multi_tpu_local_sgd:
+                    if use_multi_tpu_spmd:
+                        q_spmd, r_spmd, fb_spmd, wt_spmd = _next_spmd_batch()
+                        cur_spmd_step = spmd_train_step_anneal if (not is_frozen_active or is_anneal or param_masks is None) else (spmd_train_step_frozen or spmd_train_step_anneal)
+                        params, opt_state, loss = cur_spmd_step(
+                            params,
+                            opt_state,
+                            q_spmd,
+                            r_spmd,
+                            cur_lr,
+                            feedback_tokens=fb_spmd,
+                            sampling_p=cur_sampling_p,
+                            encephalization_alpha=enc_alpha,
+                            target_weights=wt_spmd,
+                        )
+                        step_tokens, step_prompt, step_loss, step_pad = _count_real_tokens(q_spmd, r_spmd)
+                        if need_host_sync:
+                            loss_val = float(loss)
+                            last_synced_loss_val = loss_val
+                        else:
+                            loss_val = last_synced_loss_val
+                        step_executed = True
+                    elif use_multi_tpu_local_sgd:
                         q_shard, r_shard, fb_shard, wt_shard = _next_multi_tpu_round()
                         rep_params, rep_opt_state, loss_rep = pmap_round_fn(
                             rep_params,
@@ -2492,7 +2695,48 @@ def main(args=None):
                     remat_changed = (oom_handler.remat != remat_choice)
                     remat_choice = oom_handler.remat
                     oom_handler.update_streamer(elastic_batcher or local_streamer)
-                    if use_multi_tpu_local_sgd:
+                    if use_multi_tpu_spmd:
+                        spmd_train_step_anneal = build_spmd_train_step_spheroid(
+                            config,
+                            buffers,
+                            spmd_mesh,
+                            params,
+                            opt_state,
+                            pad_id=pad_id,
+                            weight_decay=args.weight_decay,
+                            repetition_penalty=args.repetition_penalty,
+                            remat=remat_choice,
+                            grad_accum=grad_accum,
+                            deliberation_mode=args.deliberation_mode,
+                            param_masks=None,
+                            scmer_lambda=eff_scmer_lambda,
+                            scmer_subsample=eff_scmer_subsample,
+                            scmer_interval=eff_scmer_interval,
+                            scmer_margin=eff_scmer_margin,
+                            scmer_pair_samples=eff_scmer_pairs,
+                            donate=True,
+                        )
+                        spmd_train_step_frozen = build_spmd_train_step_spheroid(
+                            config,
+                            buffers,
+                            spmd_mesh,
+                            params,
+                            opt_state,
+                            pad_id=pad_id,
+                            weight_decay=args.weight_decay,
+                            repetition_penalty=args.repetition_penalty,
+                            remat=remat_choice,
+                            grad_accum=grad_accum,
+                            deliberation_mode=args.deliberation_mode,
+                            param_masks=param_masks,
+                            scmer_lambda=eff_scmer_lambda,
+                            scmer_subsample=eff_scmer_subsample,
+                            scmer_interval=eff_scmer_interval,
+                            scmer_margin=eff_scmer_margin,
+                            scmer_pair_samples=eff_scmer_pairs,
+                            donate=True,
+                        ) if param_masks is not None else spmd_train_step_anneal
+                    elif use_multi_tpu_local_sgd:
                         if "_multi_tpu_queue" in locals() and _multi_tpu_queue is not None:
                             while not _multi_tpu_queue.empty():
                                 try:
@@ -2857,7 +3101,7 @@ def main(args=None):
                         "cumulative_padded_tokens": cumulative_padded_tokens,
                         "lifetime_tokens": lifetime_tokens,
                         "target_tokens": getattr(args, "target_tokens", 200_000_000_000),
-                        "effective_batch_size": args.batch_size * grad_accum,
+                        "effective_batch_size": args.batch_size * (spmd_fsdp_size if use_multi_tpu_spmd else 1) * grad_accum,
                         "tokens_by_dataset": batcher.get_tokens_by_dataset() if hasattr(batcher, "get_tokens_by_dataset") else {},
                         "converged": bool(converged_target_met),
                         "timestamp": time.time(),
@@ -2931,7 +3175,7 @@ def main(args=None):
                     "cumulative_padded_tokens": cumulative_padded_tokens,
                     "lifetime_tokens": lifetime_tokens,
                     "target_tokens": getattr(args, "target_tokens", 200_000_000_000),
-                    "effective_batch_size": args.batch_size * grad_accum,
+                    "effective_batch_size": args.batch_size * (spmd_fsdp_size if use_multi_tpu_spmd else 1) * grad_accum,
                     "tokens_by_dataset": batcher.get_tokens_by_dataset() if hasattr(batcher, "get_tokens_by_dataset") else {},
                     "timestamp": time.time(),
                 }
@@ -2967,7 +3211,7 @@ def main(args=None):
                         cumulative_tokens=cumulative_tokens,
                         target_tokens=getattr(args, "target_tokens", 200_000_000_000),
                         tokens_by_dataset=ds_stats,
-                        effective_batch_size=args.batch_size * grad_accum,
+                        effective_batch_size=args.batch_size * (spmd_fsdp_size if use_multi_tpu_spmd else 1) * grad_accum,
                         step=step,
                         loss=float(loss_val),
                         tok_per_sec=float(tok_per_sec) if 'tok_per_sec' in locals() else 0.0,
@@ -3037,7 +3281,7 @@ def main(args=None):
             "cumulative_padded_tokens": cumulative_padded_tokens if "cumulative_padded_tokens" in locals() else 0,
             "lifetime_tokens": lifetime_tokens if "lifetime_tokens" in locals() else 0,
             "target_tokens": getattr(args, "target_tokens", 200_000_000_000),
-            "effective_batch_size": args.batch_size * (grad_accum if "grad_accum" in locals() else 1),
+            "effective_batch_size": args.batch_size * (spmd_fsdp_size if ("use_multi_tpu_spmd" in locals() and use_multi_tpu_spmd) else 1) * (grad_accum if "grad_accum" in locals() else 1),
             "tokens_by_dataset": ds_stats,
             "timestamp": time.time(),
         }
@@ -3055,7 +3299,7 @@ def main(args=None):
                     cumulative_tokens=cumulative_tokens if "cumulative_tokens" in locals() else 0,
                     target_tokens=getattr(args, "target_tokens", 200_000_000_000),
                     tokens_by_dataset=ds_stats,
-                    effective_batch_size=args.batch_size * (grad_accum if "grad_accum" in locals() else 1),
+                    effective_batch_size=args.batch_size * (spmd_fsdp_size if ("use_multi_tpu_spmd" in locals() and use_multi_tpu_spmd) else 1) * (grad_accum if "grad_accum" in locals() else 1),
                     step=step_val,
                     loss=float(loss) if "loss" in locals() else 0.0,
                     tok_per_sec=float(tok_per_sec) if 'tok_per_sec' in locals() else 0.0,

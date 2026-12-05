@@ -13,9 +13,10 @@ Native Cloud TPU & GPU implementation:
 
 from __future__ import annotations
 
+import inspect
 import math
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import jax
 import jax.numpy as jnp
@@ -26,6 +27,28 @@ try:
     from ..v5_config import ModelConfigV5, PRESETS_V5
 except ImportError:
     from src.v5_config import ModelConfigV5, PRESETS_V5
+
+try:
+    from .sharding import (
+        build_param_sharding_tree,
+        constrain_sharding,
+        get_batch_sharding,
+        get_mesh_axis_sizes,
+        shard_buffers,
+    )
+except ImportError:
+    from src.jax.sharding import (
+        build_param_sharding_tree,
+        constrain_sharding,
+        get_batch_sharding,
+        get_mesh_axis_sizes,
+        shard_buffers,
+    )
+
+_DPA_SUPPORTS_MASK: bool = (
+    hasattr(jax.nn, "dot_product_attention")
+    and "mask" in inspect.signature(jax.nn.dot_product_attention).parameters
+)
 
 
 # Register ModelConfigV5 as static PyTree node (guard against duplicate registration on reload)
@@ -438,21 +461,44 @@ def _chunked_mha_jax(
     top_k_res: int = 0,
     chunk_size: int = 512,
     use_remat: bool = False,
+    mesh: Optional[Any] = None,
 ) -> jnp.ndarray:
-    """Memory-bounded multi-head attention via query-axis chunking (8x lower HBM at 4K ctx)."""
+    """Memory-bounded multi-head attention with XLA fused dot_product_attention fast path and 2D GSPMD sharding."""
+    if mesh is not None:
+        q = constrain_sharding(q, ("fsdp", "mp", None, None), mesh)
+        k = constrain_sharding(k, ("fsdp", "mp", None, None), mesh)
+        v = constrain_sharding(v, ("fsdp", "mp", None, None), mesh)
     B, H, Q_len, Dh = q.shape
     K_len = k.shape[2]
-    if (
-        top_k_res == 0
-        and attn_mask is None
-        and hasattr(jax.nn, "dot_product_attention")
-        and ((not is_causal) or (isinstance(query_pos_offset, int) and query_pos_offset == 0 and Q_len == K_len))
-    ):
+    can_use_dpa_mask = (attn_mask is None) or _DPA_SUPPORTS_MASK
+    is_std_causal_or_bi = (not is_causal) or (
+        isinstance(query_pos_offset, int) and query_pos_offset == 0 and Q_len == K_len
+    )
+    is_offset_causal_dpa = (
+        is_causal
+        and _DPA_SUPPORTS_MASK
+        and (not is_std_causal_or_bi)
+        and (not use_remat)
+        and Q_len <= 4096
+        and K_len <= 4096
+    )
+    if top_k_res == 0 and hasattr(jax.nn, "dot_product_attention") and can_use_dpa_mask and (is_std_causal_or_bi or is_offset_causal_dpa):
         q_bthd = jnp.swapaxes(q, 1, 2)
         k_bthd = jnp.swapaxes(k, 1, 2)
         v_bthd = jnp.swapaxes(v, 1, 2)
-        out_bthd = jax.nn.dot_product_attention(q_bthd, k_bthd, v_bthd, is_causal=is_causal)
-        return out_bthd.reshape(B, Q_len, H * Dh)
+        if is_std_causal_or_bi:
+            dpa_kwargs: Dict[str, Any] = {"is_causal": is_causal}
+            if attn_mask is not None:
+                dpa_kwargs["mask"] = attn_mask.astype(jnp.bool_)
+            out_bthd = jax.nn.dot_product_attention(q_bthd, k_bthd, v_bthd, **dpa_kwargs)
+        else:
+            q_pos = query_pos_offset + jnp.arange(Q_len, dtype=jnp.int32)
+            k_pos = jnp.arange(K_len, dtype=jnp.int32)[None, :]
+            c_mask = (k_pos <= q_pos[:, None])[None, None, :, :]
+            comb_mask = c_mask if attn_mask is None else (c_mask & attn_mask.astype(jnp.bool_))
+            out_bthd = jax.nn.dot_product_attention(q_bthd, k_bthd, v_bthd, mask=comb_mask, is_causal=False)
+        out_flat = out_bthd.reshape(B, Q_len, H * Dh)
+        return constrain_sharding(out_flat, ("fsdp", None, "mp"), mesh)
     k_t = jnp.swapaxes(k, -1, -2)
     scale = 1.0 / math.sqrt(Dh)
 
@@ -499,6 +545,7 @@ def encode_sensory(
     is_causal: bool = False,
     attn_mask: Optional[jnp.ndarray] = None,
     use_remat: bool = False,
+    mesh: Optional[Any] = None,
 ):
     """Encodes sensory input tokens into Arcuate KV pairs and position-aware representations."""
     w_emb = params["sensory.embedding.weight"]
@@ -510,6 +557,7 @@ def encode_sensory(
     is_2d = x.ndim == 2
     if is_2d:
         x = x[:, None, :]
+    x = constrain_sharding(x, ("fsdp", None, None), mesh)
 
     B, L, D = x.shape
     num_heads = config.num_heads if config is not None else 8
@@ -543,17 +591,17 @@ def encode_sensory(
         params["sensory.swiglu.fc_down.weight"],
         use_swiglu=getattr(config, "use_swiglu", True),
     )
-    flux = rms_norm(x + h_swiglu, params["sensory.norm_out.weight"])
+    flux = constrain_sharding(rms_norm(x + h_swiglu, params["sensory.norm_out.weight"]), ("fsdp", None, None), mesh)
 
     # Contextual Inter-Token Multi-Head Self-Attention (zero-init residual)
     if L > 1 and "sensory.out_self.weight" in params and getattr(config, "use_sensory_self_attn", True):
         h_ctx = rms_norm(flux, params["sensory.ctx_norm.weight"])
         q_s = jnp.matmul(h_ctx, params["sensory.q_self.weight"].T).reshape(B, L, num_heads, head_dim)
-        q_s = jnp.swapaxes(q_s, 1, 2)  # [B, H, L, head_dim]
+        q_s = constrain_sharding(jnp.swapaxes(q_s, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
         k_s = jnp.matmul(h_ctx, params["sensory.k_self.weight"].T).reshape(B, L, num_heads, head_dim)
-        k_s = jnp.swapaxes(k_s, 1, 2)  # [B, H, L, head_dim]
+        k_s = constrain_sharding(jnp.swapaxes(k_s, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
         v_s = jnp.matmul(h_ctx, params["sensory.v_self.weight"].T).reshape(B, L, num_heads, head_dim)
-        v_s = jnp.swapaxes(v_s, 1, 2)  # [B, H, L, head_dim]
+        v_s = constrain_sharding(jnp.swapaxes(v_s, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
 
         if config is not None and getattr(config, "use_rope", True):
             q_s = apply_rope(q_s, sens_pos, theta=config.rope_theta)
@@ -566,8 +614,9 @@ def encode_sensory(
             query_pos_offset=0,
             chunk_size=256 if use_remat else 512,
             use_remat=use_remat,
+            mesh=mesh,
         )
-        flux = flux + jnp.matmul(ctx, params["sensory.out_self.weight"].T)
+        flux = constrain_sharding(flux + jnp.matmul(ctx, params["sensory.out_self.weight"].T), ("fsdp", None, None), mesh)
 
     # Stacked extra sensory layers (if num_sensory_layers > 1)
     num_sens_layers = getattr(config, "num_sensory_layers", 1) if config is not None else 1
@@ -583,11 +632,11 @@ def encode_sensory(
                 def _extra_layer(flx, _pfx=pfx):
                     h_l = rms_norm(flx, params[f"{_pfx}norm1.weight"])
                     q_l = jnp.matmul(h_l, params[f"{_pfx}q_proj.weight"].T).reshape(B, L, num_heads, head_dim)
-                    q_l = jnp.swapaxes(q_l, 1, 2)
+                    q_l = constrain_sharding(jnp.swapaxes(q_l, 1, 2), ("fsdp", "mp", None, None), mesh)
                     k_l = jnp.matmul(h_l, params[f"{_pfx}k_proj.weight"].T).reshape(B, L, num_heads, head_dim)
-                    k_l = jnp.swapaxes(k_l, 1, 2)
+                    k_l = constrain_sharding(jnp.swapaxes(k_l, 1, 2), ("fsdp", "mp", None, None), mesh)
                     v_l = jnp.matmul(h_l, params[f"{_pfx}v_proj.weight"].T).reshape(B, L, num_heads, head_dim)
-                    v_l = jnp.swapaxes(v_l, 1, 2)
+                    v_l = constrain_sharding(jnp.swapaxes(v_l, 1, 2), ("fsdp", "mp", None, None), mesh)
 
                     if use_rope_extra:
                         q_l = apply_rope(q_l, sens_pos, theta=rope_theta_extra)
@@ -600,6 +649,7 @@ def encode_sensory(
                         query_pos_offset=0,
                         chunk_size=256 if use_remat else 512,
                         use_remat=use_remat,
+                        mesh=mesh,
                     )
                     flx = flx + jnp.matmul(ctx_l, params[f"{_pfx}out_proj.weight"].T)
 
@@ -611,15 +661,15 @@ def encode_sensory(
                         params[f"{_pfx}swiglu.fc_down.weight"],
                         use_swiglu=use_swiglu_extra,
                     )
-                    return flx + h2_swiglu
+                    return constrain_sharding(flx + h2_swiglu, ("fsdp", None, None), mesh)
 
                 flux = jax.checkpoint(_extra_layer)(flux) if use_remat else _extra_layer(flux)
         flux = rms_norm(flux, params["sensory.norm_out.weight"])
 
     k = jnp.matmul(flux, params["sensory.k_proj.weight"].T).reshape(B, L, num_heads, head_dim)
-    k = jnp.swapaxes(k, 1, 2)  # [B, H, L, head_dim]
+    k = constrain_sharding(jnp.swapaxes(k, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
     v = jnp.matmul(flux, params["sensory.v_proj.weight"].T).reshape(B, L, num_heads, head_dim)
-    v = jnp.swapaxes(v, 1, 2)  # [B, H, L, head_dim]
+    v = constrain_sharding(jnp.swapaxes(v, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
 
     if is_2d:
         flux = flux.squeeze(1)
@@ -632,8 +682,10 @@ def deliberate_step(
     state: jnp.ndarray,
     buffers: Tuple[jnp.ndarray, jnp.ndarray],
     config: Optional[ModelConfigV5] = None,
+    mesh: Optional[Any] = None,
 ) -> jnp.ndarray:
     """Executes a single subconscious deliberation step across all concentric laminae with fused 3D tensor contractions."""
+    state = constrain_sharding(state, ("fsdp", None, None), mesh)
     B, K, D = state.shape
     src_idx, dst_idx = buffers
     st_dtype = state.dtype
@@ -766,13 +818,25 @@ def deliberate_step(
     h = (state_f32 * jax.lax.rsqrt(var + 1e-6) * params["core.intra_norms.weight"][None, :, :].astype(jnp.float32)).astype(st_dtype)
 
     # 2. Batched 3D SwiGLU: Single systolic tensor contraction across all K shells in parallel
-    gate = jax.nn.silu(jnp.einsum("bkd,kde->bke", h, params["core.intra_swiglu.w_gate"]))
+    gate = constrain_sharding(
+        jax.nn.silu(jnp.einsum("bkd,kde->bke", h, params["core.intra_swiglu.w_gate"])),
+        ("fsdp", None, "mp"),
+        mesh,
+    )
     if getattr(config, "use_swiglu", True):
-        val = jnp.einsum("bkd,kde->bke", h, params["core.intra_swiglu.w_val"])
+        val = constrain_sharding(
+            jnp.einsum("bkd,kde->bke", h, params["core.intra_swiglu.w_val"]),
+            ("fsdp", None, "mp"),
+            mesh,
+        )
         down = jnp.einsum("bke,ked->bkd", gate * val, params["core.intra_swiglu.w_down"])
     else:
         down = jnp.einsum("bke,ked->bkd", gate, params["core.intra_swiglu.w_down"])
-    state_intra = state + down * params["core.shell_gains"][None, :, None].astype(st_dtype)
+    state_intra = constrain_sharding(
+        state + down * params["core.shell_gains"][None, :, None].astype(st_dtype),
+        ("fsdp", None, None),
+        mesh,
+    )
 
     # 3. Pre-Norm before radial convection & shortcuts (eliminates global RMSNorm shell collapse)
     h_rad = rms_norm(state_intra, params["core.radial_norm.weight"])
@@ -824,6 +888,7 @@ def deliberate_cycles_jax(
     is_training: bool = False,
     sensory_kv: Optional[Tuple[jnp.ndarray, jnp.ndarray]] = None,
     return_energy: bool = False,
+    mesh: Optional[Any] = None,
 ) -> Union[Tuple[jnp.ndarray, jnp.ndarray], Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]]:
     """
     Executes subconscious deliberation cycles across concentric laminae with static-iteration
@@ -890,7 +955,7 @@ def deliberate_cycles_jax(
         def step_fn(carry, step_idx):
             curr_state, cum_energy = carry
             probed_state = _apply_probe(curr_state, step_idx)
-            raw_next = deliberate_step(params, probed_state, buffers, config=config)
+            raw_next = deliberate_step(params, probed_state, buffers, config=config, mesh=mesh)
             step_energy = jnp.mean((raw_next.astype(jnp.float32) - probed_state.astype(jnp.float32)) ** 2)
             if use_contract:
                 alpha = (delib_decay ** step_idx).astype(curr_state.dtype)
@@ -919,7 +984,7 @@ def deliberate_cycles_jax(
     def scan_body(carry, step_idx):
         curr_state, accum_state, cum_p, cum_ponder, cum_energy = carry
         probed_state = _apply_probe(curr_state, step_idx)
-        raw_next = deliberate_step(params, probed_state, buffers, config=config)
+        raw_next = deliberate_step(params, probed_state, buffers, config=config, mesh=mesh)
         step_energy = jnp.mean((raw_next.astype(jnp.float32) - probed_state.astype(jnp.float32)) ** 2)
         if use_contract:
             alpha = (delib_decay ** step_idx).astype(curr_state.dtype)
@@ -983,6 +1048,8 @@ def emit_step(
     encephalization_alpha: float = 1.0,
     query_position: Optional[Union[int, jnp.ndarray]] = None,
     affine_scale: Optional[jnp.ndarray] = None,
+    keys_pre_rotated: bool = False,
+    mesh: Optional[Any] = None,
 ) -> Union[
     Tuple[jnp.ndarray, jnp.ndarray, Optional[jnp.ndarray], jnp.ndarray],
     Tuple[jnp.ndarray, jnp.ndarray, Optional[jnp.ndarray], jnp.ndarray, jnp.ndarray],
@@ -994,7 +1061,7 @@ def emit_step(
     if getattr(config, "use_sensory_core_coupling", False) and auditory_feedback is not None:
         rad_prof = (jnp.arange(1, K + 1, dtype=jnp.float32) / float(K))[None, :, None].astype(st_dtype)
         coupled_s = base_state + (0.1 * auditory_feedback[:, None, :].astype(st_dtype) * rad_prof)
-        state = deliberate_step(params, coupled_s, buffers, config=config)
+        state = deliberate_step(params, coupled_s, buffers, config=config, mesh=mesh)
     core = state[:, 0, :]
     if K > 16:
         surface = (1.0 - encephalization_alpha) * state[:, 15, :] + encephalization_alpha * state[:, -1, :]
@@ -1021,14 +1088,17 @@ def emit_step(
         motor_surface = surface + p_scaled
         query_surface = (motor_surface + auditory_feedback.astype(st_dtype)) if auditory_feedback is not None else motor_surface
 
-    # 2. Multi-Head Arcuate Fasciculus Cross-Resonance with Causal Prefix
+    # 2. Multi-Head Arcuate Fasciculus Cross-Resonance with Causal Prefix (O(1) RoPE when keys_pre_rotated=True)
     keys, values = sensory_kv
+    keys = constrain_sharding(keys, ("fsdp", "mp", None, None), mesh)
+    values = constrain_sharding(values, ("fsdp", "mp", None, None), mesh)
     q = jnp.matmul(query_surface, params["motor.q_proj.weight"].T).reshape(B, 1, num_heads, head_dim)
-    q = jnp.swapaxes(q, 1, 2)  # [B, H, 1, head_dim]
+    q = constrain_sharding(jnp.swapaxes(q, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, 1, head_dim]
     if config is not None and config.use_rope:
         q_pos = step_idx if query_position is None else query_position
         q = apply_rope(q, q_pos, theta=config.rope_theta)
-        keys = apply_rope(keys, jnp.arange(keys.shape[2], dtype=jnp.int32), theta=config.rope_theta)
+        if not keys_pre_rotated:
+            keys = apply_rope(keys, jnp.arange(keys.shape[2], dtype=jnp.int32), theta=config.rope_theta)
     scores = jnp.matmul(q, jnp.swapaxes(keys, -1, -2)) / math.sqrt(head_dim)
     if attn_mask is not None:
         scores = jnp.where(attn_mask, scores, -1e4)
@@ -1039,7 +1109,7 @@ def emit_step(
         scores = jnp.where(scores >= min_top, scores, -1e4)
     attn_weights = jax.nn.softmax(scores.astype(jnp.float32), axis=-1).astype(st_dtype)
     res_heads = jnp.matmul(attn_weights, values)  # [B, H, 1, head_dim]
-    res_heads = jnp.swapaxes(res_heads, 1, 2).reshape(B, D)
+    res_heads = constrain_sharding(jnp.swapaxes(res_heads, 1, 2).reshape(B, D), ("fsdp", "mp"), mesh)
     resonance = rms_norm(jnp.matmul(res_heads, params["motor.out_proj.weight"].T), params["motor.resonance_norm.weight"])
 
     # 3. Multi-Shell Softmax Pooling
@@ -1100,7 +1170,7 @@ def emit_step(
     active_affine = affine_scale if affine_scale is not None else params["motor.affine_scale"][None, :].astype(st_dtype)
     h_scaled = (h * active_affine) / temp
     w_out = params.get("motor.head.weight", params["sensory.embedding.weight"])
-    raw_logits = jnp.matmul(h_scaled, w_out.T)
+    raw_logits = constrain_sharding(jnp.matmul(h_scaled, w_out.T), ("fsdp", "mp"), mesh)
 
     # 7. Two-Tier Refractory Adaptation
     if refractory_trace is not None:
@@ -1210,6 +1280,7 @@ def training_rollout(
     temperature: Optional[float] = None,
     key: Optional[jax.Array] = None,
     return_tokens: bool = False,
+    mesh: Optional[Any] = None,
 ) -> Union[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray]]:
     """Differentiable training and autoregressive generation rollout in pure JAX."""
     # Dual-Pass Twin Resonance: runs teacher-forcing pass and deliberative rollout pass on identical tokens
@@ -1287,7 +1358,7 @@ def training_rollout(
         if prompts.ndim == 2 and prompts.dtype in (jnp.int32, jnp.int64):
             txt_emb = w_emb[prompts]
             combined_emb = jnp.concatenate([vis_flux, txt_emb], axis=1)
-            sensory_flux, sensory_kv = encode_sensory(params, combined_emb, config=config, pos_offset=0, use_remat=use_remat)
+            sensory_flux, sensory_kv = encode_sensory(params, combined_emb, config=config, pos_offset=0, use_remat=use_remat, mesh=mesh)
             vis_mask = jnp.ones((B_vis, P_vis), dtype=jnp.float32)
             txt_mask = (prompts != pad_id).astype(jnp.float32)
             combined_mask = jnp.concatenate([vis_mask, txt_mask], axis=1)
@@ -1304,7 +1375,7 @@ def training_rollout(
             resp_pos_offset = jnp.where(has_valid_p, last_valid_pos[:, 0].astype(jnp.int32) + 1, 0)
         else:
             combined_emb = jnp.concatenate([vis_flux, prompts], axis=1)
-            sensory_flux, sensory_kv = encode_sensory(params, combined_emb, config=config, pos_offset=0, use_remat=use_remat)
+            sensory_flux, sensory_kv = encode_sensory(params, combined_emb, config=config, pos_offset=0, use_remat=use_remat, mesh=mesh)
             total_prompt_L = combined_emb.shape[1]
             pos_idx = jnp.arange(total_prompt_L, dtype=jnp.float32)[None, :]
             recency_weights = jnp.exp(0.05 * (pos_idx - float(max(total_prompt_L - 1, 0))))
@@ -1320,7 +1391,7 @@ def training_rollout(
         total_prompt_L = L
         prompt_valid = (prompts != pad_id)[:, None, None, :]
         sensory_flux, sensory_kv = encode_sensory(
-            params, prompts, config=config, pos_offset=0, attn_mask=prompt_valid, use_remat=use_remat
+            params, prompts, config=config, pos_offset=0, attn_mask=prompt_valid, use_remat=use_remat, mesh=mesh
         )
         mask_2d = (prompts != pad_id).astype(jnp.float32)  # [B, L]
         pos_idx = jnp.arange(L, dtype=jnp.float32)[None, :]  # [1, L]
@@ -1345,7 +1416,7 @@ def training_rollout(
 
     # Subconscious deliberation cycles with Adaptive Computation Time (ACT)
     state, ponder_cost, energy_loss = deliberate_cycles_jax(
-        params, state, buffers, config=config, is_training=(targets is not None), sensory_kv=sensory_kv, return_energy=True
+        params, state, buffers, config=config, is_training=(targets is not None), sensory_kv=sensory_kv, return_energy=True, mesh=mesh
     )
 
     # Initial executive plan and refractory trace
@@ -1461,6 +1532,7 @@ def training_rollout(
                     is_causal=True,
                     attn_mask=None,
                     use_remat=use_remat,
+                    mesh=mesh,
                 )
                 tf_flux = jnp.concatenate([jnp.zeros((B, 1, surface_dim), dtype=tf_flux_tail.dtype), tf_flux_tail], axis=1)
                 tf_k = jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=tf_k_tail.dtype), tf_k_tail], axis=2)
@@ -1479,6 +1551,7 @@ def training_rollout(
                 is_causal=True,
                 attn_mask=target_valid,
                 use_remat=use_remat,
+                mesh=mesh,
             )
         tf_flux = (tf_flux * valid_feed).astype(target_dtype)
 
@@ -1566,11 +1639,25 @@ def training_rollout(
 
         return (nxt_s, nxt_t, nxt_p, nxt_thought), logits
 
-    # Autoregressive Generation Engine with Dynamic Causal Motor + Sensory KV Cache
+    # Autoregressive Generation Engine with Unified Pre-Rotated Causal Motor + Sensory KV Cache
     if targets is None and feedback_tokens is None:
         num_sens_layers = max(1, int(getattr(config, "num_sensory_layers", 1))) if config is not None else 1
-        init_k_buf = jnp.zeros((B, num_heads, target_len, head_dim), dtype=target_dtype)
-        init_v_buf = jnp.zeros((B, num_heads, target_len, head_dim), dtype=target_dtype)
+        use_rope_gen = bool(config is not None and config.use_rope)
+        rope_theta_gen = config.rope_theta if config is not None else 500000.0
+        total_kv_len = total_prompt_L + target_len
+        prompt_k_rot = (
+            apply_rope(prompt_k, jnp.arange(total_prompt_L, dtype=jnp.int32), theta=rope_theta_gen)
+            if use_rope_gen
+            else prompt_k
+        )
+        init_full_k = jnp.zeros((B, num_heads, total_kv_len, head_dim), dtype=target_dtype).at[:, :, :total_prompt_L, :].set(
+            prompt_k_rot.astype(target_dtype)
+        )
+        init_full_v = jnp.zeros((B, num_heads, total_kv_len, head_dim), dtype=target_dtype).at[:, :, :total_prompt_L, :].set(
+            prompt_v.astype(target_dtype)
+        )
+        init_full_k = constrain_sharding(init_full_k, ("fsdp", "mp", None, None), mesh)
+        init_full_v = constrain_sharding(init_full_v, ("fsdp", "mp", None, None), mesh)
         init_sens_k_buf = jnp.zeros((num_sens_layers, B, num_heads, target_len, head_dim), dtype=target_dtype)
         init_sens_v_buf = jnp.zeros((num_sens_layers, B, num_heads, target_len, head_dim), dtype=target_dtype)
         init_sens_valid = jnp.zeros((B, 1, 1, target_len), dtype=bool)
@@ -1579,15 +1666,12 @@ def training_rollout(
             [jnp.zeros((B, 1, 1, 1), dtype=bool), jnp.ones((B, 1, 1, max(0, target_len - 1)), dtype=bool)], axis=-1
         ) if target_len > 1 else jnp.zeros((B, 1, 1, 1), dtype=bool)
         gen_valid = jnp.concatenate([prompt_valid, target_gen_valid], axis=-1)
+        pos_kv_all = jnp.arange(total_kv_len, dtype=jnp.int32)
 
         def _emit_gen(carry, step_idx):
-            cur_state, cur_trace, cur_plan, prev_thought, k_buf, v_buf, sens_k_buf, sens_v_buf, sens_valid, mode_th, mode_ac = carry
+            cur_state, cur_trace, cur_plan, prev_thought, full_k_buf, full_v_buf, sens_k_buf, sens_v_buf, sens_valid, mode_th, mode_ac = carry
             internal_feed = jnp.where(step_idx == 0, 0.0, prev_thought)
-
-            cur_all_k = jnp.concatenate([prompt_k, k_buf], axis=2)
-            cur_all_v = jnp.concatenate([prompt_v, v_buf], axis=2)
-            pos = jnp.arange(total_prompt_L + target_len, dtype=jnp.int32)
-            step_mask = gen_valid & (pos <= (total_prompt_L + step_idx))[None, None, None, :]
+            step_mask = gen_valid & (pos_kv_all <= (total_prompt_L + step_idx))[None, None, None, :]
 
             if aff_th is not None and aff_ac is not None and aff_an is not None:
                 head_mod = jnp.where(
@@ -1606,7 +1690,7 @@ def training_rollout(
             logits, nxt_s, nxt_t, nxt_p = emit_step(
                 params,
                 cur_state,
-                (cur_all_k, cur_all_v),
+                (full_k_buf, full_v_buf),
                 cur_plan,
                 cur_trace,
                 step_idx,
@@ -1618,12 +1702,18 @@ def training_rollout(
                 encephalization_alpha=encephalization_alpha,
                 query_position=total_prompt_L + step_idx,
                 affine_scale=active_affine,
+                keys_pre_rotated=True,
+                mesh=mesh,
             )
 
-            if temperature is not None and temperature > 1e-4 and key is not None:
+            if temperature is not None and key is not None:
                 step_key = jax.random.fold_in(key, step_idx)
-                scaled_logits = logits.astype(jnp.float32) / max(float(temperature), 1e-4)
-                tok_idx = lax.stop_gradient(jax.random.categorical(step_key, scaled_logits, axis=-1))
+                temp_f = jnp.asarray(temperature, dtype=jnp.float32)
+                safe_temp = jnp.maximum(temp_f, 1e-4)
+                scaled_logits = logits.astype(jnp.float32) / safe_temp
+                sampled_tok = lax.stop_gradient(jax.random.categorical(step_key, scaled_logits, axis=-1))
+                greedy_tok = lax.stop_gradient(jnp.argmax(logits, axis=-1))
+                tok_idx = jnp.where(temp_f > 1e-4, sampled_tok, greedy_tok)
             else:
                 tok_idx = lax.stop_gradient(jnp.argmax(logits, axis=-1))
 
@@ -1648,13 +1738,15 @@ def training_rollout(
                 cache_slot=update_slot,
             )
             nxt_thought = lax.stop_gradient(tok_flux[:, 0, :]).astype(target_dtype)
-            new_k = lax.stop_gradient(new_k).astype(target_dtype)
+            kv_write_pos = total_prompt_L + update_slot
+            new_k_rot = apply_rope(new_k, kv_write_pos, theta=rope_theta_gen) if use_rope_gen else new_k
+            new_k_rot = lax.stop_gradient(new_k_rot).astype(target_dtype)
             new_v = lax.stop_gradient(new_v).astype(target_dtype)
             nxt_sens_k = lax.stop_gradient(nxt_sens_k).astype(target_dtype)
             nxt_sens_v = lax.stop_gradient(nxt_sens_v).astype(target_dtype)
 
-            nxt_k_buf = lax.dynamic_update_slice(k_buf, new_k, (0, 0, update_slot, 0))
-            nxt_v_buf = lax.dynamic_update_slice(v_buf, new_v, (0, 0, update_slot, 0))
+            nxt_full_k = lax.dynamic_update_slice(full_k_buf, new_k_rot, (0, 0, kv_write_pos, 0))
+            nxt_full_v = lax.dynamic_update_slice(full_v_buf, new_v, (0, 0, kv_write_pos, 0))
 
             nxt_mode_th = (mode_th | (tok_idx == th_start)) & (tok_idx != th_end)
             nxt_mode_ac = (mode_ac | (tok_idx == act_start)) & (tok_idx != act_end)
@@ -1664,8 +1756,8 @@ def training_rollout(
                 nxt_t,
                 nxt_p.astype(target_dtype),
                 nxt_thought,
-                nxt_k_buf,
-                nxt_v_buf,
+                nxt_full_k,
+                nxt_full_v,
                 nxt_sens_k,
                 nxt_sens_v,
                 nxt_sens_valid,
@@ -1680,8 +1772,8 @@ def training_rollout(
                 init_refractory,
                 init_plan,
                 init_thought,
-                init_k_buf,
-                init_v_buf,
+                init_full_k,
+                init_full_v,
                 init_sens_k_buf,
                 init_sens_v_buf,
                 init_sens_valid,
@@ -1756,7 +1848,7 @@ def training_rollout(
 
             def _couple_step(bs_c, tf_c):
                 coupled = bs_c + (0.1 * tf_c[:, None, :] * rad_prof)
-                st_out = deliberate_step(params, coupled, buffers, config=config)
+                st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh)
                 c0 = transform_spectral_core_jax(st_out[:, 0, :], params, config) if use_cent_readout else st_out[:, 0, :]
                 sf = ((1.0 - encephalization_alpha) * st_out[:, 15, :] + encephalization_alpha * st_out[:, -1, :]) if num_shells > 16 else st_out[:, -1, :]
                 if use_shell_tap:
@@ -1831,6 +1923,7 @@ def training_rollout(
                 top_k_res=top_k_res,
                 chunk_size=512,
                 use_remat=use_remat,
+                mesh=mesh,
             )
             return rms_norm(
                 jnp.matmul(res_heads, params["motor.out_proj.weight"].T),
@@ -2015,7 +2108,7 @@ def training_rollout(
         weights_flat = target_weights[:, :T].reshape(B * T) if target_weights is not None else jnp.ones(total_tokens, dtype=jnp.float32)
 
         def _ce_loss_chunk(h_c, t_c, w_c):
-            logits_c = jnp.matmul(h_c, w_emb_t).astype(jnp.float32)
+            logits_c = constrain_sharding(jnp.matmul(h_c, w_emb_t).astype(jnp.float32), ("fsdp", "mp"), mesh)
             safe_t = jnp.maximum(t_c, 0)
             tgt_logits = jnp.take_along_axis(logits_c, safe_t[:, None], axis=-1).squeeze(-1)
             lse = jax.nn.logsumexp(logits_c, axis=-1)
@@ -2270,28 +2363,40 @@ def generate_causal_prefill_jax(
     temperature: float = 0.3,
     repetition_penalty: float = 1.15,
     key: Optional[jax.Array] = None,
+    mesh: Optional[Any] = None,
 ) -> List[int]:
-    """Causal lax.scan prefill + decode matching RectifiedContiguousPretrainStreamer geometry."""
+    """Causal lax.scan prefill + decode with O(1) pre-rotated KV cache and optional multi-TPU sharding."""
     B, L = prompt_ids.shape
     total_len = L + max_new_tokens
     dtype = params["sensory.embedding.weight"].dtype
     num_heads = config.num_heads if config is not None else 8
     head_dim = config.surface_dim // num_heads
     num_sens_layers = max(1, int(getattr(config, "num_sensory_layers", 1)))
+    use_rope_gen = bool(config is not None and config.use_rope)
+    rope_theta_gen = config.rope_theta if config is not None else 500000.0
     sens_k_buf = jnp.zeros((num_sens_layers, B, num_heads, total_len, head_dim), dtype=dtype)
     sens_v_buf = jnp.zeros((num_sens_layers, B, num_heads, total_len, head_dim), dtype=dtype)
     sens_valid_buf = jnp.zeros((B, 1, 1, total_len), dtype=bool)
 
     bos = prompt_ids[:, :1]
-    s_flux, (pk, pv) = encode_sensory(params, bos, config=config, pos_offset=0)
+    s_flux, (pk, pv) = encode_sensory(params, bos, config=config, pos_offset=0, mesh=mesh)
     radial_profile = (jnp.arange(1, config.num_shells + 1, dtype=jnp.float32) / float(config.num_shells))[None, :, None]
     state = (jnp.broadcast_to(s_flux[:, 0:1, :], (B, config.num_shells, config.surface_dim)).astype(jnp.float32) * radial_profile).astype(dtype)
     state, _, _ = deliberate_cycles_jax(
-        params, state, buffers, config=config, is_training=False, sensory_kv=(pk, pv), return_energy=True
+        params, state, buffers, config=config, is_training=False, sensory_kv=(pk, pv), return_energy=True, mesh=mesh
     )
 
-    k_buf = jnp.zeros((B, num_heads, total_len, head_dim), dtype=dtype).at[:, :, :1, :].set(pk.astype(dtype))
-    v_buf = jnp.zeros((B, num_heads, total_len, head_dim), dtype=dtype).at[:, :, :1, :].set(pv.astype(dtype))
+    pk_rot = apply_rope(pk, jnp.zeros((1,), dtype=jnp.int32), theta=rope_theta_gen) if use_rope_gen else pk
+    k_buf = constrain_sharding(
+        jnp.zeros((B, num_heads, total_len, head_dim), dtype=dtype).at[:, :, :1, :].set(pk_rot.astype(dtype)),
+        ("fsdp", "mp", None, None),
+        mesh,
+    )
+    v_buf = constrain_sharding(
+        jnp.zeros((B, num_heads, total_len, head_dim), dtype=dtype).at[:, :, :1, :].set(pv.astype(dtype)),
+        ("fsdp", "mp", None, None),
+        mesh,
+    )
     valid_buf = jnp.zeros((B, 1, 1, total_len), dtype=bool).at[:, :, :, 0].set(True)
 
     plan = jnp.zeros((B, config.surface_dim), dtype=dtype)
@@ -2305,15 +2410,16 @@ def generate_causal_prefill_jax(
     gen_key = key if key is not None else jax.random.PRNGKey(42)
 
     keep_base_state = bool(getattr(config, "use_sensory_core_coupling", False)) and (not bool(getattr(config, "use_per_token_efference", False)))
+    pos_all = jnp.arange(total_len, dtype=jnp.int32)
 
     def _step(carry, t):
         st, tr, pl, th, kb, vb, valb, skb, svb, svalb = carry
         feed = jnp.where(t == 0, jnp.zeros_like(th), th)
-        mask = valb & (jnp.arange(total_len)[None, None, None, :] <= t)
+        mask = valb & (pos_all[None, None, None, :] <= t)
         logits, n_st, n_tr, n_pl = emit_step(
             params, st, (kb, vb), pl, tr, t, buffers, config=config,
             auditory_feedback=feed, repetition_penalty=repetition_penalty, attn_mask=mask,
-            query_position=t + 1, affine_scale=aff,
+            query_position=t + 1, affine_scale=aff, keys_pre_rotated=True, mesh=mesh,
         )
         if temperature is not None and temperature > 1e-4:
             step_key = jax.random.fold_in(gen_key, t)
@@ -2324,11 +2430,12 @@ def generate_causal_prefill_jax(
         slot = jnp.minimum(t + 1, total_len - 1)
         n_valb = valb.at[:, :, :, slot].set(True)
         n_svalb = svalb.at[:, :, :, slot].set(True)
-        sens_mask = n_svalb & (jnp.arange(total_len)[None, None, None, :] <= (t + 1))
+        sens_mask = n_svalb & (pos_all[None, None, None, :] <= (t + 1))
         t_flux, (tk, tv), n_skb, n_svb = _encode_sensory_cached_step(
             params, next_tok[:, None], t + 1, skb, svb, sens_mask, config=config
         )
-        n_kb = lax.dynamic_update_slice(kb, tk.astype(dtype), (0, 0, slot, 0))
+        tk_rot = apply_rope(tk, slot, theta=rope_theta_gen) if use_rope_gen else tk
+        n_kb = lax.dynamic_update_slice(kb, tk_rot.astype(dtype), (0, 0, slot, 0))
         n_vb = lax.dynamic_update_slice(vb, tv.astype(dtype), (0, 0, slot, 0))
         next_st = st if keep_base_state else n_st.astype(dtype)
         return (next_st, n_tr, n_pl.astype(dtype), t_flux[:, 0, :].astype(dtype), n_kb, n_vb, n_valb, n_skb, n_svb, n_svalb), pred
@@ -2339,6 +2446,90 @@ def generate_causal_prefill_jax(
         jnp.arange(L - 1 + max_new_tokens, dtype=jnp.int32),
     )
     return [int(preds[i, 0]) for i in range(L - 1, L - 1 + max_new_tokens)]
+
+
+def build_fast_generate_fn(
+    config: ModelConfigV5,
+    buffers: Tuple[jnp.ndarray, jnp.ndarray],
+    mesh: Optional[Any] = None,
+    max_new_tokens: int = 128,
+    pad_id: int = 0,
+    repetition_penalty: float = 1.15,
+    prompt_buckets: Tuple[int, ...] = (64, 128, 256, 512, 1024, 2048),
+) -> Callable:
+    """
+    Builds a pre-JIT-compiled, bucketed autoregressive generator supporting both single-TPU
+    and multi-TPU Tensor-Parallel (`mesh`) inference.
+
+    - Splits KV cache heads, SwiGLU projections, and 32K vocab logits across `mesh`'s 'mp' axis.
+    - Uses O(1) pre-rotated unified KV cache inside `lax.scan` (zero per-step RoPE or concat).
+    - Pads prompts to the smallest static bucket in `prompt_buckets` so XLA compiles once per
+      bucket instead of recompiling on every variable-length request.
+    """
+    compiled_by_bucket: Dict[Tuple[int, int], Callable] = {}
+    replicated_buffers = shard_buffers(buffers, mesh) if mesh is not None else buffers
+
+    def _get_compiled(bucket_len: int, gen_len: int, sample_params: Dict[str, jnp.ndarray]) -> Callable:
+        ckey = (bucket_len, gen_len)
+        if ckey in compiled_by_bucket:
+            return compiled_by_bucket[ckey]
+
+        def _gen_core(p, prompt_ids, temperature_arr, rng_key):
+            _, sampled_toks = training_rollout(
+                params=p,
+                prompts=prompt_ids,
+                target_len=gen_len,
+                buffers=replicated_buffers,
+                config=config,
+                pad_id=pad_id,
+                repetition_penalty=repetition_penalty,
+                temperature=temperature_arr,
+                key=rng_key,
+                return_tokens=True,
+                mesh=mesh,
+            )
+            return sampled_toks
+
+        if mesh is not None:
+            from jax.sharding import NamedSharding, PartitionSpec
+            p_shard = build_param_sharding_tree(sample_params, mesh)
+            b_shard = get_batch_sharding(mesh, ndim=2)
+            rep = NamedSharding(mesh, PartitionSpec())
+            fn = jax.jit(
+                _gen_core,
+                in_shardings=(p_shard, b_shard, rep, rep),
+                out_shardings=b_shard,
+            )
+        else:
+            fn = jax.jit(_gen_core)
+
+        compiled_by_bucket[ckey] = fn
+        return fn
+
+    def generate(
+        params: Dict[str, jnp.ndarray],
+        prompt_ids: jnp.ndarray,
+        temperature: float = 0.7,
+        key: Optional[jax.Array] = None,
+        gen_tokens: Optional[int] = None,
+    ) -> jnp.ndarray:
+        ids = jnp.asarray(prompt_ids, dtype=jnp.int32)
+        if ids.ndim == 1:
+            ids = ids[None, :]
+        B, L = ids.shape
+        target_gen = int(gen_tokens if gen_tokens is not None else max_new_tokens)
+        bucket_len = next((b for b in prompt_buckets if b >= L), L)
+        if bucket_len > L:
+            pad_blk = jnp.full((B, bucket_len - L), pad_id, dtype=jnp.int32)
+            ids = jnp.concatenate([ids, pad_blk], axis=1)
+        if mesh is not None:
+            b_shard = get_batch_sharding(mesh, ndim=2)
+            ids = jax.device_put(ids, b_shard)
+        rng = key if key is not None else jax.random.PRNGKey(42)
+        fn = _get_compiled(bucket_len, target_gen, params)
+        return fn(params, ids, jnp.asarray(float(temperature), dtype=jnp.float32), rng)
+
+    return generate
 
 
 def generate_text_jax(

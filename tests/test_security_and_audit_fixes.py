@@ -791,6 +791,95 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertIn('if target_k.startswith("mtp_heads."):', ckpt_src)
         self.assertIn('("sensory.extra_layers.", "sensory_dnn.extra_layers.")', ckpt_src)
 
+    def test_25_multi_tpu_spmd_sharding_and_fast_inference(self):
+        """Regression test for 2D Multi-TPU SPMD model splitting, masked FlashAttention, and O(1) KV decode."""
+        import importlib.util
+        sharding_path = os.path.join(REPO_ROOT, "src", "jax", "sharding.py")
+        spec = importlib.util.spec_from_file_location("v5_sharding_mod", sharding_path)
+        sharding_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sharding_mod)
+
+        from src.v5_config import ModelConfigV5, PRESETS_V5
+
+        # 1. resolve_valid_mp_size: respects head divisibility, vocab divisibility, and device count
+        cfg_micro = ModelConfigV5(**PRESETS_V5["v5_micro"])    # num_heads=6, surface_dim=384
+        cfg_base = ModelConfigV5(**PRESETS_V5["v5_base"])      # num_heads=16, surface_dim=1024
+        self.assertEqual(sharding_mod.resolve_valid_mp_size(8, requested_mp_size=1, config=cfg_micro), 1)
+        self.assertEqual(sharding_mod.resolve_valid_mp_size(8, requested_mp_size=2, config=cfg_micro), 2)
+        self.assertEqual(sharding_mod.resolve_valid_mp_size(8, requested_mp_size=4, config=cfg_micro), 2)  # 6 heads not div by 4 -> falls back to 2
+        self.assertEqual(sharding_mod.resolve_valid_mp_size(8, requested_mp_size=4, config=cfg_base), 4)
+        self.assertEqual(sharding_mod.resolve_valid_mp_size(1, requested_mp_size=4, config=cfg_base), 1)
+
+        # 2. 2D ("fsdp", "mp") partition rules for Megatron-style column/row + 3D shell SwiGLU + 32K vocab
+        # Mesh (fsdp=4, mp=2)
+        self.assertEqual(sharding_mod.get_param_partition_tuple("sensory.embedding.weight", (32768, 1024), 4, 2), ("mp", "fsdp"))
+        self.assertEqual(sharding_mod.get_param_partition_tuple("motor.head.weight", (32768, 1024), 4, 2), ("mp", "fsdp"))
+        self.assertEqual(sharding_mod.get_param_partition_tuple("sensory.q_proj.weight", (1024, 1024), 4, 2), ("mp", "fsdp"))
+        self.assertEqual(sharding_mod.get_param_partition_tuple("sensory.out_proj.weight", (1024, 1024), 4, 2), ("fsdp", "mp"))
+        self.assertEqual(sharding_mod.get_param_partition_tuple("core.intra_swiglu.w_gate", (12, 1024, 2048), 4, 2), ("fsdp", None, "mp"))
+        self.assertEqual(sharding_mod.get_param_partition_tuple("core.intra_swiglu.w_down", (12, 2048, 1024), 4, 2), ("fsdp", "mp", None))
+        self.assertEqual(sharding_mod.get_param_partition_tuple("motor.fc_gate.weight", (2048, 1024), 4, 2), ("mp", "fsdp"))
+        self.assertEqual(sharding_mod.get_param_partition_tuple("motor.fc_down.weight", (1024, 2048), 4, 2), ("fsdp", "mp"))
+        # 1D norms/biases stay replicated (no wasted collective traffic)
+        self.assertEqual(sharding_mod.get_param_partition_tuple("motor.norm_out.weight", (1024,), 4, 2), (None,))
+        # Indivisible K=5 falls back cleanly to sharding D on fsdp and 2D on mp (never raises ValueError)
+        self.assertEqual(sharding_mod.get_param_partition_tuple("core.intra_swiglu.w_gate", (5, 384, 512), 4, 2), (None, "fsdp", "mp"))
+        self.assertEqual(sharding_mod.get_param_partition_tuple("core.gate_weight", (3, 7), 4, 2), (None, None))
+
+        # 3. Memory sharding math & auto-SPMD HBM heuristic
+        class _FakeMesh:
+            shape = {"fsdp": 4, "mp": 2}
+        sample_shapes = {
+            "sensory.embedding.weight": (32768, 1536),
+            "sensory.q_proj.weight": (1536, 1536),
+            "core.intra_swiglu.w_gate": (16, 1536, 3072),
+            "core.intra_swiglu.w_down": (16, 3072, 1536),
+            "motor.norm_out.weight": (1536,),
+        }
+        mem = sharding_mod.estimate_sharded_memory_summary(sample_shapes, mesh=_FakeMesh())
+        self.assertEqual(mem["total_devices"], 8.0)
+        self.assertLess(mem["per_device_mb"], mem["total_mb"] / 7.5)  # ~8x HBM reduction across 8 TPUs
+        use_micro, mp_micro = sharding_mod.should_auto_use_spmd(40_700_000, num_devices=8, device_hbm_gb=16.0)
+        self.assertFalse(use_micro)
+        self.assertEqual(mp_micro, 1)
+        use_1_5b, mp_1_5b = sharding_mod.should_auto_use_spmd(1_500_000_000, num_devices=8, device_hbm_gb=16.0)
+        self.assertTrue(use_1_5b)
+        self.assertGreaterEqual(mp_1_5b, 2)
+        use_1dev, _ = sharding_mod.should_auto_use_spmd(1_500_000_000, num_devices=1, device_hbm_gb=16.0)
+        self.assertFalse(use_1dev)
+
+        # 4. Source invariants in v5_model.py, spheroid_optimizer.py, and train_v5_tpu_jax.py
+        with open(os.path.join(REPO_ROOT, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            v5_src = f.read()
+        with open(os.path.join(REPO_ROOT, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as f:
+            opt_src = f.read()
+        with open(os.path.join(REPO_ROOT, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            tpu_src = f.read()
+
+        # Masked & offset-causal XLA FlashAttention fast path enabled
+        self.assertIn("_DPA_SUPPORTS_MASK", v5_src)
+        self.assertIn('dpa_kwargs["mask"] = attn_mask.astype(jnp.bool_)', v5_src)
+        self.assertIn("mask=comb_mask", v5_src)
+        # O(1) pre-rotated unified KV cache (no per-step concat or O(L) RoPE recomputation in decode)
+        self.assertIn("keys_pre_rotated: bool = False", v5_src)
+        self.assertIn("keys_pre_rotated=True", v5_src)
+        self.assertIn("nxt_full_k = lax.dynamic_update_slice(full_k_buf, new_k_rot, (0, 0, kv_write_pos, 0))", v5_src)
+        self.assertNotIn("full_k = jnp.concatenate([prompt_k, k_buf], axis=2)", v5_src)
+        # JIT-traceable temperature & pre-JIT bucketed fast inference builder
+        self.assertIn("def build_fast_generate_fn(", v5_src)
+        self.assertIn("jnp.where(temp_f > 1e-4, sampled_tok, greedy_tok)", v5_src)
+        # 2D SPMD trainer & eval engine with buffer donation and fused microbatch scan
+        self.assertIn("def build_spmd_train_step_spheroid(", opt_src)
+        self.assertIn("def build_spmd_eval_step(", opt_src)
+        self.assertIn("donate_argnums = (0, 1) if allow_donate else ()", opt_src)
+        self.assertIn("donate_argnums=donate_argnums", opt_src)
+        # CLI flags & SPMD wiring in train_v5_tpu_jax.py
+        self.assertIn('choices=["auto", "local_sgd", "fsdp", "spmd", "single"]', tpu_src)
+        self.assertIn('"--mp_size"', tpu_src)
+        self.assertIn("unshard_to_host(", tpu_src)
+        self.assertIn("prefetch=not (use_multi_tpu_local_sgd or use_multi_tpu_spmd)", tpu_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+

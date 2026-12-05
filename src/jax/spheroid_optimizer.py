@@ -203,6 +203,7 @@ def _compute_loss_and_grads(
     deliberation_mode: str = "teacher_forcing",
     encephalization_alpha: float = 1.0,
     target_weights: Optional[jnp.ndarray] = None,
+    mesh: Optional[Any] = None,
 ):
     """Computes loss and gradients for SpheroidOptimizer with static teacher-forcing dispatch."""
     target_len = r_batch.shape[1]
@@ -224,6 +225,7 @@ def _compute_loss_and_grads(
             deliberation_mode=deliberation_mode,
             encephalization_alpha=encephalization_alpha,
             target_weights=target_weights,
+            mesh=mesh,
         )
 
     return jax.value_and_grad(_loss_fn, allow_int=True)(p)
@@ -854,3 +856,310 @@ def build_pmap_local_sgd_step_spheroid(
         return fn(p, opt_s, q_micro, r_micro, base_lr, feedback_micro, sampling_p)
 
     return train_round
+
+
+def build_spmd_train_step_spheroid(
+    config: ModelConfigV5,
+    buffers: Tuple[jnp.ndarray, jnp.ndarray],
+    mesh: Any,
+    sample_params: Dict[str, jnp.ndarray],
+    sample_opt_state: Dict[str, Any],
+    pad_id: int = 0,
+    weight_decay: float = 0.01,
+    repetition_penalty: float = 1.25,
+    remat: bool = False,
+    grad_accum: int = 1,
+    deliberation_mode: str = "teacher_forcing",
+    param_masks: Optional[Dict[str, jnp.ndarray]] = None,
+    scmer_lambda: float = 0.05,
+    scmer_subsample: int = 512,
+    scmer_interval: int = 8,
+    scmer_margin: float = 0.12,
+    scmer_pair_samples: int = 8192,
+    neg_cov_lambda: Optional[float] = None,
+    neg_cov_mode: str = "cosine_asymmetric",
+    neg_cov_subsample: Optional[int] = None,
+    neg_cov_interval: Optional[int] = None,
+    neg_cov_margin: Optional[float] = None,
+    neg_cov_pair_samples: Optional[int] = None,
+    grad_clip_norm: float = 1.0,
+    lr_1d_scale: float = 0.2,
+    donate: bool = True,
+) -> Callable:
+    """
+    2D Multi-TPU SPMD (FSDP x Tensor/Model Parallel) training step for SpheroidOptimizer/SCMER.
+
+    - Shards model parameters, float32 master weights, momentum `m`, and variance `v` across
+      `mesh` ("fsdp", "mp") using JAX GSPMD NamedSharding.
+    - Donates (params, opt_state) buffers in-place (when `donate=True`) to eliminate the 2x HBM
+      copy spike during optimizer updates.
+    - Fuses gradient accumulation (`grad_accum > 1`) inside a single compiled TPU `lax.scan`
+      over microbatches [grad_accum, B_global, L] with zero Python host synchronization.
+    """
+    from jax.sharding import NamedSharding, PartitionSpec
+    try:
+        from .sharding import (
+            build_opt_state_sharding_tree,
+            build_param_sharding_tree,
+            get_batch_sharding,
+            get_mesh_axis_sizes,
+            shard_buffers,
+        )
+    except ImportError:
+        from src.jax.sharding import (
+            build_opt_state_sharding_tree,
+            build_param_sharding_tree,
+            get_batch_sharding,
+            get_mesh_axis_sizes,
+            shard_buffers,
+        )
+
+    eff_lambda = neg_cov_lambda if (neg_cov_lambda is not None and scmer_lambda == 0.0) else scmer_lambda
+    eff_subsample = neg_cov_subsample if neg_cov_subsample is not None else scmer_subsample
+    eff_interval = neg_cov_interval if neg_cov_interval is not None else scmer_interval
+    eff_margin = neg_cov_margin if neg_cov_margin is not None else scmer_margin
+    eff_pairs = neg_cov_pair_samples if neg_cov_pair_samples is not None else scmer_pair_samples
+
+    fsdp_size, _ = get_mesh_axis_sizes(mesh)
+    p_shard = build_param_sharding_tree(sample_params, mesh)
+    opt_shard = build_opt_state_sharding_tree(sample_opt_state, mesh)
+    replicated = NamedSharding(mesh, PartitionSpec())
+    sharded_buffers = shard_buffers(buffers, mesh)
+
+    n_accum = max(1, int(grad_accum))
+    if n_accum > 1:
+        batch_shard = NamedSharding(mesh, PartitionSpec(None, "fsdp", None)) if fsdp_size > 1 else replicated
+    else:
+        batch_shard = get_batch_sharding(mesh, ndim=2)
+
+    compiled_variants: Dict[Tuple[bool, bool, bool, bool], Callable] = {}
+
+    def _get_variant(pure_tf: bool, has_fb: bool, has_weights: bool, allow_donate: bool) -> Callable:
+        ckey = (pure_tf, has_fb, has_weights, allow_donate)
+        if ckey in compiled_variants:
+            return compiled_variants[ckey]
+
+        in_shardings = [p_shard, opt_shard, batch_shard, batch_shard, replicated]
+        if has_fb:
+            in_shardings.append(batch_shard)
+        in_shardings.append(replicated)  # sampling_p
+        in_shardings.append(replicated)  # encephalization_alpha
+        if has_weights:
+            in_shardings.append(batch_shard)
+
+        donate_argnums = (0, 1) if allow_donate else ()
+
+        def _step_fn(p, opt_s, q_in, r_in, base_lr, *rest):
+            idx = 0
+            fb_in = rest[idx] if has_fb else None
+            if has_fb:
+                idx += 1
+            sampling_p = rest[idx]
+            idx += 1
+            enc_alpha = rest[idx]
+            idx += 1
+            wt_in = rest[idx] if has_weights else None
+
+            if n_accum == 1:
+                loss_val, grads = _compute_loss_and_grads(
+                    p,
+                    q_in,
+                    r_in,
+                    sharded_buffers,
+                    config,
+                    pad_id,
+                    repetition_penalty,
+                    remat,
+                    fb_in,
+                    sampling_p,
+                    pure_tf,
+                    deliberation_mode=deliberation_mode,
+                    encephalization_alpha=enc_alpha,
+                    target_weights=wt_in,
+                    mesh=mesh,
+                )
+            else:
+                zero_grads = jax.tree_util.tree_map(lambda x: jnp.zeros_like(x), p)
+
+                def _accum_body(carry, mb):
+                    g_acc, l_acc = carry
+                    if has_fb and has_weights:
+                        qb, rb, fbb, wtb = mb
+                    elif has_fb:
+                        qb, rb, fbb = mb
+                        wtb = None
+                    elif has_weights:
+                        qb, rb, wtb = mb
+                        fbb = None
+                    else:
+                        qb, rb = mb
+                        fbb, wtb = None, None
+                    mb_loss, mb_grads = _compute_loss_and_grads(
+                        p,
+                        qb,
+                        rb,
+                        sharded_buffers,
+                        config,
+                        pad_id,
+                        repetition_penalty,
+                        remat,
+                        fbb,
+                        sampling_p,
+                        pure_tf,
+                        deliberation_mode=deliberation_mode,
+                        encephalization_alpha=enc_alpha,
+                        target_weights=wtb,
+                        mesh=mesh,
+                    )
+                    nxt_g = jax.tree_util.tree_map(lambda a, b: a + b, g_acc, mb_grads)
+                    return (nxt_g, l_acc + mb_loss), None
+
+                if has_fb and has_weights:
+                    scan_xs = (q_in, r_in, fb_in, wt_in)
+                elif has_fb:
+                    scan_xs = (q_in, r_in, fb_in)
+                elif has_weights:
+                    scan_xs = (q_in, r_in, wt_in)
+                else:
+                    scan_xs = (q_in, r_in)
+
+                (sum_grads, sum_loss), _ = lax.scan(_accum_body, (zero_grads, jnp.array(0.0, dtype=jnp.float32)), scan_xs)
+                inv_n = jnp.asarray(1.0 / float(n_accum), dtype=jnp.float32)
+                grads = jax.tree_util.tree_map(
+                    lambda g: (g * inv_n.astype(g.dtype)) if jnp.issubdtype(g.dtype, jnp.inexact) else g,
+                    sum_grads,
+                )
+                loss_val = sum_loss * inv_n
+
+            new_p, new_opt = _apply_spheroid_grads(
+                p,
+                opt_s,
+                grads,
+                base_lr,
+                weight_decay,
+                param_masks=param_masks,
+                scmer_lambda=eff_lambda,
+                scmer_subsample=eff_subsample,
+                scmer_interval=eff_interval,
+                scmer_margin=eff_margin,
+                scmer_pair_samples=eff_pairs,
+                grad_clip_norm=grad_clip_norm,
+                lr_1d_scale=lr_1d_scale,
+            )
+            return new_p, new_opt, loss_val
+
+        jitted = jax.jit(
+            _step_fn,
+            in_shardings=tuple(in_shardings),
+            out_shardings=(p_shard, opt_shard, replicated),
+            donate_argnums=donate_argnums,
+        )
+        compiled_variants[ckey] = jitted
+        return jitted
+
+    def spmd_step(
+        p,
+        opt_s,
+        q_batch,
+        r_batch,
+        base_lr,
+        feedback_tokens=None,
+        sampling_p=1.0,
+        encephalization_alpha=1.0,
+        target_weights=None,
+        use_donation: Optional[bool] = None,
+    ):
+        pure_tf = _is_pure_teacher_forcing(sampling_p, deliberation_mode)
+        has_fb = feedback_tokens is not None
+        has_w = target_weights is not None
+        allow_don = donate if use_donation is None else bool(use_donation)
+        fn = _get_variant(pure_tf, has_fb, has_w, allow_don)
+
+        q_dev = jax.device_put(q_batch, batch_shard)
+        r_dev = jax.device_put(r_batch, batch_shard)
+        args_list = [p, opt_s, q_dev, r_dev, jnp.asarray(base_lr, dtype=jnp.float32)]
+        if has_fb:
+            args_list.append(jax.device_put(feedback_tokens, batch_shard))
+        args_list.append(jnp.asarray(sampling_p, dtype=jnp.float32))
+        args_list.append(jnp.asarray(encephalization_alpha, dtype=jnp.float32))
+        if has_w:
+            args_list.append(jax.device_put(target_weights, batch_shard))
+        return fn(*args_list)
+
+    return spmd_step
+
+
+def build_spmd_eval_step(
+    config: ModelConfigV5,
+    buffers: Tuple[jnp.ndarray, jnp.ndarray],
+    mesh: Any,
+    sample_params: Dict[str, jnp.ndarray],
+    pad_id: int = 0,
+    deliberation_mode: str = "teacher_forcing",
+) -> Callable:
+    """
+    Builds a 2D SPMD-sharded JIT evaluation function that executes directly across
+    all TPUs in `mesh` without gathering weights to a single device.
+    """
+    from jax.sharding import NamedSharding, PartitionSpec
+    try:
+        from .sharding import build_param_sharding_tree, get_batch_sharding, shard_buffers
+    except ImportError:
+        from src.jax.sharding import build_param_sharding_tree, get_batch_sharding, shard_buffers
+
+    p_shard = build_param_sharding_tree(sample_params, mesh)
+    b_shard = get_batch_sharding(mesh, ndim=2)
+    replicated = NamedSharding(mesh, PartitionSpec())
+    sharded_buffers = shard_buffers(buffers, mesh)
+    compiled: Dict[bool, Callable] = {}
+
+    def _get_fn(has_fb: bool) -> Callable:
+        if has_fb in compiled:
+            return compiled[has_fb]
+        in_sh = (p_shard, b_shard, b_shard, b_shard, replicated) if has_fb else (p_shard, b_shard, b_shard, replicated)
+
+        def _eval_core(p, q_b, r_b, *rest):
+            fb_b = rest[0] if has_fb else None
+            enc_alpha = rest[1] if has_fb else rest[0]
+            return training_rollout(
+                params=p,
+                prompts=q_b,
+                target_len=r_b.shape[1],
+                buffers=sharded_buffers,
+                config=config,
+                feedback_tokens=fb_b,
+                feedback_is_shifted=True,
+                pad_id=pad_id,
+                targets=r_b,
+                remat=False,
+                pure_teacher_forcing=True,
+                deliberation_mode=deliberation_mode,
+                repetition_penalty=1.0,
+                encephalization_alpha=enc_alpha,
+                mesh=mesh,
+            )
+
+        compiled[has_fb] = jax.jit(_eval_core, in_shardings=in_sh, out_shardings=replicated)
+        return compiled[has_fb]
+
+    def eval_fn(p, q_b, r_b, fb_b=None, enc_alpha: float = 1.0):
+        has_fb = fb_b is not None
+        fn = _get_fn(has_fb)
+        # Ensure batch size is divisible by fsdp_size for sharding (fall back to padding/replicated if needed)
+        fsdp_size = int(mesh.shape.get("fsdp", 1))
+        if fsdp_size > 1 and (q_b.shape[0] % fsdp_size != 0):
+            # Pad batch up to a multiple of fsdp_size with masked targets (-100) so loss is mathematically exact
+            pad_b = fsdp_size - (q_b.shape[0] % fsdp_size)
+            q_b = jnp.concatenate([q_b, jnp.full((pad_b, q_b.shape[1]), pad_id, dtype=q_b.dtype)], axis=0)
+            r_b = jnp.concatenate([r_b, jnp.full((pad_b, r_b.shape[1]), -100, dtype=r_b.dtype)], axis=0)
+            if has_fb:
+                fb_b = jnp.concatenate([fb_b, jnp.full((pad_b, fb_b.shape[1]), -100, dtype=fb_b.dtype)], axis=0)
+        q_dev = jax.device_put(q_b, b_shard)
+        r_dev = jax.device_put(r_b, b_shard)
+        enc_arr = jnp.asarray(enc_alpha, dtype=jnp.float32)
+        if has_fb:
+            return fn(p, q_dev, r_dev, jax.device_put(fb_b, b_shard), enc_arr)
+        return fn(p, q_dev, r_dev, enc_arr)
+
+    return eval_fn
+
