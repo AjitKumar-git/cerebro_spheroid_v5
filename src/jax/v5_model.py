@@ -230,7 +230,7 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
         "sensory.out_self.weight": jnp.zeros((s_dim, s_dim), dtype=jnp.float32),
 
         # 2. Volumetric Core (concentric spherical shells)
-        "core.shell_gains": jnp.ones(K, dtype=jnp.float32) * 0.1,
+        "core.shell_gains": jnp.ones(K, dtype=jnp.float32) * 0.15,
         "core.radial_mix_scale": jnp.array(0.1, dtype=jnp.float32),
         "core.shortcut_mix_scale": jnp.array(0.05, dtype=jnp.float32),
         "core.radial_in_proj.weight": jax.random.normal(keys[6], (r_dim, s_dim)) * (1.0 / math.sqrt(s_dim)),
@@ -327,7 +327,7 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
         params["core.sync_inward_phi.w_val"] = jax.random.normal(sk_v, (K - 1, s_dim, s_dim)) * (1.0 / math.sqrt(s_dim))
         params["core.sync_inward_phi.w_down"] = jax.random.normal(sk_d, (K - 1, s_dim, s_dim)) * (1.0 / math.sqrt(s_dim))
         params["core.sync_inward_alpha"] = jnp.full((K - 1,), 2.0, dtype=jnp.float32)
-        params["core.sync_inward_beta"] = jnp.full((K - 1,), 1.5, dtype=jnp.float32)
+        params["core.sync_inward_beta"] = jnp.full((K - 1,), 1.0, dtype=jnp.float32)
 
     # Optional Subconscious Deliberation Memory Probe
     if getattr(config, "use_deliberation_probe", False):
@@ -1037,6 +1037,36 @@ def deliberate_cycles_jax(
     return final_state, ponder_cost
 
 
+def _compute_radial_profile_jax(
+    num_shells: int,
+    config: Optional[ModelConfigV5] = None,
+    dtype: Any = jnp.float32,
+) -> jnp.ndarray:
+    """Computes [1, K, 1] radial depth taper; uses balanced [0.5 .. 1.0] for synchronous inward cascade."""
+    use_sync_inward = bool(getattr(config, "use_sync_inward_cascade", False)) if config is not None else False
+    if use_sync_inward and num_shells > 1:
+        prof = 0.5 + 0.5 * (jnp.arange(num_shells, dtype=jnp.float32) / float(num_shells - 1))
+    else:
+        prof = jnp.arange(1, num_shells + 1, dtype=jnp.float32) / float(max(1, num_shells))
+    return prof[None, :, None].astype(dtype)
+
+
+def _extract_surface_readout_jax(
+    state: jnp.ndarray,
+    config: Optional[ModelConfigV5] = None,
+    encephalization_alpha: float = 1.0,
+) -> jnp.ndarray:
+    """Extracts motor surface vector [B, D], reading post-cascade inner shells [1..K//2) when sync inward cascade is active."""
+    K = state.shape[1]
+    use_sync_inward = bool(getattr(config, "use_sync_inward_cascade", False)) if config is not None else False
+    if use_sync_inward and K >= 2:
+        inner_end = max(2, K // 2)
+        return jnp.mean(state[:, 1:inner_end, :].astype(jnp.float32), axis=1).astype(state.dtype)
+    if K > 16:
+        return (1.0 - encephalization_alpha) * state[:, 15, :] + encephalization_alpha * state[:, -1, :]
+    return state[:, -1, :]
+
+
 def emit_step(
     params: Dict[str, jnp.ndarray],
     state: jnp.ndarray,
@@ -1064,14 +1094,11 @@ def emit_step(
     st_dtype = state.dtype
     base_state = state
     if getattr(config, "use_sensory_core_coupling", False) and auditory_feedback is not None:
-        rad_prof = (jnp.arange(1, K + 1, dtype=jnp.float32) / float(K))[None, :, None].astype(st_dtype)
+        rad_prof = _compute_radial_profile_jax(K, config=config, dtype=st_dtype)
         coupled_s = base_state + (0.1 * auditory_feedback[:, None, :].astype(st_dtype) * rad_prof)
         state = deliberate_step(params, coupled_s, buffers, config=config, mesh=mesh)
     core = state[:, 0, :]
-    if K > 16:
-        surface = (1.0 - encephalization_alpha) * state[:, 15, :] + encephalization_alpha * state[:, -1, :]
-    else:
-        surface = state[:, -1, :]
+    surface = _extract_surface_readout_jax(state, config=config, encephalization_alpha=encephalization_alpha)
     num_heads = config.num_heads if config is not None else 8
     head_dim = D // num_heads
 
@@ -1431,7 +1458,7 @@ def training_rollout(
     thinking_cycles = config.thinking_cycles if config is not None else 4
 
     # Initial concentric state with radial laminar depth profile ensuring all shells receive signal
-    radial_profile = (jnp.arange(1, num_shells + 1, dtype=jnp.float32) / float(num_shells))[None, :, None]
+    radial_profile = _compute_radial_profile_jax(num_shells, config=config, dtype=jnp.float32)
     state = (jnp.broadcast_to(prompt_flux[:, None, :], (B, num_shells, surface_dim)).astype(jnp.float32) * radial_profile).astype(target_dtype)
 
     # Subconscious deliberation cycles with Adaptive Computation Time (ACT)
@@ -1810,14 +1837,15 @@ def training_rollout(
     use_remat = remat and (targets is not None)
     use_per_tok_eff_cfg = bool(getattr(config, "use_per_token_efference", False)) if config is not None else False
     use_cent_readout_cfg = bool(getattr(config, "use_centralized_readout", True)) if config is not None else False
+    use_sync_inward_cfg = bool(getattr(config, "use_sync_inward_cascade", False)) if config is not None else False
     # Vectorized Pure-TF precomputes cross-resonance queries before the token scan, which is
-    # valid only when the query source shell (S_{-1}/S_{15} if non-centralized, S_0 if centralized)
-    # is invariant across steps. When num_shells == 1 or (efference and centralized readout),
-    # S_0 mutates per token so cross-resonance depends serially on prior motor states -> use _emit.
+    # valid only when the query source shell is invariant across steps. When num_shells == 1 or
+    # efference mutates S_0 (which also enters post-cascade surface when use_sync_inward_cascade=True),
+    # cross-resonance depends serially on prior motor states -> use _emit.
     is_pure_tf = (
         (targets is not None)
         and (num_shells >= 2)
-        and (not (use_per_tok_eff_cfg and use_cent_readout_cfg))
+        and (not (use_per_tok_eff_cfg and (use_cent_readout_cfg or use_sync_inward_cfg)))
         and (
             pure_teacher_forcing is True
             or (
@@ -1857,7 +1885,7 @@ def training_rollout(
 
         if use_core_coupling:
             # Chunked parallel per-token concentric core coupling from teacher-forced tf_flux (zero recurrent h_t drift)
-            rad_prof = (jnp.arange(1, num_shells + 1, dtype=jnp.float32) / float(num_shells))[None, :, None].astype(target_dtype)
+            rad_prof = _compute_radial_profile_jax(num_shells, config=config, dtype=target_dtype)
             tf_flat = tf_flux.astype(target_dtype).reshape(B * T, surface_dim)
             base_s_flat = jnp.broadcast_to(state[:, None, :, :], (B, T, num_shells, surface_dim)).reshape(B * T, num_shells, surface_dim)
             tot_bt = B * T
@@ -1870,7 +1898,7 @@ def training_rollout(
                 coupled = bs_c + (0.1 * tf_c[:, None, :] * rad_prof)
                 st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh)
                 c0 = transform_spectral_core_jax(st_out[:, 0, :], params, config) if use_cent_readout else st_out[:, 0, :]
-                sf = ((1.0 - encephalization_alpha) * st_out[:, 15, :] + encephalization_alpha * st_out[:, -1, :]) if num_shells > 16 else st_out[:, -1, :]
+                sf = _extract_surface_readout_jax(st_out, config=config, encephalization_alpha=encephalization_alpha)
                 if use_shell_tap:
                     sp = jnp.sum(shell_weights[None, :, None] * jnp.matmul(st_out, w_shell_scaled), axis=1)
                 else:
@@ -1903,10 +1931,7 @@ def training_rollout(
                 motor_surface_all = surface_all + p_scaled_all[None, :, :]
                 query_surface_all = motor_surface_all + tf_flux.astype(target_dtype)
         else:
-            if num_shells > 16:
-                surface = (1.0 - encephalization_alpha) * state[:, 15, :] + encephalization_alpha * state[:, -1, :]
-            else:
-                surface = state[:, -1, :]
+            surface = _extract_surface_readout_jax(state, config=config, encephalization_alpha=encephalization_alpha)
             init_core = state[:, 0, :]
             eff_core = transform_spectral_core_jax(init_core, params, config) if use_cent_readout else init_core
             eff_core_all = jnp.broadcast_to(eff_core[:, None, :], (B, T, surface_dim))
@@ -2402,7 +2427,7 @@ def generate_causal_prefill_jax(
     s_flux, (pk, pv), sens_k_buf, sens_v_buf = _encode_sensory_cached_step(
         params, bos, 0, sens_k_buf, sens_v_buf, sens_valid_buf, config=config, cache_slot=0
     )
-    radial_profile = (jnp.arange(1, config.num_shells + 1, dtype=jnp.float32) / float(config.num_shells))[None, :, None]
+    radial_profile = _compute_radial_profile_jax(config.num_shells, config=config, dtype=jnp.float32)
     state = (jnp.broadcast_to(s_flux[:, 0:1, :], (B, config.num_shells, config.surface_dim)).astype(jnp.float32) * radial_profile).astype(dtype)
     state, _, _ = deliberate_cycles_jax(
         params, state, buffers, config=config, is_training=False, sensory_kv=(pk, pv), return_energy=True, mesh=mesh
@@ -2872,7 +2897,7 @@ def generate_tri_stream_jax(
     vocab_size = config.vocab_size
     thinking_cycles = config.thinking_cycles
 
-    radial_profile = (jnp.arange(1, num_shells + 1, dtype=jnp.float32) / float(num_shells))[None, :, None]
+    radial_profile = _compute_radial_profile_jax(num_shells, config=config, dtype=jnp.float32)
     state = (jnp.broadcast_to(prompt_centroid[:, None, :], (B, num_shells, surface_dim)).astype(jnp.float32) * radial_profile).astype(target_dtype)
     state, _ = deliberate_cycles_jax(
         params, state, buffers, config=config, is_training=False, sensory_kv=(sensory_keys, sensory_values)

@@ -7,8 +7,9 @@ Architecture Parity with PyTorch / GPU SpheroidOptimizer:
    Updated along nearest orthogonal manifold via Quintic Newton-Schulz iterations (Muon style).
    Preserves continuous Riemannian rotational isometry without AdamW coordinate-wise distortion.
    Maintains a single momentum buffer (50% memory saving).
-2. Recurrent Manifold Core (intra_shell, reentrant_field, shortcut_tracts):
+2. Linear Recurrent Manifold Core (w_radial_in, w_radial_out, shortcut_weight, intra_shell, reentrant_field, shortcut_tracts):
    Orthogonal polar updates with persistent power-iteration contractive spectral clamp (sigma_max <= 1.0).
+   Non-linear SwiGLU MLPs (intra_swiglu, sync_inward_phi) use standard Polar NS without spectral clamping.
 3. Large Vocabulary Tables & Output Heads:
    Optimized with AdamW (first and second moments) to gracefully handle sparse tokens and frequency skew.
 4. 1D Parameters (Scalars, Pacemakers, Biases, RMSNorm weights):
@@ -44,8 +45,6 @@ except ImportError:
 RECURRENT_KEYS: Set[str] = {
     "core.intra_shell", "core.reentrant_field", "core.shortcut_tracts",
     "volumetric_core.w_radial_in", "volumetric_core.w_radial_out", "volumetric_core.shortcut_weight",
-    "core.intra_swiglu.w_gate", "core.intra_swiglu.w_val", "core.intra_swiglu.w_down",
-    "core.sync_inward_phi.w_gate", "core.sync_inward_phi.w_val", "core.sync_inward_phi.w_down",
     "core.w_radial_in", "core.w_radial_out", "core.shortcut_weight",
 }
 VOCAB_KEYS: Set[str] = {
@@ -464,7 +463,9 @@ def _apply_spheroid_grads(
                 elif "shell_scale" in k:
                     p_updated = jnp.clip(p_updated, 0.05, 5.0)
                 elif "shell_gains" in k:
-                    p_updated = jnp.clip(p_updated, 0.02, 2.0)
+                    p_updated = jnp.clip(p_updated, 0.15, 2.0)
+                elif "sync_inward_beta" in k:
+                    p_updated = jnp.clip(p_updated, -2.0, 1.2)
 
                 sq_diff_1d = sq_diff_1d + jnp.sum(jnp.square(p_updated - p_f32))
                 sq_norm_1d = sq_norm_1d + jnp.sum(jnp.square(p_f32))

@@ -4,6 +4,7 @@ Verification Suite for CerebroSpheroid V5 Codebase Audit & Remediation.
 Runs with Python standard library only (zero ML framework dependencies required).
 """
 
+import ast
 import os
 import re
 import sys
@@ -1438,6 +1439,116 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
                 1e-4,
             )
             self.assertEqual([c[0] for c in donate_calls], [()])
+
+    def test_30_shell_collapse_and_outer_relay_bypass_fixes(self):
+        """Regression test for v5_micro weight collapse and outer-shell relay bypass fixes:
+        1) SwiGLU MLPs (core.intra_swiglu.*, core.sync_inward_phi.*) are excluded from
+           RECURRENT_KEYS spectral clamping in both JAX & PyTorch optimizers, while linear
+           recurrent operators retain contractive spectral bounds;
+        2) shell_gains floor is raised to 0.15 and sync_inward_beta is clamped in [-2.0, 1.2]
+           in both JAX and PyTorch SpheroidOptimizer (matching non-collapsing inits);
+        3) Under use_sync_inward_cascade=True, both JAX and PyTorch use the balanced [0.5 .. 1.0]
+           radial profile and read motor surface from post-cascade inner shells [1..max(2, K//2));
+        4) JAX Pure-TF skips vectorized precompute when efference mutates post-cascade surface.
+        """
+        jax_opt_path = os.path.join(REPO_ROOT, "src", "jax", "spheroid_optimizer.py")
+        pt_opt_path = os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_optimizer.py")
+        jax_model_path = os.path.join(REPO_ROOT, "src", "jax", "v5_model.py")
+        pt_model_path = os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_v5.py")
+
+        with open(jax_opt_path, "r", encoding="utf-8") as f:
+            jax_opt_src = f.read()
+        with open(pt_opt_path, "r", encoding="utf-8") as f:
+            pt_opt_src = f.read()
+        with open(jax_model_path, "r", encoding="utf-8") as f:
+            jax_model_src = f.read()
+        with open(pt_model_path, "r", encoding="utf-8") as f:
+            pt_model_src = f.read()
+
+        # 1. Inspect RECURRENT_KEYS in JAX optimizer AST without requiring full JAX runtime
+        jax_opt_tree = ast.parse(jax_opt_src)
+        recurrent_keys = None
+        for node in ast.walk(jax_opt_tree):
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "RECURRENT_KEYS":
+                recurrent_keys = ast.literal_eval(node.value)
+                break
+        self.assertIsNotNone(recurrent_keys)
+        for swiglu_k in (
+            "core.intra_swiglu.w_gate",
+            "core.intra_swiglu.w_val",
+            "core.intra_swiglu.w_down",
+            "core.sync_inward_phi.w_gate",
+            "core.sync_inward_phi.w_val",
+            "core.sync_inward_phi.w_down",
+        ):
+            self.assertNotIn(swiglu_k, recurrent_keys)
+        for lin_k in ("core.w_radial_in", "core.w_radial_out", "core.shortcut_weight"):
+            self.assertIn(lin_k, recurrent_keys)
+
+        # 2. Verify JAX & PyTorch structural clamp bounds & functional _get_scalar_bounds parity
+        self.assertIn('elif "shell_gains" in k:\n                    p_updated = jnp.clip(p_updated, 0.15, 2.0)', jax_opt_src)
+        self.assertNotIn("jnp.clip(p_updated, 0.02, 2.0)", jax_opt_src)
+        self.assertIn('elif "sync_inward_beta" in k:\n                    p_updated = jnp.clip(p_updated, -2.0, 1.2)', jax_opt_src)
+
+        pt_opt_tree = ast.parse(pt_opt_src)
+        bounds_fn_node = None
+        for node in ast.walk(pt_opt_tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "_get_scalar_bounds":
+                bounds_fn_node = node
+                break
+        self.assertIsNotNone(bounds_fn_node)
+        bounds_ns = {"Optional": None, "Tuple": None}
+        bounds_mod = ast.Module(body=[ast.fix_missing_locations(bounds_fn_node)], type_ignores=[])
+        bounds_fn_node.returns = None
+        for arg in bounds_fn_node.args.args:
+            arg.annotation = None
+        exec(compile(bounds_mod, pt_opt_path, "exec"), bounds_ns)
+        get_bounds = bounds_ns["_get_scalar_bounds"]
+        self.assertEqual(get_bounds("volumetric_core.shell_gains"), (0.15, 2.0))
+        self.assertEqual(get_bounds("volumetric_core.sync_inward_beta"), (-2.0, 1.2))
+        self.assertEqual(get_bounds("volumetric_core.radial_mix_scale"), (0.02, 1.0))
+        self.assertEqual(get_bounds("volumetric_core.shortcut_mix_scale"), (0.01, 1.0))
+        self.assertEqual(get_bounds("motor_decoder.shell_scale"), (0.05, 5.0))
+        self.assertIsNone(get_bounds("motor_decoder.head.weight"))
+        self.assertIn('"param_bounds": scalar_bounds', pt_opt_src)
+        self.assertIn("work_p.clamp_(b_min, b_max)", pt_opt_src)
+
+        # 3. Verify init values match clamp floors/ceilings in both JAX and PyTorch
+        self.assertIn('"core.shell_gains": jnp.ones(K, dtype=jnp.float32) * 0.15', jax_model_src)
+        self.assertIn('params["core.sync_inward_beta"] = jnp.full((K - 1,), 1.0, dtype=jnp.float32)', jax_model_src)
+        self.assertIn("self.shell_gains = nn.Parameter(torch.ones(num_shells) * 0.15)", pt_model_src)
+        self.assertIn("self.sync_inward_beta = nn.Parameter(torch.full((num_shells - 1,), 1.0, dtype=torch.float32))", pt_model_src)
+
+        # 4. Verify balanced radial profile & post-cascade inner-shell surface readout in both models
+        self.assertIn("def _compute_radial_profile_jax(", jax_model_src)
+        self.assertIn("def _extract_surface_readout_jax(", jax_model_src)
+        self.assertIn("0.5 + 0.5 * (jnp.arange(num_shells, dtype=jnp.float32) / float(num_shells - 1))", jax_model_src)
+        self.assertIn("inner_end = max(2, K // 2)", jax_model_src)
+        self.assertIn("state[:, 1:inner_end, :]", jax_model_src)
+        # Ensure all JAX forward / prefill / tri-stream entry points invoke helpers
+        self.assertEqual(jax_model_src.count("_compute_radial_profile_jax("), 6)  # 1 def + 5 call sites
+        self.assertEqual(jax_model_src.count("_extract_surface_readout_jax("), 4)  # 1 def + 3 call sites
+        self.assertIn("not (use_per_tok_eff_cfg and (use_cent_readout_cfg or use_sync_inward_cfg))", jax_model_src)
+
+        self.assertIn("def _extract_surface_readout(self, state: torch.Tensor)", pt_model_src)
+        self.assertIn("def _compute_radial_profile(self, device: torch.device, dtype: torch.dtype = torch.float32)", pt_model_src)
+        self.assertIn("use_sync_inward_cascade=getattr(self.config, \"use_sync_inward_cascade\", False)", pt_model_src)
+        self.assertIn("sf = self.motor_decoder._extract_surface_readout(st_out)", pt_model_src)
+        self.assertNotIn("sf = st_out[:, -1, :]", pt_model_src)
+        self.assertEqual(pt_model_src.count("self._compute_radial_profile("), 4)  # 4 call sites
+
+        # Verify numerical math invariant for radial profile & surface slice ranges across K=1,2,4,8,32
+        for k in (1, 2, 4, 8, 32):
+            if k > 1:
+                sync_prof = [0.5 + 0.5 * (i / float(k - 1)) for i in range(k)]
+                self.assertAlmostEqual(sync_prof[0], 0.5, places=6)
+                self.assertAlmostEqual(sync_prof[-1], 1.0, places=6)
+            if k >= 4:
+                inner_end = max(2, k // 2)
+                selected = list(range(1, inner_end))
+                self.assertNotIn(0, selected)
+                self.assertNotIn(k - 1, selected)
+                self.assertNotIn(k - 2, selected)
 
 
 if __name__ == "__main__":

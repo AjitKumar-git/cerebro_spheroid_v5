@@ -496,7 +496,7 @@ class VolumetricSpheroidCoreV5(nn.Module):
             for _ in range(num_shells)
         ])
         self.intra_norms = nn.ModuleList([RMSNorm(surface_dim) for _ in range(num_shells)])
-        self.shell_gains = nn.Parameter(torch.ones(num_shells) * 0.1)
+        self.shell_gains = nn.Parameter(torch.ones(num_shells) * 0.15)
 
         # Inter-shell radial wave operators (inward and outward)
         # Projects surface_dim -> radial_dim for deep convection, then back to surface_dim
@@ -540,7 +540,7 @@ class VolumetricSpheroidCoreV5(nn.Module):
                 for _ in range(num_shells - 1)
             ])
             self.sync_inward_alpha = nn.Parameter(torch.full((num_shells - 1,), 2.0, dtype=torch.float32))
-            self.sync_inward_beta = nn.Parameter(torch.full((num_shells - 1,), 1.5, dtype=torch.float32))
+            self.sync_inward_beta = nn.Parameter(torch.full((num_shells - 1,), 1.0, dtype=torch.float32))
         else:
             self.sync_inward_norm = None
             self.sync_inward_phi = None
@@ -875,6 +875,7 @@ class PremotorMotorDecoderV5(nn.Module):
         use_spectral_core_readout: bool = True,
         spectral_band_splits: Optional[Tuple[int, int, int]] = None,
         use_parallel_plan_scan: bool = False,
+        use_sync_inward_cascade: bool = False,
     ):
         super().__init__()
         self.num_shells = num_shells
@@ -894,6 +895,7 @@ class PremotorMotorDecoderV5(nn.Module):
         self.use_centralized_readout = use_centralized_readout
         self.use_spectral_core_readout = use_spectral_core_readout
         self.use_parallel_plan_scan = use_parallel_plan_scan
+        self.use_sync_inward_cascade = use_sync_inward_cascade
 
         if spectral_band_splits is not None and sum(spectral_band_splits) == surface_dim:
             self.spectral_band_splits = spectral_band_splits
@@ -1107,6 +1109,14 @@ class PremotorMotorDecoderV5(nn.Module):
         beta = torch.tanh(self.spectral_residual_gate).to(dt)
         return self.spectral_norm(core + beta * reconstructed)
 
+    def _extract_surface_readout(self, state: torch.Tensor) -> torch.Tensor:
+        """Extracts motor surface vector [B, D], reading post-cascade inner shells [1..K//2) when sync inward cascade is active."""
+        K = state.shape[1]
+        if getattr(self, "use_sync_inward_cascade", False) and K >= 2:
+            inner_end = max(2, K // 2)
+            return state[:, 1:inner_end, :].float().mean(dim=1).to(state.dtype)
+        return state[:, -1, :]
+
     def forward(
         self,
         state: torch.Tensor,
@@ -1133,7 +1143,7 @@ class PremotorMotorDecoderV5(nn.Module):
             (optional) h_motor: [B, surface_dim]
         """
         B, K, D = state.shape
-        surface = state[:, -1, :]  # Cortical boundary (Shell K-1)
+        surface = self._extract_surface_readout(state)
         core = state[:, 0, :]      # Subcortical core (Shell 0)
         core_transformed = self.transform_spectral_core(core) if getattr(self, "use_centralized_readout", True) else core
 
@@ -1371,7 +1381,7 @@ class PremotorMotorDecoderV5(nn.Module):
         """
         B, K, D = state.shape
         T_seq = target_feedback.shape[1]
-        surface = surface_all[:, 0, :].to(state.dtype) if surface_all is not None else state[:, -1, :]
+        surface = surface_all[:, 0, :].to(state.dtype) if surface_all is not None else self._extract_surface_readout(state)
         cur_core = eff_core_all[:, 0, :].to(state.dtype) if eff_core_all is not None else state[:, 0, :]
         dt = surface.dtype
         eff_core = self.transform_spectral_core(cur_core) if (eff_core_all is None and getattr(self, "use_centralized_readout", True)) else cur_core
@@ -1596,7 +1606,7 @@ class PremotorMotorDecoderV5(nn.Module):
         """
         B, K, D = state.shape
         T_chunk = target_feedback.shape[1]
-        surface = state[:, -1, :]  # [B, D]
+        surface = self._extract_surface_readout(state)  # [B, D]
         core = state[:, 0, :]      # [B, D]
 
         if plan is None and self.use_plan:
@@ -1746,6 +1756,7 @@ class CerebroSpheroidV5(nn.Module):
             use_spectral_core_readout=getattr(self.config, "use_spectral_core_readout", True),
             spectral_band_splits=getattr(self.config, "spectral_band_splits", None),
             use_parallel_plan_scan=getattr(self.config, "use_parallel_plan_scan", False),
+            use_sync_inward_cascade=getattr(self.config, "use_sync_inward_cascade", False),
         )
 
         # 4. Deliberative Episodic Memory Probing (Subconscious sensory recall)
@@ -1901,6 +1912,16 @@ class CerebroSpheroidV5(nn.Module):
         else:
             state_mantle = state[:, -1:, :] + 0.1 * ret_normed.unsqueeze(1)
             return torch.cat([state[:, :-1, :], state_mantle], dim=1)
+
+    def _compute_radial_profile(self, device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        """Computes [1, K, 1] radial depth taper; uses balanced [0.5 .. 1.0] for synchronous inward cascade."""
+        num_shells = self.config.num_shells
+        use_sync = bool(getattr(self.config, "use_sync_inward_cascade", False))
+        if use_sync and num_shells > 1:
+            prof = 0.5 + 0.5 * (torch.arange(num_shells, device=device, dtype=torch.float32) / float(num_shells - 1))
+        else:
+            prof = torch.arange(1, num_shells + 1, device=device, dtype=torch.float32) / float(max(1, num_shells))
+        return prof.view(1, -1, 1).to(dtype)
 
     def _check_deliberation_early_halt(
         self,
@@ -2086,7 +2107,7 @@ class CerebroSpheroidV5(nn.Module):
                 prompt_centroid = self._recency_weighted_pool(sensory_flux)
 
         # 2. State Initialization: Radial laminar depth profile ensuring all shells receive signal
-        radial_profile = (torch.arange(1, self.config.num_shells + 1, device=dev, dtype=torch.float32) / float(self.config.num_shells)).view(1, -1, 1)
+        radial_profile = self._compute_radial_profile(dev, dtype=torch.float32)
         state = (prompt_centroid.unsqueeze(1).repeat(1, self.config.num_shells, 1).float() * radial_profile).to(prompt_centroid.dtype)
 
         # 3. Subconscious Deliberation Cycles with Memory Probing, Contractive State Estimation & Adaptive Halting
@@ -2255,7 +2276,7 @@ class CerebroSpheroidV5(nn.Module):
                     coupled = base_s_flat[cs:ce] + (0.1 * tf_flat[cs:ce].unsqueeze(1) * rad_prof)
                     st_out = self.volumetric_core.deliberate_step(coupled)
                     c0 = self.motor_decoder.transform_spectral_core(st_out[:, 0, :]) if use_cent else st_out[:, 0, :]
-                    sf = st_out[:, -1, :]
+                    sf = self.motor_decoder._extract_surface_readout(st_out)
                     if use_stap:
                         sp = torch.sum(sh_w.view(1, -1, 1) * self.motor_decoder.shell_proj(st_out), dim=1) * sh_scale
                     else:
@@ -2593,7 +2614,7 @@ class CerebroSpheroidV5(nn.Module):
             prompt_centroid = self._recency_weighted_pool(sensory_flux, safe_mask)
 
         # 2. State Initialization: Radial laminar depth profile ensuring all shells receive signal
-        radial_profile = (torch.arange(1, self.config.num_shells + 1, device=dev, dtype=torch.float32) / float(self.config.num_shells)).view(1, -1, 1)
+        radial_profile = self._compute_radial_profile(dev, dtype=torch.float32)
         state = (prompt_centroid.unsqueeze(1).repeat(1, self.config.num_shells, 1).float() * radial_profile).to(prompt_centroid.dtype)
 
         use_contract = getattr(self.config, "use_contractive_deliberation", True)
@@ -2814,7 +2835,7 @@ class CerebroSpheroidV5(nn.Module):
         prompt_valid_mask = torch.ones((B, 1), dtype=torch.bool, device=dev)
         prompt_centroid = sensory_flux[:, 0, :]
 
-        radial_profile = (torch.arange(1, self.config.num_shells + 1, device=dev, dtype=torch.float32) / float(self.config.num_shells)).view(1, -1, 1)
+        radial_profile = self._compute_radial_profile(dev, dtype=torch.float32)
         state = (prompt_centroid.unsqueeze(1).repeat(1, self.config.num_shells, 1).float() * radial_profile).to(prompt_centroid.dtype)
 
         use_contract = (not use_sync_cascade) and getattr(self.config, "use_contractive_deliberation", True)
@@ -3244,7 +3265,7 @@ class CerebroSpheroidV5(nn.Module):
         emit_act = gate_act_val >= 0.45
         emit_ans = gate_ans_val >= 0.35
 
-        radial_profile = (torch.arange(1, self.config.num_shells + 1, device=dev, dtype=torch.float32) / float(self.config.num_shells)).view(1, -1, 1)
+        radial_profile = self._compute_radial_profile(dev, dtype=torch.float32)
         state = (prompt_centroid.unsqueeze(1).repeat(1, self.config.num_shells, 1).float() * radial_profile).to(prompt_centroid.dtype)
 
         cycles = self.config.thinking_cycles

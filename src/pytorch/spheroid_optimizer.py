@@ -306,8 +306,9 @@ class SpheroidOptimizer(Optimizer):
             is_adamw_group = group.get("is_adamw", False)
             orthogonal_embeddings = group.get("orthogonal_embeddings", False)
             use_half = group.get("half_precision_moments", False)
+            param_bounds = group.get("param_bounds", None)
 
-            for p in group["params"]:
+            for p_idx, p in enumerate(group["params"]):
                 if p.grad is None:
                     continue
 
@@ -383,16 +384,10 @@ class SpheroidOptimizer(Optimizer):
                     denom = (exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(eps)
                     prev_p = work_p.clone()
                     work_p.addcdiv_(exp_avg, denom, value=-step_size)
-                    # Mirror JAX structural coupling valve clamps
-                    p_name = group.get("name", "")
-                    if "radial_mix_scale" in p_name:
-                        work_p.clamp_(0.02, 1.0)
-                    elif "shortcut_mix_scale" in p_name:
-                        work_p.clamp_(0.01, 1.0)
-                    elif "shell_scale" in p_name:
-                        work_p.clamp_(0.05, 5.0)
-                    elif "shell_gains" in p_name:
-                        work_p.clamp_(0.02, 2.0)
+                    # Mirror JAX structural coupling valve clamps per parameter
+                    if param_bounds is not None and p_idx < len(param_bounds) and param_bounds[p_idx] is not None:
+                        b_min, b_max = param_bounds[p_idx]
+                        work_p.clamp_(b_min, b_max)
                     if not torch.isfinite(work_p).all():
                         work_p.copy_(prev_p)
                     if need_master:
@@ -496,6 +491,20 @@ def create_spheroid_param_groups(
     matrix_params = []
     wavelet_params = []
     scalar_params = []
+    scalar_bounds = []
+
+    def _get_scalar_bounds(param_name: str) -> Optional[Tuple[float, float]]:
+        if "radial_mix_scale" in param_name:
+            return (0.02, 1.0)
+        if "shortcut_mix_scale" in param_name:
+            return (0.01, 1.0)
+        if "shell_scale" in param_name:
+            return (0.05, 5.0)
+        if "shell_gains" in param_name:
+            return (0.15, 2.0)
+        if "sync_inward_beta" in param_name:
+            return (-2.0, 1.2)
+        return None
 
     # Recurrent keywords known in CerebroSpheroid V5 models
     recurrent_names = {"intra_shell", "reentrant_field", "shortcut_tracts", "w_radial_in", "w_radial_out", "shortcut_weight"}
@@ -509,6 +518,7 @@ def create_spheroid_param_groups(
         if is_norm or p.ndim < 2:
             # Normalization weights (even 2D [K, D] stacked norms) & 1D scalars/gates/biases use AdamW with 0 wd
             scalar_params.append(p)
+            scalar_bounds.append(_get_scalar_bounds(name))
         elif any(emb_kw in name for emb_kw in lookup_embed_names):
             # Positional/phase/persona lookup tables are indexed per-row, never orthogonalized
             vocab_params.append(p)
@@ -525,6 +535,7 @@ def create_spheroid_param_groups(
                 matrix_params.append(p)
         else:
             scalar_params.append(p)
+            scalar_bounds.append(_get_scalar_bounds(name))
 
     groups = []
     if recurrent_params:
@@ -587,6 +598,7 @@ def create_spheroid_param_groups(
         groups.append({
             "name": "scalar_gates",
             "params": scalar_params,
+            "param_bounds": scalar_bounds,
             "lr": lr_1d,
             "weight_decay": 0.0,  # No weight decay on scalar gates and pacemakers
             "is_recurrent": False,
