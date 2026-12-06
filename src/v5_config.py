@@ -108,6 +108,11 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "top_k_tracts": 12,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
+        "use_sensory_self_attn": True,
+        "use_sparse_mot": False,
+        "use_deliberation_probe": True,
+        "use_adaptive_thinking": False,
+        "use_energy_regularization": False,
     },
     "v5_small": {
         "surface_dim": 640,
