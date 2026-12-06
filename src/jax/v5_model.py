@@ -2421,12 +2421,10 @@ def generate_causal_prefill_jax(
     rope_theta_gen = config.rope_theta if config is not None else 500000.0
     sens_k_buf = jnp.zeros((num_sens_layers, B, num_heads, total_len, head_dim), dtype=dtype)
     sens_v_buf = jnp.zeros((num_sens_layers, B, num_heads, total_len, head_dim), dtype=dtype)
-    sens_valid_buf = jnp.zeros((B, 1, 1, total_len), dtype=bool).at[:, :, :, 0].set(True)
+    sens_valid_buf = jnp.zeros((B, 1, 1, total_len), dtype=bool)
 
     bos = prompt_ids[:, :1]
-    s_flux, (pk, pv), sens_k_buf, sens_v_buf = _encode_sensory_cached_step(
-        params, bos, 0, sens_k_buf, sens_v_buf, sens_valid_buf, config=config, cache_slot=0
-    )
+    s_flux, (pk, pv) = encode_sensory(params, bos, config=config, pos_offset=0, is_causal=True)
     radial_profile = _compute_radial_profile_jax(config.num_shells, config=config, dtype=jnp.float32)
     state = (jnp.broadcast_to(s_flux[:, 0:1, :], (B, config.num_shells, config.surface_dim)).astype(jnp.float32) * radial_profile).astype(dtype)
     state, _, _ = deliberate_cycles_jax(
@@ -2449,8 +2447,6 @@ def generate_causal_prefill_jax(
     plan = jnp.zeros((B, config.surface_dim), dtype=dtype)
     trace = jnp.zeros((B, config.vocab_size), dtype=dtype)
     aff_base = params["motor.affine_scale"]
-    if "motor.affine_answer" in params:
-        aff_base = aff_base * params["motor.affine_answer"]
     aff = aff_base[None, :].astype(dtype)
 
     p_flat = prompt_ids[0]
@@ -2462,9 +2458,14 @@ def generate_causal_prefill_jax(
     def _step(carry, t):
         st, tr, pl, th, kb, vb, valb, skb, svb, svalb = carry
         feed = jnp.where(t == 0, jnp.zeros_like(th), th)
+        if keep_base_state:
+            coupled = st + (0.1 * feed[:, None, :] * radial_profile.astype(dtype))
+            step_st = deliberate_step(params, coupled, buffers, config=config).astype(dtype)
+        else:
+            step_st = st
         mask = valb & (pos_all[None, None, None, :] <= t)
         logits, n_st, n_tr, n_pl = emit_step(
-            params, st, (kb, vb), pl, tr, t, buffers, config=config,
+            params, step_st, (kb, vb), pl, tr, t, buffers, config=config,
             auditory_feedback=feed, repetition_penalty=repetition_penalty, attn_mask=mask,
             query_position=t + 1, affine_scale=aff, keys_pre_rotated=True, mesh=mesh,
         )
@@ -2479,7 +2480,7 @@ def generate_causal_prefill_jax(
         n_svalb = svalb.at[:, :, :, slot].set(True)
         sens_mask = n_svalb & (pos_all[None, None, None, :] <= (t + 1))
         t_flux, (tk, tv), n_skb, n_svb = _encode_sensory_cached_step(
-            params, next_tok[:, None], t + 1, skb, svb, sens_mask, config=config
+            params, next_tok[:, None], t + 2, skb, svb, sens_mask, config=config, cache_slot=slot
         )
         tk_rot = apply_rope(tk, slot, theta=rope_theta_gen) if use_rope_gen else tk
         n_kb = lax.dynamic_update_slice(kb, tk_rot.astype(dtype), (0, 0, slot, 0))

@@ -2605,12 +2605,13 @@ class CerebroSpheroidV5(nn.Module):
                 prompt_centroid = self._recency_weighted_pool(sensory_flux)
             B = B_vis
         else:
-            prompt_mask_b = prompt_ids != 0
+            prefill_tok = prompt_ids[:, :1] if (prompt_ids.dim() == 2 and prompt_ids.dtype in (torch.int32, torch.int64) and L > 1) else prompt_ids
+            prompt_mask_b = prefill_tok != 0
             prompt_mask = prompt_mask_b.float()
             safe_mask = torch.where(prompt_mask.sum(dim=1, keepdim=True) > 0, prompt_mask, torch.ones_like(prompt_mask))
             prompt_valid_mask = safe_mask.bool()
             prompt_attn_mask = prompt_valid_mask.unsqueeze(1).unsqueeze(2)
-            sensory_flux, sensory_kv = self.sensory_dnn(prompt_ids, attn_mask=prompt_attn_mask)
+            sensory_flux, sensory_kv = self.sensory_dnn(prefill_tok, attn_mask=prompt_attn_mask, is_causal=True)
             prompt_centroid = self._recency_weighted_pool(sensory_flux, safe_mask)
 
         # 2. State Initialization: Radial laminar depth profile ensuring all shells receive signal
@@ -2704,7 +2705,8 @@ class CerebroSpheroidV5(nn.Module):
             for s in (stop_token_ids if stop_token_ids is not None else (eos_token_id,))
             if s is not None
         )
-        for t in range(max_new_tokens):
+        prefill_steps = max(0, L - 1) if (not has_perceptual and prompt_ids.dim() == 2 and prompt_ids.dtype in (torch.int32, torch.int64) and L > 1) else 0
+        for t in range(prefill_steps + max_new_tokens):
             auditory_in = prev_thought if t > 0 else None
 
             # Causal KV Cache: Query past emitted tokens
@@ -2712,19 +2714,20 @@ class CerebroSpheroidV5(nn.Module):
             causal_kv_mask = torch.cat(causal_mask_list, dim=1)
 
             step_state = state
-            if use_core_coupling and auditory_in is not None:
-                coupled_s = state + (0.1 * auditory_in.unsqueeze(1).to(state.dtype) * rad_prof_gen)
+            if use_core_coupling:
+                feed_in = auditory_in if auditory_in is not None else torch.zeros_like(state[:, 0, :])
+                coupled_s = state + (0.1 * feed_in.unsqueeze(1).to(state.dtype) * rad_prof_gen)
                 step_state = self.volumetric_core.deliberate_step(coupled_s)
 
             step_aff = None
-            if has_tri_aff:
+            if has_tri_aff and (mode_th.any() or mode_ac.any()):
                 head_mod = torch.where(
                     mode_th.unsqueeze(-1),
                     self.motor_decoder.affine_think.to(state.dtype).unsqueeze(0),
                     torch.where(
                         mode_ac.unsqueeze(-1),
                         self.motor_decoder.affine_act.to(state.dtype).unsqueeze(0),
-                        self.motor_decoder.affine_answer.to(state.dtype).unsqueeze(0),
+                        torch.ones_like(self.motor_decoder.affine_scale).to(state.dtype).unsqueeze(0),
                     ),
                 )
                 step_aff = self.motor_decoder.affine_scale.to(state.dtype).unsqueeze(0) * head_mod
@@ -2744,8 +2747,11 @@ class CerebroSpheroidV5(nn.Module):
                 affine_scale_override=step_aff,
             )
 
-            if t == 0 and seed_token_id is not None:
+            if t < prefill_steps:
+                next_tok = prompt_ids[:, t + 1 : t + 2]
+            elif t == prefill_steps and seed_token_id is not None:
                 next_tok = torch.full((B, 1), int(seed_token_id), dtype=torch.long, device=dev)
+                generated_tokens.append(next_tok)
             else:
                 # Temperature and sampling
                 logits = logits / max(temperature, 1e-4)
@@ -2765,8 +2771,8 @@ class CerebroSpheroidV5(nn.Module):
 
                 probs = F.softmax(logits, dim=-1)
                 next_tok = torch.multinomial(probs, num_samples=1)  # [B, 1]
+                generated_tokens.append(next_tok)
 
-            generated_tokens.append(next_tok)
             flat_tok = next_tok.squeeze(-1)
 
             # Thought re-afference with full causal sensory self-attention + extra_layers (exact JAX parity)
@@ -2783,10 +2789,11 @@ class CerebroSpheroidV5(nn.Module):
             mode_th = (mode_th | (flat_tok == th_start)) & (flat_tok != th_end)
             mode_ac = (mode_ac | (flat_tok == act_start)) & (flat_tok != act_end)
 
-            for sid in stop_ids:
-                finished = finished | (flat_tok == sid)
-            if finished.all():
-                break
+            if t >= prefill_steps:
+                for sid in stop_ids:
+                    finished = finished | (flat_tok == sid)
+                if finished.all():
+                    break
 
             # Lightweight O(1) bounded efference copy propagation (if enabled)
             if getattr(self.config, "use_per_token_efference", False):

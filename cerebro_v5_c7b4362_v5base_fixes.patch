@@ -1,0 +1,210 @@
+diff --git a/configs/v5_base_500m.json b/configs/v5_base_500m.json
+index 615cc22..29eb4f0 100644
+--- a/configs/v5_base_500m.json
++++ b/configs/v5_base_500m.json
+@@ -1,17 +1,28 @@
+ {
+   "preset": "v5_base",
+-  "total_target_params": 512000000,
++  "total_target_params": 796158931,
+   "vocab_size": 32000,
+   "surface_dim": 1024,
+   "radial_dim": 768,
+   "num_shells": 48,
+   "num_shortcut_tracts": 160,
++  "top_k_tracts": 24,
+   "num_heads": 16,
+-  "max_phase_steps": 1024,
++  "num_sensory_layers": 4,
++  "max_phase_steps": 2048,
++  "sensory_position_steps": 2048,
+   "thinking_cycles": 4,
+   "use_tied_embeddings": true,
+   "use_swiglu": true,
+   "use_shell_tap": true,
+   "use_plan": true,
++  "use_sensory_self_attn": true,
++  "use_sparse_mot": false,
++  "use_deliberation_probe": true,
++  "use_adaptive_thinking": false,
++  "use_energy_regularization": false,
++  "use_sync_inward_cascade": true,
++  "use_sensory_core_coupling": true,
++  "use_parallel_plan_scan": true,
+   "phase_scale": 2.0
+ }
+diff --git a/src/jax/v5_model.py b/src/jax/v5_model.py
+index 68760be..770016c 100644
+--- a/src/jax/v5_model.py
++++ b/src/jax/v5_model.py
+@@ -474,29 +474,35 @@ def _chunked_mha_jax(
+     is_std_causal_or_bi = (not is_causal) or (
+         isinstance(query_pos_offset, int) and query_pos_offset == 0 and Q_len == K_len
+     )
++    max_offset_dpa_len = 2048 if use_remat else 4096
+     is_offset_causal_dpa = (
+         is_causal
+         and _DPA_SUPPORTS_MASK
+         and (not is_std_causal_or_bi)
+-        and (not use_remat)
+-        and Q_len <= 4096
+-        and K_len <= 4096
++        and Q_len <= max_offset_dpa_len
++        and K_len <= max_offset_dpa_len
+     )
+     if top_k_res == 0 and hasattr(jax.nn, "dot_product_attention") and can_use_dpa_mask and (is_std_causal_or_bi or is_offset_causal_dpa):
+         q_bthd = jnp.swapaxes(q, 1, 2)
+         k_bthd = jnp.swapaxes(k, 1, 2)
+         v_bthd = jnp.swapaxes(v, 1, 2)
+         if is_std_causal_or_bi:
+-            dpa_kwargs: Dict[str, Any] = {"is_causal": is_causal}
+-            if attn_mask is not None:
+-                dpa_kwargs["mask"] = attn_mask.astype(jnp.bool_)
+-            out_bthd = jax.nn.dot_product_attention(q_bthd, k_bthd, v_bthd, **dpa_kwargs)
++            def _run_std_dpa(qb, kb, vb):
++                dpa_kwargs: Dict[str, Any] = {"is_causal": is_causal}
++                if attn_mask is not None:
++                    dpa_kwargs["mask"] = attn_mask.astype(jnp.bool_)
++                return jax.nn.dot_product_attention(qb, kb, vb, **dpa_kwargs)
++
++            out_bthd = (jax.checkpoint(_run_std_dpa) if use_remat else _run_std_dpa)(q_bthd, k_bthd, v_bthd)
+         else:
+-            q_pos = query_pos_offset + jnp.arange(Q_len, dtype=jnp.int32)
+-            k_pos = jnp.arange(K_len, dtype=jnp.int32)[None, :]
+-            c_mask = (k_pos <= q_pos[:, None])[None, None, :, :]
+-            comb_mask = c_mask if attn_mask is None else (c_mask & attn_mask.astype(jnp.bool_))
+-            out_bthd = jax.nn.dot_product_attention(q_bthd, k_bthd, v_bthd, mask=comb_mask, is_causal=False)
++            def _run_offset_dpa(qb, kb, vb):
++                q_pos = query_pos_offset + jnp.arange(Q_len, dtype=jnp.int32)
++                k_pos = jnp.arange(K_len, dtype=jnp.int32)[None, :]
++                c_mask = (k_pos <= q_pos[:, None])[None, None, :, :]
++                comb_mask = c_mask if attn_mask is None else (c_mask & attn_mask.astype(jnp.bool_))
++                return jax.nn.dot_product_attention(qb, kb, vb, mask=comb_mask, is_causal=False)
++
++            out_bthd = (jax.checkpoint(_run_offset_dpa) if use_remat else _run_offset_dpa)(q_bthd, k_bthd, v_bthd)
+         out_flat = out_bthd.reshape(B, Q_len, H * Dh)
+         return constrain_sharding(out_flat, ("fsdp", None, "mp"), mesh)
+     k_t = jnp.swapaxes(k, -1, -2)
+@@ -677,6 +683,33 @@ def encode_sensory(
+     return flux, (k, v)
+ 
+ 
++def _apply_shortcut_tracts(
++    state_radial: jnp.ndarray,
++    h_rad: jnp.ndarray,
++    params: Dict[str, jnp.ndarray],
++    src_idx: jnp.ndarray,
++    dst_idx: jnp.ndarray,
++    s_mix: jnp.ndarray,
++    st_dtype: Any,
++    config: Optional[ModelConfigV5],
++) -> jnp.ndarray:
++    """Applies small-world shortcut tracts; gathers top-k tracts before einsum when use_sparse_mot=True."""
++    conductances = jax.nn.sigmoid(params["core.shortcut_gate"]).astype(st_dtype)
++    if config is not None and getattr(config, "use_sparse_mot", False):
++        k_val = min(int(getattr(config, "top_k_tracts", 8)), conductances.shape[0])
++        if k_val < conductances.shape[0]:
++            top_cond, top_idx = lax.top_k(conductances, k_val)
++            sel_src = src_idx[top_idx]
++            sel_dst = dst_idx[top_idx]
++            sel_w = params["core.shortcut_weight"][top_idx]
++            src_acts = h_rad[:, sel_src, :]
++            shortcut_flux = jnp.einsum("btd,tde->bte", src_acts, sel_w) * top_cond[None, :, None]
++            return state_radial.at[:, sel_dst, :].add(s_mix * shortcut_flux).astype(st_dtype)
++    src_acts = h_rad[:, src_idx, :]
++    shortcut_flux = jnp.einsum("btd,tde->bte", src_acts, params["core.shortcut_weight"]) * conductances[None, :, None]
++    return state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
++
++
+ def deliberate_step(
+     params: Dict[str, jnp.ndarray],
+     state: jnp.ndarray,
+@@ -748,15 +781,7 @@ def deliberate_step(
+         else:
+             state_radial = work.at[:, :-1, :].add(r_mix * in_up).at[:, 1:, :].add(r_mix * out_up)
+ 
+-        conductances = jax.nn.sigmoid(params["core.shortcut_gate"]).astype(st_dtype)
+-        if config is not None and getattr(config, "use_sparse_mot", False):
+-            k_val = min(int(getattr(config, "top_k_tracts", 8)), conductances.shape[0])
+-            _, top_idx = lax.top_k(conductances, k_val)
+-            sparse_mask = jnp.zeros_like(conductances).at[top_idx].set(1.0)
+-            conductances = conductances * sparse_mask
+-        src_acts = h_rad[:, src_idx, :]
+-        shortcut_flux = jnp.einsum("btd,tde->bte", src_acts, params["core.shortcut_weight"]) * conductances[None, :, None]
+-        return state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
++        return _apply_shortcut_tracts(state_radial, h_rad, params, src_idx, dst_idx, s_mix, st_dtype, config)
+ 
+     if getattr(config, "use_sequential_cascade", False):
+         # Sequential K-1 -> 0 Transformer-like shell cascade: each shell feeds directly into the next inward shell
+@@ -802,15 +827,7 @@ def deliberate_step(
+         else:
+             state_radial = work.at[:, 1:, :].add(r_mix * out_up)
+ 
+-        conductances = jax.nn.sigmoid(params["core.shortcut_gate"]).astype(st_dtype)
+-        if config is not None and getattr(config, "use_sparse_mot", False):
+-            k_val = min(int(getattr(config, "top_k_tracts", 8)), conductances.shape[0])
+-            _, top_idx = lax.top_k(conductances, k_val)
+-            sparse_mask = jnp.zeros_like(conductances).at[top_idx].set(1.0)
+-            conductances = conductances * sparse_mask
+-        src_acts = h_rad[:, src_idx, :]
+-        shortcut_flux = jnp.einsum("btd,tde->bte", src_acts, params["core.shortcut_weight"]) * conductances[None, :, None]
+-        return state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
++        return _apply_shortcut_tracts(state_radial, h_rad, params, src_idx, dst_idx, s_mix, st_dtype, config)
+ 
+     # 1. Batched Intra-shell Pre-Norm across all K shells simultaneously (float32 accumulation)
+     state_f32 = state.astype(jnp.float32)
+@@ -865,19 +882,7 @@ def deliberate_step(
+         state_radial = state_radial.at[:, 1:, :].add(r_mix * out_up)
+ 
+     # 4. Small-world hierarchical axonal shortcut tracts in 1 vectorized step
+-    conductances = jax.nn.sigmoid(params["core.shortcut_gate"]).astype(st_dtype)
+-    if config is not None and getattr(config, "use_sparse_mot", False):
+-        k_val = min(int(getattr(config, "top_k_tracts", 8)), conductances.shape[0])
+-        _, top_idx = lax.top_k(conductances, k_val)
+-        sparse_mask = jnp.zeros_like(conductances).at[top_idx].set(1.0)
+-        conductances = conductances * sparse_mask
+-
+-    src_acts = h_rad[:, src_idx, :]
+-    shortcut_flux = jnp.einsum("btd,tde->bte", src_acts, params["core.shortcut_weight"]) * conductances[None, :, None]
+-
+-    # Return unnormalized residual state to preserve genuine radial shell amplitude hierarchy
+-    state_next = state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux)
+-    return state_next.astype(st_dtype)
++    return _apply_shortcut_tracts(state_radial, h_rad, params, src_idx, dst_idx, s_mix, st_dtype, config)
+ 
+ 
+ def deliberate_cycles_jax(
+diff --git a/src/v5_config.py b/src/v5_config.py
+index 466f6b9..41cee6e 100644
+--- a/src/v5_config.py
++++ b/src/v5_config.py
+@@ -175,8 +175,14 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
+         "num_shells": 32,
+         "num_shortcut_tracts": 96,
+         "num_heads": 8,
++        "top_k_tracts": 24,
+         "thinking_cycles": 4,
+         "phase_scale": 2.0,
++        "use_sensory_self_attn": True,
++        "use_sparse_mot": False,
++        "use_deliberation_probe": True,
++        "use_adaptive_thinking": False,
++        "use_energy_regularization": False,
+     },
+     "v5_base": {
+         "surface_dim": 1024,
+@@ -184,8 +190,14 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
+         "num_shells": 48,
+         "num_shortcut_tracts": 160,
+         "num_heads": 16,
++        "top_k_tracts": 24,
+         "thinking_cycles": 4,
+         "phase_scale": 2.0,
++        "use_sensory_self_attn": True,
++        "use_sparse_mot": False,
++        "use_deliberation_probe": True,
++        "use_adaptive_thinking": False,
++        "use_energy_regularization": False,
+     },
+     "v5_test": {
+         "vocab_size": 2048,

@@ -1,15 +1,15 @@
 # Agent Work State & Activity Tracker
 
-> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-05T22:33:58.759377+05:30` | **Session**: `d916370d-d6a5-4644-89e8-472d9dbeee01`
+> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-06T13:41:21.129589+05:30` | **Session**: `d916370d-d6a5-4644-89e8-472d9dbeee01`
 
 ## Current / Active Objective
-**Goal**: pull latest checkpoint and run sdft
+**Goal**: i think 1 and 2 are better and 3 should be for tool calling and reasoning no?
 
 - **Phase**: `completed`
 - **Current Task**: Idle / Awaiting next request
 
 ## Summary of Completed Work
-Committed and pushed to `main` (`587779b..17f44c0`):
+Yes — that is the right separation of concerns, especially at 41M parameters (`v5_micro`):
 
 ## Modified Files
 - [`AGENTS.md`](AGENTS.md)
@@ -336,16 +336,16 @@ Committed and pushed to `main` (`587779b..17f44c0`):
 ## Recent Actions (Last 10)
 | Time | Tool | Details |
 | :--- | :--- | :--- |
-| `21:11:36` | `run_command` | Find SFT/SDFT scripts and check running processes |
-| `16:11:02` | `run_command` | Compile, test, commit, and push token resumption fix |
-| `16:10:30` | `edit_file` | edit_file |
-| `16:10:29` | `edit_file` | edit_file |
-| `16:10:12` | `read_file` | read_file |
-| `16:10:05` | `run_command` | Check v5_micro loss history on bioflo.in |
-| `16:10:04` | `run_command` | Check how run_id is generated in train_v5_tpu_jax.py |
-| `16:09:52` | `run_command` | Check previous run_id token tracker on bioflo.in |
-| `16:09:51` | `read_file` | read_file |
-| `16:09:51` | `read_file` | read_file |
+| `13:39:32` | `run_command` | Check existing factual knowledge mechanisms in repo |
+| `13:39:31` | `read_file` | read_file |
+| `13:37:25` | `run_command` | Sweep temperature and repetition penalty in PyTorch |
+| `13:35:09` | `run_command` | Test JAX and PyTorch generation with temp=0.4 and rep=1.1 |
+| `13:33:50` | `run_command` | Test JAX and PyTorch generation with temp=0.7 and rep=1.1 |
+| `13:32:19` | `run_command` | Run standard verification test suite |
+| `13:30:06` | `run_command` | Verify JAX and PyTorch generation after fixes |
+| `13:29:22` | `edit_file` | edit_file |
+| `13:29:22` | `edit_file` | edit_file |
+| `13:29:22` | `edit_file` | edit_file |
 
 ---
 *This file is automatically maintained by `auto-work-tracker`. Other agents can parse `.agents/work_state.json` or inspect this file directly to resume or review progress.*
