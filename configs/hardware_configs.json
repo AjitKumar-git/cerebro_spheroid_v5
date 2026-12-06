@@ -293,5 +293,36 @@
       "num_devices": 1,
       "require_remat": false
     }
+  },
+  "v5_micro": {
+    "NVIDIA_GeForce_RTX_3050_Laptop_GPU_4GB_seq1024_cap128_prompt512_dtypeauto_objtok_per_sec": {
+      "preset": "v5_micro",
+      "batch_size": 2,
+      "remat": true,
+      "seq_len": 1024,
+      "prompt_len": 512,
+      "dtype": "auto",
+      "compile_time": 51.83780789375305,
+      "step_ms": 167.55235195159912,
+      "steps_per_sec": 5.968283872785445,
+      "tok_per_sec": 12223.045371464592,
+      "memory_gb": 1.7298848628997803,
+      "memory_utilization_pct": 46.738841678347626,
+      "memory_type": "VRAM",
+      "vram_gb": 1.7298848628997803,
+      "vram_utilization_pct": 46.738841678347626,
+      "initial_loss": 10.461827278137207,
+      "final_loss": 10.137916564941406,
+      "delta_loss": 0.3239107131958008,
+      "loss_reduction_per_sec": 1.9331910857889296,
+      "benchmark_steps": 2,
+      "tokens_per_step": 2048,
+      "status": "PASS",
+      "tune_objective": "tok_per_sec",
+      "max_batch_size": 128,
+      "tuner_version": 2,
+      "num_devices": 1,
+      "require_remat": false
+    }
   }
 }

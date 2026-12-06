@@ -363,8 +363,8 @@ def compute_grpo_loss(
     policy_loss_token = -torch.min(surr1, surr2)  # [G, L_c]
 
     # 5. Token-level KL Divergence Penalty (against reference policy)
-    # D_KL = exp(log pi_ref - log pi_theta) - 1 - (log pi_ref - log pi_theta)
-    log_ref_ratio = policy_tok_lp - ref_tok_lp
+    # Clamped identically to JAX grpo_knowledge.py:284 to prevent exp() overflow on outlier tokens
+    log_ref_ratio = torch.clamp(policy_tok_lp - ref_tok_lp, min=-10.0, max=10.0)
     kl_div = torch.exp(-log_ref_ratio) - 1.0 + log_ref_ratio  # Unbiased non-negative approx
 
     # Weighted sum over completion tokens
@@ -373,12 +373,15 @@ def compute_grpo_loss(
     seq_kl = (kl_div * mask).sum(dim=-1) / token_denom  # [G]
 
     total_loss = (seq_policy_loss + kl_coef * seq_kl).mean()
+    valid_tok_denom = mask.sum().clamp(min=1.0)
+    masked_mean_ratio = (ratio * mask).sum() / valid_tok_denom
+    masked_clip_frac = ((torch.abs(ratio - 1.0) > clip_ratio).float() * mask).sum() / valid_tok_denom
 
     return total_loss, {
         "policy_loss": float(seq_policy_loss.mean().item()),
         "kl_div": float(seq_kl.mean().item()),
-        "mean_ratio": float(ratio.mean().item()),
-        "clip_fraction": float((torch.abs(ratio - 1.0) > clip_ratio).float().mean().item()),
+        "mean_ratio": float(masked_mean_ratio.item()),
+        "clip_fraction": float(masked_clip_frac.item()),
     }
 
 
@@ -589,7 +592,8 @@ def train_grpo_exploration(
                             old_log_probs_full, dim=-1, index=padded_completions.unsqueeze(-1)
                         ).squeeze(-1).detach()
 
-            policy_model.train()
+            # Keep dropout deterministic (eval mode; gradients still flow) so PPO epoch-0 ratios stay exact
+            policy_model.eval()
             loss_val = 0.0
             metrics = {"policy_loss": 0.0, "kl_div": 0.0, "mean_ratio": 1.0, "clip_fraction": 0.0}
             for _ in range(n_epochs):

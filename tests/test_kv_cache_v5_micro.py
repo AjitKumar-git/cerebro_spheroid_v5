@@ -47,9 +47,11 @@ def test_sensory_cached_step_exact_equivalence_and_bos_visibility_pytorch_jax():
     jax = pytest.importorskip("jax")
     jnp = pytest.importorskip("jax.numpy")
 
+    jax.config.update("jax_default_matmul_precision", "highest")
+
+    from src.jax.checkpoint import adapt_jax_to_torch_state_dict
     from src.jax.v5_model import (
         _encode_sensory_cached_step,
-        adapt_jax_to_torch_state_dict,
         encode_sensory,
         init_params_v5,
     )
@@ -172,8 +174,10 @@ def test_prepacked_memory_kv_and_causal_prefill_pytorch_jax_parity():
     jax = pytest.importorskip("jax")
     jnp = pytest.importorskip("jax.numpy")
 
+    jax.config.update("jax_default_matmul_precision", "highest")
+
+    from src.jax.checkpoint import adapt_jax_to_torch_state_dict
     from src.jax.v5_model import (
-        adapt_jax_to_torch_state_dict,
         build_fast_generate_fn,
         generate_causal_prefill_jax,
         init_params_v5,

@@ -289,11 +289,12 @@ def grpo_policy_loss_jax(
     seq_kl = jnp.sum(kl_div * mask, axis=-1) / denom
     total_loss = jnp.mean(seq_policy_loss + kl_coef * seq_kl)
 
+    valid_tok_denom = jnp.maximum(jnp.sum(mask), 1.0)
     metrics = {
         "policy_loss": jnp.mean(seq_policy_loss),
         "kl_div": jnp.mean(seq_kl),
-        "mean_ratio": jnp.mean(ratio),
-        "clip_fraction": jnp.mean((jnp.abs(ratio - 1.0) > clip_ratio).astype(jnp.float32)),
+        "mean_ratio": jnp.sum(ratio * mask) / valid_tok_denom,
+        "clip_fraction": jnp.sum((jnp.abs(ratio - 1.0) > clip_ratio).astype(jnp.float32) * mask) / valid_tok_denom,
     }
     return total_loss, metrics
 

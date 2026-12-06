@@ -264,4 +264,16 @@ A breakthrough development in tokenizer-free modeling is **H-Net** (*"Dynamic Ch
 4. **TPU v5e JAX Implementation Strategy**:
    - To reconcile H-Net's variable-length dynamic chunks with JAX/XLA static compilation constraints on TPU v5e, chunk aggregation must be implemented via fixed maximum patch containers ($P_{\text{max}} = 16$) using `jax.lax.associative_scan` and cumulative masking (`jnp.cumsum`), preserving hardware matrix-unit (MXU) alignment and zero-recompilation guarantees.
 
+---
+
+## 12. Prompt Conditioning Strategy: Option 1 (Active Standard) vs. Option 2 (Research Objective)
+
+- **Active V5 Standard (Option 1 — Causal `[BOS]` + Masked Target SFT)**:
+  - Pretraining (`RectifiedContiguousPretrainStreamer`) feeds `prompts = batch[:, :1]` (`[BOS]`) and `targets = batch[:, 1:]` (100% loss-bearing).
+  - SFT and RL follow the same causal trajectory by packing `[prompt_tokens, <think>, ..., </think>, answer_tokens]` into `targets` with `target_weights = 0.0` on prompt tokens and `1.0` on `<think> + answer`, matching `generate_causal_prefill_jax` / `generate_causal_prefill` 1:1 with zero OOD shock.
+- **Research Objective (Option 2 — Full-Prompt Latent Deliberation)**:
+  - Leveraging `deliberate_cycles_jax` across concentric shells to probe the full multi-token prompt `sensory_kv` ($L > 1$) *before* token 1 emission (latent pre-emission reasoning).
+  - Requires: (1) midtraining/pretraining with `L > 1` prompts (`elastic_window=True`) so `deliberation_probe` and Arcuate cross-resonance learn multi-token prompt probing without OOD loss spikes, and (2) aligning `generate_causal_prefill_jax` to deliberate over `k_buf[:, :, :L_mem + L, :]` rather than `[:L_mem + 1]`.
+
+
 

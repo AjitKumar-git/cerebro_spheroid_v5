@@ -36,6 +36,7 @@ import gc
 import json
 import math
 import os
+os.environ.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
 import random
 import signal
 import sys
@@ -152,6 +153,7 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--procedural_parquet", "--procedural-parquet", dest="procedural_parquet", type=str, default=None, help="Optional local Parquet/JSONL file (e.g. world_knowledge_procedural_sft.parquet) to mix into SFT with memory_text -> memory_ids grounding")
     parser.add_argument("--procedural_ratio", "--procedural-ratio", dest="procedural_ratio", type=float, default=0.25, help="Sampling ratio [0.0, 1.0] for --procedural_parquet rows mixed with --dataset_source")
     parser.add_argument("--memory_len", "--memory-len", dest="memory_len", type=int, default=0, help="Fixed token length for memory_text -> memory_ids sensory_kv injection (defaults to 128 when --procedural_parquet is set)")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for local procedural dataset mixing")
     parser.add_argument("--loss_window_governor", "--loss-window-governor", dest="loss_window_governor", action=argparse.BooleanOptionalAction, default=True, help="Automatically damp LR when loss climbs")
     parser.add_argument("--loss_ceiling", "--loss-ceiling", dest="loss_ceiling", type=float, default=2.50, help="Loss ceiling threshold for governor")
     parser.add_argument("--loss_floor", "--loss-floor", dest="loss_floor", type=float, default=0.40, help="Loss floor threshold for governor")
@@ -495,6 +497,8 @@ def main(args=None):
             os.path.join(args.checkpoint_dir, "v5_small_best.safetensors"),
             os.path.join(REPO_ROOT, "checkpoints", f"{base_preset}_latest.safetensors"),
             os.path.join(REPO_ROOT, "checkpoints", f"{base_preset}_best.safetensors"),
+            os.path.join(REPO_ROOT, "checkpoints", f"{base_preset}_bioflo_latest.safetensors"),
+            os.path.join(REPO_ROOT, "checkpoints", "sft", f"{base_preset}_latest.safetensors"),
             os.path.join(args.checkpoint_dir, f"{args.preset}_latest.pt"),
             os.path.join(args.checkpoint_dir, f"{args.preset}_best.pt"),
             os.path.join(args.checkpoint_dir, f"{base_preset}_latest_step900k.pt"),
@@ -506,6 +510,9 @@ def main(args=None):
             os.path.join(REPO_ROOT, "checkpoints", f"{base_preset}_latest_step900k.pt"),
             os.path.join(REPO_ROOT, "checkpoints", f"{base_preset}_latest.pt"),
             os.path.join(REPO_ROOT, "checkpoints", f"{base_preset}_best.pt"),
+            os.path.join(REPO_ROOT, "checkpoints", f"{base_preset}_bioflo_latest.pt"),
+            os.path.join(REPO_ROOT, "checkpoints", "sft", f"{base_preset}_latest.pt"),
+            os.path.join(REPO_ROOT, "checkpoints", "sft", f"{base_preset}_best.pt"),
             os.path.join(REPO_ROOT, "checkpoints", "v5_small_latest_step900k.pt"),
             os.path.join(REPO_ROOT, "checkpoints", "v5_small_latest.pt"),
             os.path.join(REPO_ROOT, "checkpoints", "v5_small_best.pt"),
@@ -596,8 +603,21 @@ def main(args=None):
     opt_state = init_spheroid_opt_state(params)
 
     # 6. SFT Multi-Corpus Data Ingestion & Prefetching
+    host_ram_gb = 64.0
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as _mf:
+            for _ml in _mf:
+                if _ml.startswith("MemTotal:"):
+                    host_ram_gb = int(_ml.split()[1]) / (1024.0 * 1024.0)
+                    break
+    except Exception:
+        pass
+    low_mem_mode = host_ram_gb <= 32.0
+    if low_mem_mode:
+        print(f"🧠 [Memory Guard] Host RAM={host_ram_gb:.1f}GB <= 32GB -> enabling single-stream low_memory mode & queue_size=2")
+
     print(f"\n📦 Initializing Curated Reasoning & Conversational SFT Streamer (Source: {args.dataset_source})...")
-    sft_data_iter = build_online_dataset_iterator(dataset_source=args.dataset_source, total_steps=args.total_steps)
+    sft_data_iter = build_online_dataset_iterator(dataset_source=args.dataset_source, total_steps=args.total_steps, low_memory=low_mem_mode)
     if args.procedural_parquet:
         if args.memory_len <= 0:
             args.memory_len = 128
@@ -646,7 +666,7 @@ def main(args=None):
                         yield local_rows[idx_order[pos]]
                         pos += 1
 
-        sft_data_iter = _mixed_sft_iter(sft_data_iter, proc_rows, proc_ratio, args.seed)
+        sft_data_iter = _mixed_sft_iter(sft_data_iter, proc_rows, proc_ratio, getattr(args, "seed", 42))
 
     import itertools
     try:
@@ -668,7 +688,7 @@ def main(args=None):
         return_feedback=True,
         memory_len=args.memory_len,
     )
-    prefetched_sft = PrefetchedBatcher(batcher, queue_size=16)
+    prefetched_sft = PrefetchedBatcher(batcher, queue_size=2 if low_mem_mode else 16)
 
     def _unpack_batch(batch_tuple):
         if len(batch_tuple) == 6:
@@ -693,6 +713,7 @@ def main(args=None):
             target_len=args.seq_len,
             target_pad_id=-100,
             pad_id=pad_id,
+            low_memory=low_mem_mode,
         )
         print(f"✅ Canonical SFT Evaluation Split: {len(eval_batches)} domains prepared.")
     except Exception as e:

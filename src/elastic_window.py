@@ -438,6 +438,7 @@ def build_online_dataset_iterator(
     inject_retrieval: bool = False,
     dataset_config: Optional[str] = None,
     dataset_revision: Optional[str] = None,
+    low_memory: bool = False,
 ) -> Iterator[Dict[str, Any]]:
     """
     Infinite, resilient HuggingFace multi-corpus streaming iterator shared by TPU and GPU trainers.
@@ -958,8 +959,48 @@ def build_online_dataset_iterator(
         if not os.path.exists(layman_path):
             layman_path = os.path.join(os.getcwd(), "data", "layman_conversational_cot.jsonl")
 
+        def _release_arrow_mem():
+            import gc
+            gc.collect()
+            try:
+                import pyarrow as pa
+                pa.default_memory_pool().release_unused()
+            except Exception:
+                pass
+
         def _conversational_gen():
             nonlocal frontier_it, agentic_it, antisyc_it, deepweb_it, deepsynth_it, deepmath_it, deepcode_it, layman_it
+            if low_memory:
+                # Single-stream block-sequential mode: keeps at most ONE HF Parquet stream open at a time
+                # to prevent 7 concurrent Arrow/Parquet row-group buffers from exhausting host RAM/swap.
+                schedule = [
+                    ("cerebro_frontier_100k", 70, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k", rank=rank, world_size=world_size, shuffle_buffer=32)),
+                    ("cerebro_agentic_sft", 60, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft", rank=rank, world_size=world_size, shuffle_buffer=32)),
+                    ("cerebro_anti_sycophancy", 30, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy", rank=rank, world_size=world_size, shuffle_buffer=32)),
+                    ("deepweb_replay", 10, lambda: _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=16)),
+                    ("deepsynth_replay", 10, lambda: _open_hf_stream("AjitKumar-Bio/DeepSynth", None, rank=rank, world_size=world_size, shuffle_buffer=16)),
+                    ("deepmath_replay", 10, lambda: _open_hf_stream("AjitKumar-Bio/DeepMath", None, rank=rank, world_size=world_size, shuffle_buffer=16)),
+                    ("deepcode_replay", 10, lambda: _open_hf_stream("AjitKumar-Bio/DeepCode", None, rank=rank, world_size=world_size, shuffle_buffer=16)),
+                ]
+                while True:
+                    for ds_tag, block_n, opener in schedule:
+                        it_cur = None
+                        try:
+                            it_cur = opener()
+                            for _ in range(block_n):
+                                row = next(it_cur)
+                                if isinstance(row, dict):
+                                    row["_dataset"] = ds_tag
+                                yield row
+                        except StopIteration:
+                            pass
+                        except Exception:
+                            time.sleep(0.5)
+                        finally:
+                            del it_cur
+                            _release_arrow_mem()
+                return
+
             turn = 0
             while True:
                 mod20 = turn % 20
@@ -1758,6 +1799,7 @@ def build_canonical_eval_split(
     target_len: int = 512,
     target_pad_id: int = -100,
     pad_id: int = 0,
+    low_memory: bool = False,
 ) -> Tuple[List[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]], List[str]]:
     """
     Constructs a 5-domain canonical held-out evaluation split aligned 1:1 with
@@ -1879,25 +1921,36 @@ def build_canonical_eval_split(
 
     for name, stream_opener, ds_tag, min_score in domain_configs:
         rows = []
-        try:
-            it = stream_opener()
-            max_scan = 40
-            scan_count = 0
-            for row in it:
-                scan_count += 1
-                if min_score > 0.0:
-                    score = float(row.get("score", 0.0) or row.get("educational_score", 0.0) or row.get("int_score", 0.0))
-                    if score < min_score:
-                        if scan_count >= max_scan:
-                            break
-                        continue
-                q, r = extract_prompt_response_pair(row)
-                if len(q.strip()) >= 5 and len(r.strip()) >= 10:
-                    rows.append((q, r))
-                if len(rows) >= batch_size or scan_count >= max_scan:
-                    break
-        except Exception:
-            pass
+        if not low_memory:
+            it = None
+            try:
+                it = stream_opener()
+                max_scan = 40
+                scan_count = 0
+                for row in it:
+                    scan_count += 1
+                    if min_score > 0.0:
+                        score = float(row.get("score", 0.0) or row.get("educational_score", 0.0) or row.get("int_score", 0.0))
+                        if score < min_score:
+                            if scan_count >= max_scan:
+                                break
+                            continue
+                    q, r = extract_prompt_response_pair(row)
+                    if len(q.strip()) >= 5 and len(r.strip()) >= 10:
+                        rows.append((q, r))
+                    if len(rows) >= batch_size or scan_count >= max_scan:
+                        break
+            except Exception:
+                pass
+            finally:
+                del it
+                import gc
+                gc.collect()
+                try:
+                    import pyarrow as pa
+                    pa.default_memory_pool().release_unused()
+                except Exception:
+                    pass
 
         # If online stream provided fewer than batch_size, draw from local validation.parquet
         if len(rows) < batch_size and local_val_tbl is not None:

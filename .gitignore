@@ -73,3 +73,5 @@ target/
 tools/**/target/
 deploy/kaggle/**/dee
 
+# Local patch artifacts
+*.patch

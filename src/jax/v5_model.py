@@ -1515,6 +1515,7 @@ def training_rollout(
             memory_ids=memory_ids,
             memory_kv=memory_kv,
             memory_valid_mask=memory_valid_mask,
+            memory_keys_pre_rotated=memory_keys_pre_rotated,
         )
         loss_delib = training_rollout(
             params=params,
@@ -1550,6 +1551,7 @@ def training_rollout(
             memory_ids=memory_ids,
             memory_kv=memory_kv,
             memory_valid_mask=memory_valid_mask,
+            memory_keys_pre_rotated=memory_keys_pre_rotated,
         )
         return 0.5 * loss_tf + 0.5 * loss_delib
 
@@ -1819,7 +1821,17 @@ def training_rollout(
 
         # Causal Key/Value Accumulation:
         # Prompt keys [B, H, total_prompt_L, head_dim] + prev_tokens keys [B, H, target_len, head_dim]
-        causal_keys = jnp.concatenate([prompt_k, tf_k], axis=2)
+        # When prompt_k (mem_kv + prompt) is already RoPE-rotated, rotate only the unrotated tf_k suffix
+        # at offset total_prompt_L so downstream _emit and pure_teacher_forcing never double-rotate keys.
+        if delib_keys_pre_rotated and config is not None and config.use_rope:
+            tf_k_aligned = apply_rope(
+                tf_k,
+                total_prompt_L + jnp.arange(tf_k.shape[2], dtype=jnp.int32),
+                theta=config.rope_theta,
+            ).astype(prompt_k.dtype)
+        else:
+            tf_k_aligned = tf_k
+        causal_keys = jnp.concatenate([prompt_k, tf_k_aligned], axis=2)
         causal_values = jnp.concatenate([prompt_v, tf_v], axis=2)
 
         all_valid = jnp.concatenate([prompt_valid, target_valid], axis=-1)  # [B, 1, 1, total_prompt_L + target_len]
@@ -1864,6 +1876,7 @@ def training_rollout(
             encephalization_alpha=encephalization_alpha,
             query_position=total_prompt_L + step_idx,
             affine_scale=step_aff,
+            keys_pre_rotated=delib_keys_pre_rotated,
         )
 
         # Scheduled sampling re-afference using full sensory encoder (position + SwiGLU aligned)
@@ -2162,9 +2175,9 @@ def training_rollout(
         # 2. Query-Chunked Multi-Head Arcuate Cross-Resonance (hoist RoPE keys outside remat boundary)
         total_len = causal_keys.shape[2]
         keys_att = (
-            apply_rope(causal_keys, jnp.arange(total_len, dtype=jnp.int32), theta=config.rope_theta)
-            if (config is not None and config.use_rope)
-            else causal_keys
+            causal_keys
+            if (delib_keys_pre_rotated or config is None or not config.use_rope)
+            else apply_rope(causal_keys, jnp.arange(total_len, dtype=jnp.int32), theta=config.rope_theta)
         )
         top_k_res = getattr(config, "top_k_resonance", 0) if config is not None else 0
 

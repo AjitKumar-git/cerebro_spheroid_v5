@@ -41,6 +41,7 @@ import math
 import os
 import random
 import re
+import secrets
 import subprocess
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -61,10 +62,82 @@ _SENSITIVE_ENV_SUBSTRINGS = (
 )
 
 _FORBIDDEN_CODE_PATTERNS = (
-    r"\bimport\s+(?:os|sys|subprocess|socket|shutil|pathlib|urllib|http|ctypes|multiprocessing)\b",
-    r"\bfrom\s+(?:os|sys|subprocess|socket|shutil|pathlib|urllib|http|ctypes)\b",
+    r"\bimport\s+(?:os|sys|subprocess|socket|shutil|pathlib|urllib|http|ctypes|multiprocessing|importlib)\b",
+    r"\bfrom\s+(?:os|sys|subprocess|socket|shutil|pathlib|urllib|http|ctypes|importlib)\b",
     r"\b(?:__import__|eval|exec|open|compile|globals|locals)\s*\(",
 )
+
+_ALLOWED_SANDBOX_IMPORTS = frozenset({
+    "array",
+    "bisect",
+    "cmath",
+    "collections",
+    "copy",
+    "dataclasses",
+    "decimal",
+    "enum",
+    "fractions",
+    "functools",
+    "heapq",
+    "itertools",
+    "json",
+    "math",
+    "numbers",
+    "operator",
+    "random",
+    "re",
+    "statistics",
+    "string",
+    "typing",
+})
+
+_FORBIDDEN_AST_NAMES = frozenset({
+    "__import__",
+    "__builtins__",
+    "__subclasses__",
+    "__globals__",
+    "__code__",
+    "__closure__",
+    "__loader__",
+    "__spec__",
+    "__dict__",
+    "__mro__",
+    "__bases__",
+    "__class__",
+    "breakpoint",
+    "compile",
+    "delattr",
+    "eval",
+    "exec",
+    "getattr",
+    "globals",
+    "input",
+    "locals",
+    "open",
+    "setattr",
+    "vars",
+})
+
+
+def _find_forbidden_ast_violation(tree: ast.AST) -> Optional[str]:
+    """AST-level gate blocking non-allowlisted imports, dunder escapes, and dangerous builtins."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top_mod = alias.name.split(".", 1)[0]
+                if top_mod not in _ALLOWED_SANDBOX_IMPORTS:
+                    return f"import:{top_mod}"
+        elif isinstance(node, ast.ImportFrom):
+            if node.level and node.level > 0:
+                return "relative_import"
+            top_mod = (node.module or "").split(".", 1)[0]
+            if top_mod not in _ALLOWED_SANDBOX_IMPORTS:
+                return f"from_import:{top_mod}"
+        elif isinstance(node, ast.Name) and node.id in _FORBIDDEN_AST_NAMES:
+            return f"name:{node.id}"
+        elif isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_AST_NAMES:
+            return f"attr:{node.attr}"
+    return None
 
 
 def _strip_think_blocks(text: str) -> str:
@@ -382,9 +455,9 @@ class MultiDomainTaskVerifier:
                     "verifier_notes": "forbidden_import_or_call",
                 }
 
-        # Syntax check via AST
+        # Syntax + AST security check (defeats multi-import/importlib/dunder bypasses)
         try:
-            ast.parse(code)
+            parsed_tree = ast.parse(code)
         except SyntaxError as e:
             return {
                 "is_multi_domain": True,
@@ -394,6 +467,18 @@ class MultiDomainTaskVerifier:
                 "passed_checks": 0,
                 "total_checks": 1,
                 "verifier_notes": f"syntax_error:{e.msg}",
+            }
+
+        ast_violation = _find_forbidden_ast_violation(parsed_tree)
+        if ast_violation is not None:
+            return {
+                "is_multi_domain": True,
+                "outcome_reward": 0.0,
+                "domain_reward": -1.0,
+                "reasoning_quality": reasoning_q,
+                "passed_checks": 0,
+                "total_checks": 1,
+                "verifier_notes": "forbidden_import_or_call",
             }
 
         test_cases: List[str] = list(spec.get("test_cases") or [])
@@ -412,27 +497,67 @@ class MultiDomainTaskVerifier:
                 "verifier_notes": "syntax_ok_no_tests",
             }
 
-        # Build isolated test runner script reporting per-assertion pass count
-        runner_lines = [
-            "import json, math, collections, itertools, heapq, bisect, re",
-            code,
-            "_passed = 0",
-            f"_total = {len(test_cases)}",
-            "_errors = []",
-        ]
-        for idx, tc in enumerate(test_cases):
-            runner_lines.append("try:")
-            runner_lines.append(f"    {tc}")
-            runner_lines.append("    _passed += 1")
-            runner_lines.append("except Exception as _e:")
-            runner_lines.append(f"    _errors.append(({idx}, type(_e).__name__))")
-        runner_lines.append('print("__GRPO_CODE_RES__" + json.dumps({"passed": _passed, "total": _total, "errors": _errors}))')
-        script = "\n".join(runner_lines)
-
+        # Build isolated test runner with per-run nonce, redirected candidate stdout,
+        # restricted builtins, separate globals namespace, and POSIX memory/CPU rlimits.
         timeout_s = float(spec.get("timeout", 3.0))
+        mem_limit_mb = int(spec.get("mem_limit_mb", 512))
+        nonce = secrets.token_hex(16)
+        sentinel = f"__GRPO_CODE_RES_{nonce}__"
+        runner_script = (
+            "import builtins as _b, contextlib as _cl, io as _io, json as _json, sys as _sys\n"
+            "import math as _m, collections as _col, itertools as _it, heapq as _hq, bisect as _bi, re as _re\n"
+            "try:\n"
+            "    import resource as _res\n"
+            f"    _mem = {max(64, mem_limit_mb)} * 1024 * 1024\n"
+            "    for _lim_name, _val in ((getattr(_res, 'RLIMIT_AS', None), _mem), "
+            f"(getattr(_res, 'RLIMIT_CPU', None), {max(1, int(math.ceil(timeout_s)))}), "
+            "(getattr(_res, 'RLIMIT_FSIZE', None), 1024 * 1024)):\n"
+            "        if _lim_name is not None:\n"
+            "            try:\n"
+            "                _cur_s, _cur_h = _res.getrlimit(_lim_name)\n"
+            "                _new_h = _val if _cur_h < 0 else min(_cur_h, _val)\n"
+            "                _new_s = min(_val, _new_h)\n"
+            "                _res.setrlimit(_lim_name, (_new_s, _new_h))\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "except Exception:\n"
+            "    pass\n"
+            f"_ALLOWED = {sorted(_ALLOWED_SANDBOX_IMPORTS)!r}\n"
+            "def _safe_import(_name, _globals=None, _locals=None, _fromlist=(), _level=0):\n"
+            "    if _level != 0 or _name.split('.', 1)[0] not in _ALLOWED:\n"
+            "        raise ImportError(f'Blocked import: {_name}')\n"
+            "    return _b.__import__(_name, _globals, _locals, _fromlist, _level)\n"
+            "_BLOCKED_B = {'__import__', 'breakpoint', 'compile', 'delattr', 'eval', 'exec', "
+            "'getattr', 'globals', 'input', 'locals', 'open', 'setattr', 'vars'}\n"
+            "_SAFE_B = {k: getattr(_b, k) for k in dir(_b) if k not in _BLOCKED_B}\n"
+            "_SAFE_B['__import__'] = _safe_import\n"
+            "_NS = {'__builtins__': _SAFE_B, 'math': _m, 'collections': _col, "
+            "'itertools': _it, 'heapq': _hq, 'bisect': _bi, 're': _re}\n"
+            f"_CAND = {json.dumps(code)}\n"
+            f"_TESTS = {json.dumps(test_cases)}\n"
+            "_REAL_OUT = _sys.stdout\n"
+            "_passed = 0\n"
+            "_total = len(_TESTS)\n"
+            "_errors = []\n"
+            "_sink_out, _sink_err = _io.StringIO(), _io.StringIO()\n"
+            "with _cl.redirect_stdout(_sink_out), _cl.redirect_stderr(_sink_err):\n"
+            "    try:\n"
+            "        exec(compile(_CAND, '<candidate>', 'exec'), _NS, _NS)\n"
+            "        for _idx, _tc in enumerate(_TESTS):\n"
+            "            try:\n"
+            "                exec(compile(_tc, f'<test_{_idx}>', 'exec'), _NS, _NS)\n"
+            "                _passed += 1\n"
+            "            except Exception as _e:\n"
+            "                _errors.append((_idx, type(_e).__name__))\n"
+            "    except Exception as _e:\n"
+            "        _errors.append((-1, type(_e).__name__))\n"
+            f"_REAL_OUT.write({json.dumps(sentinel)} + _json.dumps({{'passed': _passed, 'total': _total, 'errors': _errors}}) + '\\n')\n"
+            "_REAL_OUT.flush()\n"
+        )
+
         try:
             res = subprocess.run(
-                [sys.executable, "-I", "-c", script],
+                [sys.executable, "-I", "-c", runner_script],
                 check=False,
                 env=_safe_env(),
                 capture_output=True,
@@ -440,7 +565,7 @@ class MultiDomainTaskVerifier:
                 timeout=timeout_s,
             )
             stdout = res.stdout or ""
-            m_res = re.search(r"__GRPO_CODE_RES__(\{.*\})", stdout)
+            m_res = re.search(re.escape(sentinel) + r"(\{.*\})", stdout)
             if m_res:
                 payload = json.loads(m_res.group(1))
                 passed = int(payload.get("passed", 0))

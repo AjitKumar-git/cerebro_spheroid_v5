@@ -1,15 +1,15 @@
 # Agent Work State & Activity Tracker
 
-> **Status**: 🟡 `IN_PROGRESS` | **Last Updated**: `2026-12-06T16:34:20.181240+05:30` | **Session**: `d916370d-d6a5-4644-89e8-472d9dbeee01`
+> **Status**: 🟡 `IN_PROGRESS` | **Last Updated**: `2026-12-06T21:56:43.826120+05:30` | **Session**: `a119d88e-d724-4386-af32-434983b4fe86`
 
 ## Current / Active Objective
-**Goal**: For v5_micro (41M) under the Tri-Pillar architecture, treat SFT as procedural skill training (reasoning, formatting, reading sensory_kv, and calling FACTUAL_DB), not encyclopedic fact memorization. A ...
+**Goal**: use kaggle to enrich cpu kernels
 
 - **Phase**: `executing`
-- **Current Task**: Executed run_command: Check git status and diff
+- **Current Task**: Executed run_command: Check git status before staging
 
 ## Summary of Completed Work
-Wired `memory_text` → `memory_ids` and added a local Parquet/JSONL mixer for Tri-Pillar SFT in [`training/train_v5_sft.py`](file:///home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/training/train_v5_sft.py).
+Probing existing and candidate Hugging Face sources for `DeepCode`, `DeepMath`, `DeepSynth`, and `DeepWeb` (already caught two broken `DeepCode` sources: `smollm-corpus/starcoder` and `bigcode/the-stack-v2-train-smollm`). Waiting for the remaining probes to finish.
 
 ## Modified Files
 - [`AGENTS.md`](AGENTS.md)
@@ -333,20 +333,21 @@ Wired `memory_text` → `memory_ids` and added a local Parquet/JSONL mixer for T
 - [`tests/test_security_and_audit_fixes.py`](tests/test_security_and_audit_fixes.py)
 - [`tests/test_trl_tool_sft_format.py`](tests/test_trl_tool_sft_format.py)
 - [`tests/test_tri_pillar_world_knowledge.py`](tests/test_tri_pillar_world_knowledge.py)
+- [`tests/test_kv_cache_v5_micro.py`](tests/test_kv_cache_v5_micro.py)
 
 ## Recent Actions (Last 10)
 | Time | Tool | Details |
 | :--- | :--- | :--- |
-| `16:34:20` | `run_command` | Check git status and diff |
-| `16:33:52` | `run_command` | Run Tri-Pillar tests on CPU fp32 |
-| `16:32:36` | `manage_task` | manage_task |
-| `16:32:33` | `run_command` | Re-run new SFT memory_ids test |
-| `16:31:22` | `edit_file` | edit_file |
-| `16:31:18` | `run_command` | Run new SFT memory_ids test |
-| `16:31:07` | `edit_file` | edit_file |
-| `16:31:02` | `read_file` | read_file |
-| `16:30:56` | `run_command` | Run CLI check and pytest suite |
-| `16:28:07` | `manage_task` | manage_task |
+| `21:56:43` | `run_command` | Check git status before staging |
+| `21:56:39` | `run_command` | Run security and audit fixes test suite |
+| `21:56:30` | `edit_file` | edit_file |
+| `21:56:25` | `run_command` | Run security and audit fixes test suite |
+| `21:56:14` | `edit_file` | edit_file |
+| `21:56:14` | `edit_file` | edit_file |
+| `21:56:14` | `edit_file` | edit_file |
+| `21:56:14` | `edit_file` | edit_file |
+| `21:56:06` | `read_file` | read_file |
+| `21:56:06` | `read_file` | read_file |
 
 ---
 *This file is automatically maintained by `auto-work-tracker`. Other agents can parse `.agents/work_state.json` or inspect this file directly to resume or review progress.*

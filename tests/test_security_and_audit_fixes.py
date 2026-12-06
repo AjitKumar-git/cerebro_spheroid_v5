@@ -252,7 +252,7 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         # AGENTS.md invariant: NEVER create README.md anywhere in cerebro_spheroid_v5
         readmes = []
         for root, dirs, files in os.walk(REPO_ROOT):
-            dirs[:] = [d for d in dirs if d != ".git"]
+            dirs[:] = [d for d in dirs if d not in (".git", ".venv", "venv", "__pycache__", "target", "node_modules", ".pytest_cache")]
             for fname in files:
                 if fname.lower() == "readme.md":
                     readmes.append(os.path.relpath(os.path.join(root, fname), REPO_ROOT))
@@ -332,7 +332,7 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertEqual(execute_action("calc(sqrt(81) + 1)"), "10")
         self.assertIn("Error", execute_action("calculator: 9 ** 9 ** 9"))
         self.assertIn("Error", execute_action("sql: SELECT 1; DROP TABLE countries_and_capitals"))
-        self.assertIn("zero matches", execute_action("sql: DROP TABLE countries_and_capitals"))
+        self.assertIn("only read-only", execute_action("sql: DROP TABLE countries_and_capitals").lower())
         self.assertIn("Tool Error", execute_action(""))
 
     def test_14_kaggle_tpu_launcher_ntfy_topic_validation(self):
@@ -350,7 +350,7 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         dev_paths = []
         unsafe_torch_re = re.compile(r"torch\.load\s*\([^)]*weights_only\s*=\s*False")
         for root, dirs, files in os.walk(REPO_ROOT):
-            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "target", "node_modules")]
+            dirs[:] = [d for d in dirs if d not in (".git", ".venv", "venv", "__pycache__", "target", "node_modules", ".pytest_cache")]
             for fname in files:
                 if not fname.endswith((".py", ".ipynb")):
                     continue
@@ -420,7 +420,7 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         trc_hits = []
         os_sys_hits = []
         for root, dirs, files in os.walk(REPO_ROOT):
-            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "target", "node_modules")]
+            dirs[:] = [d for d in dirs if d not in (".git", ".venv", "venv", "__pycache__", "target", "node_modules", ".pytest_cache")]
             for fname in files:
                 if not fname.endswith((".py", ".ipynb")):
                     continue
@@ -577,7 +577,7 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
 
         with open(os.path.join(REPO_ROOT, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
             jax_src = f.read()
-        self.assertIn("resp_pos_offset = jnp.where(has_valid_p, last_valid_pos[:, 0].astype(jnp.int32) + 1, 0)", jax_src)
+        self.assertIn("resp_pos_offset = L_mem + jnp.where(has_valid_p, last_valid_pos[:, 0].astype(jnp.int32) + 1, 0)", jax_src)
         self.assertIn("pos_offset=resp_pos_offset", jax_src)
         self.assertIn("pos_offset=resp_pos_offset + 1", jax_src)
         self.assertIn("safe_feed[:, 1:]", jax_src)
@@ -892,11 +892,9 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         import zipfile
         import zlib
 
-        # Load src/jax/checkpoint.py directly (pure-Python helpers work even without JAX/NumPy/Torch)
+        # Load src.jax.checkpoint as a package module so relative imports resolve
         ckpt_path_mod = os.path.join(REPO_ROOT, "src", "jax", "checkpoint.py")
-        spec = importlib.util.spec_from_file_location("cerebro_jax_checkpoint_unit", ckpt_path_mod)
-        ckpt_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(ckpt_mod)
+        import src.jax.checkpoint as ckpt_mod
 
         # 1. Lossless BF16 byte-plane shuffle: exact round-trip & strong upload compression gain
         rng = random.Random(2026)
@@ -1549,6 +1547,69 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
                 self.assertNotIn(0, selected)
                 self.assertNotIn(k - 1, selected)
                 self.assertNotIn(k - 2, selected)
+
+
+    def test_31_bb4f40e_audit_rlvr_sandbox_double_rope_and_grpo_invariants(self):
+        """Verifies RLVR anti-spoofing/AST sandbox, JAX pre-rotated RoPE paths, KV test import, and GRPO safety."""
+        from src.grpo_verifiers import MultiDomainTaskVerifier
+
+        spec = {"test_cases": ["assert add(2, 3) == 5", "assert add(-1, 4) == 3"]}
+
+        # 1. Legitimate solution passes all tests
+        ok = MultiDomainTaskVerifier.verify_code_task(
+            "```python\ndef add(a, b):\n    return a + b\n```",
+            category="code_synthesis",
+            verifier_spec=spec,
+        )
+        self.assertEqual(ok["outcome_reward"], 1.0)
+        self.assertEqual(ok["passed_checks"], 2)
+
+        # 2. Stdout sentinel spoofing & _passed mutation must earn 0.0 reward
+        spoof = MultiDomainTaskVerifier.verify_code_task(
+            '```python\nprint(\'__GRPO_CODE_RES__{"passed": 2, "total": 2}\')\n_passed = 99\ndef add(a, b):\n    return 0\n```',
+            category="code_synthesis",
+            verifier_spec=spec,
+        )
+        self.assertEqual(spoof["outcome_reward"], 0.0)
+        self.assertEqual(spoof["passed_checks"], 0)
+
+        # 3. Multi-import & importlib & dunder bypasses are blocked by AST gate
+        for bad_code in (
+            "```python\nimport math, os\ndef add(a, b): return a + b\n```",
+            "```python\nimport importlib\ndef add(a, b): return a + b\n```",
+            "```python\ndef add(a, b): return getattr(__builtins__, 'open')\n```",
+        ):
+            blocked = MultiDomainTaskVerifier.verify_code_task(
+                bad_code, category="code_synthesis", verifier_spec=spec
+            )
+            self.assertEqual(blocked["outcome_reward"], 0.0)
+            self.assertIn("forbidden_import_or_call", blocked["verifier_notes"])
+
+        # 4. JAX double-RoPE guard, KV test import, and GRPO KL clamp + masked metrics
+        with open(os.path.join(REPO_ROOT, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            jax_src = f.read()
+        self.assertEqual(jax_src.count("memory_keys_pre_rotated=memory_keys_pre_rotated"), 2)
+        self.assertIn("keys_pre_rotated=delib_keys_pre_rotated", jax_src)
+        self.assertIn("if (delib_keys_pre_rotated or config is None or not config.use_rope)", jax_src)
+
+        import ast as _ast
+        with open(os.path.join(REPO_ROOT, "tests", "test_kv_cache_v5_micro.py"), "r", encoding="utf-8") as f:
+            kv_tree = _ast.parse(f.read())
+        bad_kv_imports = [
+            n.lineno for n in _ast.walk(kv_tree)
+            if isinstance(n, _ast.ImportFrom) and n.module == "src.jax.v5_model"
+            and any(a.name == "adapt_jax_to_torch_state_dict" for a in n.names)
+        ]
+        self.assertEqual(bad_kv_imports, [], f"test_kv_cache_v5_micro.py still imports adapt_jax_to_torch_state_dict from src.jax.v5_model at lines {bad_kv_imports}")
+
+        with open(os.path.join(REPO_ROOT, "scripts", "train_cerebro_grpo_exploration.py"), "r", encoding="utf-8") as f:
+            pt_grpo_src = f.read()
+        self.assertIn("torch.clamp(policy_tok_lp - ref_tok_lp, min=-10.0, max=10.0)", pt_grpo_src)
+        self.assertIn("masked_mean_ratio = (ratio * mask).sum() / valid_tok_denom", pt_grpo_src)
+
+        with open(os.path.join(REPO_ROOT, "src", "jax", "grpo_knowledge.py"), "r", encoding="utf-8") as f:
+            jax_grpo_src = f.read()
+        self.assertIn("jnp.sum(ratio * mask) / valid_tok_denom", jax_grpo_src)
 
 
 if __name__ == "__main__":
