@@ -2046,6 +2046,7 @@ class CerebroSpheroidV5(nn.Module):
         memory_ids: Optional[torch.Tensor] = None,
         memory_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         memory_valid_mask: Optional[torch.Tensor] = None,
+        pure_teacher_forcing: Optional[bool] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
         """
         Differentiable training rollout engine:
@@ -2055,6 +2056,9 @@ class CerebroSpheroidV5(nn.Module):
         4. Steps through motor emissions with scheduled sampling and thought re-afference.
         Supports deliberation modes: 'teacher_forcing', 'scheduled', 'interleaved', 'dual_pass', 'predictive_coding'.
         """
+        if pure_teacher_forcing is True:
+            deliberation_mode = "teacher_forcing"
+            sampling_p = 1.0
         dev = prompts.device
         t_len = target_len if target_len is not None else (targets.shape[1] if targets is not None else 128)
 
@@ -3023,8 +3027,9 @@ class CerebroSpheroidV5(nn.Module):
             causal_kv_mask = torch.cat(causal_mask_list, dim=1) if causal_mask_list else None
 
             step_state = state
-            if use_core_coupling and prev_thought is not None and t > 0:
-                coupled_s = state + (0.1 * prev_thought.unsqueeze(1).to(state.dtype) * rad_prof_cpl)
+            if use_core_coupling:
+                feed_in = prev_thought if (prev_thought is not None and t > 0) else torch.zeros_like(state[:, 0, :])
+                coupled_s = state + (0.1 * feed_in.unsqueeze(1).to(state.dtype) * rad_prof_cpl)
                 step_state = self.volumetric_core.deliberate_step(coupled_s)
 
             step_aff = None

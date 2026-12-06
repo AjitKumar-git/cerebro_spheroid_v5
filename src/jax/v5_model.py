@@ -2537,12 +2537,10 @@ def generate_causal_prefill_jax(
     total_len = L_mem + L + max_new_tokens
     sens_k_buf = jnp.zeros((num_sens_layers, B, num_heads, sens_total_len, head_dim), dtype=dtype)
     sens_v_buf = jnp.zeros((num_sens_layers, B, num_heads, sens_total_len, head_dim), dtype=dtype)
-    sens_valid_buf = jnp.zeros((B, 1, 1, sens_total_len), dtype=bool).at[:, :, :, 0].set(True)
+    sens_valid_buf = jnp.zeros((B, 1, 1, sens_total_len), dtype=bool)
 
     bos = prompt_ids[:, :1]
-    s_flux, (pk, pv), sens_k_buf, sens_v_buf = _encode_sensory_cached_step(
-        params, bos, L_mem, sens_k_buf, sens_v_buf, sens_valid_buf, config=config, cache_slot=0
-    )
+    s_flux, (pk, pv) = encode_sensory(params, bos, config=config, pos_offset=L_mem, is_causal=True)
     if mem_kv is not None and L_mem > 0:
         delib_kv = (
             jnp.concatenate([mem_kv[0].astype(pk.dtype), pk], axis=2),

@@ -341,10 +341,10 @@ def test_pillar2_sensory_kv_injection_torch_jax_numerical_parity(parity_pair):
     fb_jx = jnp.asarray(shifted_fb_np, dtype=jnp.int32)
 
     with torch.no_grad():
-        logits_pt_nomem, _ = torch_model(
+        logits_pt_nomem = torch_model(
             p_pt, target_len=4, feedback_tokens=fb_pt, sampling_p=1.0, pure_teacher_forcing=True
         )
-        logits_pt_mem_ids, _ = torch_model(
+        logits_pt_mem_ids = torch_model(
             p_pt, target_len=4, feedback_tokens=fb_pt, sampling_p=1.0, pure_teacher_forcing=True, memory_ids=m_pt
         )
         # Pre-encoded memory_kv equivalence in PyTorch
@@ -352,7 +352,7 @@ def test_pillar2_sensory_kv_injection_torch_jax_numerical_parity(parity_pair):
         _, mem_kv_pt = torch_model.sensory_dnn(
             m_pt, pos_offset=0, is_causal=False, attn_mask=mem_valid_pt.unsqueeze(1).unsqueeze(2)
         )
-        logits_pt_mem_kv, _ = torch_model(
+        logits_pt_mem_kv = torch_model(
             p_pt,
             target_len=4,
             feedback_tokens=fb_pt,
