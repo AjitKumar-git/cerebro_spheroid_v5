@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """
-🧠 CerebroSpheroid V5 (JAX): Knowledge-Routing GRPO Loss & Rollout Scorer
-==========================================================================
-Provides full JAX/TPU parity with the PyTorch GRPO reward-shaping pipeline for
-Pillar 3 (Procedural Decision-Boundary RL):
-  - `score_knowledge_group_rollouts`: deterministic decision-boundary grading
-    using KnowledgeRoutingEvaluator + ProtocolAndFormattingEvaluator +
-    ToolExecutionEvaluator (shared identically with PyTorch).
-  - `compute_group_advantages_np`: standardized GRPO group advantages.
-  - `grpo_policy_loss_jax`: pure JAX differentiable clipped-surrogate GRPO loss
-    with KL penalty against a frozen reference policy, fully supporting
-    direct `memory_ids` / `sensory_kv` injection.
+🧠 CerebroSpheroid V5 (JAX): Multi-Domain RLVR & Knowledge-Routing GRPO Engine
+===============================================================================
+Provides full JAX/TPU parity with the PyTorch GRPO reward-shaping pipeline across
+both Tri-Pillar world-knowledge routing AND deep multi-domain verifiable tasks
+(multi-step math, sandboxed code synthesis & debugging, algorithmic tracing,
+logical deduction, structured JSON output, instruction constraints, self-correction,
+anti-sycophancy, and multi-hop tool chains):
+  - `score_multi_domain_group_rollouts` (aliased as `score_knowledge_group_rollouts`):
+    deterministic multi-domain + knowledge-routing group scoring shared 1:1 with PyTorch.
+  - `compute_group_advantages_np`: standardized GRPO group advantages + zero-variance flag.
+  - `grpo_policy_loss_jax`: pure JAX differentiable clipped-surrogate GRPO loss with KL
+    penalty against a frozen reference policy, supporting `memory_ids` Resonance injection
+    and multi-epoch `old_log_probs`.
+  - `compute_old_log_probs_jax`: caches reference rollout log-probs for multi-epoch GRPO.
 """
 
 from __future__ import annotations
@@ -24,10 +27,12 @@ import numpy as np
 from src.cerebro_reward_model import (
     AntiDegenerationGuardrails,
     KnowledgeRoutingEvaluator,
+    ProcessVerificationEvaluator,
     ProtocolAndFormattingEvaluator,
     ToolExecutionEvaluator,
     TrajectoryDiversityEvaluator,
 )
+from src.grpo_verifiers import AdaptiveCurriculumSampler, MultiDomainTaskVerifier
 from src.jax.v5_model import training_rollout
 from src.v5_config import ModelConfigV5
 
@@ -43,21 +48,34 @@ def compute_group_advantages_np(rewards: List[float], eps: float = 1e-6) -> np.n
     return (arr - float(np.mean(arr))) / std
 
 
-def score_knowledge_group_rollouts(
+def has_informative_group_variance(rewards: List[float], eps: float = 1e-6) -> bool:
+    """Returns True when a rollout group has non-degenerate reward variance for GRPO updates."""
+    if len(rewards) < 2:
+        return False
+    return float(np.std(np.asarray(rewards, dtype=np.float32))) > eps
+
+
+def score_multi_domain_group_rollouts(
     candidates: List[Dict[str, Any]],
     task_category: str,
     ground_truth: Optional[str] = None,
     expected_tool_call: Optional[str] = None,
+    verifier_spec: Optional[Dict[str, Any]] = None,
+    difficulty: int = 1,
     dispatcher: Optional[Any] = None,
     w_outcome: float = 1.2,
     w_routing: float = 1.0,
+    w_domain: float = 1.0,
+    w_reasoning: float = 0.40,
     w_tool_exec: float = 1.0,
     w_format: float = 0.5,
+    w_process: float = 0.35,
     w_diversity: float = 0.3,
     w_penalty: float = 0.5,
 ) -> Tuple[List[Dict[str, Any]], np.ndarray]:
     """
-    Framework-agnostic GRPO group scorer usable directly on JAX TPU rollouts.
+    Framework-agnostic GRPO group scorer usable directly on JAX TPU rollouts across
+    all Tri-Pillar world-knowledge modes AND deep multi-domain RLVR tasks.
     Each candidate dict requires: {'text': str, 'tokens': List[int]}.
     Returns (scored_candidates, group_advantages_np).
     """
@@ -79,6 +97,11 @@ def score_knowledge_group_rollouts(
             text=text,
             task_category=task_category,
         )
+        pm = ProcessVerificationEvaluator.evaluate_process_and_verification(
+            text=text,
+            ground_truth=ground_truth,
+            task_category=task_category,
+        )
         rm = KnowledgeRoutingEvaluator.evaluate_routing(
             text=text,
             task_category=task_category,
@@ -86,21 +109,36 @@ def score_knowledge_group_rollouts(
             tool_metrics=tm,
             expected_tool_call=expected_tool_call,
         )
+        dm = MultiDomainTaskVerifier.evaluate(
+            text=text,
+            task_category=task_category,
+            ground_truth=ground_truth,
+            verifier_spec=verifier_spec,
+            tool_metrics=tm,
+            difficulty=difficulty,
+        )
         rep_pen = AntiDegenerationGuardrails.check_repetition_penalty(toks)
         len_pen = AntiDegenerationGuardrails.check_length_penalty(len(toks))
         tot_pen = rep_pen + len_pen
 
-        eff_w_tool = w_tool_exec if task_category == "factual_tool_required" else 0.0
-        verified_outcome = rm["verified_outcome"] if rm["is_knowledge_routing"] else (
-            1.0 if tm["tool_matches_ground_truth"] else 0.0
-        )
+        eff_w_tool = w_tool_exec if task_category in ("factual_tool_required", "multi_hop_tool_chain", "tool_calling") else 0.0
+        if dm["is_multi_domain"]:
+            verified_outcome = dm["outcome_reward"]
+        elif rm["is_knowledge_routing"]:
+            verified_outcome = rm["verified_outcome"]
+        else:
+            verified_outcome = max(pm["outcome_reward"], 1.0 if tm["tool_matches_ground_truth"] else 0.0)
+
         div_r = float(div_bonuses[idx]) if idx < len(div_bonuses) else 0.0
 
         total_r = (
             w_outcome * verified_outcome
             + w_routing * rm["routing_reward"]
+            + w_domain * dm["domain_reward"]
+            + w_reasoning * dm["reasoning_quality"]
             + eff_w_tool * tm["tool_reward"]
             + w_format * fm["format_reward"]
+            + w_process * pm["process_reward"]
             + w_diversity * div_r
             - w_penalty * tot_pen
         )
@@ -108,15 +146,22 @@ def score_knowledge_group_rollouts(
             "total_reward": float(total_r),
             "outcome_reward": float(verified_outcome),
             "routing_reward": float(rm["routing_reward"]),
+            "domain_reward": float(dm["domain_reward"]),
+            "reasoning_quality": float(dm["reasoning_quality"]),
             "tool_reward": float(tm["tool_reward"]),
             "format_reward": float(fm["format_reward"]),
+            "process_reward": float(pm["process_reward"]),
             "diversity_reward": div_r,
             "penalty": float(tot_pen),
-            "details": {**tm, **fm, **rm},
+            "details": {**pm, **tm, **fm, **rm, **dm},
         })
 
     advantages = compute_group_advantages_np([s["total_reward"] for s in scored])
     return scored, advantages
+
+
+# Backward-compatible alias for Pillar 3 callers & tests
+score_knowledge_group_rollouts = score_multi_domain_group_rollouts
 
 
 def _compute_completion_log_probs_jax(
@@ -157,6 +202,31 @@ def _compute_completion_log_probs_jax(
     log_probs = jax.nn.log_softmax(logits.astype(jnp.float32), axis=-1)
     safe_idx = jnp.maximum(completion_ids, 0)
     return jnp.take_along_axis(log_probs, safe_idx[:, :, None], axis=-1).squeeze(-1)
+
+
+def compute_old_log_probs_jax(
+    params: Dict[str, jnp.ndarray],
+    prompts: jnp.ndarray,
+    completion_ids: jnp.ndarray,
+    buffers: Tuple[jnp.ndarray, jnp.ndarray],
+    config: ModelConfigV5,
+    pad_id: int = 0,
+    memory_ids: Optional[jnp.ndarray] = None,
+    mesh: Optional[Any] = None,
+) -> jnp.ndarray:
+    """Computes stop-gradient rollout policy log-probs for multi-epoch clipped GRPO updates."""
+    return jax.lax.stop_gradient(
+        _compute_completion_log_probs_jax(
+            params=params,
+            prompts=prompts,
+            completion_ids=completion_ids,
+            buffers=buffers,
+            config=config,
+            pad_id=pad_id,
+            memory_ids=memory_ids,
+            mesh=mesh,
+        )
+    )
 
 
 def grpo_policy_loss_jax(
@@ -226,3 +296,15 @@ def grpo_policy_loss_jax(
         "clip_fraction": jnp.mean((jnp.abs(ratio - 1.0) > clip_ratio).astype(jnp.float32)),
     }
     return total_loss, metrics
+
+
+__all__ = [
+    "AdaptiveCurriculumSampler",
+    "MultiDomainTaskVerifier",
+    "compute_group_advantages_np",
+    "compute_old_log_probs_jax",
+    "grpo_policy_loss_jax",
+    "has_informative_group_variance",
+    "score_knowledge_group_rollouts",
+    "score_multi_domain_group_rollouts",
+]

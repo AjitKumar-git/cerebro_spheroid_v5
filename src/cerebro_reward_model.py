@@ -31,6 +31,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from src.grpo_verifiers import MultiDomainTaskVerifier
+
 
 class RunningMeanStd(nn.Module):
     """Tracks running mean and standard deviation for reward normalization (Welford's algorithm)."""
@@ -802,6 +804,37 @@ class ProtocolAndFormattingEvaluator:
                 - legacy_penalty
                 - task_violation_pen
             )
+        elif task_category in (
+            "multi_step_math",
+            "code_synthesis",
+            "code_debugging",
+            "algorithmic_trace",
+            "logical_deduction",
+            "structured_output",
+            "instruction_constraints",
+            "self_correction",
+            "anti_sycophancy",
+        ):
+            # Pure reasoning / coding / constraint tasks: reward balanced tags without requiring waiting/tool cues
+            if "<tool_response>" in text_lower:
+                task_violation_pen += 0.50
+            format_reward = (
+                0.60 * min(1.0, balanced_bonus)
+                - unbalanced_pen
+                - legacy_penalty
+                - task_violation_pen
+            )
+        elif task_category == "multi_hop_tool_chain":
+            # Multi-hop tool chaining: must not fabricate <tool_response>
+            if "<tool_response>" in text_lower or "</tool_response>" in text_lower:
+                task_violation_pen += 0.65
+            format_reward = (
+                0.45 * min(1.0, balanced_bonus)
+                + 0.25 * temporal_score
+                - unbalanced_pen
+                - legacy_penalty
+                - task_violation_pen
+            )
         else:
             # Default composite format reward in [-1.0, 1.0]
             format_reward = (
@@ -1048,6 +1081,7 @@ class CerebroExplorationRewardModel(nn.Module):
         self.tool_evaluator = ToolExecutionEvaluator(dispatcher=dispatcher)
         self.format_evaluator = ProtocolAndFormattingEvaluator()
         self.routing_evaluator = KnowledgeRoutingEvaluator()
+        self.multi_domain_verifier = MultiDomainTaskVerifier()
         self.guardrails = AntiDegenerationGuardrails()
 
         # Weighting factors
@@ -1060,6 +1094,8 @@ class CerebroExplorationRewardModel(nn.Module):
         self.w_process = w_process
         self.w_penalty = w_penalty
         self.w_routing = 1.0
+        self.w_domain = 1.0
+        self.w_reasoning = 0.40
 
     def score_single_trajectory(
         self,
@@ -1071,9 +1107,12 @@ class CerebroExplorationRewardModel(nn.Module):
         ground_truth: Optional[str] = None,
         task_category: Optional[str] = None,
         expected_tool_call: Optional[str] = None,
+        verifier_spec: Optional[Dict[str, Any]] = None,
+        difficulty: int = 1,
     ) -> Dict[str, Any]:
         """
-        Computes the exploration-augmented reward for a single rollout.
+        Computes the exploration-augmented reward for a single rollout across
+        Tri-Pillar world-knowledge routing AND deep multi-domain RLVR tasks.
         """
         # 1. Tool execution evaluation & verification
         tool_metrics = self.tool_evaluator.evaluate_tool_execution(
@@ -1104,9 +1143,23 @@ class CerebroExplorationRewardModel(nn.Module):
             expected_tool_call=expected_tool_call,
         )
 
+        # 3c. Deep Multi-Domain RLVR Verifier (Math, Code, Trace, Logic, JSON, Constraints, Anti-Sycophancy, Multi-Hop)
+        domain_metrics = self.multi_domain_verifier.evaluate(
+            text=response_text,
+            task_category=task_category,
+            ground_truth=ground_truth,
+            verifier_spec=verifier_spec,
+            tool_metrics=tool_metrics,
+            difficulty=difficulty,
+        )
+
         # Task-specific outcome & tool weight routing
         effective_w_tool = self.w_tool_exec
-        if routing_metrics["is_knowledge_routing"]:
+        if domain_metrics["is_multi_domain"]:
+            verified_outcome = domain_metrics["outcome_reward"]
+            if task_category != "multi_hop_tool_chain":
+                effective_w_tool = 0.0
+        elif routing_metrics["is_knowledge_routing"]:
             verified_outcome = routing_metrics["verified_outcome"]
             if task_category != "factual_tool_required":
                 effective_w_tool = 0.0
@@ -1159,6 +1212,8 @@ class CerebroExplorationRewardModel(nn.Module):
             + self.w_format * format_metrics["format_reward"]
             + self.w_process * proc_metrics["process_reward"]
             + self.w_routing * routing_metrics["routing_reward"]
+            + self.w_domain * domain_metrics["domain_reward"]
+            + self.w_reasoning * domain_metrics["reasoning_quality"]
             + self.w_curiosity * curiosity_score
             + self.w_manifold * manifold_metrics["manifold_reward"]
             - self.w_penalty * total_penalty
@@ -1170,6 +1225,8 @@ class CerebroExplorationRewardModel(nn.Module):
             "tool_reward": float(tool_metrics["tool_reward"]),
             "format_reward": float(format_metrics["format_reward"]),
             "routing_reward": float(routing_metrics["routing_reward"]),
+            "domain_reward": float(domain_metrics["domain_reward"]),
+            "reasoning_quality": float(domain_metrics["reasoning_quality"]),
             "process_reward": proc_metrics["process_reward"],
             "curiosity_novelty": curiosity_score,
             "manifold_exploration": manifold_metrics["manifold_reward"],
@@ -1188,6 +1245,7 @@ class CerebroExplorationRewardModel(nn.Module):
                 **tool_metrics,
                 **format_metrics,
                 **routing_metrics,
+                **domain_metrics,
             },
         }
 
@@ -1198,6 +1256,8 @@ class CerebroExplorationRewardModel(nn.Module):
         ground_truth: Optional[str] = None,
         task_category: Optional[str] = None,
         expected_tool_call: Optional[str] = None,
+        verifier_spec: Optional[Dict[str, Any]] = None,
+        difficulty: int = 1,
     ) -> List[Dict[str, Any]]:
         """
         Scores a group of G parallel candidates (for GRPO exploration training).
@@ -1230,6 +1290,8 @@ class CerebroExplorationRewardModel(nn.Module):
                 ground_truth=ground_truth,
                 task_category=task_category,
                 expected_tool_call=expected_tool_call,
+                verifier_spec=verifier_spec,
+                difficulty=difficulty,
             )
             div_reward = diversity_bonuses[i]
             score_dict["diversity_reward"] = float(div_reward)

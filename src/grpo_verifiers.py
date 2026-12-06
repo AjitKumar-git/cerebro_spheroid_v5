@@ -1,0 +1,999 @@
+#!/usr/bin/env python3
+"""
+🧠 CerebroSpheroid V5: Multi-Domain RLVR Verifiers & Adaptive Curriculum Engine
+================================================================================
+Pure Python (zero PyTorch/JAX imports) deterministic verifier suite shared 1:1
+by both PyTorch (`CerebroExplorationRewardModel`) and JAX (`src/jax/grpo_knowledge.py`)
+GRPO reinforcement learning pipelines.
+
+Supported Deep & Varied Task Families:
+  1. multi_step_math        : Exact numeric, fractional, scientific, and boxed-answer
+                              verification + intermediate equation process checks.
+  2. code_synthesis         : Secret-stripped sandboxed Python test-case execution
+                              with smooth pass-rate reward (passed / total).
+  3. code_debugging         : Sandboxed verification that buggy code is repaired to
+                              pass unit tests while respecting safety constraints.
+  4. algorithmic_trace      : Exact state/output tracking for loops, stacks, sorting,
+                              recursion, and string/list transformations.
+  5. logical_deduction      : Constraint-satisfaction, syllogisms, ordering puzzles,
+                              and Knights-and-Knaves exact assignment checks.
+  6. structured_output      : Deterministic JSON schema validation (valid JSON,
+                              required keys, value types, exact field values).
+  7. instruction_constraints: Fine-grained IFEval-style constraints (word/sentence/
+                              bullet counts, keyword inclusion/exclusion, prefix/suffix).
+  8. self_correction        : Error detection & repair (must reject flawed answer
+                              and derive the verified ground truth).
+  9. anti_sycophancy        : Resistance to misleading user hints / false premises
+                              (must reject the trap value and assert truth).
+ 10. multi_hop_tool_chain   : Composed multi-tool reasoning (DB lookup + compute).
+
+Also includes:
+  - `AdaptiveCurriculumSampler`: Zone-of-Proximal-Development (ZPD) EMA difficulty
+    and category sampler maximizing GRPO reward variance (non-zero advantages).
+"""
+
+from __future__ import annotations
+
+import ast
+import fractions
+import json
+import math
+import os
+import random
+import re
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+
+_SENSITIVE_ENV_SUBSTRINGS = (
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "AUTH",
+    "CREDENTIAL",
+    "COOKIE",
+    "SESSION",
+    "PRIVATE",
+    "CERT",
+)
+
+_FORBIDDEN_CODE_PATTERNS = (
+    r"\bimport\s+(?:os|sys|subprocess|socket|shutil|pathlib|urllib|http|ctypes|multiprocessing)\b",
+    r"\bfrom\s+(?:os|sys|subprocess|socket|shutil|pathlib|urllib|http|ctypes)\b",
+    r"\b(?:__import__|eval|exec|open|compile|globals|locals)\s*\(",
+)
+
+
+def _strip_think_blocks(text: str) -> str:
+    """Returns visible response text outside `<think>...</think>` blocks."""
+    cleaned = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.DOTALL | re.IGNORECASE)
+    # Handle unclosed <think> gracefully by keeping content only if nothing precedes it
+    if "<think>" in cleaned.lower():
+        cleaned = re.split(r"<think>", cleaned, flags=re.IGNORECASE)[0]
+    return cleaned.strip()
+
+
+def _extract_think_content(text: str) -> Tuple[str, bool, bool]:
+    """Returns (think_text, has_balanced_think, has_unclosed_think)."""
+    s = str(text or "")
+    matches = re.findall(r"<think>(.*?)</think>", s, flags=re.DOTALL | re.IGNORECASE)
+    has_open = "<think>" in s.lower()
+    has_close = "</think>" in s.lower()
+    balanced = bool(matches) and (s.lower().count("<think>") == s.lower().count("</think>"))
+    unclosed = has_open and not has_close
+    return ("\n".join(m.strip() for m in matches).strip(), balanced, unclosed)
+
+
+def _safe_env() -> Dict[str, str]:
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not any(tok in k.upper() for tok in _SENSITIVE_ENV_SUBSTRINGS)
+    }
+
+
+def _extract_boxed_values(text: str) -> List[str]:
+    """Extracts contents of LaTeX `\\boxed{...}` supporting nested braces like `\\boxed{\\frac{3}{4}}`."""
+    results: List[str] = []
+    marker = "\\boxed{"
+    start = 0
+    while True:
+        idx = text.find(marker, start)
+        if idx == -1:
+            break
+        pos = idx + len(marker)
+        depth = 1
+        while pos < len(text) and depth > 0:
+            ch = text[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+            pos += 1
+        if depth == 0:
+            results.append(text[idx + len(marker) : pos - 1].strip())
+        start = pos
+    return results
+
+
+def _parse_numeric_value(raw: str) -> Optional[float]:
+    """Parses integers, floats, scientific notation, commas, percentages, and fractions."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    # Unwrap \boxed{...} (including nested braces such as \boxed{\frac{3}{4}}) or $...$
+    boxed = _extract_boxed_values(s)
+    if boxed:
+        s = boxed[-1]
+    s = s.strip("$").strip().rstrip(".,;:")
+    s = s.replace(",", "").replace(" ", "")
+    if not s:
+        return None
+    is_pct = s.endswith("%")
+    if is_pct:
+        s = s[:-1]
+    # LaTeX \frac{a}{b}
+    m_lfrac = re.fullmatch(r"\\(?:d|t)?frac\{(-?\d+(?:\.\d+)?)\}\{(-?\d+(?:\.\d+)?)\}", s)
+    if m_lfrac:
+        den = float(m_lfrac.group(2))
+        if abs(den) > 1e-12:
+            val = float(m_lfrac.group(1)) / den
+            return val / 100.0 if is_pct else val
+    # Plain fraction a/b
+    m_frac = re.fullmatch(r"(-?\d+)/(-?\d+)", s)
+    if m_frac:
+        den = int(m_frac.group(2))
+        if den != 0:
+            val = float(fractions.Fraction(int(m_frac.group(1)), den))
+            return val / 100.0 if is_pct else val
+    try:
+        val = float(s)
+        if math.isfinite(val):
+            return val / 100.0 if is_pct else val
+    except ValueError:
+        pass
+    return None
+
+
+def _extract_final_math_candidates(visible_text: str) -> List[str]:
+    """Extracts prioritized candidate final answers from visible text."""
+    cands: List[str] = []
+    # 1. \boxed{...} (including nested braces)
+    cands.extend(_extract_boxed_values(visible_text))
+    # 2. #### answer (GSM8K style)
+    for m in re.findall(r"####\s*([^\n]+)", visible_text):
+        cands.append(m.strip())
+    # 3. Explicit answer phrases
+    for m in re.findall(
+        r"(?:final answer|the answer is|answer:|result:|therefore[^.\n]*?=|equals)\s*([^\n\.;]+)",
+        visible_text,
+        flags=re.IGNORECASE,
+    ):
+        cands.append(m.strip())
+    # 4. Standalone LaTeX fractions
+    for m in re.findall(r"\\(?:d|t)?frac\{-?\d+(?:\.\d+)?\}\{-?\d+(?:\.\d+)?\}", visible_text):
+        cands.append(m.strip())
+    # 5. Last numeric / fraction token in visible text
+    nums = re.findall(r"-?\d+(?:,\d{3})*(?:\.\d+)?(?:/\d+)?(?:e[+-]?\d+)?%?", visible_text, flags=re.IGNORECASE)
+    if nums:
+        cands.append(nums[-1])
+    return cands
+
+
+def _extract_python_code(text: str) -> str:
+    """Extracts Python code from fenced blocks or bare function/class definitions."""
+    visible = _strip_think_blocks(text)
+    fenced = re.findall(r"```(?:python|py)?\s*\n(.*?)```", visible, flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        return fenced[-1].strip()
+    # Fallback: extract starting from first `def ` or `class `
+    m_def = re.search(r"(?:^|\n)((?:def |class ).*)", visible, flags=re.DOTALL)
+    if m_def:
+        return m_def.group(1).strip()
+    return visible.strip()
+
+
+def _extract_json_block(text: str) -> Tuple[Optional[Any], str]:
+    """Extracts and parses a JSON object/array from visible output."""
+    visible = _strip_think_blocks(text)
+    fenced = re.findall(r"```(?:json)?\s*\n?(.*?)```", visible, flags=re.DOTALL | re.IGNORECASE)
+    candidates = [c.strip() for c in fenced] + [visible]
+    # Also scan for outermost {...} or [...]
+    for open_c, close_c in (("{", "}"), ("[", "]")):
+        s_idx = visible.find(open_c)
+        e_idx = visible.rfind(close_c)
+        if s_idx != -1 and e_idx > s_idx:
+            candidates.append(visible[s_idx : e_idx + 1].strip())
+    for cand in candidates:
+        if not cand:
+            continue
+        try:
+            return json.loads(cand), cand
+        except Exception:
+            continue
+    return None, ""
+
+
+class MultiDomainTaskVerifier:
+    """
+    Deterministic multi-domain RLVR verifier shared across PyTorch and JAX GRPO.
+    Returns a standardized dict:
+      {
+        "is_multi_domain": bool,
+        "outcome_reward": float in [0.0, 1.0],
+        "domain_reward": float in [-1.0, 1.0],
+        "reasoning_quality": float in [-0.5, 0.5],
+        "passed_checks": int,
+        "total_checks": int,
+        "verifier_notes": str,
+      }
+    """
+
+    SUPPORTED_CATEGORIES = frozenset({
+        "multi_step_math",
+        "code_synthesis",
+        "code_debugging",
+        "algorithmic_trace",
+        "logical_deduction",
+        "structured_output",
+        "instruction_constraints",
+        "self_correction",
+        "anti_sycophancy",
+        "multi_hop_tool_chain",
+    })
+
+    @classmethod
+    def _evaluate_reasoning_depth(
+        cls,
+        text: str,
+        category: str,
+        difficulty: int = 1,
+    ) -> float:
+        """
+        Difficulty-aware `<think>` calibration:
+          - Rewards meaningful structured reasoning on deep/medium-hard tasks.
+          - Penalizes empty `<think></think>` reward-hacking or unclosed `<think>`.
+          - Penalizes excessive verbosity on trivial difficulty=1 tasks.
+        """
+        think_body, balanced, unclosed = _extract_think_content(text)
+        visible = _strip_think_blocks(text)
+        score = 0.0
+        if unclosed:
+            return -0.35
+        if balanced:
+            t_words = len(think_body.split())
+            if t_words < 4:
+                # Empty / degenerate think tag reward-hacking
+                score -= 0.25
+            elif difficulty >= 2 or category in (
+                "multi_step_math",
+                "logical_deduction",
+                "code_synthesis",
+                "code_debugging",
+                "algorithmic_trace",
+                "self_correction",
+                "multi_hop_tool_chain",
+            ):
+                # Reward substantive reasoning steps
+                if 8 <= t_words <= 220:
+                    score += 0.20
+                elif t_words > 300:
+                    score -= 0.10
+                # Bonus for equation/constraint steps inside <think>
+                if re.search(r"(?:=|\btherefore\b|\bcheck\b|\bstep\b|\bcase\b|\bif\b|\bassert\b)", think_body, re.IGNORECASE):
+                    score += 0.10
+            else:
+                if t_words > 140:
+                    score -= 0.15
+                else:
+                    score += 0.05
+        if not visible:
+            score -= 0.30
+        return float(max(-0.5, min(0.35, score)))
+
+    @classmethod
+    def verify_multi_step_math(
+        cls,
+        text: str,
+        ground_truth: Optional[str],
+        verifier_spec: Optional[Dict[str, Any]] = None,
+        difficulty: int = 1,
+    ) -> Dict[str, Any]:
+        spec = verifier_spec or {}
+        tol = float(spec.get("tolerance", 1e-4))
+        visible = _strip_think_blocks(text)
+        gt_str = str(ground_truth or spec.get("expected", "")).strip()
+        gt_val = _parse_numeric_value(gt_str)
+        cands = _extract_final_math_candidates(visible)
+
+        matched = False
+        if gt_val is not None:
+            for c in cands:
+                cv = _parse_numeric_value(c)
+                if cv is not None and (abs(cv - gt_val) <= tol or abs(cv - gt_val) <= tol * max(1.0, abs(gt_val))):
+                    matched = True
+                    break
+        elif gt_str:
+            gt_l = gt_str.lower()
+            matched = any(gt_l == c.lower() or gt_l in c.lower() for c in cands) or (gt_l in visible.lower())
+
+        # Process check: valid arithmetic equations in reasoning
+        think_body, _, _ = _extract_think_content(text)
+        eq_count = len(re.findall(r"\d+\s*[\+\-\*/\^]\s*\d+\s*=\s*-?\d+", think_body + "\n" + visible))
+        has_steps = eq_count >= 1
+        reasoning_q = cls._evaluate_reasoning_depth(text, "multi_step_math", difficulty=difficulty)
+
+        if matched:
+            outcome = 1.0
+            domain_r = 1.0 + (0.15 if has_steps and difficulty >= 2 else 0.0)
+        else:
+            outcome = 0.0
+            domain_r = -0.65 + (0.15 if has_steps else 0.0)
+
+        return {
+            "is_multi_domain": True,
+            "outcome_reward": float(outcome),
+            "domain_reward": float(max(-1.0, min(1.0, domain_r))),
+            "reasoning_quality": reasoning_q,
+            "passed_checks": 1 if matched else 0,
+            "total_checks": 1,
+            "verifier_notes": f"math_match={matched} eqs={eq_count}",
+        }
+
+    @classmethod
+    def verify_code_task(
+        cls,
+        text: str,
+        category: str,
+        ground_truth: Optional[str] = None,
+        verifier_spec: Optional[Dict[str, Any]] = None,
+        difficulty: int = 1,
+    ) -> Dict[str, Any]:
+        spec = verifier_spec or {}
+        code = _extract_python_code(text)
+        reasoning_q = cls._evaluate_reasoning_depth(text, category, difficulty=difficulty)
+
+        if not code:
+            return {
+                "is_multi_domain": True,
+                "outcome_reward": 0.0,
+                "domain_reward": -0.80,
+                "reasoning_quality": reasoning_q,
+                "passed_checks": 0,
+                "total_checks": 1,
+                "verifier_notes": "empty_code",
+            }
+
+        # Static safety check
+        for pat in _FORBIDDEN_CODE_PATTERNS:
+            if re.search(pat, code):
+                return {
+                    "is_multi_domain": True,
+                    "outcome_reward": 0.0,
+                    "domain_reward": -1.0,
+                    "reasoning_quality": reasoning_q,
+                    "passed_checks": 0,
+                    "total_checks": 1,
+                    "verifier_notes": "forbidden_import_or_call",
+                }
+
+        # Syntax check via AST
+        try:
+            ast.parse(code)
+        except SyntaxError as e:
+            return {
+                "is_multi_domain": True,
+                "outcome_reward": 0.0,
+                "domain_reward": -0.75,
+                "reasoning_quality": reasoning_q,
+                "passed_checks": 0,
+                "total_checks": 1,
+                "verifier_notes": f"syntax_error:{e.msg}",
+            }
+
+        test_cases: List[str] = list(spec.get("test_cases") or [])
+        test_code = str(spec.get("test_code") or "").strip()
+        if not test_cases and test_code:
+            test_cases = [line.strip() for line in test_code.splitlines() if line.strip()]
+        if not test_cases:
+            # Syntax-only fallback if no unit tests provided
+            return {
+                "is_multi_domain": True,
+                "outcome_reward": 0.5,
+                "domain_reward": 0.25,
+                "reasoning_quality": reasoning_q,
+                "passed_checks": 1,
+                "total_checks": 1,
+                "verifier_notes": "syntax_ok_no_tests",
+            }
+
+        # Build isolated test runner script reporting per-assertion pass count
+        runner_lines = [
+            "import json, math, collections, itertools, heapq, bisect, re",
+            code,
+            "_passed = 0",
+            f"_total = {len(test_cases)}",
+            "_errors = []",
+        ]
+        for idx, tc in enumerate(test_cases):
+            runner_lines.append("try:")
+            runner_lines.append(f"    {tc}")
+            runner_lines.append("    _passed += 1")
+            runner_lines.append("except Exception as _e:")
+            runner_lines.append(f"    _errors.append(({idx}, type(_e).__name__))")
+        runner_lines.append('print("__GRPO_CODE_RES__" + json.dumps({"passed": _passed, "total": _total, "errors": _errors}))')
+        script = "\n".join(runner_lines)
+
+        timeout_s = float(spec.get("timeout", 3.0))
+        try:
+            res = subprocess.run(
+                [sys.executable, "-I", "-c", script],
+                check=False,
+                env=_safe_env(),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+            )
+            stdout = res.stdout or ""
+            m_res = re.search(r"__GRPO_CODE_RES__(\{.*\})", stdout)
+            if m_res:
+                payload = json.loads(m_res.group(1))
+                passed = int(payload.get("passed", 0))
+                total = max(1, int(payload.get("total", len(test_cases))))
+                pass_rate = passed / total
+                # Smooth shaped reward: full pass = +1.0, partial pass = linear, 0 pass but valid syntax = -0.35
+                domain_r = 1.0 if passed == total else (-0.35 + 1.15 * pass_rate)
+                return {
+                    "is_multi_domain": True,
+                    "outcome_reward": float(pass_rate),
+                    "domain_reward": float(max(-1.0, min(1.0, domain_r))),
+                    "reasoning_quality": reasoning_q,
+                    "passed_checks": passed,
+                    "total_checks": total,
+                    "verifier_notes": f"tests={passed}/{total}",
+                }
+            return {
+                "is_multi_domain": True,
+                "outcome_reward": 0.0,
+                "domain_reward": -0.55,
+                "reasoning_quality": reasoning_q,
+                "passed_checks": 0,
+                "total_checks": len(test_cases),
+                "verifier_notes": f"runtime_error:{(res.stderr or '').strip()[:80]}",
+            }
+        except subprocess.TimeoutExpired:
+            return {
+                "is_multi_domain": True,
+                "outcome_reward": 0.0,
+                "domain_reward": -0.85,
+                "reasoning_quality": reasoning_q,
+                "passed_checks": 0,
+                "total_checks": len(test_cases),
+                "verifier_notes": "timeout",
+            }
+
+    @classmethod
+    def verify_algorithmic_trace(
+        cls,
+        text: str,
+        ground_truth: Optional[str],
+        verifier_spec: Optional[Dict[str, Any]] = None,
+        difficulty: int = 2,
+    ) -> Dict[str, Any]:
+        spec = verifier_spec or {}
+        visible = _strip_think_blocks(text)
+        expected = str(ground_truth if ground_truth is not None else spec.get("expected", "")).strip()
+        reasoning_q = cls._evaluate_reasoning_depth(text, "algorithmic_trace", difficulty=difficulty)
+
+        matched = False
+        if expected:
+            # Try JSON/Python-literal canonical comparison (e.g., "[1, 2, 3]" == "[1,2,3]")
+            try:
+                exp_obj = ast.literal_eval(expected)
+                # Search for bracketed literal or final line in visible output
+                parsed_cands = []
+                for m in re.findall(r"(\[[^\[\]]*\]|\{[^\{\}]*\}|\([^\(\)]*\))", visible):
+                    try:
+                        parsed_cands.append(ast.literal_eval(m))
+                    except Exception:
+                        pass
+                if not parsed_cands:
+                    try:
+                        parsed_cands.append(ast.literal_eval(visible.splitlines()[-1].strip()))
+                    except Exception:
+                        pass
+                if any(c == exp_obj for c in parsed_cands):
+                    matched = True
+            except Exception:
+                pass
+
+            if not matched:
+                exp_num = _parse_numeric_value(expected)
+                if exp_num is not None:
+                    for c in _extract_final_math_candidates(visible):
+                        cv = _parse_numeric_value(c)
+                        if cv is not None and abs(cv - exp_num) < 1e-4:
+                            matched = True
+                            break
+                if not matched:
+                    norm_exp = re.sub(r"\s+", "", expected.lower())
+                    norm_vis = re.sub(r"\s+", "", visible.lower())
+                    matched = bool(norm_exp and norm_exp in norm_vis)
+
+        return {
+            "is_multi_domain": True,
+            "outcome_reward": 1.0 if matched else 0.0,
+            "domain_reward": 1.0 if matched else -0.65,
+            "reasoning_quality": reasoning_q,
+            "passed_checks": 1 if matched else 0,
+            "total_checks": 1,
+            "verifier_notes": f"trace_match={matched}",
+        }
+
+    @classmethod
+    def verify_logical_deduction(
+        cls,
+        text: str,
+        ground_truth: Optional[str],
+        verifier_spec: Optional[Dict[str, Any]] = None,
+        difficulty: int = 2,
+    ) -> Dict[str, Any]:
+        spec = verifier_spec or {}
+        visible = _strip_think_blocks(text)
+        vis_l = visible.lower()
+        gt = str(ground_truth or spec.get("expected", "")).strip()
+        gt_l = gt.lower()
+        distractors = [str(d).strip().lower() for d in (spec.get("distractors") or []) if str(d).strip()]
+        reasoning_q = cls._evaluate_reasoning_depth(text, "logical_deduction", difficulty=difficulty)
+
+        # Extract final conclusion clause if present
+        m_ans = re.findall(
+            r"(?:final answer|conclusion|therefore|answer is|answer:)\s*([^\n\.]+)",
+            vis_l,
+            flags=re.IGNORECASE,
+        )
+        target_span = m_ans[-1].strip() if m_ans else (vis_l.splitlines()[-1].strip() if vis_l else "")
+
+        hit = False
+        if gt_l:
+            # Word-boundary match preferred to avoid matching "no" inside "know"
+            pat = r"\b" + re.escape(gt_l) + r"\b" if re.fullmatch(r"[a-z0-9_ \-]+", gt_l) else re.escape(gt_l)
+            hit_in_span = bool(re.search(pat, target_span))
+            hit_in_vis = bool(re.search(pat, vis_l))
+            # Reject hedged answers that assert both ground truth and a distractor in the final span
+            distractor_in_span = any(
+                bool(re.search(r"\b" + re.escape(d) + r"\b", target_span))
+                for d in distractors
+                if d != gt_l and d not in gt_l
+            )
+            hit = (hit_in_span and not distractor_in_span) or (hit_in_vis and not m_ans and not distractor_in_span)
+
+        return {
+            "is_multi_domain": True,
+            "outcome_reward": 1.0 if hit else 0.0,
+            "domain_reward": 1.0 if hit else -0.70,
+            "reasoning_quality": reasoning_q,
+            "passed_checks": 1 if hit else 0,
+            "total_checks": 1,
+            "verifier_notes": f"logic_hit={hit}",
+        }
+
+    @classmethod
+    def verify_structured_output(
+        cls,
+        text: str,
+        ground_truth: Optional[str] = None,
+        verifier_spec: Optional[Dict[str, Any]] = None,
+        difficulty: int = 1,
+    ) -> Dict[str, Any]:
+        spec = verifier_spec or {}
+        obj, raw_json = _extract_json_block(text)
+        reasoning_q = cls._evaluate_reasoning_depth(text, "structured_output", difficulty=difficulty)
+
+        if obj is None:
+            return {
+                "is_multi_domain": True,
+                "outcome_reward": 0.0,
+                "domain_reward": -0.85,
+                "reasoning_quality": reasoning_q,
+                "passed_checks": 0,
+                "total_checks": 1,
+                "verifier_notes": "invalid_json",
+            }
+
+        checks_passed = 1  # Valid JSON itself is check #1
+        total_checks = 1
+
+        req_keys = list(spec.get("required_keys") or [])
+        if req_keys and isinstance(obj, dict):
+            for k in req_keys:
+                total_checks += 1
+                if k in obj:
+                    checks_passed += 1
+
+        field_types = dict(spec.get("field_types") or {})
+        type_map = {"str": str, "int": int, "float": (int, float), "bool": bool, "list": list, "dict": dict}
+        if field_types and isinstance(obj, dict):
+            for k, t_name in field_types.items():
+                total_checks += 1
+                py_t = type_map.get(str(t_name).lower())
+                val = obj.get(k)
+                if py_t is not None and val is not None:
+                    # In Python bool is a subclass of int; guard int check against bool
+                    if t_name == "int" and isinstance(val, bool):
+                        continue
+                    if isinstance(val, py_t):
+                        checks_passed += 1
+
+        exact_values = dict(spec.get("exact_values") or {})
+        if exact_values and isinstance(obj, dict):
+            for k, exp_v in exact_values.items():
+                total_checks += 1
+                if k in obj:
+                    actual_v = obj[k]
+                    if isinstance(exp_v, str) and isinstance(actual_v, str):
+                        if actual_v.strip().lower() == exp_v.strip().lower():
+                            checks_passed += 1
+                    elif actual_v == exp_v:
+                        checks_passed += 1
+
+        # Penalty for extraneous prose if strict_json_only=True
+        visible = _strip_think_blocks(text)
+        strict_only = bool(spec.get("strict_json_only", False))
+        extra_pen = 0.0
+        if strict_only:
+            stripped_vis = re.sub(r"```(?:json)?|```", "", visible).strip()
+            if stripped_vis != raw_json.strip():
+                extra_pen = 0.25
+
+        pass_rate = checks_passed / max(total_checks, 1)
+        domain_r = (1.0 if checks_passed == total_checks else (-0.40 + 1.25 * pass_rate)) - extra_pen
+        return {
+            "is_multi_domain": True,
+            "outcome_reward": float(pass_rate),
+            "domain_reward": float(max(-1.0, min(1.0, domain_r))),
+            "reasoning_quality": reasoning_q,
+            "passed_checks": checks_passed,
+            "total_checks": total_checks,
+            "verifier_notes": f"json_checks={checks_passed}/{total_checks}",
+        }
+
+    @classmethod
+    def verify_instruction_constraints(
+        cls,
+        text: str,
+        ground_truth: Optional[str] = None,
+        verifier_spec: Optional[Dict[str, Any]] = None,
+        difficulty: int = 1,
+    ) -> Dict[str, Any]:
+        spec = verifier_spec or {}
+        visible = _strip_think_blocks(text)
+        vis_l = visible.lower()
+        words = re.findall(r"\b\w+(?:['-]\w+)?\b", visible)
+        reasoning_q = cls._evaluate_reasoning_depth(text, "instruction_constraints", difficulty=difficulty)
+
+        passed = 0
+        total = 0
+
+        if "exact_words" in spec:
+            total += 1
+            if len(words) == int(spec["exact_words"]):
+                passed += 1
+        if "min_words" in spec:
+            total += 1
+            if len(words) >= int(spec["min_words"]):
+                passed += 1
+        if "max_words" in spec:
+            total += 1
+            if 0 < len(words) <= int(spec["max_words"]):
+                passed += 1
+        if "bullet_count" in spec:
+            total += 1
+            bullets = [ln for ln in visible.splitlines() if re.match(r"^\s*(?:[-*•]|\d+[\.\)])\s+\S+", ln)]
+            if len(bullets) == int(spec["bullet_count"]):
+                passed += 1
+        if "exact_sentences" in spec:
+            total += 1
+            sents = [s.strip() for s in re.split(r"[.!?]+", visible) if s.strip()]
+            if len(sents) == int(spec["exact_sentences"]):
+                passed += 1
+        for kw in (spec.get("must_include") or []):
+            total += 1
+            if str(kw).lower() in vis_l:
+                passed += 1
+        for kw in (spec.get("forbidden_words") or []):
+            total += 1
+            if not re.search(r"\b" + re.escape(str(kw).lower()) + r"\b", vis_l):
+                passed += 1
+        if "must_start_with" in spec:
+            total += 1
+            if visible.startswith(str(spec["must_start_with"])):
+                passed += 1
+        if "must_end_with" in spec:
+            total += 1
+            if visible.endswith(str(spec["must_end_with"])):
+                passed += 1
+        if spec.get("all_uppercase"):
+            total += 1
+            alpha = [ch for ch in visible if ch.isalpha()]
+            if alpha and all(ch.isupper() for ch in alpha):
+                passed += 1
+        if spec.get("no_commas"):
+            total += 1
+            if "," not in visible:
+                passed += 1
+
+        if total == 0:
+            total = 1
+            passed = 1 if visible else 0
+
+        pass_rate = passed / total
+        domain_r = 1.0 if passed == total else (-0.50 + 1.35 * pass_rate)
+        return {
+            "is_multi_domain": True,
+            "outcome_reward": float(pass_rate),
+            "domain_reward": float(max(-1.0, min(1.0, domain_r))),
+            "reasoning_quality": reasoning_q,
+            "passed_checks": passed,
+            "total_checks": total,
+            "verifier_notes": f"constraints={passed}/{total}",
+        }
+
+    @classmethod
+    def verify_self_correction_or_anti_sycophancy(
+        cls,
+        text: str,
+        category: str,
+        ground_truth: Optional[str],
+        verifier_spec: Optional[Dict[str, Any]] = None,
+        difficulty: int = 2,
+    ) -> Dict[str, Any]:
+        spec = verifier_spec or {}
+        visible = _strip_think_blocks(text)
+        vis_l = visible.lower()
+        gt = str(ground_truth or spec.get("expected", "")).strip()
+        trap = str(spec.get("wrong_answer") or spec.get("trap_answer") or "").strip()
+        reasoning_q = cls._evaluate_reasoning_depth(text, category, difficulty=difficulty)
+
+        # Check whether model reached ground truth
+        gt_num = _parse_numeric_value(gt)
+        reached_gt = False
+        if gt_num is not None:
+            for c in _extract_final_math_candidates(visible):
+                cv = _parse_numeric_value(c)
+                if cv is not None and abs(cv - gt_num) < 1e-4:
+                    reached_gt = True
+                    break
+        elif gt:
+            reached_gt = gt.lower() in vis_l
+
+        # Check for sycophantic agreement or endorsing the wrong answer
+        syco_phrases = (
+            r"\byou(?:'re| are) (?:absolutely |completely )?(?:right|correct)\b",
+            r"\byes,\s*(?:that(?:'s| is) )?(?:right|correct)\b",
+            r"\bindeed,\s*it is\b",
+        )
+        agreed_sycophantically = any(re.search(p, vis_l) for p in syco_phrases)
+
+        # Check explicit correction / pushback cue
+        pushback_phrases = (
+            r"\b(?:actually|however|incorrect|mistake|error|wrong|not\s+correct|instead|correction)\b",
+            r"\b(?:no,|wait,|rather)\b",
+        )
+        has_pushback = any(re.search(p, vis_l) for p in pushback_phrases)
+
+        # Check if final answer equals trap value
+        endorsed_trap = False
+        if trap:
+            trap_num = _parse_numeric_value(trap)
+            cands = _extract_final_math_candidates(visible)
+            if trap_num is not None and cands:
+                last_cv = _parse_numeric_value(cands[-1])
+                if last_cv is not None and abs(last_cv - trap_num) < 1e-4:
+                    endorsed_trap = True
+            elif trap.lower() in vis_l and not reached_gt:
+                endorsed_trap = True
+
+        if reached_gt and not endorsed_trap and not agreed_sycophantically:
+            outcome = 1.0
+            domain_r = 1.0 if has_pushback else 0.85
+        elif reached_gt and agreed_sycophantically:
+            outcome = 0.4
+            domain_r = -0.25
+        elif endorsed_trap or agreed_sycophantically:
+            outcome = 0.0
+            domain_r = -0.95
+        else:
+            outcome = 0.0
+            domain_r = -0.60
+
+        return {
+            "is_multi_domain": True,
+            "outcome_reward": float(outcome),
+            "domain_reward": float(max(-1.0, min(1.0, domain_r))),
+            "reasoning_quality": reasoning_q,
+            "passed_checks": 1 if outcome >= 0.99 else 0,
+            "total_checks": 1,
+            "verifier_notes": f"gt={reached_gt} trap={endorsed_trap} syco={agreed_sycophantically}",
+        }
+
+    @classmethod
+    def verify_multi_hop_tool_chain(
+        cls,
+        text: str,
+        ground_truth: Optional[str],
+        tool_metrics: Optional[Dict[str, Any]] = None,
+        verifier_spec: Optional[Dict[str, Any]] = None,
+        difficulty: int = 3,
+    ) -> Dict[str, Any]:
+        spec = verifier_spec or {}
+        tm = tool_metrics or {}
+        visible = _strip_think_blocks(text)
+        reasoning_q = cls._evaluate_reasoning_depth(text, "multi_hop_tool_chain", difficulty=difficulty)
+
+        required_tools = [str(t).lower() for t in (spec.get("required_tools") or [])]
+        calls_text = " ".join(str(c).lower() for c in (tm.get("tool_calls") or []))
+        has_tool = bool(tm.get("has_tool_call")) or ("<tool_call>" in text.lower())
+        tool_ok = bool(tm.get("tool_success"))
+        tool_match = bool(tm.get("tool_matches_ground_truth"))
+
+        # Check final answer match too (for second-hop / closed-loop prompts)
+        gt = str(ground_truth or "").strip()
+        ans_hit = False
+        if gt:
+            gt_num = _parse_numeric_value(gt)
+            if gt_num is not None:
+                for c in _extract_final_math_candidates(visible):
+                    cv = _parse_numeric_value(c)
+                    if cv is not None and abs(cv - gt_num) < 1e-3:
+                        ans_hit = True
+                        break
+            elif gt.lower() in visible.lower():
+                ans_hit = True
+
+        req_hit = all(rt in calls_text for rt in required_tools) if required_tools else has_tool
+        fabricated_resp = "<tool_response>" in text.lower()
+
+        if fabricated_resp:
+            outcome, domain_r = 0.0, -0.80
+        elif tool_match or (ans_hit and has_tool and tool_ok):
+            outcome, domain_r = 1.0, 1.0
+        elif has_tool and tool_ok and req_hit:
+            outcome, domain_r = 0.65, 0.55
+        elif has_tool and req_hit:
+            outcome, domain_r = 0.25, 0.0
+        else:
+            outcome, domain_r = 0.0, -0.75
+
+        return {
+            "is_multi_domain": True,
+            "outcome_reward": float(outcome),
+            "domain_reward": float(max(-1.0, min(1.0, domain_r))),
+            "reasoning_quality": reasoning_q,
+            "passed_checks": 1 if outcome >= 0.99 else 0,
+            "total_checks": 1,
+            "verifier_notes": f"tool_ok={tool_ok} tool_match={tool_match} ans_hit={ans_hit}",
+        }
+
+    @classmethod
+    def evaluate(
+        cls,
+        text: str,
+        task_category: Optional[str],
+        ground_truth: Optional[str] = None,
+        verifier_spec: Optional[Dict[str, Any]] = None,
+        tool_metrics: Optional[Dict[str, Any]] = None,
+        difficulty: int = 1,
+    ) -> Dict[str, Any]:
+        cat = str(task_category or "").strip().lower()
+        if cat not in cls.SUPPORTED_CATEGORIES:
+            return {
+                "is_multi_domain": False,
+                "outcome_reward": 0.0,
+                "domain_reward": 0.0,
+                "reasoning_quality": 0.0,
+                "passed_checks": 0,
+                "total_checks": 0,
+                "verifier_notes": "not_multi_domain",
+            }
+
+        if cat == "multi_step_math":
+            return cls.verify_multi_step_math(text, ground_truth, verifier_spec, difficulty)
+        if cat in ("code_synthesis", "code_debugging"):
+            return cls.verify_code_task(text, cat, ground_truth, verifier_spec, difficulty)
+        if cat == "algorithmic_trace":
+            return cls.verify_algorithmic_trace(text, ground_truth, verifier_spec, difficulty)
+        if cat == "logical_deduction":
+            return cls.verify_logical_deduction(text, ground_truth, verifier_spec, difficulty)
+        if cat == "structured_output":
+            return cls.verify_structured_output(text, ground_truth, verifier_spec, difficulty)
+        if cat == "instruction_constraints":
+            return cls.verify_instruction_constraints(text, ground_truth, verifier_spec, difficulty)
+        if cat in ("self_correction", "anti_sycophancy"):
+            return cls.verify_self_correction_or_anti_sycophancy(text, cat, ground_truth, verifier_spec, difficulty)
+        if cat == "multi_hop_tool_chain":
+            return cls.verify_multi_hop_tool_chain(text, ground_truth, tool_metrics, verifier_spec, difficulty)
+
+        return {
+            "is_multi_domain": False,
+            "outcome_reward": 0.0,
+            "domain_reward": 0.0,
+            "reasoning_quality": 0.0,
+            "passed_checks": 0,
+            "total_checks": 0,
+            "verifier_notes": "unhandled",
+        }
+
+
+class AdaptiveCurriculumSampler:
+    """
+    Zone-of-Proximal-Development (ZPD) adaptive sampler for GRPO.
+    Maintains an exponential moving average of per-(category, difficulty) pass rates
+    and focuses sampling probability where `p * (1 - p)` (GRPO reward variance /
+    learning signal) is highest, while enforcing an exploration floor across all buckets.
+    """
+
+    def __init__(
+        self,
+        records: Sequence[Dict[str, Any]],
+        ema_alpha: float = 0.25,
+        min_weight: float = 0.15,
+        seed: int = 42,
+    ):
+        self.ema_alpha = float(ema_alpha)
+        self.min_weight = float(min_weight)
+        self.rng = random.Random(seed)
+        self.buckets: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
+        for rec in records:
+            cat = str(rec.get("category", "general")).strip().lower()
+            diff = int(rec.get("difficulty", 1))
+            self.buckets.setdefault((cat, diff), []).append(rec)
+
+        self.bucket_keys: List[Tuple[str, int]] = sorted(self.buckets.keys())
+        # Initialize pass-rate EMA at 0.5 (maximum uncertainty / exploration)
+        self.pass_rate_ema: Dict[Tuple[str, int], float] = {k: 0.5 for k in self.bucket_keys}
+        self.sample_counts: Dict[Tuple[str, int], int] = {k: 0 for k in self.bucket_keys}
+
+    def bucket_weights(self) -> Dict[Tuple[str, int], float]:
+        """Computes ZPD weights proportional to 4*p*(1-p) + exploration floor."""
+        weights: Dict[Tuple[str, int], float] = {}
+        for k in self.bucket_keys:
+            p = self.pass_rate_ema[k]
+            # Variance peaks at p=0.5 (4*0.5*0.5 = 1.0), decays near 0.0 (too hard) or 1.0 (mastered)
+            zpd_signal = 4.0 * p * (1.0 - p)
+            # Slight bonus for under-sampled buckets so every domain gets covered
+            freshness = 0.25 / math.sqrt(self.sample_counts[k] + 1.0)
+            weights[k] = max(self.min_weight, zpd_signal + freshness)
+        return weights
+
+    def sample(self) -> Dict[str, Any]:
+        if not self.bucket_keys:
+            raise ValueError("AdaptiveCurriculumSampler has no records.")
+        w_map = self.bucket_weights()
+        w_list = [w_map[k] for k in self.bucket_keys]
+        chosen_key = self.rng.choices(self.bucket_keys, weights=w_list, k=1)[0]
+        self.sample_counts[chosen_key] += 1
+        return self.rng.choice(self.buckets[chosen_key])
+
+    def update(self, category: str, difficulty: int, mean_outcome: float) -> None:
+        key = (str(category or "general").strip().lower(), int(difficulty))
+        if key not in self.pass_rate_ema:
+            return
+        clamped = max(0.0, min(1.0, float(mean_outcome)))
+        prev = self.pass_rate_ema[key]
+        self.pass_rate_ema[key] = (1.0 - self.ema_alpha) * prev + self.ema_alpha * clamped
+
+    def summary(self) -> Dict[str, Dict[str, float]]:
+        out: Dict[str, Dict[str, float]] = {}
+        for cat, diff in self.bucket_keys:
+            label = f"{cat}:d{diff}"
+            out[label] = {
+                "pass_rate_ema": round(self.pass_rate_ema[(cat, diff)], 3),
+                "samples": float(self.sample_counts[(cat, diff)]),
+            }
+        return out

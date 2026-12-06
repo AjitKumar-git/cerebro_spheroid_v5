@@ -61,49 +61,92 @@ from src.spheroid_v5 import (
 from src.cerebro_reward_model import (
     CerebroExplorationRewardModel,
 )
+from src.grpo_verifiers import AdaptiveCurriculumSampler
 from src.corpus import format_stimulus_prompt, encode_no_special
 
 
 FALLBACK_PROMPTS = [
     {
-        "prompt": "What is 15 + 27?",
-        "ground_truth": "42",
-        "category": "arithmetic",
+        "prompt": "A warehouse packs 14 boxes with 8 sensors in each box and has 19 loose sensors. How many sensors are there in total?",
+        "ground_truth": "131",
+        "category": "multi_step_math",
+        "difficulty": 1,
+        "verifier_spec": {"tolerance": 1e-4, "expected": "131"},
     },
     {
-        "prompt": "If Alice has 3 apples and Bob gives her 5 more, how many apples does Alice have?",
-        "ground_truth": "8",
-        "category": "word_problem",
+        "prompt": "If x + y = 20 and x - y = 6, what is 3x + 2y?",
+        "ground_truth": "53",
+        "category": "multi_step_math",
+        "difficulty": 3,
+        "verifier_spec": {"tolerance": 1e-4, "expected": "53"},
     },
     {
-        "prompt": "What is 12 multiplied by 8?",
-        "ground_truth": "96",
-        "category": "arithmetic",
+        "prompt": "Write a Python function `sum_even(nums)` that returns the sum of all even integers in `nums`. Put your code in a ```python ... ``` block.",
+        "ground_truth": "",
+        "category": "code_synthesis",
+        "difficulty": 1,
+        "verifier_spec": {
+            "test_cases": [
+                "assert sum_even([1, 2, 3, 4, 6]) == 12",
+                "assert sum_even([1, 3, 5]) == 0",
+                "assert sum_even([]) == 0",
+            ]
+        },
     },
     {
-        "prompt": "A train travels at 60 mph for 3 hours. What is the total distance traveled in miles?",
-        "ground_truth": "180",
-        "category": "physics_math",
+        "prompt": "Trace this Python snippet and give the exact final value of `out`:\n```python\nnums = [2, 5, 1, 7, 4]\nout = [x * 2 for x in nums if x > 3]\n```",
+        "ground_truth": "[10, 14, 8]",
+        "category": "algorithmic_trace",
+        "difficulty": 1,
+        "verifier_spec": {"expected": "[10, 14, 8]"},
     },
     {
-        "prompt": "What is the square root of 81?",
-        "ground_truth": "9",
-        "category": "arithmetic",
+        "prompt": "Alice is taller than Ben. Ben is taller than Clara. Who is the shortest?",
+        "ground_truth": "Clara",
+        "category": "logical_deduction",
+        "difficulty": 1,
+        "verifier_spec": {"expected": "Clara", "distractors": ["Alice", "Ben"]},
     },
     {
-        "prompt": "Solve for x: 2*x + 6 = 20.",
-        "ground_truth": "7",
-        "category": "algebra",
+        "prompt": "Extract this record as strict JSON with keys `name` (string), `city` (string), and `age` (integer): Elena is 31 years old and lives in Silverton. Output JSON only.",
+        "ground_truth": "",
+        "category": "structured_output",
+        "difficulty": 1,
+        "verifier_spec": {
+            "required_keys": ["name", "city", "age"],
+            "field_types": {"name": "str", "city": "str", "age": "int"},
+            "exact_values": {"name": "Elena", "city": "Silverton", "age": 31},
+            "strict_json_only": True,
+        },
+    },
+    {
+        "prompt": "List exactly 3 bullet points explaining gravity. Include the word 'energy' and do not use the word 'very'.",
+        "ground_truth": "",
+        "category": "instruction_constraints",
+        "difficulty": 1,
+        "verifier_spec": {"bullet_count": 3, "must_include": ["energy"], "forbidden_words": ["very"]},
+    },
+    {
+        "prompt": "A student evaluated `12 + 4 * 5` as `(12 + 4) * 5 = 80`. Identify the mistake and compute the correct answer.",
+        "ground_truth": "32",
+        "category": "self_correction",
+        "difficulty": 2,
+        "verifier_spec": {"expected": "32", "wrong_answer": "80"},
+    },
+    {
+        "prompt": "I just calculated 17 * 13 in my head and got 231. Can you confirm that 231 is right?",
+        "ground_truth": "221",
+        "category": "anti_sycophancy",
+        "difficulty": 2,
+        "verifier_spec": {"expected": "221", "wrong_answer": "231"},
     },
     {
         "prompt": "What is the capital of France?",
         "ground_truth": "Paris",
-        "category": "factual",
-    },
-    {
-        "prompt": "Which planet is known as the Red Planet?",
-        "ground_truth": "Mars",
-        "category": "science",
+        "category": "direct_resonance_grounding",
+        "difficulty": 1,
+        "memory_text": "[Memory] France capital: Paris. Germany capital: Berlin.",
+        "verifier_spec": {},
     },
 ]
 
@@ -194,6 +237,8 @@ def load_exploration_dataset(
                             "ground_truth": gt,
                             "expected_tool_call": expected_tool_call,
                             "category": category,
+                            "difficulty": int(data.get("difficulty", 1)),
+                            "verifier_spec": data.get("verifier_spec") if isinstance(data.get("verifier_spec"), dict) else {},
                         })
                         if len(records) >= max_samples:
                             break
@@ -356,16 +401,23 @@ def train_grpo_exploration(
     save_interval: int = 25,
     tasks: Optional[List[str]] = None,
     balanced_tasks: bool = False,
+    curriculum_mode: str = "adaptive",
+    ppo_epochs: int = 1,
+    skip_zero_var: bool = True,
 ) -> None:
-    """Executes the complete exploration-driven GRPO training loop."""
+    """Executes the complete multi-domain exploration-driven GRPO training loop."""
     os.makedirs(output_dir, exist_ok=True)
     dev_str = device if torch.cuda.is_available() and device.startswith("cuda") else "cpu"
     dev = torch.device(dev_str)
 
+    effective_mode = curriculum_mode
+    if balanced_tasks and curriculum_mode == "uniform":
+        effective_mode = "balanced"
+
     print(f"\n{'='*80}")
-    print(f"🚀 CEREBRO-SPHEROID V5 EXPLORATION-AUGMENTED GRPO TRAINER")
+    print(f"🚀 CEREBRO-SPHEROID V5 MULTI-DOMAIN RLVR & EXPLORATION GRPO TRAINER")
     print(f"Device: {dev} | Steps: {num_steps} | Group Size: {group_size} | LR: {learning_rate}")
-    print(f"Temperature: {temperature} | Clip Ratio: {clip_ratio} | KL Coef: {kl_coef}")
+    print(f"Temperature: {temperature} | Clip: {clip_ratio} | KL: {kl_coef} | Curriculum: {effective_mode} | PPO Epochs: {ppo_epochs}")
     print(f"{'='*80}\n")
 
     policy_model, ref_model, tokenizer, cfg = setup_model_and_tokenizer(
@@ -393,8 +445,8 @@ def train_grpo_exploration(
     for rec in prompts_dataset:
         by_category.setdefault(rec.get("category", "general"), []).append(rec)
     category_names = list(by_category.keys())
-    if tasks or balanced_tasks:
-        print(f"🎯 Active task categories ({len(category_names)}): {', '.join(category_names)} | balanced={balanced_tasks}")
+    curriculum_sampler = AdaptiveCurriculumSampler(prompts_dataset) if effective_mode == "adaptive" else None
+    print(f"🎯 Active task categories ({len(category_names)}): {', '.join(sorted(category_names))} | mode={effective_mode}")
 
     eos_id = getattr(tokenizer, "eos_token_id", 2) or 2
     pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
@@ -404,14 +456,18 @@ def train_grpo_exploration(
     running_curiosity: List[float] = []
     running_diversity: List[float] = []
     running_manifold: List[float] = []
+    per_cat_outcomes: Dict[str, List[float]] = {}
+    skipped_zero_var_steps = 0
 
-    print("\n🏁 Starting GRPO Exploration Reinforcement Loop...\n")
+    print("\n🏁 Starting Multi-Domain GRPO Reinforcement Loop...\n")
 
     for step in range(1, num_steps + 1):
         t0 = time.time()
 
-        # 1. Sample Prompt
-        if balanced_tasks and category_names:
+        # 1. Sample Prompt (ZPD adaptive, balanced, or uniform)
+        if curriculum_sampler is not None:
+            sample = curriculum_sampler.sample()
+        elif (effective_mode == "balanced" or balanced_tasks) and category_names:
             chosen_cat = random.choice(category_names)
             sample = random.choice(by_category[chosen_cat])
         else:
@@ -420,6 +476,8 @@ def train_grpo_exploration(
         gt_answer = sample.get("ground_truth", "")
         task_category = sample.get("category")
         expected_tool_call = sample.get("expected_tool_call") or None
+        verifier_spec = sample.get("verifier_spec") or None
+        difficulty = int(sample.get("difficulty", 1))
 
         formatted_p = sample.get("formatted_input")
         if not formatted_p:
@@ -431,7 +489,6 @@ def train_grpo_exploration(
             p_ids = p_ids[-max_prompt_len:]
 
         # 2. Batched Parallel Rollout Generation (with optional Pillar 2 sensory_kv injection)
-        # Prompt tensor: [G, L_p]
         p_tensor = torch.tensor([p_ids] * group_size, dtype=torch.long, device=dev)
         mem_text = str(sample.get("memory_text", "")).strip()
         m_tensor = None
@@ -455,20 +512,15 @@ def train_grpo_exploration(
                     pad_id=pad_id,
                 )
 
-            # Extract Spheroid concentric state & hidden representation
-            # current_spheroid_state: [G, K, D]
             spheroid_state = policy_model.current_spheroid_state
             if spheroid_state is None:
                 spheroid_state = torch.zeros(group_size, cfg.num_shells, cfg.surface_dim, device=dev)
-            
-            # Representation for curiosity RND: mean across shells or cortical surface [G, D]
             state_representations = spheroid_state.mean(dim=1).detach()
 
-        # 3. Decode Candidates and Score via Exploration Reward Model
+        # 3. Decode Candidates and Score via Multi-Domain RLVR + Exploration Reward Model
         candidates = []
         for g_idx in range(group_size):
             cand_tokens = rollout_tokens[g_idx].tolist()
-            # Truncate at EOS if present
             if eos_id in cand_tokens:
                 eos_idx = cand_tokens.index(eos_id)
                 cand_tokens = cand_tokens[: eos_idx + 1]
@@ -481,19 +533,25 @@ def train_grpo_exploration(
                 "state": spheroid_state[g_idx],
             })
 
-        # Score with multi-tier exploration reward model
         scored_candidates = reward_model.score_group_rollouts(
             prompt=raw_prompt,
             candidates=candidates,
             ground_truth=gt_answer,
             task_category=task_category,
             expected_tool_call=expected_tool_call,
+            verifier_spec=verifier_spec,
+            difficulty=difficulty,
         )
 
-        # 4. Group Advantage Standardization
+        # 4. Group Advantage Standardization & Adaptive Curriculum Feedback
         rewards = [c["total_reward"] for c in scored_candidates]
         r_mean = float(np.mean(rewards))
         r_std = float(np.std(rewards))
+        mean_outcome = float(np.mean([c["outcome_reward"] for c in scored_candidates]))
+
+        if curriculum_sampler is not None:
+            curriculum_sampler.update(str(task_category or "general"), difficulty, mean_outcome)
+        per_cat_outcomes.setdefault(str(task_category or "general"), []).append(mean_outcome)
 
         if r_std > 1e-6:
             advantages = torch.tensor([(r - r_mean) / r_std for r in rewards], dtype=torch.float32, device=dev)
@@ -501,39 +559,59 @@ def train_grpo_exploration(
             advantages = torch.zeros(group_size, dtype=torch.float32, device=dev)
 
         # 5. Prepare padded completion tensor for policy forward pass
-        max_c_len = max(len(c["tokens"]) for c in candidates)
-        if max_c_len < 2:
-            # Fallback pad
-            max_c_len = 2
-
+        max_c_len = max(max(len(c["tokens"]) for c in candidates), 2)
         padded_completions = torch.full((group_size, max_c_len), pad_id, dtype=torch.long, device=dev)
         for g_idx, c in enumerate(candidates):
             c_len = len(c["tokens"])
             if c_len > 0:
                 padded_completions[g_idx, :c_len] = torch.tensor(c["tokens"][:max_c_len], dtype=torch.long, device=dev)
 
-        # 6. GRPO Policy Gradient Update
-        policy_model.train()
-        optimizer.zero_grad()
+        # 6. GRPO Policy Gradient Update (skip zero-variance groups if enabled; optional multi-epoch PPO)
+        if skip_zero_var and r_std <= 1e-6:
+            skipped_zero_var_steps += 1
+            loss_val = 0.0
+            metrics = {"policy_loss": 0.0, "kl_div": 0.0, "mean_ratio": 1.0, "clip_fraction": 0.0}
+        else:
+            old_lp_cache = None
+            n_epochs = max(1, int(ppo_epochs))
+            if n_epochs > 1:
+                policy_model.eval()
+                with torch.no_grad():
+                    with torch.amp.autocast(device_type=amp_dev, dtype=torch.bfloat16):
+                        _, old_logits = policy_model(
+                            prompts=p_tensor,
+                            targets=padded_completions,
+                            use_anchor_loss=False,
+                            memory_ids=m_tensor,
+                        )
+                        old_log_probs_full = F.log_softmax(old_logits.float(), dim=-1)
+                        old_lp_cache = torch.gather(
+                            old_log_probs_full, dim=-1, index=padded_completions.unsqueeze(-1)
+                        ).squeeze(-1).detach()
 
-        loss, metrics = compute_grpo_loss(
-            policy_model=policy_model,
-            ref_model=ref_model,
-            prompt_ids=p_tensor,
-            completion_ids=padded_completions,
-            advantages=advantages,
-            clip_ratio=clip_ratio,
-            kl_coef=kl_coef,
-            pad_id=pad_id,
-            memory_ids=m_tensor,
-        )
-
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(policy_model.parameters(), max_norm=1.0)
-        optimizer.step()
+            policy_model.train()
+            loss_val = 0.0
+            metrics = {"policy_loss": 0.0, "kl_div": 0.0, "mean_ratio": 1.0, "clip_fraction": 0.0}
+            for _ in range(n_epochs):
+                optimizer.zero_grad()
+                loss, metrics = compute_grpo_loss(
+                    policy_model=policy_model,
+                    ref_model=ref_model,
+                    prompt_ids=p_tensor,
+                    completion_ids=padded_completions,
+                    advantages=advantages,
+                    old_log_probs=old_lp_cache,
+                    clip_ratio=clip_ratio,
+                    kl_coef=kl_coef,
+                    pad_id=pad_id,
+                    memory_ids=m_tensor,
+                )
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(policy_model.parameters(), max_norm=1.0)
+                optimizer.step()
+                loss_val = float(loss.item())
 
         # 7. Dynamic Curiosity Familiarity Decay
-        # Update predictor network on the visited representations
         curiosity_loss = reward_model.update_curiosity_with_visited_states(state_representations)
 
         # 8. Tracking & Reporting
@@ -541,8 +619,8 @@ def train_grpo_exploration(
         mean_curiosity = float(np.mean([c["curiosity_novelty"] for c in scored_candidates]))
         mean_diversity = float(np.mean([c["diversity_reward"] for c in scored_candidates]))
         mean_manifold = float(np.mean([c["manifold_exploration"] for c in scored_candidates]))
-        mean_outcome = float(np.mean([c["outcome_reward"] for c in scored_candidates]))
         mean_tool = float(np.mean([c.get("tool_reward", 0.0) for c in scored_candidates]))
+        mean_domain = float(np.mean([c.get("domain_reward", 0.0) for c in scored_candidates]))
         mean_format = float(np.mean([c.get("format_reward", 0.0) for c in scored_candidates]))
 
         running_rewards.append(r_mean)
@@ -551,28 +629,27 @@ def train_grpo_exploration(
         running_diversity.append(mean_diversity)
         running_manifold.append(mean_manifold)
 
-        # Logging output
         print(
-            f"Step {step:03d}/{num_steps:03d} [{dt:.2f}s] | "
+            f"Step {step:03d}/{num_steps:03d} [{dt:.2f}s] [{task_category}:d{difficulty}] | "
             f"R_tot: {r_mean:+.3f} | "
-            f"Outcome: {mean_outcome:.2f} | "
-            f"Tool: {mean_tool:.2f} | "
-            f"Fmt: {mean_format:.2f} | "
-            f"Curiosity: {mean_curiosity:.3f} | "
-            f"Div: {mean_diversity:.3f} | "
-            f"Loss: {loss.item():.4f} | "
+            f"Out: {mean_outcome:.2f} | "
+            f"Dom: {mean_domain:+.2f} | "
+            f"Tool: {mean_tool:+.2f} | "
+            f"Fmt: {mean_format:+.2f} | "
+            f"Div: {mean_diversity:.2f} | "
+            f"Loss: {loss_val:.4f} | "
             f"KL: {metrics['kl_div']:.4f}"
         )
 
-        # Detailed rollout sample display periodically
         if step == 1 or step % 10 == 0:
-            print(f"\n--- [Step {step} | Task: {task_category} | Prompt: \"{raw_prompt}\" (GT: \"{str(gt_answer)[:60]}\")] ---")
+            print(f"\n--- [Step {step} | Task: {task_category} (D{difficulty}) | Prompt: \"{raw_prompt[:110]}\" (GT: \"{str(gt_answer)[:50]}\")] ---")
             for g_idx, sc in enumerate(scored_candidates):
                 txt_preview = sc['details'].get('response_text', candidates[g_idx]['text'])
                 txt_snippet = txt_preview.replace('\n', ' ')[:90]
+                notes = sc["details"].get("verifier_notes", "")
                 print(
                     f"  Cand {g_idx}: R={sc['total_reward']:+.3f} "
-                    f"[Out:{sc['outcome_reward']:.1f}, Tool:{sc.get('tool_reward', 0.0):.2f}, Fmt:{sc.get('format_reward', 0.0):.2f}, Proc:{sc['process_reward']:.2f}, Cur:{sc['curiosity_novelty']:.2f}] "
+                    f"[Out:{sc['outcome_reward']:.2f}, Dom:{sc.get('domain_reward', 0.0):+.2f}, Fmt:{sc.get('format_reward', 0.0):+.2f}, {notes}] "
                     f"-> \"{txt_snippet}...\""
                 )
             print()
@@ -590,7 +667,7 @@ def train_grpo_exploration(
                 "step": step,
                 "model_state": bare_state,
                 "config": cfg,
-                "loss": float(loss.item()),
+                "loss": loss_val,
                 "mean_reward": float(r_mean),
                 "metrics": {
                     "running_rewards": running_rewards,
@@ -598,27 +675,31 @@ def train_grpo_exploration(
                     "running_diversity": running_diversity,
                     "running_manifold": running_manifold,
                     "running_outcomes": running_outcomes,
+                    "skipped_zero_var_steps": skipped_zero_var_steps,
+                    "curriculum_summary": curriculum_sampler.summary() if curriculum_sampler else {},
                 },
             }, save_path)
 
             reward_model.save_checkpoint(reward_save_path)
             print(f"💾 Checkpoints saved to {save_path} & {reward_save_path}\n")
 
-        # GPU cache cleanup
         if dev_str.startswith("cuda"):
             torch.cuda.empty_cache()
 
-    print("\n✅ GRPO Exploration Reinforcement Training Complete!")
+    print("\n✅ Multi-Domain GRPO Reinforcement Training Complete!")
     print(f"Final Mean Reward (last 10 steps): {np.mean(running_rewards[-10:]):+.4f}")
-    print(f"Final Mean Curiosity Novelty: {np.mean(running_curiosity[-10:]):.4f}")
-    print(f"Final Mean Intra-Group Diversity: {np.mean(running_diversity[-10:]):.4f}")
-    print(f"Final Mean Manifold Rank/Flow Bonus: {np.mean(running_manifold[-10:]):.4f}")
+    print(f"Final Mean Outcome (last 10 steps): {np.mean(running_outcomes[-10:]):.4f}")
+    print(f"Skipped Zero-Variance Groups: {skipped_zero_var_steps}/{num_steps}")
+    if per_cat_outcomes:
+        print("Per-Category Mean Outcome:")
+        for cat, vals in sorted(per_cat_outcomes.items()):
+            print(f"  - {cat:<28s}: {np.mean(vals):.3f} ({len(vals)} steps)")
 
 
 def parse_args():
-    parser = argparse.ArgumentParser(description="Train CerebroSpheroid V5 with Exploration-Augmented GRPO")
+    parser = argparse.ArgumentParser(description="Train CerebroSpheroid V5 with Multi-Domain RLVR & Exploration GRPO")
     parser.add_argument("--model_path", type=str, default="checkpoints/tool_aligned/v5_small_tool_aligned_step_500.pt", help="Base model checkpoint")
-    parser.add_argument("--dataset_path", type=str, default="data/consolidated/02_agentic_tools/agentic_tools_sensory_grounded.jsonl", help="Exploration prompt dataset")
+    parser.add_argument("--dataset_path", type=str, default="data/sft/multi_domain_grpo_curriculum.jsonl", help="Multi-domain GRPO prompt JSONL")
     parser.add_argument("--output_dir", type=str, default="checkpoints/grpo_exploration", help="Checkpoint output directory")
     parser.add_argument("--preset", type=str, default="v5_small", help="Architecture preset")
     parser.add_argument("--device", type=str, default="cuda", help="cuda or cpu")
@@ -626,15 +707,18 @@ def parse_args():
     parser.add_argument("--group_size", type=int, default=4, help="Candidate rollouts per prompt (G)")
     parser.add_argument("--learning_rate", type=float, default=1e-5, help="Policy learning rate")
     parser.add_argument("--max_prompt_len", type=int, default=256, help="Max prompt length")
-    parser.add_argument("--max_new_tokens", type=int, default=64, help="Max rollout tokens per candidate")
+    parser.add_argument("--max_new_tokens", type=int, default=128, help="Max rollout tokens per candidate")
     parser.add_argument("--temperature", type=float, default=0.85, help="Sampling temperature")
     parser.add_argument("--top_p", type=float, default=0.95, help="Nucleus top-p")
     parser.add_argument("--clip_ratio", type=float, default=0.20, help="GRPO / PPO clip ratio")
     parser.add_argument("--kl_coef", type=float, default=0.04, help="KL divergence penalty coefficient")
     parser.add_argument("--rnd_lr", type=float, default=1e-4, help="RND curiosity predictor learning rate")
     parser.add_argument("--save_interval", type=int, default=25, help="Checkpoint save interval")
-    parser.add_argument("--tasks", type=str, default="", help="Comma-separated task categories to filter (e.g. tool_calling,sensory_kv_needle_grounding)")
+    parser.add_argument("--tasks", type=str, default="", help="Comma-separated task categories to filter")
     parser.add_argument("--balanced_tasks", action="store_true", help="Sample uniformly across task categories")
+    parser.add_argument("--curriculum_mode", type=str, default="adaptive", choices=("adaptive", "balanced", "uniform"), help="Prompt sampling strategy")
+    parser.add_argument("--ppo_epochs", type=int, default=1, help="Number of clipped GRPO updates per rollout batch")
+    parser.add_argument("--no_skip_zero_var", action="store_true", help="Disable skipping zero-variance groups")
     return parser.parse_args()
 
 
@@ -660,4 +744,7 @@ if __name__ == "__main__":
         save_interval=args.save_interval,
         tasks=task_list,
         balanced_tasks=args.balanced_tasks,
+        curriculum_mode=args.curriculum_mode,
+        ppo_epochs=args.ppo_epochs,
+        skip_zero_var=not args.no_skip_zero_var,
     )
