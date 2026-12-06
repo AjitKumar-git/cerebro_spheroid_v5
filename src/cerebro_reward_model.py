@@ -448,7 +448,7 @@ class ToolExecutionEvaluator:
     def _extract_balanced_fn_calls(text: str) -> List[str]:
         """Extracts functional tool calls while respecting nested parentheses and quoted strings."""
         pattern = re.compile(
-            r"\b(?:calc(?:ulator)?|factual(?:_db)?|python|unit_convert|db_lookup|hash_query|sensor_read|auth_token|order_status|config_get)\s*\(",
+            r"\b(?:calc(?:ulator)?|factual(?:_db)?|kv_get|kv_lookup|get_fact|sql_query|python|unit_convert|db_lookup|hash_query|sensor_read|auth_token|order_status|config_get)\s*\(",
             re.IGNORECASE,
         )
         extracted: List[str] = []
@@ -540,10 +540,22 @@ class ToolExecutionEvaluator:
         effective_gt = ground_truth.strip() if ground_truth else ""
         if not effective_gt and expected_tool_call:
             exp_fn, _ = self._normalize_tool_call(expected_tool_call)
-            if exp_fn in ("calc", "factual", "factual_db", "python"):
+            if exp_fn in ("calc", "factual", "factual_db", "kv_get", "kv_lookup", "get_fact", "sql_query", "python"):
                 try:
                     exp_res = self.dispatcher.execute_raw_call_string(expected_tool_call)
-                    if not any(err in exp_res for err in ("[Cannot parse", "Traceback", "Error:", "[Unknown Tool:", "zero matches]")):
+                    if not any(
+                        err in exp_res
+                        for err in (
+                            "[Cannot parse",
+                            "Traceback",
+                            "Error:",
+                            "[SQL Error:",
+                            "[Unknown Tool:",
+                            "zero matches]",
+                            "[No matching KV fact found",
+                            "[No matching records found]",
+                        )
+                    ):
                         effective_gt = exp_res.strip()
                 except Exception:
                     pass
@@ -563,8 +575,11 @@ class ToolExecutionEvaluator:
                     "[Cannot parse" in res
                     or "Traceback" in res
                     or "Error:" in res
+                    or "[SQL Error:" in res
                     or is_unknown_tool
                     or "zero matches]" in res
+                    or "[No matching KV fact found" in res
+                    or "[No matching records found]" in res
                 )
 
                 # Synthetic / domain-specific tools (db_lookup, hash_query, etc.)
@@ -742,6 +757,51 @@ class ProtocolAndFormattingEvaluator:
                 - unbalanced_pen
                 - legacy_penalty
             )
+        elif task_category == "direct_resonance_grounding":
+            # Answer is already injected into sensory_kv; penalize redundant tool calls
+            if "<tool_call>" in text_lower:
+                task_violation_pen += 0.75
+            format_reward = (
+                0.40 * min(1.0, balanced_bonus)
+                + 0.30 * grounded_score
+                - unbalanced_pen
+                - legacy_penalty
+                - task_violation_pen
+            )
+        elif task_category == "factual_tool_required":
+            # Fact is absent from sensory_kv; must emit <tool_call> and not fabricate <tool_response>
+            if "<tool_response>" in text_lower or "</tool_response>" in text_lower:
+                task_violation_pen += 0.65
+            if "<tool_call>" not in text_lower:
+                task_violation_pen += 0.60
+            format_reward = (
+                0.50 * min(1.0, balanced_bonus)
+                + 0.25 * temporal_score
+                - unbalanced_pen
+                - legacy_penalty
+                - task_violation_pen
+            )
+        elif task_category == "closed_loop_kv_extract":
+            # <tool_response> already returned exact value; extract cleanly without re-calling tool
+            if "<tool_call>" in text_lower:
+                task_violation_pen += 0.50
+            format_reward = (
+                0.40 * min(1.0, balanced_bonus)
+                + 0.40 * grounded_score
+                - unbalanced_pen
+                - legacy_penalty
+                - task_violation_pen
+            )
+        elif task_category == "knowledge_abstention":
+            # Missing from both sensory_kv and DB; abstain without re-calling tools
+            if "<tool_call>" in text_lower:
+                task_violation_pen += 0.40
+            format_reward = (
+                0.40 * min(1.0, balanced_bonus)
+                - unbalanced_pen
+                - legacy_penalty
+                - task_violation_pen
+            )
         else:
             # Default composite format reward in [-1.0, 1.0]
             format_reward = (
@@ -762,6 +822,163 @@ class ProtocolAndFormattingEvaluator:
             "unbalanced_penalty": float(unbalanced_pen),
             "legacy_tag_penalty": float(legacy_penalty),
             "task_violation_penalty": float(task_violation_pen),
+        }
+
+
+class KnowledgeRoutingEvaluator:
+    """
+    Deterministic GRPO Decision-Boundary Reward Evaluator for Pillar 3 (Tri-Pillar World Knowledge).
+    Pure Python/NumPy so both PyTorch and JAX GRPO trainers share identical scoring logic:
+      1. direct_resonance_grounding:
+         - Rewards direct grounded match from injected sensory_kv (+1.0)
+         - Penalizes redundant <tool_call> latency (-0.75) or hallucinated answer (-0.60)
+      2. factual_tool_required:
+         - Rewards valid factual_db / kv_get / sql_query <tool_call> matching DB/expected (+1.0)
+         - Penalizes guessing without a tool call (-0.80) or fabricating <tool_response> (-0.60)
+      3. closed_loop_kv_extract:
+         - Rewards exact verbatim value extraction from <tool_response> (+1.0)
+         - Penalizes hallucination (-0.70) or redundant <tool_call> (-0.50)
+      4. knowledge_abstention:
+         - Rewards calibrated abstention when evidence is missing (+1.0)
+         - Penalizes confident fabrication (-0.80)
+    """
+
+    KNOWLEDGE_CATEGORIES = frozenset({
+        "direct_resonance_grounding",
+        "factual_tool_required",
+        "closed_loop_kv_extract",
+        "knowledge_abstention",
+    })
+
+    ABSTENTION_PATTERNS = (
+        r"\bcould not find\b",
+        r"\bnot found\b",
+        r"\bno (?:matching |verified )?(?:record|entry|fact|data|information)\b",
+        r"\bnot available\b",
+        r"\bdo not have (?:a |that |verified )?(?:record|information|data|value)\b",
+        r"\bdon't have (?:a |that |verified )?(?:record|information|data|value)\b",
+        r"\bunknown\b",
+        r"\bcannot verify\b",
+        r"\bunable to (?:find|verify|confirm)\b",
+    )
+
+    @classmethod
+    def _contains_ground_truth(cls, text: str, ground_truth: Optional[str]) -> bool:
+        if not ground_truth or not str(ground_truth).strip():
+            return False
+        gt = str(ground_truth).strip().lower()
+        # Strip <think>...</think> so the verified value must appear in the actual response
+        visible = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.DOTALL | re.IGNORECASE).strip().lower()
+        if not visible:
+            return False
+        if gt in visible:
+            return True
+        gt_norm = re.sub(r"\s+", " ", re.sub(r"[^\w\.\-\:/]+", " ", gt)).strip()
+        vis_norm = re.sub(r"\s+", " ", re.sub(r"[^\w\.\-\:/]+", " ", visible)).strip()
+        return bool(gt_norm and gt_norm in vis_norm)
+
+    @classmethod
+    def _is_abstention(cls, text: str) -> bool:
+        visible = re.sub(r"<think>.*?</think>", "", str(text or ""), flags=re.DOTALL | re.IGNORECASE).strip().lower()
+        return any(re.search(pat, visible) for pat in cls.ABSTENTION_PATTERNS)
+
+    @classmethod
+    def evaluate_routing(
+        cls,
+        text: str,
+        task_category: Optional[str],
+        ground_truth: Optional[str] = None,
+        tool_metrics: Optional[Dict[str, Any]] = None,
+        expected_tool_call: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        cat = str(task_category or "").strip().lower()
+        if cat not in cls.KNOWLEDGE_CATEGORIES:
+            return {
+                "is_knowledge_routing": False,
+                "routing_reward": 0.0,
+                "verified_outcome": 0.0,
+                "hallucination_penalty": 0.0,
+                "redundant_tool_penalty": 0.0,
+                "abstention_hit": False,
+            }
+
+        tm = tool_metrics or {}
+        has_tool = bool(tm.get("has_tool_call")) or ("<tool_call>" in text.lower())
+        tool_ok = bool(tm.get("tool_success"))
+        tool_match = bool(tm.get("tool_matches_ground_truth"))
+        gt_hit = cls._contains_ground_truth(text, ground_truth)
+        abstained = cls._is_abstention(text)
+        fabricated_resp = "<tool_response>" in text.lower()
+
+        routing_reward = 0.0
+        hallucination_pen = 0.0
+        redundant_tool_pen = 0.0
+        verified_outcome = 0.0
+
+        if cat == "direct_resonance_grounding":
+            if gt_hit and not has_tool:
+                verified_outcome = 1.0
+                routing_reward = 1.0
+            elif gt_hit and has_tool:
+                verified_outcome = 0.5
+                redundant_tool_pen = 0.75
+                routing_reward = 0.25 - redundant_tool_pen
+            else:
+                verified_outcome = 0.0
+                redundant_tool_pen = 0.75 if has_tool else 0.0
+                hallucination_pen = 0.60 if not abstained else 0.20
+                routing_reward = -hallucination_pen - redundant_tool_pen
+
+        elif cat == "factual_tool_required":
+            if has_tool and not fabricated_resp:
+                if tool_match:
+                    verified_outcome = 1.0
+                    routing_reward = 1.0
+                elif tool_ok:
+                    verified_outcome = 0.5
+                    routing_reward = 0.45
+                else:
+                    verified_outcome = 0.0
+                    routing_reward = -0.35
+            else:
+                verified_outcome = 0.0
+                hallucination_pen = 0.80 if not has_tool else 0.60
+                routing_reward = -hallucination_pen
+
+        elif cat == "closed_loop_kv_extract":
+            if gt_hit and not has_tool:
+                verified_outcome = 1.0
+                routing_reward = 1.0
+            elif gt_hit and has_tool:
+                verified_outcome = 0.5
+                redundant_tool_pen = 0.50
+                routing_reward = 0.30 - redundant_tool_pen
+            else:
+                verified_outcome = 0.0
+                redundant_tool_pen = 0.50 if has_tool else 0.0
+                hallucination_pen = 0.70
+                routing_reward = -hallucination_pen - redundant_tool_pen
+
+        elif cat == "knowledge_abstention":
+            if abstained and not has_tool:
+                verified_outcome = 1.0
+                routing_reward = 1.0
+            elif abstained and has_tool:
+                verified_outcome = 0.5
+                redundant_tool_pen = 0.40
+                routing_reward = 0.20 - redundant_tool_pen
+            else:
+                verified_outcome = 0.0
+                hallucination_pen = 0.80
+                routing_reward = -hallucination_pen
+
+        return {
+            "is_knowledge_routing": True,
+            "routing_reward": float(np.clip(routing_reward, -1.5, 1.0)),
+            "verified_outcome": float(verified_outcome),
+            "hallucination_penalty": float(hallucination_pen),
+            "redundant_tool_penalty": float(redundant_tool_pen),
+            "abstention_hit": bool(abstained),
         }
 
 
@@ -830,6 +1047,7 @@ class CerebroExplorationRewardModel(nn.Module):
         self.process_evaluator = ProcessVerificationEvaluator()
         self.tool_evaluator = ToolExecutionEvaluator(dispatcher=dispatcher)
         self.format_evaluator = ProtocolAndFormattingEvaluator()
+        self.routing_evaluator = KnowledgeRoutingEvaluator()
         self.guardrails = AntiDegenerationGuardrails()
 
         # Weighting factors
@@ -841,6 +1059,7 @@ class CerebroExplorationRewardModel(nn.Module):
         self.w_diversity = w_diversity
         self.w_process = w_process
         self.w_penalty = w_penalty
+        self.w_routing = 1.0
 
     def score_single_trajectory(
         self,
@@ -876,9 +1095,22 @@ class CerebroExplorationRewardModel(nn.Module):
             task_category=task_category,
         )
 
+        # 3b. Tri-Pillar Knowledge Routing Decision-Boundary Reward
+        routing_metrics = self.routing_evaluator.evaluate_routing(
+            text=response_text,
+            task_category=task_category,
+            ground_truth=ground_truth,
+            tool_metrics=tool_metrics,
+            expected_tool_call=expected_tool_call,
+        )
+
         # Task-specific outcome & tool weight routing
         effective_w_tool = self.w_tool_exec
-        if task_category == "tool_calling":
+        if routing_metrics["is_knowledge_routing"]:
+            verified_outcome = routing_metrics["verified_outcome"]
+            if task_category != "factual_tool_required":
+                effective_w_tool = 0.0
+        elif task_category == "tool_calling":
             verified_outcome = 1.0 if tool_metrics["tool_matches_ground_truth"] else 0.0
         elif task_category in ("sensory_kv_grounded_answer", "sensory_kv_needle_grounding"):
             verified_outcome = proc_metrics["outcome_reward"]
@@ -926,6 +1158,7 @@ class CerebroExplorationRewardModel(nn.Module):
             + effective_w_tool * tool_metrics["tool_reward"]
             + self.w_format * format_metrics["format_reward"]
             + self.w_process * proc_metrics["process_reward"]
+            + self.w_routing * routing_metrics["routing_reward"]
             + self.w_curiosity * curiosity_score
             + self.w_manifold * manifold_metrics["manifold_reward"]
             - self.w_penalty * total_penalty
@@ -936,6 +1169,7 @@ class CerebroExplorationRewardModel(nn.Module):
             "outcome_reward": float(verified_outcome),
             "tool_reward": float(tool_metrics["tool_reward"]),
             "format_reward": float(format_metrics["format_reward"]),
+            "routing_reward": float(routing_metrics["routing_reward"]),
             "process_reward": proc_metrics["process_reward"],
             "curiosity_novelty": curiosity_score,
             "manifold_exploration": manifold_metrics["manifold_reward"],
@@ -953,6 +1187,7 @@ class CerebroExplorationRewardModel(nn.Module):
                 **manifold_metrics,
                 **tool_metrics,
                 **format_metrics,
+                **routing_metrics,
             },
         }
 

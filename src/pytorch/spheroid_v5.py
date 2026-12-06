@@ -1963,6 +1963,61 @@ class CerebroSpheroidV5(nn.Module):
 
         return bool(converged.all().item()), cur_delta
 
+    def _prepare_sensory_memory_prefix(
+        self,
+        batch_size: int,
+        device: torch.device,
+        pad_id: int = 0,
+        memory_ids: Optional[torch.Tensor] = None,
+        memory_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        memory_valid_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[Optional[Tuple[torch.Tensor, torch.Tensor]], Optional[torch.Tensor], int]:
+        """
+        Prepares pre-RoPE (K_mem, V_mem) of shape [B, H, L_mem, head_dim] and boolean
+        memory_valid_mask [B, L_mem] for direct Arcuate Fasciculus Resonance injection.
+        """
+        if memory_kv is not None:
+            k_mem, v_mem = memory_kv
+            k_mem = k_mem.to(device)
+            v_mem = v_mem.to(device)
+            if k_mem.shape[0] == 1 and batch_size > 1:
+                k_mem = k_mem.expand(batch_size, -1, -1, -1).contiguous()
+                v_mem = v_mem.expand(batch_size, -1, -1, -1).contiguous()
+            L_mem = int(k_mem.shape[2])
+            if memory_valid_mask is not None:
+                m_valid = memory_valid_mask.to(device).bool()
+                if m_valid.ndim == 4:
+                    m_valid = m_valid.squeeze(1).squeeze(1)
+                if m_valid.shape[0] == 1 and batch_size > 1:
+                    m_valid = m_valid.expand(batch_size, -1).contiguous()
+            else:
+                m_valid = torch.ones((batch_size, L_mem), dtype=torch.bool, device=device)
+            zero_mask = m_valid[:, None, :, None].to(k_mem.dtype)
+            return (k_mem * zero_mask, v_mem * zero_mask), m_valid, L_mem
+
+        if memory_ids is not None and memory_ids.numel() > 0:
+            m_ids = memory_ids.to(device)
+            if m_ids.ndim == 1:
+                m_ids = m_ids.unsqueeze(0)
+            if m_ids.shape[0] == 1 and batch_size > 1:
+                m_ids = m_ids.expand(batch_size, -1).contiguous()
+            m_valid = (m_ids != pad_id) if memory_valid_mask is None else memory_valid_mask.to(device).bool()
+            if m_valid.ndim == 4:
+                m_valid = m_valid.squeeze(1).squeeze(1)
+            if m_valid.shape[0] == 1 and batch_size > 1:
+                m_valid = m_valid.expand(batch_size, -1).contiguous()
+            safe_m = torch.where(m_valid.any(dim=1, keepdim=True), m_valid, torch.ones_like(m_valid))
+            _, (k_mem, v_mem) = self.sensory_dnn(
+                m_ids,
+                pos_offset=0,
+                is_causal=False,
+                attn_mask=safe_m.unsqueeze(1).unsqueeze(2),
+            )
+            zero_mask = m_valid[:, None, :, None].to(k_mem.dtype)
+            return (k_mem * zero_mask, v_mem * zero_mask), m_valid, int(m_ids.shape[1])
+
+        return None, None, 0
+
     def forward(
         self,
         prompts: torch.Tensor,
@@ -1988,10 +2043,13 @@ class CerebroSpheroidV5(nn.Module):
         use_anchor_loss: bool = True,
         suppress_premature_act: bool = False,
         act_penalty_weight: float = 0.5,
+        memory_ids: Optional[torch.Tensor] = None,
+        memory_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        memory_valid_mask: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, ...]]:
         """
         Differentiable training rollout engine:
-        1. Encodes sensory prompt, raw images, and raw audio into Arcuate Fasciculus KV and centroid.
+        1. Encodes optional sensory memory prefix + sensory prompt/multimodal inputs into Arcuate KV and centroid.
         2. Sets Shell K-1 (Surface) to prompt centroid.
         3. Executes subconscious deliberation cycles in subcortical core.
         4. Steps through motor emissions with scheduled sampling and thought re-afference.
@@ -2021,6 +2079,9 @@ class CerebroSpheroidV5(nn.Module):
                 anchor_token_id=anchor_token_id,
                 anchor_weight=anchor_weight,
                 use_anchor_loss=use_anchor_loss,
+                memory_ids=memory_ids,
+                memory_kv=memory_kv,
+                memory_valid_mask=memory_valid_mask,
             )
             loss_tf, logits_tf, h_tf = out_tf[0], out_tf[1], out_tf[2]
 
@@ -2043,6 +2104,9 @@ class CerebroSpheroidV5(nn.Module):
                 anchor_token_id=anchor_token_id,
                 anchor_weight=anchor_weight,
                 use_anchor_loss=use_anchor_loss,
+                memory_ids=memory_ids,
+                memory_kv=memory_kv,
+                memory_valid_mask=memory_valid_mask,
             )
             loss_delib, logits_delib, h_delib = out_delib[0], out_delib[1], out_delib[2]
 
@@ -2054,6 +2118,16 @@ class CerebroSpheroidV5(nn.Module):
             if return_hidden_states:
                 return total_loss, logits_delib, h_delib
             return total_loss, logits_delib
+
+        # 0. Optional Pillar 2 sensory_kv Memory Prefix Preparation (positions 0 .. L_mem - 1)
+        mem_kv, mem_valid_mask, L_mem = self._prepare_sensory_memory_prefix(
+            batch_size=prompts.shape[0],
+            device=dev,
+            pad_id=pad_id,
+            memory_ids=memory_ids,
+            memory_kv=memory_kv,
+            memory_valid_mask=memory_valid_mask,
+        )
 
         # 1. Sensory Ingestion (Multimodal Images, Audio, Perceptual Flux or Text)
         sensory_tokens_list = []
@@ -2068,12 +2142,12 @@ class CerebroSpheroidV5(nn.Module):
         if has_perceptual:
             raw_p_flux = torch.cat(sensory_tokens_list, dim=1)  # [B, P_total, visual_dim]
             B_vis, P_vis, _ = raw_p_flux.shape
-            prompt_pos_offset = P_vis + prompts.shape[1]
+            prompt_pos_offset = L_mem + P_vis + prompts.shape[1]
             vis_flux = self.perceptual_projector(raw_p_flux)   # [B, P_total, surface_dim]
             if prompts.dim() == 2 and prompts.dtype in (torch.int32, torch.int64):
                 txt_emb = self.sensory_dnn.embedding(prompts)  # [B, L, D]
                 combined_emb = torch.cat([vis_flux, txt_emb], dim=1)  # [B, P+L, D]
-                sensory_flux, sensory_kv = self.sensory_dnn(combined_emb)
+                sensory_flux, sensory_kv = self.sensory_dnn(combined_emb, pos_offset=L_mem)
                 vis_mask = torch.ones(B_vis, P_vis, device=dev)
                 txt_mask = (prompts != pad_id).float()
                 combined_mask = torch.cat([vis_mask, txt_mask], dim=1)
@@ -2081,30 +2155,39 @@ class CerebroSpheroidV5(nn.Module):
                 prompt_centroid = self._recency_weighted_pool(sensory_flux, combined_mask)
                 p_pos_idx = torch.arange(combined_mask.shape[1], device=dev, dtype=torch.long).unsqueeze(0)
                 last_vp = torch.where(prompt_valid_mask, p_pos_idx, torch.zeros_like(p_pos_idx)).max(dim=1).values
-                prompt_pos_offset = torch.where(prompt_valid_mask.any(dim=1), last_vp + 1, torch.zeros_like(last_vp))
+                prompt_pos_offset = L_mem + torch.where(prompt_valid_mask.any(dim=1), last_vp + 1, torch.zeros_like(last_vp))
             else:
                 combined_emb = torch.cat([vis_flux, prompts], dim=1)
-                sensory_flux, sensory_kv = self.sensory_dnn(combined_emb)
-                prompt_valid_mask = None
+                sensory_flux, sensory_kv = self.sensory_dnn(combined_emb, pos_offset=L_mem)
+                prompt_valid_mask = torch.ones((B_vis, combined_emb.shape[1]), dtype=torch.bool, device=dev) if L_mem > 0 else None
                 prompt_centroid = self._recency_weighted_pool(sensory_flux)
             B = B_vis
         else:
             B = prompts.shape[0]
-            prompt_pos_offset = prompts.shape[1]
+            prompt_pos_offset = L_mem + prompts.shape[1]
             if prompts.dim() == 2:
                 prompt_valid_mask = (prompts != pad_id)
                 safe_p_valid = torch.where(prompt_valid_mask.any(dim=1, keepdim=True), prompt_valid_mask, torch.ones_like(prompt_valid_mask))
                 prompt_attn_mask = safe_p_valid.unsqueeze(1).unsqueeze(2)  # [B, 1, 1, L]
-                sensory_flux, sensory_kv = self.sensory_dnn(prompts, attn_mask=prompt_attn_mask)
+                sensory_flux, sensory_kv = self.sensory_dnn(prompts, pos_offset=L_mem, attn_mask=prompt_attn_mask)
                 mask = prompt_valid_mask.float()
                 prompt_centroid = self._recency_weighted_pool(sensory_flux, mask)
                 p_pos_idx = torch.arange(prompts.shape[1], device=dev, dtype=torch.long).unsqueeze(0)
                 last_vp = torch.where(prompt_valid_mask, p_pos_idx, torch.zeros_like(p_pos_idx)).max(dim=1).values
-                prompt_pos_offset = torch.where(prompt_valid_mask.any(dim=1), last_vp + 1, torch.zeros_like(last_vp))
+                prompt_pos_offset = L_mem + torch.where(prompt_valid_mask.any(dim=1), last_vp + 1, torch.zeros_like(last_vp))
             else:
-                sensory_flux, sensory_kv = self.sensory_dnn(prompts)
-                prompt_valid_mask = None
+                sensory_flux, sensory_kv = self.sensory_dnn(prompts, pos_offset=L_mem)
+                prompt_valid_mask = torch.ones((B, prompts.shape[1]), dtype=torch.bool, device=dev) if L_mem > 0 else None
                 prompt_centroid = self._recency_weighted_pool(sensory_flux)
+
+        if mem_kv is not None and L_mem > 0:
+            sensory_kv = (
+                torch.cat([mem_kv[0].to(sensory_kv[0].dtype), sensory_kv[0]], dim=2),
+                torch.cat([mem_kv[1].to(sensory_kv[1].dtype), sensory_kv[1]], dim=2),
+            )
+            if prompt_valid_mask is None:
+                prompt_valid_mask = torch.ones((B, sensory_kv[0].shape[2] - L_mem), dtype=torch.bool, device=dev)
+            prompt_valid_mask = torch.cat([mem_valid_mask, prompt_valid_mask], dim=1)
 
         # 2. State Initialization: Radial laminar depth profile ensuring all shells receive signal
         radial_profile = self._compute_radial_profile(dev, dtype=torch.float32)
@@ -2567,13 +2650,27 @@ class CerebroSpheroidV5(nn.Module):
         images: Optional[torch.Tensor] = None,
         audio: Optional[torch.Tensor] = None,
         perceptual_inputs: Optional[torch.Tensor] = None,
+        memory_ids: Optional[torch.Tensor] = None,
+        memory_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        memory_valid_mask: Optional[torch.Tensor] = None,
+        pad_id: int = 0,
     ) -> torch.Tensor:
-        """Closed-loop autoregressive generation with discrete token auditory feedback."""
+        """Closed-loop autoregressive generation with discrete token auditory feedback and optional sensory_kv injection."""
         self.eval()
         B, L = prompt_ids.shape
         dev = prompt_ids.device
         use_adapt = self.config.use_adaptive_thinking and self.halting_gate is not None
         cycles = thinking_cycles if thinking_cycles is not None else (self.config.max_thinking_cycles if use_adapt else self.config.thinking_cycles)
+
+        # 0. Optional Pillar 2 sensory_kv Memory Prefix (positions 0 .. L_mem - 1)
+        mem_kv, mem_valid_mask, L_mem = self._prepare_sensory_memory_prefix(
+            batch_size=B,
+            device=dev,
+            pad_id=pad_id,
+            memory_ids=memory_ids,
+            memory_kv=memory_kv,
+            memory_valid_mask=memory_valid_mask,
+        )
 
         # 1. Sensory Ingestion (Multimodal Images, Audio, Perceptual Flux or Text)
         sensory_tokens_list = []
@@ -2592,27 +2689,35 @@ class CerebroSpheroidV5(nn.Module):
             if prompt_ids.dim() == 2 and prompt_ids.dtype in (torch.int32, torch.int64):
                 txt_emb = self.sensory_dnn.embedding(prompt_ids)  # [B, L, D]
                 combined_emb = torch.cat([vis_flux, txt_emb], dim=1)  # [B, P+L, D]
-                sensory_flux, sensory_kv = self.sensory_dnn(combined_emb)
+                sensory_flux, sensory_kv = self.sensory_dnn(combined_emb, pos_offset=L_mem)
                 vis_mask = torch.ones(B_vis, P_vis, device=dev)
-                txt_mask = (prompt_ids != 0).float()
+                txt_mask = (prompt_ids != pad_id).float()
                 combined_mask = torch.cat([vis_mask, txt_mask], dim=1)
                 prompt_valid_mask = combined_mask.bool()
                 prompt_centroid = self._recency_weighted_pool(sensory_flux, combined_mask)
             else:
                 combined_emb = torch.cat([vis_flux, prompt_ids], dim=1)
-                sensory_flux, sensory_kv = self.sensory_dnn(combined_emb)
-                prompt_valid_mask = None
+                sensory_flux, sensory_kv = self.sensory_dnn(combined_emb, pos_offset=L_mem)
+                prompt_valid_mask = torch.ones((B_vis, combined_emb.shape[1]), dtype=torch.bool, device=dev) if L_mem > 0 else None
                 prompt_centroid = self._recency_weighted_pool(sensory_flux)
             B = B_vis
         else:
-            prefill_tok = prompt_ids[:, :1] if (prompt_ids.dim() == 2 and prompt_ids.dtype in (torch.int32, torch.int64) and L > 1) else prompt_ids
-            prompt_mask_b = prefill_tok != 0
+            prompt_mask_b = prompt_ids != pad_id
             prompt_mask = prompt_mask_b.float()
             safe_mask = torch.where(prompt_mask.sum(dim=1, keepdim=True) > 0, prompt_mask, torch.ones_like(prompt_mask))
             prompt_valid_mask = safe_mask.bool()
             prompt_attn_mask = prompt_valid_mask.unsqueeze(1).unsqueeze(2)
-            sensory_flux, sensory_kv = self.sensory_dnn(prefill_tok, attn_mask=prompt_attn_mask, is_causal=True)
+            sensory_flux, sensory_kv = self.sensory_dnn(prompt_ids, pos_offset=L_mem, attn_mask=prompt_attn_mask)
             prompt_centroid = self._recency_weighted_pool(sensory_flux, safe_mask)
+
+        if mem_kv is not None and L_mem > 0:
+            sensory_kv = (
+                torch.cat([mem_kv[0].to(sensory_kv[0].dtype), sensory_kv[0]], dim=2),
+                torch.cat([mem_kv[1].to(sensory_kv[1].dtype), sensory_kv[1]], dim=2),
+            )
+            if prompt_valid_mask is None:
+                prompt_valid_mask = torch.ones((B, sensory_kv[0].shape[2] - L_mem), dtype=torch.bool, device=dev)
+            prompt_valid_mask = torch.cat([mem_valid_mask, prompt_valid_mask], dim=1)
 
         # 2. State Initialization: Radial laminar depth profile ensuring all shells receive signal
         radial_profile = self._compute_radial_profile(dev, dtype=torch.float32)
@@ -2705,8 +2810,7 @@ class CerebroSpheroidV5(nn.Module):
             for s in (stop_token_ids if stop_token_ids is not None else (eos_token_id,))
             if s is not None
         )
-        prefill_steps = max(0, L - 1) if (not has_perceptual and prompt_ids.dim() == 2 and prompt_ids.dtype in (torch.int32, torch.int64) and L > 1) else 0
-        for t in range(prefill_steps + max_new_tokens):
+        for t in range(max_new_tokens):
             auditory_in = prev_thought if t > 0 else None
 
             # Causal KV Cache: Query past emitted tokens
@@ -2714,20 +2818,19 @@ class CerebroSpheroidV5(nn.Module):
             causal_kv_mask = torch.cat(causal_mask_list, dim=1)
 
             step_state = state
-            if use_core_coupling:
-                feed_in = auditory_in if auditory_in is not None else torch.zeros_like(state[:, 0, :])
-                coupled_s = state + (0.1 * feed_in.unsqueeze(1).to(state.dtype) * rad_prof_gen)
+            if use_core_coupling and auditory_in is not None:
+                coupled_s = state + (0.1 * auditory_in.unsqueeze(1).to(state.dtype) * rad_prof_gen)
                 step_state = self.volumetric_core.deliberate_step(coupled_s)
 
             step_aff = None
-            if has_tri_aff and (mode_th.any() or mode_ac.any()):
+            if has_tri_aff:
                 head_mod = torch.where(
                     mode_th.unsqueeze(-1),
                     self.motor_decoder.affine_think.to(state.dtype).unsqueeze(0),
                     torch.where(
                         mode_ac.unsqueeze(-1),
                         self.motor_decoder.affine_act.to(state.dtype).unsqueeze(0),
-                        torch.ones_like(self.motor_decoder.affine_scale).to(state.dtype).unsqueeze(0),
+                        self.motor_decoder.affine_answer.to(state.dtype).unsqueeze(0),
                     ),
                 )
                 step_aff = self.motor_decoder.affine_scale.to(state.dtype).unsqueeze(0) * head_mod
@@ -2747,11 +2850,8 @@ class CerebroSpheroidV5(nn.Module):
                 affine_scale_override=step_aff,
             )
 
-            if t < prefill_steps:
-                next_tok = prompt_ids[:, t + 1 : t + 2]
-            elif t == prefill_steps and seed_token_id is not None:
+            if t == 0 and seed_token_id is not None:
                 next_tok = torch.full((B, 1), int(seed_token_id), dtype=torch.long, device=dev)
-                generated_tokens.append(next_tok)
             else:
                 # Temperature and sampling
                 logits = logits / max(temperature, 1e-4)
@@ -2771,8 +2871,8 @@ class CerebroSpheroidV5(nn.Module):
 
                 probs = F.softmax(logits, dim=-1)
                 next_tok = torch.multinomial(probs, num_samples=1)  # [B, 1]
-                generated_tokens.append(next_tok)
 
+            generated_tokens.append(next_tok)
             flat_tok = next_tok.squeeze(-1)
 
             # Thought re-afference with full causal sensory self-attention + extra_layers (exact JAX parity)
@@ -2789,11 +2889,10 @@ class CerebroSpheroidV5(nn.Module):
             mode_th = (mode_th | (flat_tok == th_start)) & (flat_tok != th_end)
             mode_ac = (mode_ac | (flat_tok == act_start)) & (flat_tok != act_end)
 
-            if t >= prefill_steps:
-                for sid in stop_ids:
-                    finished = finished | (flat_tok == sid)
-                if finished.all():
-                    break
+            for sid in stop_ids:
+                finished = finished | (flat_tok == sid)
+            if finished.all():
+                break
 
             # Lightweight O(1) bounded efference copy propagation (if enabled)
             if getattr(self.config, "use_per_token_efference", False):
@@ -2827,6 +2926,10 @@ class CerebroSpheroidV5(nn.Module):
         eos_token_id: int = 2,
         stop_token_ids: Optional[Union[Tuple[int, ...], List[int]]] = None,
         persona_id: Optional[Union[int, torch.Tensor]] = None,
+        memory_ids: Optional[torch.Tensor] = None,
+        memory_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        memory_valid_mask: Optional[torch.Tensor] = None,
+        pad_id: int = 0,
     ) -> torch.Tensor:
         """Causal sequential prefill + decode matching RectifiedContiguousPretrainStreamer & JAX prefill geometry."""
         self.eval()
@@ -2836,10 +2939,26 @@ class CerebroSpheroidV5(nn.Module):
         use_adapt = (not use_sync_cascade) and self.config.use_adaptive_thinking and self.halting_gate is not None
         cycles = thinking_cycles if thinking_cycles is not None else (self.config.thinking_cycles if use_sync_cascade else (self.config.max_thinking_cycles if use_adapt else self.config.thinking_cycles))
 
-        # 1. Deliberate on [BOS] (slot 0) to match pretraining initial state
+        # 0. Optional Pillar 2 sensory_kv Memory Prefix (positions 0 .. L_mem - 1)
+        mem_kv, mem_valid_mask, L_mem = self._prepare_sensory_memory_prefix(
+            batch_size=B,
+            device=dev,
+            pad_id=pad_id,
+            memory_ids=memory_ids,
+            memory_kv=memory_kv,
+            memory_valid_mask=memory_valid_mask,
+        )
+
+        # 1. Deliberate on [BOS] (slot L_mem) with optional prepended memory_kv
         bos = prompt_ids[:, :1]
-        sensory_flux, sensory_kv = self.sensory_dnn(bos, pos_offset=0, is_causal=True)
+        sensory_flux, sensory_kv = self.sensory_dnn(bos, pos_offset=L_mem, is_causal=True)
         prompt_valid_mask = torch.ones((B, 1), dtype=torch.bool, device=dev)
+        if mem_kv is not None and L_mem > 0:
+            sensory_kv = (
+                torch.cat([mem_kv[0].to(sensory_kv[0].dtype), sensory_kv[0]], dim=2),
+                torch.cat([mem_kv[1].to(sensory_kv[1].dtype), sensory_kv[1]], dim=2),
+            )
+            prompt_valid_mask = torch.cat([mem_valid_mask, prompt_valid_mask], dim=1)
         prompt_centroid = sensory_flux[:, 0, :]
 
         radial_profile = self._compute_radial_profile(dev, dtype=torch.float32)
@@ -2964,7 +3083,7 @@ class CerebroSpheroidV5(nn.Module):
             flat_tok = next_tok.squeeze(-1)
             tok_col = flat_tok.unsqueeze(1)
             fb_history = tok_col if fb_history is None else torch.cat([fb_history, tok_col], dim=1)
-            prev_thought_seq, (tok_k_all, tok_v_all) = self.sensory_dnn(fb_history, pos_offset=1, is_causal=True)
+            prev_thought_seq, (tok_k_all, tok_v_all) = self.sensory_dnn(fb_history, pos_offset=L_mem + 1, is_causal=True)
             prev_thought = prev_thought_seq[:, -1, :]
             causal_keys_list.append(tok_k_all[:, :, -1:, :])
             causal_values_list.append(tok_v_all[:, :, -1:, :])

@@ -27,9 +27,15 @@ WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "
 class UnifiedToolDispatcher:
     """Thread-safe dispatcher executing agentic tool calls for inference and training."""
 
-    def __init__(self, workspace_root: Optional[str] = None):
+    def __init__(
+        self,
+        workspace_root: Optional[str] = None,
+        factual_engine: Optional[Any] = None,
+        db_path: Optional[str] = None,
+    ):
         self.workspace_root = workspace_root or WORKSPACE_ROOT
-        self._fke = None
+        self._fke = factual_engine
+        self._db_path = db_path
 
     @property
     def factual_engine(self):
@@ -37,7 +43,7 @@ class UnifiedToolDispatcher:
         if self._fke is None:
             try:
                 from src.factual_knowledge_engine import FactualKnowledgeEngine
-                self._fke = FactualKnowledgeEngine()
+                self._fke = FactualKnowledgeEngine(db_path=self._db_path)
             except Exception:
                 self._fke = None
         return self._fke
@@ -192,9 +198,51 @@ class UnifiedToolDispatcher:
         except Exception as e:
             return f"[Python Error: {e}]"
 
+    def execute_kv_lookup(
+        self,
+        key: Optional[str] = None,
+        entity: Optional[str] = None,
+        attribute: Optional[str] = None,
+        query: Optional[str] = None,
+    ) -> str:
+        """Performs exact / structured lookup against the normalized kv_facts catalog."""
+        if self.factual_engine is None or not hasattr(self.factual_engine, "kv_get"):
+            if query:
+                return self.execute_factual_query(query)
+            return "[Error: Factual KV engine unavailable]"
+
+        rows = self.factual_engine.kv_get(key=key, entity=entity, attribute=attribute, limit=5)
+        if not rows and query:
+            rows = self.factual_engine.kv_get(key=query, limit=5)
+            if not rows:
+                # Parse natural phrasing "<attribute> of <entity>"
+                m_of = re.match(r"^(?:what is (?:the )?)?(.+?)\s+of\s+(.+?)[\?\.]*$", str(query).strip(), re.IGNORECASE)
+                if m_of:
+                    rows = self.factual_engine.kv_get(
+                        entity=m_of.group(2).strip(),
+                        attribute=m_of.group(1).strip(),
+                        limit=5,
+                    )
+        if not rows:
+            target = key or (f"{entity}::{attribute}" if entity and attribute else (entity or query or ""))
+            return f"[No matching KV fact found for '{target}']"
+        if len(rows) == 1:
+            return str(rows[0]["value"])
+        return json.dumps(
+            [{"key": r["key"], "entity": r["entity"], "attribute": r["attribute"], "value": r["value"]} for r in rows],
+            default=str,
+        )
+
     def execute_factual_query(self, query: str) -> str:
-        """Queries relational factual database tables or curated knowledge."""
+        """Queries relational factual database tables, normalized kv_facts, or curated knowledge."""
         q = str(query).strip()
+        # Explicitly block any mutating / DDL SQL verbs
+        if re.match(
+            r"^\s*(?:DELETE|DROP|INSERT|UPDATE|ALTER|CREATE|REPLACE|TRUNCATE|ATTACH|DETACH|PRAGMA|VACUUM)\b",
+            q,
+            re.IGNORECASE,
+        ):
+            return "[SQL Error: Only read-only SELECT/WITH queries are permitted]"
         # Direct single-statement SELECT execution (read-only enforced)
         if re.match(r"^\s*(?:SELECT|WITH)\b", q, re.IGNORECASE):
             if ";" in q.rstrip(";"):
@@ -215,6 +263,22 @@ class UnifiedToolDispatcher:
         # Semantic / keyword lookup
         q_lower = q.lower()
         if self.factual_engine is not None:
+            # 0. Direct normalized kv_facts exact match (handles instant KV imports & updates first)
+            if hasattr(self.factual_engine, "kv_get"):
+                kv_rows = self.factual_engine.kv_get(key=q, limit=3)
+                if not kv_rows:
+                    m_of = re.match(r"^(?:what is (?:the )?)?(.+?)\s+of\s+(.+?)[\?\.]*$", q, re.IGNORECASE)
+                    if m_of:
+                        kv_rows = self.factual_engine.kv_get(
+                            entity=m_of.group(2).strip(),
+                            attribute=m_of.group(1).strip(),
+                            limit=3,
+                        )
+                if kv_rows:
+                    return str(kv_rows[0]["value"]) if len(kv_rows) == 1 else json.dumps(
+                        [{"key": r["key"], "value": r["value"]} for r in kv_rows], default=str
+                    )
+
             # 1. Capital queries: "capital of France"
             m_cap = re.search(r"capital of\s+([a-zA-Z\s]+)", q_lower)
             if m_cap:
@@ -276,6 +340,29 @@ class UnifiedToolDispatcher:
 
         return f"[Factual lookup for '{q}' retrieved with zero matches]"
 
+    @staticmethod
+    def _parse_functional_args(raw_args: str) -> Optional[Dict[str, Any]]:
+        """Safely parses Python-style literal positional/keyword call arguments via AST (no eval)."""
+        try:
+            call_node = ast.parse(f"_fn({raw_args})", mode="eval").body
+            if not isinstance(call_node, ast.Call):
+                return None
+            parsed: Dict[str, Any] = {}
+            pos_vals = []
+            for arg in call_node.args:
+                pos_vals.append(ast.literal_eval(arg))
+            for kw in call_node.keywords:
+                if kw.arg is not None:
+                    parsed[kw.arg] = ast.literal_eval(kw.value)
+            if pos_vals:
+                if len(pos_vals) == 1 and not parsed:
+                    parsed["input"] = pos_vals[0]
+                else:
+                    parsed["_positional"] = pos_vals
+            return parsed if parsed else None
+        except Exception:
+            return None
+
     def dispatch_call(self, tool_name: str, arguments: Union[Dict[str, Any], str]) -> str:
         """Routes a named tool call to its handler."""
         name = str(tool_name).lower().strip()
@@ -290,12 +377,16 @@ class UnifiedToolDispatcher:
             try:
                 args = json.loads(clean_str)
             except Exception:
-                # Check keyword argument syntax: code='...', expression='...', query='...'
-                kw_match = re.match(r"^([a-zA-Z_]+)\s*=\s*['\"]?(.*?)['\"]?$", clean_str, re.DOTALL)
-                if kw_match:
-                    args = {kw_match.group(1): kw_match.group(2).rstrip("'\"")}
+                ast_args = self._parse_functional_args(args.strip())
+                if isinstance(ast_args, dict):
+                    args = ast_args
                 else:
-                    args = {"input": clean_str}
+                    # Check keyword argument syntax: code='...', expression='...', query='...'
+                    kw_match = re.match(r"^([a-zA-Z_]+)\s*=\s*['\"]?(.*?)['\"]?$", clean_str, re.DOTALL)
+                    if kw_match:
+                        args = {kw_match.group(1): kw_match.group(2).rstrip("'\"")}
+                    else:
+                        args = {"input": clean_str}
         if not isinstance(args, dict):
             args = {"input": str(args)}
 
@@ -309,8 +400,33 @@ class UnifiedToolDispatcher:
             code = args.get("code") or args.get("script") or args.get("command") or args.get("input") or ""
             return self.execute_python(str(code))
 
-        # 3. Factual & Knowledge Base
+        # 3. Direct KV Store Lookup
+        if name in ("kv_get", "kv_lookup", "get_fact"):
+            pos = args.get("_positional")
+            key = args.get("key")
+            entity = args.get("entity")
+            attribute = args.get("attribute") or args.get("attr")
+            query = args.get("query") or args.get("input")
+            if isinstance(pos, list):
+                if len(pos) >= 2:
+                    entity = entity or str(pos[0])
+                    attribute = attribute or str(pos[1])
+                elif len(pos) == 1:
+                    key = key or str(pos[0])
+            return self.execute_kv_lookup(key=key, entity=entity, attribute=attribute, query=query)
+
+        # 4. Factual & Knowledge Base (structured KV or SQL)
         if name in ("factual", "factual_db", "search", "facts", "knowledge", "sql_query", "factual_lookup", "web_search"):
+            if "key" in args or "entity" in args or "attribute" in args:
+                return self.execute_kv_lookup(
+                    key=args.get("key"),
+                    entity=args.get("entity"),
+                    attribute=args.get("attribute") or args.get("attr"),
+                    query=args.get("query") or args.get("input"),
+                )
+            pos = args.get("_positional")
+            if isinstance(pos, list) and len(pos) >= 2:
+                return self.execute_kv_lookup(entity=str(pos[0]), attribute=str(pos[1]))
             query = args.get("query") or args.get("expression") or args.get("input") or args.get("q") or ""
             return self.execute_factual_query(str(query))
 

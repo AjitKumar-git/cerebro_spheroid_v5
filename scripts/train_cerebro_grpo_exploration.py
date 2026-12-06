@@ -190,6 +190,7 @@ def load_exploration_dataset(
                         records.append({
                             "prompt": prompt or raw_input,
                             "formatted_input": raw_input,
+                            "memory_text": str(data.get("memory_text", "")).strip(),
                             "ground_truth": gt,
                             "expected_tool_call": expected_tool_call,
                             "category": category,
@@ -269,6 +270,7 @@ def compute_grpo_loss(
     clip_ratio: float = 0.20,
     kl_coef: float = 0.04,
     pad_id: int = 0,
+    memory_ids: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """
     Computes Group Relative Policy Optimization (GRPO) clipped surrogate loss
@@ -283,13 +285,23 @@ def compute_grpo_loss(
     # 1. Forward through Reference Model (no grad, AMP)
     with torch.no_grad():
         with torch.amp.autocast(device_type=amp_dev, dtype=torch.bfloat16):
-            _, ref_logits = ref_model(prompts=prompt_ids, targets=completion_ids, use_anchor_loss=False)
+            _, ref_logits = ref_model(
+                prompts=prompt_ids,
+                targets=completion_ids,
+                use_anchor_loss=False,
+                memory_ids=memory_ids,
+            )
             ref_log_probs = F.log_softmax(ref_logits.float(), dim=-1)
             ref_tok_lp = torch.gather(ref_log_probs, dim=-1, index=completion_ids.unsqueeze(-1)).squeeze(-1)  # [G, L_c]
 
     # 2. Forward through Policy Model (with grad, AMP)
     with torch.amp.autocast(device_type=amp_dev, dtype=torch.bfloat16):
-        _, policy_logits = policy_model(prompts=prompt_ids, targets=completion_ids, use_anchor_loss=False)
+        _, policy_logits = policy_model(
+            prompts=prompt_ids,
+            targets=completion_ids,
+            use_anchor_loss=False,
+            memory_ids=memory_ids,
+        )
         policy_log_probs = F.log_softmax(policy_logits.float(), dim=-1)
         policy_tok_lp = torch.gather(policy_log_probs, dim=-1, index=completion_ids.unsqueeze(-1)).squeeze(-1)  # [G, L_c]
 
@@ -418,9 +430,15 @@ def train_grpo_exploration(
             # Left-truncate so trailing <tool_response> / Answer: / status checks are preserved
             p_ids = p_ids[-max_prompt_len:]
 
-        # 2. Batched Parallel Rollout Generation
+        # 2. Batched Parallel Rollout Generation (with optional Pillar 2 sensory_kv injection)
         # Prompt tensor: [G, L_p]
         p_tensor = torch.tensor([p_ids] * group_size, dtype=torch.long, device=dev)
+        mem_text = str(sample.get("memory_text", "")).strip()
+        m_tensor = None
+        if mem_text:
+            m_ids = encode_no_special(tokenizer, mem_text)[:192]
+            if m_ids:
+                m_tensor = torch.tensor([m_ids] * group_size, dtype=torch.long, device=dev)
         amp_dev = "cuda" if dev.type == "cuda" else "cpu"
 
         policy_model.eval()
@@ -433,6 +451,8 @@ def train_grpo_exploration(
                     top_p=top_p,
                     repetition_penalty=1.15,
                     eos_token_id=eos_id,
+                    memory_ids=m_tensor,
+                    pad_id=pad_id,
                 )
 
             # Extract Spheroid concentric state & hidden representation
@@ -505,6 +525,7 @@ def train_grpo_exploration(
             clip_ratio=clip_ratio,
             kl_coef=kl_coef,
             pad_id=pad_id,
+            memory_ids=m_tensor,
         )
 
         loss.backward()

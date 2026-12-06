@@ -35,8 +35,10 @@ import sys
 import json
 import sqlite3
 import csv
+import hashlib
 import random
 import re
+from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional, Tuple, Union
 
 WORKSPACE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -748,10 +750,40 @@ class FactualKnowledgeEngine:
             );
             """)
 
+            # 18. Unified Normalized KV Facts Store (Tri-Pillar World Knowledge)
+            cur.execute("""
+            CREATE TABLE IF NOT EXISTS kv_facts (
+                fact_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                key TEXT UNIQUE NOT NULL,
+                entity TEXT NOT NULL,
+                attribute TEXT NOT NULL,
+                value TEXT NOT NULL,
+                domain TEXT NOT NULL DEFAULT 'general',
+                source TEXT NOT NULL DEFAULT 'manual',
+                fact_text TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """)
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_kv_facts_entity_attr ON kv_facts(LOWER(entity), LOWER(attribute));")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_kv_facts_domain ON kv_facts(LOWER(domain));")
+
+            cur.execute("""
+            CREATE TABLE IF NOT EXISTS kv_meta (
+                meta_key TEXT PRIMARY KEY,
+                meta_value TEXT NOT NULL
+            );
+            """)
+            cur.execute("INSERT OR IGNORE INTO kv_meta (meta_key, meta_value) VALUES ('kv_revision', '0');")
+
             conn.commit()
 
         # Seed data if tables are empty
         self._seed_default_data()
+        # Materialize canonical built-in KV catalog if kv_facts is empty
+        with self._get_connection() as conn:
+            if conn.execute("SELECT COUNT(*) FROM kv_facts;").fetchone()[0] == 0:
+                self.sync_builtin_tables_to_kv()
 
     def _seed_default_data(self):
         with self._get_connection() as conn:
@@ -965,6 +997,355 @@ class FactualKnowledgeEngine:
                 records = data if isinstance(data, list) else [data]
 
         return self.ingest_custom_records(table_name, records, primary_key=primary_key, if_exists=if_exists)
+
+    def ingest_from_parquet(
+        self,
+        table_name: str,
+        parquet_path: str,
+        primary_key: Optional[str] = None,
+        if_exists: str = "append",
+    ) -> int:
+        """Ingests records from a Parquet file into the database using PyArrow."""
+        if not os.path.exists(parquet_path):
+            raise FileNotFoundError(f"Parquet file not found: {parquet_path}")
+        import pyarrow.parquet as pq
+        table = pq.read_table(parquet_path)
+        records = table.to_pylist()
+        return self.ingest_custom_records(table_name, records, primary_key=primary_key, if_exists=if_exists)
+
+    # --------------------------------------------------------------------------
+    # UNIFIED KV STORE (PILLAR 1: INSTANT EXACT FACTS + PARQUET/JSON/CSV IMPORT)
+    # --------------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_kv_key(
+        key: Optional[str] = None,
+        entity: Optional[str] = None,
+        attribute: Optional[str] = None,
+    ) -> str:
+        """Canonical lowercase lookup key for kv_facts."""
+        if key is not None and str(key).strip():
+            raw = str(key).strip().lower()
+            raw = re.sub(r"\s+", " ", raw)
+            return raw
+        ent = re.sub(r"\s+", " ", str(entity or "").strip().lower())
+        attr = re.sub(r"\s+", " ", str(attribute or "").strip().lower())
+        if ent and attr:
+            return f"{ent}::{attr}"
+        return ent or attr
+
+    @staticmethod
+    def _format_fact_text(
+        entity: str,
+        attribute: str,
+        value: str,
+        key: str = "",
+    ) -> str:
+        """Formats a compact declarative fact string for Resonance sensory_kv injection."""
+        ent = str(entity or "").strip()
+        attr = str(attribute or "").strip()
+        val = str(value or "").strip()
+        if ent and attr:
+            return f"{ent} {attr}: {val}."
+        if ent:
+            return f"{ent}: {val}."
+        return f"{key}: {val}."
+
+    def get_kv_revision(self) -> int:
+        """Returns the monotonically increasing revision counter for kv_facts."""
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT meta_value FROM kv_meta WHERE meta_key = 'kv_revision';"
+            ).fetchone()
+            return int(row["meta_value"]) if row else 0
+
+    def upsert_kv_facts(
+        self,
+        records: List[Dict[str, Any]],
+        source: str = "manual",
+        domain: str = "general",
+    ) -> int:
+        """
+        Upserts normalized (key, value) or (entity, attribute, value) facts into kv_facts.
+        Immediately visible to FACTUAL_DB tool calls and bumps kv_revision for dense index sync.
+        """
+        if not records:
+            return 0
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        rows_to_upsert: List[Tuple[str, str, str, str, str, str, str, str, str]] = []
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            raw_val = rec.get("value")
+            if raw_val is None:
+                raw_val = rec.get("val", rec.get("answer"))
+            if raw_val is None:
+                continue
+            val = str(raw_val).strip()
+            raw_key = rec.get("key")
+            ent = str(rec.get("entity") or "").strip()
+            attr = str(rec.get("attribute") or rec.get("attr") or rec.get("relation") or "").strip()
+
+            if not ent and raw_key:
+                key_str = str(raw_key).strip()
+                if "::" in key_str:
+                    parts = key_str.split("::", 1)
+                    ent, attr = parts[0].strip(), parts[1].strip()
+                elif ":" in key_str:
+                    parts = key_str.split(":", 1)
+                    ent, attr = parts[0].strip(), parts[1].strip()
+                else:
+                    ent = key_str
+                    attr = attr or "value"
+            elif ent and not attr:
+                attr = "value"
+
+            norm_key = self._normalize_kv_key(key=raw_key, entity=ent, attribute=attr)
+            if not norm_key:
+                continue
+
+            rec_domain = str(rec.get("domain") or domain).strip() or "general"
+            rec_source = str(rec.get("source") or source).strip() or "manual"
+            fact_text = str(rec.get("fact_text") or "").strip() or self._format_fact_text(ent, attr, val, norm_key)
+            content_hash = hashlib.sha256(
+                f"{norm_key}|{ent}|{attr}|{val}|{rec_domain}|{fact_text}".encode("utf-8")
+            ).hexdigest()[:16]
+            rows_to_upsert.append((
+                norm_key, ent, attr, val, rec_domain, rec_source, fact_text, content_hash, now_iso
+            ))
+
+        if not rows_to_upsert:
+            return 0
+
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            cur.executemany(
+                """
+                INSERT INTO kv_facts (
+                    key, entity, attribute, value, domain, source, fact_text, content_hash, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    entity = excluded.entity,
+                    attribute = excluded.attribute,
+                    value = excluded.value,
+                    domain = excluded.domain,
+                    source = excluded.source,
+                    fact_text = excluded.fact_text,
+                    content_hash = excluded.content_hash,
+                    updated_at = excluded.updated_at;
+                """,
+                rows_to_upsert,
+            )
+            cur.execute(
+                """
+                INSERT INTO kv_meta (meta_key, meta_value) VALUES ('kv_revision', '1')
+                ON CONFLICT(meta_key) DO UPDATE SET meta_value = CAST(CAST(meta_value AS INTEGER) + 1 AS TEXT);
+                """
+            )
+            conn.commit()
+        return len(rows_to_upsert)
+
+    def ingest_kv_file(
+        self,
+        file_path: str,
+        source: Optional[str] = None,
+        domain: str = "imported",
+        key_col: Optional[str] = None,
+        entity_col: Optional[str] = None,
+        attribute_col: Optional[str] = None,
+        value_col: Optional[str] = None,
+    ) -> int:
+        """
+        Ingests (key, value) or (entity, attribute, value) facts from JSON, JSONL, CSV, or Parquet
+        directly into the unified kv_facts catalog.
+        """
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(f"KV file not found: {file_path}")
+
+        lower_path = file_path.lower()
+        src_name = source or os.path.basename(file_path)
+        raw_records: List[Dict[str, Any]] = []
+
+        if lower_path.endswith(".parquet"):
+            import pyarrow.parquet as pq
+            raw_records = pq.read_table(file_path).to_pylist()
+        elif lower_path.endswith(".csv"):
+            with open(file_path, "r", encoding="utf-8") as f:
+                raw_records = list(csv.DictReader(f))
+        elif lower_path.endswith(".jsonl"):
+            with open(file_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            raw_records.append(obj)
+        elif lower_path.endswith(".json"):
+            with open(file_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                # Support direct {"France capital": "Paris", ...} KV mapping
+                if "records" in data and isinstance(data["records"], list):
+                    raw_records = data["records"]
+                else:
+                    raw_records = [{"key": k, "value": v} for k, v in data.items()]
+            elif isinstance(data, list):
+                raw_records = [r for r in data if isinstance(r, dict)]
+        else:
+            raise ValueError(f"Unsupported KV file format: {file_path}")
+
+        normalized: List[Dict[str, Any]] = []
+        for r in raw_records:
+            rec = dict(r)
+            if key_col and key_col in r:
+                rec["key"] = r[key_col]
+            if entity_col and entity_col in r:
+                rec["entity"] = r[entity_col]
+            if attribute_col and attribute_col in r:
+                rec["attribute"] = r[attribute_col]
+            if value_col and value_col in r:
+                rec["value"] = r[value_col]
+            normalized.append(rec)
+
+        return self.upsert_kv_facts(normalized, source=src_name, domain=domain)
+
+    def kv_get(
+        self,
+        key: Optional[str] = None,
+        entity: Optional[str] = None,
+        attribute: Optional[str] = None,
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """
+        Fast exact and case-insensitive lookup over kv_facts.
+        Supports exact key, (entity, attribute), or entity-scoped queries.
+        """
+        lim = max(1, min(int(limit), 200))
+        with self._get_connection() as conn:
+            cur = conn.cursor()
+            if key is not None and str(key).strip():
+                norm_k = self._normalize_kv_key(key=key)
+                rows = cur.execute(
+                    "SELECT fact_id, key, entity, attribute, value, domain, source, fact_text, content_hash "
+                    "FROM kv_facts WHERE key = ? LIMIT ?;",
+                    (norm_k, lim),
+                ).fetchall()
+                if rows:
+                    return [dict(r) for r in rows]
+                # Try converting space-separated "entity attribute" to "entity::attribute" or LIKE match
+                rows = cur.execute(
+                    "SELECT fact_id, key, entity, attribute, value, domain, source, fact_text, content_hash "
+                    "FROM kv_facts WHERE LOWER(entity || ' ' || attribute) = ? OR LOWER(entity) = ? LIMIT ?;",
+                    (norm_k, norm_k, lim),
+                ).fetchall()
+                if rows:
+                    return [dict(r) for r in rows]
+
+            if entity is not None and str(entity).strip():
+                ent_l = re.sub(r"\s+", " ", str(entity).strip().lower())
+                if attribute is not None and str(attribute).strip():
+                    attr_l = re.sub(r"\s+", " ", str(attribute).strip().lower())
+                    rows = cur.execute(
+                        "SELECT fact_id, key, entity, attribute, value, domain, source, fact_text, content_hash "
+                        "FROM kv_facts WHERE LOWER(entity) = ? AND LOWER(attribute) = ? LIMIT ?;",
+                        (ent_l, attr_l, lim),
+                    ).fetchall()
+                    if not rows:
+                        rows = cur.execute(
+                            "SELECT fact_id, key, entity, attribute, value, domain, source, fact_text, content_hash "
+                            "FROM kv_facts WHERE LOWER(entity) LIKE ? AND LOWER(attribute) LIKE ? LIMIT ?;",
+                            (f"%{ent_l}%", f"%{attr_l}%", lim),
+                        ).fetchall()
+                    return [dict(r) for r in rows]
+                rows = cur.execute(
+                    "SELECT fact_id, key, entity, attribute, value, domain, source, fact_text, content_hash "
+                    "FROM kv_facts WHERE LOWER(entity) = ? LIMIT ?;",
+                    (ent_l, lim),
+                ).fetchall()
+                if not rows:
+                    rows = cur.execute(
+                        "SELECT fact_id, key, entity, attribute, value, domain, source, fact_text, content_hash "
+                        "FROM kv_facts WHERE LOWER(entity) LIKE ? LIMIT ?;",
+                        (f"%{ent_l}%", lim),
+                    ).fetchall()
+                return [dict(r) for r in rows]
+        return []
+
+    def get_all_kv_facts(self, domain: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Returns all normalized KV facts (optionally filtered by domain) ordered by fact_id."""
+        with self._get_connection() as conn:
+            if domain:
+                rows = conn.execute(
+                    "SELECT fact_id, key, entity, attribute, value, domain, source, fact_text, content_hash "
+                    "FROM kv_facts WHERE LOWER(domain) = ? ORDER BY fact_id ASC;",
+                    (str(domain).strip().lower(),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT fact_id, key, entity, attribute, value, domain, source, fact_text, content_hash "
+                    "FROM kv_facts ORDER BY fact_id ASC;"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def sync_builtin_tables_to_kv(self) -> int:
+        """Materializes canonical KV facts from the 17 built-in domain tables into kv_facts."""
+        kv_rows: List[Dict[str, Any]] = []
+
+        for r in self.query("SELECT country_name, capital, currency, currency_code, continent FROM countries_and_capitals;"):
+            c = r["country_name"]
+            kv_rows.append({"entity": c, "attribute": "capital", "value": r["capital"], "domain": "geography"})
+            curr_val = f"{r['currency']} ({r['currency_code']})" if r.get("currency_code") else str(r.get("currency") or "")
+            if curr_val:
+                kv_rows.append({"entity": c, "attribute": "currency", "value": curr_val, "domain": "geography"})
+            if r.get("continent"):
+                kv_rows.append({"entity": c, "attribute": "continent", "value": r["continent"], "domain": "geography"})
+
+        for r in self.query("SELECT name, symbol, atomic_number, atomic_mass, element_category FROM periodic_table;"):
+            el = r["name"]
+            kv_rows.append({"entity": el, "attribute": "chemical symbol", "value": r["symbol"], "domain": "chemistry"})
+            kv_rows.append({"entity": el, "attribute": "atomic number", "value": str(r["atomic_number"]), "domain": "chemistry"})
+            kv_rows.append({"entity": el, "attribute": "atomic mass", "value": f"{r['atomic_mass']} u", "domain": "chemistry"})
+
+        for r in self.query("SELECT name, symbol, value_str, unit FROM physical_constants;"):
+            val = f"{r['value_str']} {r['unit'] or ''}".strip()
+            kv_rows.append({"entity": r["name"], "attribute": "value", "value": val, "domain": "physics"})
+
+        for r in self.query("SELECT name, symbol, approx_value FROM mathematical_constants;"):
+            kv_rows.append({"entity": r["name"], "attribute": "value", "value": str(r["approx_value"]), "domain": "math"})
+
+        for r in self.query("SELECT code, name, category, description FROM http_status_codes;"):
+            kv_rows.append({
+                "entity": f"HTTP {r['code']}",
+                "attribute": "meaning",
+                "value": f"{r['name']} ({r['category']}): {r['description']}",
+                "domain": "networking",
+            })
+
+        for r in self.query("SELECT body_name, gravity_m_s2, radius_km, moons_count FROM planetary_astronomy;"):
+            b = r["body_name"]
+            kv_rows.append({"entity": b, "attribute": "surface gravity", "value": f"{r['gravity_m_s2']} m/s^2", "domain": "astronomy"})
+            kv_rows.append({"entity": b, "attribute": "radius", "value": f"{r['radius_km']} km", "domain": "astronomy"})
+            kv_rows.append({"entity": b, "attribute": "moons", "value": str(r["moons_count"]), "domain": "astronomy"})
+
+        for r in self.query("SELECT name, three_letter_code, one_letter_code, molecular_weight FROM biochemical_amino_acids;"):
+            a = r["name"]
+            kv_rows.append({"entity": a, "attribute": "amino acid code", "value": f"{r['three_letter_code']} / {r['one_letter_code']}", "domain": "biochemistry"})
+            kv_rows.append({"entity": a, "attribute": "molecular weight", "value": f"{r['molecular_weight']} g/mol", "domain": "biochemistry"})
+
+        for r in self.query("SELECT cell_line, organism, doubling_time_hr, primary_application FROM bioprocess_cell_lines;"):
+            cl = r["cell_line"]
+            kv_rows.append({"entity": cl, "attribute": "organism", "value": r["organism"], "domain": "bioprocess"})
+            kv_rows.append({"entity": cl, "attribute": "doubling time", "value": f"{r['doubling_time_hr']} hours", "domain": "bioprocess"})
+
+        for r in self.query("SELECT event_name, year_str FROM world_history_milestones;"):
+            kv_rows.append({"entity": r["event_name"], "attribute": "year", "value": str(r["year_str"]), "domain": "history"})
+
+        for r in self.query("SELECT extension, mime_type FROM mime_types;"):
+            ext = str(r["extension"])
+            ent_ext = ext if ext.startswith(".") else f".{ext}"
+            kv_rows.append({"entity": ent_ext, "attribute": "mime type", "value": r["mime_type"], "domain": "computing"})
+
+        return self.upsert_kv_facts(kv_rows, source="builtin_tables")
 
     def ingest_custom_records(
         self,
