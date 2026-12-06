@@ -1369,6 +1369,7 @@ class ElasticBucketBatcher:
         return_feedback: bool = False,
         rng: Optional[random.Random] = None,
         tail_probability: float = 0.25,
+        memory_len: int = 0,
     ):
         self.tokenizer = tokenizer
         self.data_iter = data_iterator
@@ -1377,6 +1378,7 @@ class ElasticBucketBatcher:
         self.buckets = buckets if buckets is not None else get_default_elastic_buckets(total_window)
         self.framework = framework.lower()
         self.return_feedback = return_feedback
+        self.memory_len = max(0, int(memory_len))
         self.rng = rng or random.Random(42)
         self.tail_probability = tail_probability
         self.max_queue_size = max(batch_size * 4, 128)
@@ -1418,7 +1420,7 @@ class ElasticBucketBatcher:
         """Extracts (prompt, response) from diverse dataset formats via shared extractor."""
         return extract_prompt_response_pair(row)
 
-    def _format_batch(self, b_idx: int, name: str, p_list: list, t_list: list, c_list: Optional[list] = None):
+    def _format_batch(self, b_idx: int, name: str, p_list: list, t_list: list, c_list: Optional[list] = None, m_list: Optional[list] = None):
         prompts_np = np.asarray(p_list, dtype=np.int32)
         targets_np = np.asarray(t_list, dtype=np.int32)
         feedback_np = None
@@ -1430,24 +1432,34 @@ class ElasticBucketBatcher:
                 for i, c in enumerate(c_list):
                     if c is not None:
                         feedback_np[i, 0] = c
+        memory_np = np.asarray(m_list, dtype=np.int32) if (self.memory_len > 0 and m_list is not None) else None
 
         if self.framework == "torch":
             import torch
             prompts = torch.from_numpy(prompts_np).long()
             targets = torch.from_numpy(targets_np).long()
+            out = [b_idx, name, prompts, targets]
             if feedback_np is not None:
-                return b_idx, name, prompts, targets, torch.from_numpy(feedback_np).long()
-            return b_idx, name, prompts, targets
+                out.append(torch.from_numpy(feedback_np).long())
+            if memory_np is not None:
+                out.append(torch.from_numpy(memory_np).long())
+            return tuple(out)
         if self.framework == "jax":
             import jax.numpy as jnp
             prompts = jnp.asarray(prompts_np)
             targets = jnp.asarray(targets_np)
+            out = [b_idx, name, prompts, targets]
             if feedback_np is not None:
-                return b_idx, name, prompts, targets, jnp.asarray(feedback_np)
-            return b_idx, name, prompts, targets
+                out.append(jnp.asarray(feedback_np))
+            if memory_np is not None:
+                out.append(jnp.asarray(memory_np))
+            return tuple(out)
+        out = [b_idx, name, prompts_np, targets_np]
         if feedback_np is not None:
-            return b_idx, name, prompts_np, targets_np, feedback_np
-        return b_idx, name, prompts_np, targets_np
+            out.append(feedback_np)
+        if memory_np is not None:
+            out.append(memory_np)
+        return tuple(out)
 
     def _pull_record(self) -> Any:
         if hasattr(self.data_iter, "__next__"):
@@ -1476,7 +1488,7 @@ class ElasticBucketBatcher:
                 if len(self.queues[b_idx]) >= self.batch_size:
                     name, p_len, t_len = self.buckets[b_idx]
                     batch_items = [self.queues[b_idx].popleft() for _ in range(self.batch_size)]
-                    p_list, t_list, c_list, d_list = zip(*batch_items)
+                    p_list, t_list, c_list, d_list, m_list = zip(*batch_items)
                     with self._lock:
                         for ds, p, t in zip(d_list, p_list, t_list):
                             # Attribute actual tokens, not fixed-shape padding.
@@ -1484,7 +1496,7 @@ class ElasticBucketBatcher:
                                 np.count_nonzero(np.asarray(p) != self.pad_id)
                                 + np.count_nonzero(np.asarray(t) >= 0)
                             )
-                    return self._format_batch(b_idx, name, p_list, t_list, c_list)
+                    return self._format_batch(b_idx, name, p_list, t_list, c_list, m_list if self.memory_len > 0 else None)
 
             # Pull raw records (batch-tokenize when a fast Rust tokenizer is available)
             use_fast_batch = bool(getattr(self.tokenizer, "is_fast", False) and callable(self.tokenizer))
@@ -1504,6 +1516,7 @@ class ElasticBucketBatcher:
                     continue
 
                 ds_name = row.get("_dataset", "corpus") if isinstance(row, dict) else "corpus"
+                mem_txt = (row.get("memory_text", "") or "") if (self.memory_len > 0 and isinstance(row, dict)) else ""
 
                 # Format prompt: clean prompt text without non-standard <stim> wrapping
                 try:
@@ -1528,7 +1541,7 @@ class ElasticBucketBatcher:
                     if "<tool_call>" not in r_txt and "<act>" not in r_txt:
                         if "calculator" in ds_name.lower():
                             r_txt = f"<tool_call> calc({r_txt.strip()}) </tool_call>\nAnswer: {r_txt.strip()}"
-                raw_pairs.append((q_txt, r_txt, ds_name))
+                raw_pairs.append((q_txt, r_txt, ds_name, mem_txt))
 
             if not raw_pairs and stream_ended:
                 # If stream exhausted, flush whatever bucket has the most items
@@ -1540,20 +1553,21 @@ class ElasticBucketBatcher:
                 while len(items) < self.batch_size:
                     items.append(items[0])
                 name, p_len, t_len = self.buckets[best_b]
-                p_list, t_list, c_list, d_list = zip(*items)
+                p_list, t_list, c_list, d_list, m_list = zip(*items)
                 with self._lock:
                     for ds, p, t in zip(d_list, p_list, t_list):
                         self.tokens_by_dataset[ds] += int(
                             np.count_nonzero(np.asarray(p) != self.pad_id)
                             + np.count_nonzero(np.asarray(t) >= 0)
                         )
-                return self._format_batch(best_b, name, p_list, t_list, c_list)
+                return self._format_batch(best_b, name, p_list, t_list, c_list, m_list if self.memory_len > 0 else None)
 
             # Tokenize bounded to prevent processing gigantic out-of-distribution text
             max_enc = self.total_window + 256
             q_texts = [pair[0] for pair in raw_pairs]
             r_texts = [pair[1] for pair in raw_pairs]
             d_names = [pair[2] for pair in raw_pairs]
+            m_texts = [pair[3] for pair in raw_pairs]
             tokenized_pairs = None
             if use_fast_batch and len(raw_pairs) > 1:
                 try:
@@ -1563,23 +1577,40 @@ class ElasticBucketBatcher:
                     r_ids_batch = self.tokenizer(
                         r_texts, max_length=max_enc, truncation=True, add_special_tokens=False
                     )["input_ids"]
-                    tokenized_pairs = list(zip(q_ids_batch, r_ids_batch, d_names, r_texts))
+                    if self.memory_len > 0:
+                        m_ids_batch = [
+                            self.tokenizer(mt, max_length=self.memory_len, truncation=True, add_special_tokens=False)["input_ids"]
+                            if mt else []
+                            for mt in m_texts
+                        ]
+                    else:
+                        m_ids_batch = [[] for _ in raw_pairs]
+                    tokenized_pairs = list(zip(q_ids_batch, r_ids_batch, d_names, r_texts, m_ids_batch))
                 except Exception:
                     tokenized_pairs = None
 
             if tokenized_pairs is None:
                 tokenized_pairs = []
-                for q_txt, r_txt, ds in raw_pairs:
+                for q_txt, r_txt, ds, mem_txt in raw_pairs:
                     if hasattr(self.tokenizer, "encode"):
                         q_ids = encode_no_special(self.tokenizer, q_txt, max_length=max_enc)
                         r_ids = encode_no_special(self.tokenizer, r_txt, max_length=max_enc)
+                        m_ids = encode_no_special(self.tokenizer, mem_txt, max_length=self.memory_len) if (self.memory_len > 0 and mem_txt) else []
                     else:
                         q_ids = [1] * len(q_txt.split())
                         r_ids = [1] * len(r_txt.split())
-                    tokenized_pairs.append((q_ids, r_ids, ds, r_txt))
+                        m_ids = [1] * min(self.memory_len, len(mem_txt.split())) if (self.memory_len > 0 and mem_txt) else []
+                    tokenized_pairs.append((q_ids, r_ids, ds, r_txt, m_ids))
 
             eos_id = self.tokenizer.eos_token_id if (hasattr(self.tokenizer, "eos_token_id") and self.tokenizer.eos_token_id is not None) else 2
-            for q_ids, r_ids, ds, r_txt in tokenized_pairs:
+            for q_ids, r_ids, ds, r_txt, m_ids in tokenized_pairs:
+                if self.memory_len > 0:
+                    if len(m_ids) > self.memory_len:
+                        mem_padded = m_ids[: self.memory_len]
+                    else:
+                        mem_padded = m_ids + [self.pad_id] * (self.memory_len - len(m_ids))
+                else:
+                    mem_padded = None
                 if len(r_ids) == 0 or r_ids[-1] != eos_id:
                     r_ids = r_ids + [eos_id]
 
@@ -1636,7 +1667,7 @@ class ElasticBucketBatcher:
                     chunks = [(q_padded, r_ids + [self.target_pad_id] * (bt - len(r_ids)), None)]
 
                 for chunk_prompt, r_padded, context_token in chunks:
-                    self.queues[b_idx].append((chunk_prompt, r_padded, context_token, ds))
+                    self.queues[b_idx].append((chunk_prompt, r_padded, context_token, ds, mem_padded))
 
 
 class PrefetchedBatcher:

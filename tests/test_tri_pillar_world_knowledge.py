@@ -727,3 +727,55 @@ def test_pillar3_grpo_loss_with_memory_ids_jax_and_torch(parity_pair):
     assert float(torch_model.sensory_dnn.embedding.weight.grad.norm().item()) > 0.0
     torch_model.zero_grad(set_to_none=True)
     torch_model.eval()
+
+
+def test_sft_elastic_batcher_memory_text_and_spheroid_engine(parity_pair):
+    from src.elastic_window import ElasticBucketBatcher
+    from src.jax.spheroid_optimizer import build_spheroid_train_engine
+
+    cfg, jax_params, jax_buffers, _ = parity_pair
+    tok = SimpleWordTokenizer(vocab_size=cfg.vocab_size)
+
+    rows = [
+        {"prompt": "hello world", "response": "hi there", "memory_text": "alpha beta gamma", "_dataset": "sft"},
+        {"prompt": "foo bar", "response": "baz qux", "_dataset": "sft"},
+        {"prompt": "one two", "response": "three four", "memory_text": "delta epsilon", "_dataset": "sft"},
+        {"prompt": "five six", "response": "seven eight", "memory_text": "", "_dataset": "sft"},
+    ]
+
+    # Default memory_len=0 preserves 5-tuple
+    batcher_default = ElasticBucketBatcher(
+        tok, iter(rows), batch_size=2, total_window=32,
+        buckets=[("sft_static", 16, 16)], framework="numpy", target_pad_id=-100, return_feedback=True,
+    )
+    b_def = batcher_default.next_batch()
+    assert len(b_def) == 5
+
+    # memory_len=16 returns 6-tuple with memory_ids
+    batcher_mem = ElasticBucketBatcher(
+        tok, iter(rows), batch_size=2, total_window=32,
+        buckets=[("sft_static", 16, 16)], framework="numpy", target_pad_id=-100, return_feedback=True, memory_len=16,
+    )
+    b_mem = batcher_mem.next_batch()
+    assert len(b_mem) == 6
+    _, _, q_b, r_b, fb_b, mem_b = b_mem
+    assert q_b.shape == (2, 16)
+    assert r_b.shape == (2, 16)
+    assert fb_b.shape == (2, 16)
+    assert mem_b.shape == (2, 16)
+    assert np.any(mem_b[0] != 0)
+    assert np.all(mem_b[1] == 0)
+
+    # Spheroid compute_grad_step forwards memory_ids into training_rollout
+    compute_grad_step, _ = build_spheroid_train_engine(
+        cfg, jax_buffers, pad_id=0, remat=False,
+    )
+    loss_val, grads = compute_grad_step(
+        jax_params,
+        jnp.asarray(q_b, dtype=jnp.int32),
+        jnp.asarray(r_b, dtype=jnp.int32),
+        feedback_tokens=jnp.asarray(fb_b, dtype=jnp.int32),
+        memory_ids=jnp.asarray(mem_b, dtype=jnp.int32),
+    )
+    assert np.isfinite(float(loss_val))
+    assert float(jnp.linalg.norm(grads["sensory.embedding.weight"])) > 0.0

@@ -1,15 +1,15 @@
 # Agent Work State & Activity Tracker
 
-> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-06T13:41:21.129589+05:30` | **Session**: `d916370d-d6a5-4644-89e8-472d9dbeee01`
+> **Status**: 🟡 `IN_PROGRESS` | **Last Updated**: `2026-12-06T16:34:20.181240+05:30` | **Session**: `d916370d-d6a5-4644-89e8-472d9dbeee01`
 
 ## Current / Active Objective
-**Goal**: i think 1 and 2 are better and 3 should be for tool calling and reasoning no?
+**Goal**: For v5_micro (41M) under the Tri-Pillar architecture, treat SFT as procedural skill training (reasoning, formatting, reading sensory_kv, and calling FACTUAL_DB), not encyclopedic fact memorization. A ...
 
-- **Phase**: `completed`
-- **Current Task**: Idle / Awaiting next request
+- **Phase**: `executing`
+- **Current Task**: Executed run_command: Check git status and diff
 
 ## Summary of Completed Work
-Yes — that is the right separation of concerns, especially at 41M parameters (`v5_micro`):
+Wired `memory_text` → `memory_ids` and added a local Parquet/JSONL mixer for Tri-Pillar SFT in [`training/train_v5_sft.py`](file:///home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/training/train_v5_sft.py).
 
 ## Modified Files
 - [`AGENTS.md`](AGENTS.md)
@@ -332,20 +332,21 @@ Yes — that is the right separation of concerns, especially at 41M parameters (
 - [`colab/gemma2cerebro.ipynb`](colab/gemma2cerebro.ipynb)
 - [`tests/test_security_and_audit_fixes.py`](tests/test_security_and_audit_fixes.py)
 - [`tests/test_trl_tool_sft_format.py`](tests/test_trl_tool_sft_format.py)
+- [`tests/test_tri_pillar_world_knowledge.py`](tests/test_tri_pillar_world_knowledge.py)
 
 ## Recent Actions (Last 10)
 | Time | Tool | Details |
 | :--- | :--- | :--- |
-| `13:39:32` | `run_command` | Check existing factual knowledge mechanisms in repo |
-| `13:39:31` | `read_file` | read_file |
-| `13:37:25` | `run_command` | Sweep temperature and repetition penalty in PyTorch |
-| `13:35:09` | `run_command` | Test JAX and PyTorch generation with temp=0.4 and rep=1.1 |
-| `13:33:50` | `run_command` | Test JAX and PyTorch generation with temp=0.7 and rep=1.1 |
-| `13:32:19` | `run_command` | Run standard verification test suite |
-| `13:30:06` | `run_command` | Verify JAX and PyTorch generation after fixes |
-| `13:29:22` | `edit_file` | edit_file |
-| `13:29:22` | `edit_file` | edit_file |
-| `13:29:22` | `edit_file` | edit_file |
+| `16:34:20` | `run_command` | Check git status and diff |
+| `16:33:52` | `run_command` | Run Tri-Pillar tests on CPU fp32 |
+| `16:32:36` | `manage_task` | manage_task |
+| `16:32:33` | `run_command` | Re-run new SFT memory_ids test |
+| `16:31:22` | `edit_file` | edit_file |
+| `16:31:18` | `run_command` | Run new SFT memory_ids test |
+| `16:31:07` | `edit_file` | edit_file |
+| `16:31:02` | `read_file` | read_file |
+| `16:30:56` | `run_command` | Run CLI check and pytest suite |
+| `16:28:07` | `manage_task` | manage_task |
 
 ---
 *This file is automatically maintained by `auto-work-tracker`. Other agents can parse `.agents/work_state.json` or inspect this file directly to resume or review progress.*

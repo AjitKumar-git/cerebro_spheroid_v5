@@ -204,6 +204,7 @@ def _compute_loss_and_grads(
     encephalization_alpha: float = 1.0,
     target_weights: Optional[jnp.ndarray] = None,
     mesh: Optional[Any] = None,
+    memory_ids: Optional[jnp.ndarray] = None,
 ):
     """Computes loss and gradients for SpheroidOptimizer with static teacher-forcing dispatch."""
     target_len = r_batch.shape[1]
@@ -226,6 +227,7 @@ def _compute_loss_and_grads(
             encephalization_alpha=encephalization_alpha,
             target_weights=target_weights,
             mesh=mesh,
+            memory_ids=memory_ids,
         )
 
     return jax.value_and_grad(_loss_fn, allow_int=True)(p)
@@ -585,13 +587,13 @@ def build_spheroid_train_engine(
     eff_pairs = neg_cov_pair_samples if neg_cov_pair_samples is not None else scmer_pair_samples
 
     @partial(jax.jit, static_argnames=("pure_tf", "deliberation_mode"))
-    def _compute_grad_jit(p, q_batch, r_batch, feedback_tokens, sampling_p, pure_tf: bool, deliberation_mode: str, encephalization_alpha: float = 1.0, target_weights: Optional[jnp.ndarray] = None):
+    def _compute_grad_jit(p, q_batch, r_batch, feedback_tokens, sampling_p, pure_tf: bool, deliberation_mode: str, encephalization_alpha: float = 1.0, target_weights: Optional[jnp.ndarray] = None, memory_ids: Optional[jnp.ndarray] = None):
         return _compute_loss_and_grads(
-            p, q_batch, r_batch, buffers, config, pad_id, repetition_penalty, remat, feedback_tokens, sampling_p, pure_tf, deliberation_mode=deliberation_mode, encephalization_alpha=encephalization_alpha, target_weights=target_weights
+            p, q_batch, r_batch, buffers, config, pad_id, repetition_penalty, remat, feedback_tokens, sampling_p, pure_tf, deliberation_mode=deliberation_mode, encephalization_alpha=encephalization_alpha, target_weights=target_weights, memory_ids=memory_ids
         )
 
-    def compute_grad_step(p, q_batch, r_batch, feedback_tokens=None, sampling_p=1.0, deliberation_mode=deliberation_mode, encephalization_alpha=1.0, target_weights=None):
-        return _compute_grad_jit(p, q_batch, r_batch, feedback_tokens, sampling_p, _is_pure_teacher_forcing(sampling_p, deliberation_mode), deliberation_mode, encephalization_alpha, target_weights)
+    def compute_grad_step(p, q_batch, r_batch, feedback_tokens=None, sampling_p=1.0, deliberation_mode=deliberation_mode, encephalization_alpha=1.0, target_weights=None, memory_ids=None):
+        return _compute_grad_jit(p, q_batch, r_batch, feedback_tokens, sampling_p, _is_pure_teacher_forcing(sampling_p, deliberation_mode), deliberation_mode, encephalization_alpha, target_weights, memory_ids)
 
     @jax.jit
     def apply_opt_step(p, opt_s, grads, base_lr):

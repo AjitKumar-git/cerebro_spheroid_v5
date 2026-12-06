@@ -36,6 +36,7 @@ import gc
 import json
 import math
 import os
+import random
 import signal
 import sys
 import time
@@ -148,6 +149,9 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--target_eval_loss", "--target-eval-loss", dest="target_eval_loss", type=float, default=0.60, help="Target held-out evaluation loss for convergence (default: 0.60)")
     parser.add_argument("--consistent_eval_threshold", "--consistent-eval-threshold", dest="consistent_eval_threshold", type=int, default=3, help="Consecutive evaluations required <= target-eval-loss to confirm convergence (default: 3)")
     parser.add_argument("--dataset_source", "--data-source", dest="dataset_source", type=str, default="conversational_sft", help="SFT streaming dataset mixture ('conversational_sft' for AjitKumar-Bio frontier/agentic/anti-sycophancy + DeepWeb/DeepSynth replay, or 'chat_thinking' for local offline 15k CoT)")
+    parser.add_argument("--procedural_parquet", "--procedural-parquet", dest="procedural_parquet", type=str, default=None, help="Optional local Parquet/JSONL file (e.g. world_knowledge_procedural_sft.parquet) to mix into SFT with memory_text -> memory_ids grounding")
+    parser.add_argument("--procedural_ratio", "--procedural-ratio", dest="procedural_ratio", type=float, default=0.25, help="Sampling ratio [0.0, 1.0] for --procedural_parquet rows mixed with --dataset_source")
+    parser.add_argument("--memory_len", "--memory-len", dest="memory_len", type=int, default=0, help="Fixed token length for memory_text -> memory_ids sensory_kv injection (defaults to 128 when --procedural_parquet is set)")
     parser.add_argument("--loss_window_governor", "--loss-window-governor", dest="loss_window_governor", action=argparse.BooleanOptionalAction, default=True, help="Automatically damp LR when loss climbs")
     parser.add_argument("--loss_ceiling", "--loss-ceiling", dest="loss_ceiling", type=float, default=2.50, help="Loss ceiling threshold for governor")
     parser.add_argument("--loss_floor", "--loss-floor", dest="loss_floor", type=float, default=0.40, help="Loss floor threshold for governor")
@@ -581,9 +585,9 @@ def main(args=None):
     )
 
     @jax.jit
-    def sft_single_step_fn(p, opt_s, q_batch, r_batch, cur_lr, feedback_tokens=None, sampling_p=1.0, encephalization_alpha=1.0, target_weights=None):
+    def sft_single_step_fn(p, opt_s, q_batch, r_batch, cur_lr, feedback_tokens=None, sampling_p=1.0, encephalization_alpha=1.0, target_weights=None, memory_ids=None):
         loss_val, grads = compute_grad_step(
-            p, q_batch, r_batch, feedback_tokens=feedback_tokens, sampling_p=sampling_p, deliberation_mode=args.deliberation_mode, encephalization_alpha=encephalization_alpha, target_weights=target_weights
+            p, q_batch, r_batch, feedback_tokens=feedback_tokens, sampling_p=sampling_p, deliberation_mode=args.deliberation_mode, encephalization_alpha=encephalization_alpha, target_weights=target_weights, memory_ids=memory_ids
         )
         new_p, new_opt_s = apply_opt_step(p, opt_s, grads, cur_lr)
         return new_p, new_opt_s, loss_val
@@ -594,6 +598,56 @@ def main(args=None):
     # 6. SFT Multi-Corpus Data Ingestion & Prefetching
     print(f"\n📦 Initializing Curated Reasoning & Conversational SFT Streamer (Source: {args.dataset_source})...")
     sft_data_iter = build_online_dataset_iterator(dataset_source=args.dataset_source, total_steps=args.total_steps)
+    if args.procedural_parquet:
+        if args.memory_len <= 0:
+            args.memory_len = 128
+        proc_path = os.path.abspath(args.procedural_parquet)
+        if not os.path.exists(proc_path):
+            raise FileNotFoundError(f"--procedural_parquet file not found: {proc_path}")
+        if proc_path.endswith(".jsonl") or proc_path.endswith(".json"):
+            with open(proc_path, "r", encoding="utf-8") as f:
+                proc_rows = [json.loads(line) for line in f if line.strip()]
+        else:
+            try:
+                import pyarrow.parquet as pq
+                proc_rows = pq.read_table(proc_path).to_pylist()
+            except ImportError:
+                import pandas as pd
+                proc_rows = pd.read_parquet(proc_path).to_dict(orient="records")
+        if not proc_rows:
+            raise ValueError(f"--procedural_parquet has 0 rows: {proc_path}")
+        for r in proc_rows:
+            if isinstance(r, dict) and "_dataset" not in r:
+                r["_dataset"] = "procedural_knowledge_sft"
+        proc_ratio = max(0.0, min(1.0, float(args.procedural_ratio)))
+        print(f"🧩 Mixing {len(proc_rows):,} procedural rows from {os.path.basename(proc_path)} at ratio={proc_ratio:.2f} (memory_len={args.memory_len})")
+
+        def _mixed_sft_iter(base_iter, local_rows, ratio: float, seed: int):
+            rng = random.Random(seed + 1337)
+            idx_order = list(range(len(local_rows)))
+            rng.shuffle(idx_order)
+            pos = 0
+            while True:
+                if ratio >= 1.0 or (ratio > 0.0 and rng.random() < ratio):
+                    if pos >= len(idx_order):
+                        rng.shuffle(idx_order)
+                        pos = 0
+                    yield local_rows[idx_order[pos]]
+                    pos += 1
+                else:
+                    try:
+                        yield next(base_iter)
+                    except StopIteration:
+                        if ratio <= 0.0:
+                            break
+                        if pos >= len(idx_order):
+                            rng.shuffle(idx_order)
+                            pos = 0
+                        yield local_rows[idx_order[pos]]
+                        pos += 1
+
+        sft_data_iter = _mixed_sft_iter(sft_data_iter, proc_rows, proc_ratio, args.seed)
+
     import itertools
     try:
         first_row = next(sft_data_iter)
@@ -612,6 +666,7 @@ def main(args=None):
         framework="numpy",
         target_pad_id=-100,
         return_feedback=True,
+        memory_len=args.memory_len,
     )
     prefetched_sft = PrefetchedBatcher(batcher, queue_size=16)
 
@@ -719,7 +774,7 @@ def main(args=None):
             # SFT Optimization Step with Multi-Step Gradient Accumulation & OOM Fallback
             step_executed = False
             while not step_executed:
-                prompt_b, target_b, feedback_b, weights_b = None, None, None, None
+                prompt_b, target_b, feedback_b, memory_b = None, None, None, None
                 try:
                     if args.grad_accum > 1:
                         acc_grads = None
@@ -731,14 +786,14 @@ def main(args=None):
                                 args.batch_size, lambda: _unpack_batch(prefetched_sft.get_batch())
                             )
                             if len(batch_data) == 4:
-                                prompt_b, target_b, feedback_b, weights_b = batch_data
+                                prompt_b, target_b, feedback_b, memory_b = batch_data
                             else:
                                 prompt_b, target_b, feedback_b = batch_data
-                                weights_b = None
+                                memory_b = None
                             g_loss, micro_grads = compute_grad_step(
                                 params, prompt_b, target_b, feedback_tokens=feedback_b,
                                 sampling_p=args.sampling_p, deliberation_mode=args.deliberation_mode,
-                                encephalization_alpha=enc_alpha, target_weights=weights_b,
+                                encephalization_alpha=enc_alpha, memory_ids=memory_b,
                             )
                             acc_grads = (
                                 micro_grads
@@ -755,10 +810,10 @@ def main(args=None):
                             args.batch_size, lambda: _unpack_batch(prefetched_sft.get_batch())
                         )
                         if len(batch_data) == 4:
-                            prompt_b, target_b, feedback_b, weights_b = batch_data
+                            prompt_b, target_b, feedback_b, memory_b = batch_data
                         else:
                             prompt_b, target_b, feedback_b = batch_data
-                            weights_b = None
+                            memory_b = None
                         params, opt_state, loss = sft_single_step_fn(
                             params,
                             opt_state,
@@ -768,7 +823,7 @@ def main(args=None):
                             feedback_tokens=feedback_b,
                             sampling_p=args.sampling_p,
                             encephalization_alpha=enc_alpha,
-                            target_weights=weights_b,
+                            memory_ids=memory_b,
                         )
                         loss_val = float(loss)
                         step_tokens = prompt_b.shape[0] * (prompt_b.shape[1] + target_b.shape[1])
@@ -776,7 +831,7 @@ def main(args=None):
                 except Exception as e_sft:
                     if not is_oom_error(e_sft) or args.batch_size <= 1:
                         raise
-                    failed_tup = (prompt_b, target_b, feedback_b, weights_b) if weights_b is not None else ((prompt_b, target_b, feedback_b) if prompt_b is not None else None)
+                    failed_tup = (prompt_b, target_b, feedback_b, memory_b) if memory_b is not None else ((prompt_b, target_b, feedback_b) if prompt_b is not None else None)
                     args.batch_size, args.grad_accum = oom_handler.handle_oom(
                         e_sft, step=step, failed_batch=failed_tup
                     )
