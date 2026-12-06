@@ -116,6 +116,17 @@ def apply_rope(
     return x * c + x_rot * s
 
 
+KV_CACHE_BUCKETS: Tuple[int, ...] = (64, 128, 256, 512, 1024, 2048)
+MEMORY_KV_BUCKETS: Tuple[int, ...] = (0, 64, 128, 192, 256)
+
+
+def _select_static_bucket(length: int, buckets: Optional[Tuple[int, ...]]) -> int:
+    """Rounds `length` up to the smallest static bucket boundary."""
+    if not buckets:
+        return int(length)
+    return next((int(b) for b in buckets if int(b) >= int(length) and int(b) > 0), int(length))
+
+
 def create_dct_matrix(dim: int, device: Optional[torch.device] = None, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     """Orthonormal Discrete Cosine Transform (DCT-II) matrix (Parseval energy-conserving)."""
     if device is None:
@@ -230,7 +241,8 @@ class SensoryTransformerBlock(nn.Module):
         attn_mask: Optional[torch.Tensor] = None,
         rope_cos: Optional[torch.Tensor] = None,
         rope_sin: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        return_kv: bool = False,
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]]:
         B, L, D = x.shape
         h = self.norm1(x)
         q = self.q_proj(h).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
@@ -244,7 +256,7 @@ class SensoryTransformerBlock(nn.Module):
         if attn_mask is not None:
             sdpa_mask = attn_mask
             sdpa_causal = False
-        elif is_causal:
+        elif is_causal and L > 1:
             sdpa_mask = None
             sdpa_causal = True
         else:
@@ -256,6 +268,50 @@ class SensoryTransformerBlock(nn.Module):
         ).transpose(1, 2).contiguous().view(B, L, D)
 
         x = x + self.dropout(self.out_proj(ctx))
+        x = x + self.dropout(self.swiglu(self.norm2(x)))
+        if return_kv:
+            return x, (k, v)
+        return x
+
+    def forward_cached_step(
+        self,
+        x: torch.Tensor,
+        pos_offset: Union[int, torch.Tensor],
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        cache_slot: int,
+        attn_mask: Optional[torch.Tensor] = None,
+        rope_cos: Optional[torch.Tensor] = None,
+        rope_sin: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Single-token O(T) sensory self-attention step with in-place KV cache update."""
+        B, _, D = x.shape
+        h = self.norm1(x)
+        q = self.q_proj(h).view(B, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h).view(B, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h).view(B, 1, self.num_heads, self.head_dim).transpose(1, 2)
+
+        if self.use_rope and rope_cos is not None:
+            q = apply_rope(q, rope_cos, rope_sin, offset=pos_offset, theta=self.rope_theta)
+            k = apply_rope(k, rope_cos, rope_sin, offset=pos_offset, theta=self.rope_theta)
+
+        k_cache[:, :, cache_slot : cache_slot + 1, :] = k.to(k_cache.dtype)
+        v_cache[:, :, cache_slot : cache_slot + 1, :] = v.to(v_cache.dtype)
+        k_view = k_cache[:, :, : cache_slot + 1, :]
+        v_view = v_cache[:, :, : cache_slot + 1, :]
+
+        if attn_mask is not None:
+            m_view = attn_mask[..., : cache_slot + 1]
+            scores = torch.matmul(q.to(k_view.dtype), k_view.transpose(-1, -2)) / math.sqrt(self.head_dim)
+            scores = torch.where(m_view, scores, torch.full_like(scores, -1e4))
+            attn_w = F.softmax(scores.float(), dim=-1).to(x.dtype)
+            ctx = torch.matmul(attn_w, v_view.to(x.dtype)).transpose(1, 2).contiguous().view(B, 1, D)
+        else:
+            ctx = F.scaled_dot_product_attention(
+                q.to(k_view.dtype), k_view, v_view, is_causal=False, dropout_p=0.0
+            ).transpose(1, 2).contiguous().view(B, 1, D)
+
+        x = x + self.dropout(self.out_proj(ctx.to(x.dtype)))
         x = x + self.dropout(self.swiglu(self.norm2(x)))
         return x
 
@@ -352,15 +408,16 @@ class SensoryInputDNNV5(nn.Module):
         is_causal: bool = False,
         pos_offset: Union[int, torch.Tensor] = 0,
         attn_mask: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        return_layer_kv: bool = False,
+    ) -> Union[
+        Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+        Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor]],
+    ]:
         """
         Accepts integer token IDs [B, L] or soft embedding vectors [B, D] / [B, L, D].
-        Args:
-            input_ids_or_emb: input tokens or embeddings
-            is_causal: If True, applies causal upper-triangle masking to prevent future token leakage
-        Returns:
-            flux: Contextual sensory representation [B, L, D]
-            kv: Tuple of (keys, values) shaped [B, H, L, head_dim] for cross-resonance.
+        When `return_layer_kv=True`, runs all sensory self-attention layers even when `L == 1`
+        (so BOS populates slot 0 of the sensory KV cache) and additionally returns
+        `(layer_k, layer_v)` shaped `[num_sensory_layers, B, H, L, head_dim]` with pre-rotated keys.
         """
         if input_ids_or_emb.dtype in (torch.int32, torch.int64):
             x = self.embedding(input_ids_or_emb)
@@ -395,8 +452,12 @@ class SensoryInputDNNV5(nn.Module):
         h = x + self.dropout(self.swiglu(h))
         flux = self.norm_out(h)
 
+        layer_ks: List[torch.Tensor] = []
+        layer_vs: List[torch.Tensor] = []
+        run_self_attn = (L > 1) or return_layer_kv
+
         # Contextual Inter-Token Mixing via Fused FlashAttention (SDPA)
-        if L > 1 and self.use_self_attn and self.out_self is not None:
+        if run_self_attn and self.use_self_attn and self.out_self is not None:
             h_ctx = self.ctx_norm(flux)
             q_s = self.q_self(h_ctx).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
             k_s = self.k_self(h_ctx).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
@@ -404,10 +465,13 @@ class SensoryInputDNNV5(nn.Module):
             if self.use_rope and self.rope_cos is not None:
                 q_s = apply_rope(q_s, self.rope_cos, self.rope_sin, offset=pos_offset, theta=self.rope_theta)
                 k_s = apply_rope(k_s, self.rope_cos, self.rope_sin, offset=pos_offset, theta=self.rope_theta)
+            if return_layer_kv:
+                layer_ks.append(k_s)
+                layer_vs.append(v_s)
             if attn_mask is not None:
                 sdpa_mask = attn_mask
                 sdpa_causal = False
-            elif is_causal:
+            elif is_causal and L > 1:
                 sdpa_mask = None
                 sdpa_causal = True
             else:
@@ -426,15 +490,34 @@ class SensoryInputDNNV5(nn.Module):
 
             if self.extra_layers is not None:
                 for block in self.extra_layers:
-                    flux = block(
-                        flux,
-                        is_causal=is_causal,
-                        pos_offset=pos_offset,
-                        attn_mask=attn_mask,
-                        rope_cos=self.rope_cos,
-                        rope_sin=self.rope_sin,
-                    )
+                    if return_layer_kv:
+                        flux, (k_l, v_l) = block(
+                            flux,
+                            is_causal=is_causal,
+                            pos_offset=pos_offset,
+                            attn_mask=attn_mask,
+                            rope_cos=self.rope_cos,
+                            rope_sin=self.rope_sin,
+                            return_kv=True,
+                        )
+                        layer_ks.append(k_l)
+                        layer_vs.append(v_l)
+                    else:
+                        flux = block(
+                            flux,
+                            is_causal=is_causal,
+                            pos_offset=pos_offset,
+                            attn_mask=attn_mask,
+                            rope_cos=self.rope_cos,
+                            rope_sin=self.rope_sin,
+                        )
                 flux = self.norm_out(flux)
+        elif return_layer_kv:
+            num_l = max(1, int(self.num_sensory_layers))
+            for _ in range(num_l):
+                z_kv = torch.zeros((B, self.num_heads, L, self.head_dim), device=x.device, dtype=flux.dtype)
+                layer_ks.append(z_kv)
+                layer_vs.append(z_kv)
 
         # Multi-Head KV projections: [B, L, D] -> [B, H, L, head_dim]
         k = self.k_proj(flux).view(B, L, self.num_heads, self.head_dim).transpose(1, 2)
@@ -443,6 +526,100 @@ class SensoryInputDNNV5(nn.Module):
         if is_2d:
             flux = flux.squeeze(1)
 
+        if return_layer_kv:
+            sens_layer_k = torch.stack([lk.to(flux.dtype) for lk in layer_ks], dim=0)
+            sens_layer_v = torch.stack([lv.to(flux.dtype) for lv in layer_vs], dim=0)
+            return flux, (k, v), (sens_layer_k, sens_layer_v)
+
+        return flux, (k, v)
+
+    def forward_cached_step(
+        self,
+        tok_ids: torch.Tensor,
+        pos_offset: Union[int, torch.Tensor],
+        sens_k_buf: torch.Tensor,
+        sens_v_buf: torch.Tensor,
+        cache_slot: int,
+        valid_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """
+        Single-token O(T) sensory forward pass with in-place causal KV cache updates across
+        all `num_sensory_layers` layers, mirroring JAX `_encode_sensory_cached_step` 1:1.
+
+        Args:
+            tok_ids: [B, 1] or [B] token IDs
+            pos_offset: absolute RoPE & learned position offset (`L_mem + cache_slot`)
+            sens_k_buf: pre-allocated [num_sensory_layers, B, H, sens_total_len, head_dim]
+            sens_v_buf: pre-allocated [num_sensory_layers, B, H, sens_total_len, head_dim]
+            cache_slot: integer write index into `sens_k_buf` / `sens_v_buf`
+            valid_mask: optional boolean mask [B, 1, 1, sens_total_len]
+        Returns:
+            flux: [B, 1, D]
+            kv: (k, v) each [B, H, 1, head_dim]
+        """
+        if tok_ids.dim() == 1:
+            tok_ids = tok_ids.unsqueeze(1)
+        x = self.embedding(tok_ids)  # [B, 1, D]
+        B, _, D = x.shape
+
+        max_p = self.pos_embed.num_embeddings
+        if isinstance(pos_offset, torch.Tensor) and pos_offset.dim() >= 1:
+            raw_pos = pos_offset.to(device=x.device, dtype=torch.long).unsqueeze(1)  # [B, 1]
+        else:
+            off_val = int(pos_offset.item()) if isinstance(pos_offset, torch.Tensor) else int(pos_offset)
+            raw_pos = torch.tensor([off_val], device=x.device, dtype=torch.long)  # [1]
+        pos_ids = raw_pos.clamp(0, max_p - 1)
+        in_table = (raw_pos < max_p).to(x.dtype).unsqueeze(-1)
+        pos_enc = self.pos_embed(pos_ids) * in_table
+        if pos_enc.dim() == 2:
+            pos_enc = pos_enc.unsqueeze(0)
+        x = x + pos_enc.to(x.dtype)
+
+        h = self.norm_in(x)
+        flux = self.norm_out(x + self.dropout(self.swiglu(h)))
+
+        if self.use_self_attn and self.out_self is not None:
+            h_ctx = self.ctx_norm(flux)
+            q_s = self.q_self(h_ctx).view(B, 1, self.num_heads, self.head_dim).transpose(1, 2)
+            k_s = self.k_self(h_ctx).view(B, 1, self.num_heads, self.head_dim).transpose(1, 2)
+            v_s = self.v_self(h_ctx).view(B, 1, self.num_heads, self.head_dim).transpose(1, 2)
+            if self.use_rope and self.rope_cos is not None:
+                q_s = apply_rope(q_s, self.rope_cos, self.rope_sin, offset=pos_offset, theta=self.rope_theta)
+                k_s = apply_rope(k_s, self.rope_cos, self.rope_sin, offset=pos_offset, theta=self.rope_theta)
+
+            sens_k_buf[0, :, :, cache_slot : cache_slot + 1, :] = k_s.to(sens_k_buf.dtype)
+            sens_v_buf[0, :, :, cache_slot : cache_slot + 1, :] = v_s.to(sens_v_buf.dtype)
+            k0_view = sens_k_buf[0, :, :, : cache_slot + 1, :]
+            v0_view = sens_v_buf[0, :, :, : cache_slot + 1, :]
+
+            if valid_mask is not None:
+                m_view = valid_mask[..., : cache_slot + 1]
+                scores = torch.matmul(q_s.to(k0_view.dtype), k0_view.transpose(-1, -2)) / math.sqrt(self.head_dim)
+                scores = torch.where(m_view, scores, torch.full_like(scores, -1e4))
+                attn_w = F.softmax(scores.float(), dim=-1).to(flux.dtype)
+                ctx = torch.matmul(attn_w, v0_view.to(flux.dtype)).transpose(1, 2).contiguous().view(B, 1, D)
+            else:
+                ctx = F.scaled_dot_product_attention(
+                    q_s.to(k0_view.dtype), k0_view, v0_view, is_causal=False, dropout_p=0.0
+                ).transpose(1, 2).contiguous().view(B, 1, D)
+            flux = flux + self.dropout(self.out_self(ctx.to(flux.dtype)))
+
+            if self.extra_layers is not None:
+                for idx, block in enumerate(self.extra_layers):
+                    flux = block.forward_cached_step(
+                        flux,
+                        pos_offset=pos_offset,
+                        k_cache=sens_k_buf[idx + 1],
+                        v_cache=sens_v_buf[idx + 1],
+                        cache_slot=cache_slot,
+                        attn_mask=valid_mask,
+                        rope_cos=self.rope_cos,
+                        rope_sin=self.rope_sin,
+                    )
+                flux = self.norm_out(flux)
+
+        k = self.k_proj(flux).view(B, 1, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(flux).view(B, 1, self.num_heads, self.head_dim).transpose(1, 2)
         return flux, (k, v)
 
 
@@ -1132,6 +1309,8 @@ class PremotorMotorDecoderV5(nn.Module):
         causal_kv_mask: Optional[torch.Tensor] = None,
         prompt_valid_mask: Optional[torch.Tensor] = None,
         affine_scale_override: Optional[torch.Tensor] = None,
+        keys_pre_rotated: bool = False,
+        query_position: Optional[int] = None,
     ) -> Union[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor], Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor, torch.Tensor]]:
         """
         Executes a single motor verbalization step:
@@ -1166,7 +1345,7 @@ class PremotorMotorDecoderV5(nn.Module):
         # Note: auditory_feedback (direct t-1 token embedding) detached from motor_surface
         # to eliminate direct token bypass and prevent noise compounding during autoregressive rollout.
 
-        # 2. Multi-Head Arcuate Fasciculus Cross-Resonance (with optional RoPE & Top-K Sparsity)
+        # 2. Multi-Head Arcuate Fasciculus Cross-Resonance (with optional pre-rotated static KV & Top-K Sparsity)
         if sensory_kv is not None:
             keys, values = sensory_kv  # [B, H, L_prompt, head_dim]
             prompt_len_k = keys.shape[2]
@@ -1180,9 +1359,9 @@ class PremotorMotorDecoderV5(nn.Module):
             q = self.q_proj(query_surface).view(B, self.num_heads, 1, self.head_dim)
 
             if self.use_rope:
-                q_offset = int(prompt_len_k + int(step_idx))
+                q_offset = int(prompt_len_k + int(step_idx)) if query_position is None else int(query_position)
                 q_rot = apply_rope(q, self.rope_cos, self.rope_sin, offset=q_offset, theta=self.rope_theta)
-                k_rot = apply_rope(keys, self.rope_cos, self.rope_sin, offset=0, theta=self.rope_theta)
+                k_rot = keys if keys_pre_rotated else apply_rope(keys, self.rope_cos, self.rope_sin, offset=0, theta=self.rope_theta)
             else:
                 q_rot, k_rot = q, keys
 
@@ -1870,6 +2049,7 @@ class CerebroSpheroidV5(nn.Module):
         state: torch.Tensor,
         sensory_kv: Optional[Tuple[torch.Tensor, torch.Tensor]],
         cycle: int,
+        keys_pre_rotated: bool = False,
     ) -> torch.Tensor:
         """Applies core-driven or mantle subconscious sensory inquiry and dual evidence grounding."""
         if sensory_kv is None or self.deliberation_probe is None:
@@ -1887,7 +2067,7 @@ class CerebroSpheroidV5(nn.Module):
         probe_q = self.deliberation_probe(query_vec).view(B, self.config.num_heads, 1, self.sensory_dnn.head_dim)
         if self.motor_decoder.use_rope:
             q_rot = apply_rope(probe_q, self.motor_decoder.rope_cos, self.motor_decoder.rope_sin, offset=cycle)
-            k_rot = apply_rope(keys, self.motor_decoder.rope_cos, self.motor_decoder.rope_sin, offset=0)
+            k_rot = keys if keys_pre_rotated else apply_rope(keys, self.motor_decoder.rope_cos, self.motor_decoder.rope_sin, offset=0)
         else:
             q_rot, k_rot = probe_q, keys
 
@@ -1962,6 +2142,51 @@ class CerebroSpheroidV5(nn.Module):
             converged = converged | oscillating
 
         return bool(converged.all().item()), cur_delta
+
+    @torch.no_grad()
+    def pack_sensory_memory_kv(
+        self,
+        memory_ids: torch.Tensor,
+        pad_id: int = 0,
+        memory_buckets: Optional[Tuple[int, ...]] = MEMORY_KV_BUCKETS,
+        pre_rotate: bool = True,
+    ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
+        """
+        Pre-encodes and optionally pre-rotates a Pillar 2 `memory_ids` fact pack into a
+        static-bucketed `(k_mem, v_mem)` prefix (`[B, H, L_bucket, head_dim]`) and boolean
+        `memory_valid_mask` (`[B, L_bucket]`), mirroring JAX `pack_sensory_memory_kv_jax` 1:1.
+
+        Pass the returned pair to `generate_causal_prefill(..., memory_kv=...,
+        memory_valid_mask=..., memory_keys_pre_rotated=pre_rotate)` to reuse across requests
+        without re-running `sensory_dnn` or re-rotating keys.
+        """
+        dev = self.sensory_dnn.embedding.weight.device
+        m_ids = memory_ids.to(dev)
+        if m_ids.dim() == 1:
+            m_ids = m_ids.unsqueeze(0)
+        B, Lm = m_ids.shape
+        bucket_len = _select_static_bucket(Lm, memory_buckets) if memory_buckets else Lm
+        if bucket_len > Lm:
+            pad_blk = torch.full((B, bucket_len - Lm), pad_id, dtype=m_ids.dtype, device=dev)
+            m_ids = torch.cat([m_ids, pad_blk], dim=1)
+        m_valid = m_ids != pad_id
+        safe_m = torch.where(m_valid.any(dim=1, keepdim=True), m_valid, torch.ones_like(m_valid))
+        _, (k_mem, v_mem) = self.sensory_dnn(
+            m_ids,
+            pos_offset=0,
+            is_causal=False,
+            attn_mask=safe_m.unsqueeze(1).unsqueeze(2),
+        )
+        if pre_rotate and self.motor_decoder.use_rope:
+            k_mem = apply_rope(
+                k_mem,
+                self.motor_decoder.rope_cos,
+                self.motor_decoder.rope_sin,
+                offset=0,
+                theta=self.motor_decoder.rope_theta,
+            )
+        zero_mask = m_valid[:, None, :, None].to(k_mem.dtype)
+        return (k_mem * zero_mask, v_mem * zero_mask), m_valid
 
     def _prepare_sensory_memory_prefix(
         self,
@@ -2933,15 +3158,35 @@ class CerebroSpheroidV5(nn.Module):
         memory_ids: Optional[torch.Tensor] = None,
         memory_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         memory_valid_mask: Optional[torch.Tensor] = None,
+        memory_keys_pre_rotated: bool = False,
+        kv_buckets: Optional[Tuple[int, ...]] = KV_CACHE_BUCKETS,
         pad_id: int = 0,
     ) -> torch.Tensor:
-        """Causal sequential prefill + decode matching RectifiedContiguousPretrainStreamer & JAX prefill geometry."""
+        """
+        Vectorized parallel causal prefill + static-buffer O(T) decode with 1:1 JAX parity:
+          1. Pre-allocates static Arcuate motor KV (`[B, H, total_len, head_dim]`) and
+             `num_sensory_layers` sensory KV buffers (`[L_sens, B, H, sens_total_len, head_dim]`)
+             with zero per-step `torch.cat` allocations.
+          2. Prefills the entire prompt `[B, L]` in ONE parallel causal `sensory_dnn` pass
+             (populating BOS at slot 0 + all sensory layers + pre-rotated Arcuate keys).
+          3. Supports pre-packed / pre-rotated Pillar 2 `memory_kv` prefixes
+             (`memory_keys_pre_rotated=True`) copied straight into `[:L_mem]`.
+          4. Decodes `max_new_tokens` steps using O(1) pre-rotated Arcuate KV views and O(T)
+             single-token `sensory_dnn.forward_cached_step` updates.
+        """
         self.eval()
         B, L = prompt_ids.shape
         dev = prompt_ids.device
+        dtype = self.sensory_dnn.embedding.weight.dtype
+        num_heads = self.sensory_dnn.num_heads
+        head_dim = self.sensory_dnn.head_dim
+        num_sens_layers = max(1, int(getattr(self.config, "num_sensory_layers", 1)))
+        use_rope_gen = bool(self.motor_decoder.use_rope)
         use_sync_cascade = bool(getattr(self.config, "use_sync_inward_cascade", False))
         use_adapt = (not use_sync_cascade) and self.config.use_adaptive_thinking and self.halting_gate is not None
-        cycles = thinking_cycles if thinking_cycles is not None else (self.config.thinking_cycles if use_sync_cascade else (self.config.max_thinking_cycles if use_adapt else self.config.thinking_cycles))
+        cycles = thinking_cycles if thinking_cycles is not None else (
+            self.config.thinking_cycles if use_sync_cascade else (self.config.max_thinking_cycles if use_adapt else self.config.thinking_cycles)
+        )
 
         # 0. Optional Pillar 2 sensory_kv Memory Prefix (positions 0 .. L_mem - 1)
         mem_kv, mem_valid_mask, L_mem = self._prepare_sensory_memory_prefix(
@@ -2953,18 +3198,61 @@ class CerebroSpheroidV5(nn.Module):
             memory_valid_mask=memory_valid_mask,
         )
 
-        # 1. Deliberate on [BOS] (slot L_mem) with optional prepended memory_kv
-        bos = prompt_ids[:, :1]
-        sensory_flux, sensory_kv = self.sensory_dnn(bos, pos_offset=L_mem, is_causal=True)
-        prompt_valid_mask = torch.ones((B, 1), dtype=torch.bool, device=dev)
-        if mem_kv is not None and L_mem > 0:
-            sensory_kv = (
-                torch.cat([mem_kv[0].to(sensory_kv[0].dtype), sensory_kv[0]], dim=2),
-                torch.cat([mem_kv[1].to(sensory_kv[1].dtype), sensory_kv[1]], dim=2),
-            )
-            prompt_valid_mask = torch.cat([mem_valid_mask, prompt_valid_mask], dim=1)
-        prompt_centroid = sensory_flux[:, 0, :]
+        raw_sens_len = L + max_new_tokens
+        raw_total_len = L_mem + L + max_new_tokens
+        sens_total_len = _select_static_bucket(raw_sens_len, kv_buckets)
+        total_len = _select_static_bucket(raw_total_len, kv_buckets)
 
+        # Static pre-allocated sensory & Arcuate KV buffers (zero torch.cat during decode)
+        sens_k_buf = torch.zeros((num_sens_layers, B, num_heads, sens_total_len, head_dim), dtype=dtype, device=dev)
+        sens_v_buf = torch.zeros((num_sens_layers, B, num_heads, sens_total_len, head_dim), dtype=dtype, device=dev)
+        k_buf = torch.zeros((B, num_heads, total_len, head_dim), dtype=dtype, device=dev)
+        v_buf = torch.zeros((B, num_heads, total_len, head_dim), dtype=dtype, device=dev)
+        valid_buf = torch.zeros((B, total_len), dtype=torch.bool, device=dev)
+
+        # 1. Parallel causal sensory prefill for the ENTIRE prompt [B, L] (including BOS at slot 0)
+        prompt_flux, (prompt_k, prompt_v), (sens_k_pre, sens_v_pre) = self.sensory_dnn(
+            prompt_ids,
+            pos_offset=L_mem,
+            is_causal=True,
+            return_layer_kv=True,
+        )
+        sens_k_buf[:, :, :, :L, :] = sens_k_pre.to(dtype)
+        sens_v_buf[:, :, :, :L, :] = sens_v_pre.to(dtype)
+
+        # 2. Populate static Arcuate motor KV buffers with pre-rotated keys
+        if mem_kv is not None and L_mem > 0:
+            if memory_keys_pre_rotated or not use_rope_gen:
+                mk_rot = mem_kv[0]
+            else:
+                mk_rot = apply_rope(
+                    mem_kv[0],
+                    self.motor_decoder.rope_cos,
+                    self.motor_decoder.rope_sin,
+                    offset=0,
+                    theta=self.motor_decoder.rope_theta,
+                )
+            k_buf[:, :, :L_mem, :] = mk_rot.to(dtype)
+            v_buf[:, :, :L_mem, :] = mem_kv[1].to(dtype)
+            valid_buf[:, :L_mem] = mem_valid_mask
+
+        if use_rope_gen:
+            prompt_k_rot = apply_rope(
+                prompt_k,
+                self.motor_decoder.rope_cos,
+                self.motor_decoder.rope_sin,
+                offset=L_mem,
+                theta=self.motor_decoder.rope_theta,
+            )
+        else:
+            prompt_k_rot = prompt_k
+        k_buf[:, :, L_mem : L_mem + L, :] = prompt_k_rot.to(dtype)
+        v_buf[:, :, L_mem : L_mem + L, :] = prompt_v.to(dtype)
+        valid_buf[:, L_mem : L_mem + L] = True
+
+        # 3. BOS subconscious deliberation on pre-rotated [0 .. L_mem] slice (no double-RoPE)
+        delib_kv = (k_buf[:, :, : L_mem + 1, :], v_buf[:, :, : L_mem + 1, :])
+        prompt_centroid = prompt_flux[:, 0, :]
         radial_profile = self._compute_radial_profile(dev, dtype=torch.float32)
         state = (prompt_centroid.unsqueeze(1).repeat(1, self.config.num_shells, 1).float() * radial_profile).to(prompt_centroid.dtype)
 
@@ -2974,7 +3262,7 @@ class CerebroSpheroidV5(nn.Module):
         target_scale = init_scale if getattr(self.config, "preserve_shell_norm_clamp", True) else init_scale.mean(dim=1, keepdim=True)
         prev_delta = None
         for cycle in range(cycles):
-            state = self._apply_deliberation_probe(state, sensory_kv, cycle)
+            state = self._apply_deliberation_probe(state, delib_kv, cycle, keys_pre_rotated=use_rope_gen)
             raw_next = self.volumetric_core.deliberate_step(state)
             if use_contract:
                 alpha = float(delib_decay ** cycle)
@@ -2997,18 +3285,14 @@ class CerebroSpheroidV5(nn.Module):
 
         plan = self.motor_decoder.init_plan(B, dev, persona_id=persona_id) if self.config.use_plan else None
         refractory = torch.zeros(B, self.config.vocab_size, device=dev, dtype=state.dtype)
-        prev_thought: Optional[torch.Tensor] = None
-        causal_keys_list: List[torch.Tensor] = []
-        causal_values_list: List[torch.Tensor] = []
-        causal_mask_list: List[torch.Tensor] = []
-        generated_tokens: List[torch.Tensor] = []
         tied_w = self.sensory_dnn.embedding.weight
         th_start = getattr(self.config, "think_token_id", None) or 29
         th_end = getattr(self.config, "think_end_token_id", None) or 30
         act_start = getattr(self.config, "tool_token_id", None) or getattr(self.config, "act_token_id", None) or 31
         act_end = getattr(self.config, "tool_end_token_id", None) or getattr(self.config, "act_end_token_id", None) or 32
-        mode_th = (bos.squeeze(-1) == th_start) & (bos.squeeze(-1) != th_end)
-        mode_ac = (bos.squeeze(-1) == act_start) & (bos.squeeze(-1) != act_end)
+        bos_flat = prompt_ids[:, 0]
+        mode_th = (bos_flat == th_start) & (bos_flat != th_end)
+        mode_ac = (bos_flat == act_start) & (bos_flat != act_end)
         has_tri_aff = (
             self.motor_decoder.use_tied_embeddings
             and self.motor_decoder.affine_scale is not None
@@ -3018,86 +3302,143 @@ class CerebroSpheroidV5(nn.Module):
         )
         stop_ids = tuple(int(s) for s in (stop_token_ids if stop_token_ids is not None else (eos_token_id,)) if s is not None)
         finished = torch.zeros(B, dtype=torch.bool, device=dev)
-        fb_history: Optional[torch.Tensor] = None
         use_core_coupling = bool(getattr(self.config, "use_sensory_core_coupling", False))
+        use_per_tok_eff = bool(getattr(self.config, "use_per_token_efference", False))
         rad_prof_cpl = radial_profile.to(state.dtype)
 
-        for t in range(max(0, L - 1) + max_new_tokens):
-            causal_kv = (torch.cat(causal_keys_list, dim=2), torch.cat(causal_values_list, dim=2)) if causal_keys_list else None
-            causal_kv_mask = torch.cat(causal_mask_list, dim=1) if causal_mask_list else None
+        def _compute_step_affine() -> Optional[torch.Tensor]:
+            if not has_tri_aff:
+                return None
+            head_mod = torch.where(
+                mode_th.unsqueeze(-1),
+                self.motor_decoder.affine_think.to(state.dtype).unsqueeze(0),
+                torch.where(
+                    mode_ac.unsqueeze(-1),
+                    self.motor_decoder.affine_act.to(state.dtype).unsqueeze(0),
+                    self.motor_decoder.affine_answer.to(state.dtype).unsqueeze(0),
+                ),
+            )
+            return self.motor_decoder.affine_scale.to(state.dtype).unsqueeze(0) * head_mod
+
+        # 4. Motor-state prefill warmup (t = 0 .. L - 2): zero sensory calls, zero torch.cat
+        for t in range(max(0, L - 1)):
+            active_kv_len = L_mem + t + 1
+            kv_view = (k_buf[:, :, :active_kv_len, :], v_buf[:, :, :active_kv_len, :])
+            mask_view = valid_buf[:, :active_kv_len]
+            feed_in = prompt_flux[:, t, :] if t > 0 else None
 
             step_state = state
             if use_core_coupling:
-                feed_in = prev_thought if (prev_thought is not None and t > 0) else torch.zeros_like(state[:, 0, :])
-                coupled_s = state + (0.1 * feed_in.unsqueeze(1).to(state.dtype) * rad_prof_cpl)
+                fb_vec = feed_in if feed_in is not None else torch.zeros_like(state[:, 0, :])
+                coupled_s = state + (0.1 * fb_vec.unsqueeze(1).to(state.dtype) * rad_prof_cpl)
                 step_state = self.volumetric_core.deliberate_step(coupled_s)
 
-            step_aff = None
-            if has_tri_aff:
-                head_mod = torch.where(
-                    mode_th.unsqueeze(-1),
-                    self.motor_decoder.affine_think.to(state.dtype).unsqueeze(0),
-                    torch.where(
-                        mode_ac.unsqueeze(-1),
-                        self.motor_decoder.affine_act.to(state.dtype).unsqueeze(0),
-                        self.motor_decoder.affine_answer.to(state.dtype).unsqueeze(0),
-                    ),
-                )
-                step_aff = self.motor_decoder.affine_scale.to(state.dtype).unsqueeze(0) * head_mod
-
-            logits, efference, refractory, plan = self.motor_decoder(
+            _, efference, refractory, plan = self.motor_decoder(
                 state=step_state,
-                sensory_kv=sensory_kv,
+                sensory_kv=kv_view,
                 tied_embedding_weight=tied_w,
                 plan=plan,
                 refractory_trace=refractory,
                 step_idx=t,
-                auditory_feedback=prev_thought if t > 0 else None,
+                auditory_feedback=feed_in,
                 repetition_penalty=repetition_penalty,
-                causal_kv=causal_kv,
-                causal_kv_mask=causal_kv_mask,
-                prompt_valid_mask=prompt_valid_mask,
-                affine_scale_override=step_aff,
+                prompt_valid_mask=mask_view,
+                affine_scale_override=_compute_step_affine(),
+                keys_pre_rotated=use_rope_gen,
+                query_position=L_mem + t + 1,
             )
 
-            if t < L - 1:
-                next_tok = prompt_ids[:, t + 1 : t + 2]
-            else:
-                if temperature <= 1e-4:
-                    next_tok = torch.argmax(logits, dim=-1, keepdim=True)
-                else:
-                    scaled = logits / float(temperature)
-                    if top_k > 0:
-                        v, _ = torch.topk(scaled, min(top_k, scaled.size(-1)))
-                        scaled[scaled < v[:, [-1]]] = -float("Inf")
-                    if top_p < 1.0:
-                        sorted_logits, sorted_indices = torch.sort(scaled, descending=True)
-                        cum_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
-                        to_remove = cum_probs > top_p
-                        to_remove[:, 1:] = to_remove[:, :-1].clone()
-                        to_remove[:, 0] = False
-                        scaled[to_remove.scatter(1, sorted_indices, to_remove)] = -float("Inf")
-                    next_tok = torch.multinomial(F.softmax(scaled, dim=-1), num_samples=1)
-                generated_tokens.append(next_tok)
-                flat_gen = next_tok.squeeze(-1)
-                for sid in stop_ids:
-                    finished = finished | (flat_gen == sid)
-                if finished.all():
-                    break
+            nxt_p_tok = prompt_ids[:, t + 1]
+            mode_th = (mode_th | (nxt_p_tok == th_start)) & (nxt_p_tok != th_end)
+            mode_ac = (mode_ac | (nxt_p_tok == act_start)) & (nxt_p_tok != act_end)
+            if use_per_tok_eff:
+                state = self.volumetric_core.step_efference_fast(state, efference)
 
+        if max_new_tokens <= 0:
+            return torch.empty((B, 0), dtype=torch.long, device=dev)
+
+        # 5. Pre-allocated O(T) decode loop (ONLY max_new_tokens steps, zero torch.cat)
+        prev_thought: Optional[torch.Tensor] = prompt_flux[:, L - 1, :] if L > 1 else None
+        generated_tokens: List[torch.Tensor] = []
+
+        for step_idx in range(max_new_tokens):
+            t = (L - 1) + step_idx
+            active_kv_len = L_mem + t + 1
+            kv_view = (k_buf[:, :, :active_kv_len, :], v_buf[:, :, :active_kv_len, :])
+            mask_view = valid_buf[:, :active_kv_len]
+            feed_in = prev_thought if (prev_thought is not None and t > 0) else None
+
+            step_state = state
+            if use_core_coupling:
+                fb_vec = feed_in if feed_in is not None else torch.zeros_like(state[:, 0, :])
+                coupled_s = state + (0.1 * fb_vec.unsqueeze(1).to(state.dtype) * rad_prof_cpl)
+                step_state = self.volumetric_core.deliberate_step(coupled_s)
+
+            logits, efference, refractory, plan = self.motor_decoder(
+                state=step_state,
+                sensory_kv=kv_view,
+                tied_embedding_weight=tied_w,
+                plan=plan,
+                refractory_trace=refractory,
+                step_idx=t,
+                auditory_feedback=feed_in,
+                repetition_penalty=repetition_penalty,
+                prompt_valid_mask=mask_view,
+                affine_scale_override=_compute_step_affine(),
+                keys_pre_rotated=use_rope_gen,
+                query_position=L_mem + t + 1,
+            )
+
+            if temperature <= 1e-4:
+                next_tok = torch.argmax(logits, dim=-1, keepdim=True)
+            else:
+                scaled = logits / float(temperature)
+                if top_k > 0:
+                    v, _ = torch.topk(scaled, min(top_k, scaled.size(-1)))
+                    scaled[scaled < v[:, [-1]]] = -float("Inf")
+                if top_p < 1.0:
+                    sorted_logits, sorted_indices = torch.sort(scaled, descending=True)
+                    cum_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+                    to_remove = cum_probs > top_p
+                    to_remove[:, 1:] = to_remove[:, :-1].clone()
+                    to_remove[:, 0] = False
+                    scaled[to_remove.scatter(1, sorted_indices, to_remove)] = -float("Inf")
+                next_tok = torch.multinomial(F.softmax(scaled, dim=-1), num_samples=1)
+
+            generated_tokens.append(next_tok)
             flat_tok = next_tok.squeeze(-1)
-            tok_col = flat_tok.unsqueeze(1)
-            fb_history = tok_col if fb_history is None else torch.cat([fb_history, tok_col], dim=1)
-            prev_thought_seq, (tok_k_all, tok_v_all) = self.sensory_dnn(fb_history, pos_offset=L_mem + 1, is_causal=True)
-            prev_thought = prev_thought_seq[:, -1, :]
-            causal_keys_list.append(tok_k_all[:, :, -1:, :])
-            causal_values_list.append(tok_v_all[:, :, -1:, :])
-            causal_mask_list.append(torch.ones((B, 1), dtype=torch.bool, device=dev))
+            for sid in stop_ids:
+                finished = finished | (flat_tok == sid)
+            if finished.all() or step_idx == max_new_tokens - 1:
+                break
+
+            s_slot = L + step_idx
+            kv_slot = L_mem + L + step_idx
+            tok_flux, (tk, tv) = self.sensory_dnn.forward_cached_step(
+                next_tok,
+                pos_offset=kv_slot,
+                sens_k_buf=sens_k_buf,
+                sens_v_buf=sens_v_buf,
+                cache_slot=s_slot,
+            )
+            prev_thought = tok_flux[:, 0, :]
+            if use_rope_gen:
+                tk_rot = apply_rope(
+                    tk,
+                    self.motor_decoder.rope_cos,
+                    self.motor_decoder.rope_sin,
+                    offset=kv_slot,
+                    theta=self.motor_decoder.rope_theta,
+                )
+            else:
+                tk_rot = tk
+            k_buf[:, :, kv_slot : kv_slot + 1, :] = tk_rot.to(dtype)
+            v_buf[:, :, kv_slot : kv_slot + 1, :] = tv.to(dtype)
+            valid_buf[:, kv_slot] = True
 
             mode_th = (mode_th | (flat_tok == th_start)) & (flat_tok != th_end)
             mode_ac = (mode_ac | (flat_tok == act_start)) & (flat_tok != act_end)
-
-            if getattr(self.config, "use_per_token_efference", False):
+            if use_per_tok_eff:
                 state = self.volumetric_core.step_efference_fast(state, efference)
 
         if not generated_tokens:
