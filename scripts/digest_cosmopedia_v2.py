@@ -117,7 +117,7 @@ from datasets import load_dataset
 
 # Stream directly with zero Qwen runtime overhead:
 dataset = load_dataset(
-    "AjitKumar-Bio/cosmopedia-v2-digested",
+    "AjitKumar-Bio/DeepSynth",
     split="train",
     streaming=True
 )
@@ -369,7 +369,7 @@ def digest_single_shard(
 
 
 def run_pipeline(
-    repo_id: str = "AjitKumar-Bio/cosmopedia-v2-digested",
+    repo_id: str = "AjitKumar-Bio/DeepSynth",
     source_repo: str = "HuggingFaceTB/smollm-corpus",
     total_shards: int = 104,
     shard_indices: Optional[List[int]] = None,
@@ -510,7 +510,7 @@ def run_pipeline(
 
 def main():
     parser = argparse.ArgumentParser(description="Digest Cosmopedia v2 and publish to HuggingFace Hub")
-    parser.add_argument("--repo-id", type=str, default="AjitKumar-Bio/cosmopedia-v2-digested", help="Target HuggingFace repo ID")
+    parser.add_argument("--repo-id", type=str, default="AjitKumar-Bio/DeepSynth", help="Target HuggingFace repo ID")
     parser.add_argument("--source-repo", type=str, default="HuggingFaceTB/smollm-corpus", help="Source HuggingFace repo ID")
     parser.add_argument("--total-shards", type=int, default=104, help="Total number of shards in Cosmopedia v2")
     parser.add_argument("--shard-indices", type=str, default=None, help="Comma-separated shard indices (e.g. '0,1,2')")

@@ -668,9 +668,7 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
             "AjitKumar-Bio/DeepCode",
             "AjitKumar-Bio/DeepMath",
             "AjitKumar-Bio/DeepSynth",
-            "AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k",
-            "AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft",
-            "AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy",
+            "AjitKumar-Bio/DeepSFT",
         ):
             self.assertIn(own_repo, ew_src)
         # Ensure built-in streams (after _open_hf_stream) never invoke third-party/commercial datasets

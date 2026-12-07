@@ -567,7 +567,7 @@ def build_online_dataset_iterator(
     if source == "huggingfacefw/fineweb":
         dataset_config = dataset_config or _DEFAULT_DATASET_CONFIGS["HuggingFaceFW/fineweb"]
     if source in ("dataset", "frontier", "frontier_100k", "frontier_reasoning", "frontier_sft", "ajitkumar-bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k"):
-        source = "frontier_100k"
+        source = "deepsft"
     elif source in ("deepsft", "deep_sft", "ajitkumar-bio/deepsft"):
         source = "deepsft"
     elif os.path.exists(dataset_source) or os.path.exists(os.path.join(REPO_ROOT, dataset_source)):
@@ -1010,7 +1010,7 @@ def build_online_dataset_iterator(
                                         continue
             else:
                 # 2. Remote Hugging Face Hub Streaming Pipeline
-                hf_repo = "AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k"
+                hf_repo = "AjitKumar-Bio/DeepSFT"
                 print(f"🌐 [Dataset Streamer] Streaming directly from Hugging Face Hub: {hf_repo}...")
                 hf_it: Optional[Iterator[Any]] = None
                 consecutive_errors = 0
@@ -1064,11 +1064,8 @@ def build_online_dataset_iterator(
         return _wrap_with_retrieval_injection(_chat_thinking_gen())
 
     if source == "conversational_sft":
-        # Curated AjitKumar-Bio SFT & Deep Replay Mixture (zero third-party/commercial datasets):
-        #   30% AjitKumar-Bio/DeepSFT (1.12M multi-domain coding, chat, math, reasoning dialogues)
-        #   25% AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k (reasoning, coding, math, QA, tools)
-        #   20% AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft (structured <think>, <tool_call>, direct answers)
-        #   10% AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy (grounded conversational honesty)
+        # Curated AjitKumar-Bio DeepSFT & Deep Replay Mixture (zero third-party/commercial datasets):
+        #   85% AjitKumar-Bio/DeepSFT (consolidated coding, chat, math, reasoning, agentic, tool-use & anti-sycophancy)
         #   15% DeepWeb + DeepSynth + DeepMath/DeepCode/Layman replay (anti-forgetting knowledge anchor)
         deepsft_it: Optional[Iterator[Any]] = None
         frontier_it: Optional[Iterator[Any]] = None
@@ -1120,10 +1117,7 @@ def build_online_dataset_iterator(
                 # Single-stream block-sequential mode: keeps at most ONE HF Parquet stream open at a time
                 # to prevent concurrent Arrow/Parquet row-group buffers from exhausting host RAM/swap.
                 schedule = [
-                    ("cerebro_deepsft", 60, lambda: _open_hf_stream("AjitKumar-Bio/DeepSFT", rank=rank, world_size=world_size, shuffle_buffer=32)),
-                    ("cerebro_frontier_100k", 50, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k", rank=rank, world_size=world_size, shuffle_buffer=32)),
-                    ("cerebro_agentic_sft", 40, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft", rank=rank, world_size=world_size, shuffle_buffer=32)),
-                    ("cerebro_anti_sycophancy", 20, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy", rank=rank, world_size=world_size, shuffle_buffer=32)),
+                    ("cerebro_deepsft", 170, lambda: _open_hf_stream("AjitKumar-Bio/DeepSFT", rank=rank, world_size=world_size, shuffle_buffer=32)),
                     ("deepweb_replay", 10, lambda: _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=16)),
                     ("deepsynth_replay", 10, lambda: _open_hf_stream("AjitKumar-Bio/DeepSynth", None, rank=rank, world_size=world_size, shuffle_buffer=16)),
                     ("deepmath_replay", 5, lambda: _open_hf_stream("AjitKumar-Bio/DeepMath", None, rank=rank, world_size=world_size, shuffle_buffer=16)),
@@ -1162,8 +1156,8 @@ def build_online_dataset_iterator(
             while True:
                 mod20 = turn % 20
                 try:
-                    if mod20 in (0, 3, 6, 9, 12, 15):
-                        # 30% DeepSFT (1.12M multi-domain coding, chat, math, reasoning)
+                    if mod20 not in (8, 16, 19):
+                        # 85% DeepSFT (consolidated coding, chat, math, reasoning, agentic, tools & anti-sycophancy)
                         row, deepsft_it = _next_or_reopen(
                             deepsft_it,
                             lambda: _open_hf_stream(
@@ -1174,45 +1168,6 @@ def build_online_dataset_iterator(
                             ),
                         )
                         ds_tag = "cerebro_deepsft"
-
-                    elif mod20 in (1, 5, 10, 14, 18):
-                        # 25% Frontier Reasoning, QA, Coding & Tools
-                        row, frontier_it = _next_or_reopen(
-                            frontier_it,
-                            lambda: _open_hf_stream(
-                                "AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k",
-                                rank=rank,
-                                world_size=world_size,
-                                shuffle_buffer=1000,
-                            ),
-                        )
-                        ds_tag = "cerebro_frontier_100k"
-
-                    elif mod20 in (2, 7, 13, 17):
-                        # 20% Agentic SFT (structured deliberation, tool calls, answers)
-                        row, agentic_it = _next_or_reopen(
-                            agentic_it,
-                            lambda: _open_hf_stream(
-                                "AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft",
-                                rank=rank,
-                                world_size=world_size,
-                                shuffle_buffer=1000,
-                            ),
-                        )
-                        ds_tag = "cerebro_agentic_sft"
-
-                    elif mod20 in (4, 11):
-                        # 10% Anti-Sycophancy & Grounded Dialogue Alignment
-                        row, antisyc_it = _next_or_reopen(
-                            antisyc_it,
-                            lambda: _open_hf_stream(
-                                "AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy",
-                                rank=rank,
-                                world_size=world_size,
-                                shuffle_buffer=512,
-                            ),
-                        )
-                        ds_tag = "cerebro_anti_sycophancy"
 
                     elif mod20 == 8:
                         row, deepweb_it = _next_or_reopen(
@@ -1329,26 +1284,11 @@ def build_online_dataset_iterator(
                             deepcode_it, lambda: _open_hf_stream("AjitKumar-Bio/DeepCode", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
                         )
                         ds_tag = "deepcode"
-                    elif mod10 < 3:
+                    else:
                         row, deepsft_it = _next_or_reopen(
                             deepsft_it, lambda: _open_hf_stream("AjitKumar-Bio/DeepSFT", rank=rank, world_size=world_size, shuffle_buffer=1000)
                         )
                         ds_tag = "cerebro_deepsft"
-                    elif mod10 < 6:
-                        row, agentic_it = _next_or_reopen(
-                            agentic_it, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft", rank=rank, world_size=world_size, shuffle_buffer=1000)
-                        )
-                        ds_tag = "cerebro_agentic_sft"
-                    elif mod10 < 8:
-                        row, frontier_it = _next_or_reopen(
-                            frontier_it, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k", rank=rank, world_size=world_size, shuffle_buffer=1000)
-                        )
-                        ds_tag = "cerebro_frontier_100k"
-                    else:
-                        row, antisyc_it = _next_or_reopen(
-                            antisyc_it, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy", rank=rank, world_size=world_size, shuffle_buffer=512)
-                        )
-                        ds_tag = "cerebro_anti_sycophancy"
 
                     consecutive_errors = 0
                     if _should_skip_train_row(row, ds_tag):
@@ -2110,8 +2050,8 @@ def build_canonical_eval_split(
             True,
         ),
         (
-            "Agentic & Dialogue Validation (AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft)",
-            lambda: _open_deep_eval("AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft", "validation", seed=999995),
+            "Agentic & Dialogue Validation (AjitKumar-Bio/DeepSFT)",
+            lambda: _open_deep_eval("AjitKumar-Bio/DeepSFT", "validation", seed=999995),
             "smoltalk",
             0.0,
             False,
