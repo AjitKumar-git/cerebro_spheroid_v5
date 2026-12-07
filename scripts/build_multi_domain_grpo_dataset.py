@@ -38,7 +38,7 @@ import math
 import os
 import random
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if WORKSPACE_ROOT not in sys.path:
@@ -244,12 +244,133 @@ _CODE_SYNTHESIS_BANK = [
             "assert longest_unique_substring('') == 0",
         ],
     ),
+    (
+        1,
+        "Write a Python function `clamp_values(nums, lo, hi)` that returns a new list where each element `x` in `nums` is clamped to `[lo, hi]`.",
+        [
+            "assert clamp_values([-5, 0, 5, 12], 0, 10) == [0, 0, 5, 10]",
+            "assert clamp_values([3, 4], 1, 5) == [3, 4]",
+            "assert clamp_values([], 0, 1) == []",
+        ],
+    ),
+    (
+        1,
+        "Write a Python function `word_frequencies(text)` that returns a dict mapping each lowercase alphabetic word in `text` to its occurrence count.",
+        [
+            "assert word_frequencies('Go go GO!') == {'go': 3}",
+            "assert word_frequencies('a b a') == {'a': 2, 'b': 1}",
+            "assert word_frequencies('') == {}",
+        ],
+    ),
+    (
+        2,
+        "Write a Python function `rotate_right(items, k)` that returns a new list rotated right by `k` positions (handling `k >= len(items)` and empty lists).",
+        [
+            "assert rotate_right([1, 2, 3, 4, 5], 2) == [4, 5, 1, 2, 3]",
+            "assert rotate_right([1, 2, 3], 6) == [1, 2, 3]",
+            "assert rotate_right([], 3) == []",
+        ],
+    ),
+    (
+        2,
+        "Write a Python function `group_anagrams(words)` that groups strings that are anagrams of each other, returning a sorted list of sorted lowercase groups.",
+        [
+            "assert group_anagrams(['eat', 'tea', 'tan', 'ate', 'nat', 'bat']) == [['ate', 'eat', 'tea'], ['bat'], ['nat', 'tan']]",
+            "assert group_anagrams([]) == []",
+            "assert group_anagrams(['a']) == [['a']]",
+        ],
+    ),
+    (
+        3,
+        "Write a Python function `max_subarray_sum(nums)` that returns the maximum sum of a contiguous non-empty subarray of `nums` (Kadane's algorithm).",
+        [
+            "assert max_subarray_sum([-2, 1, -3, 4, -1, 2, 1, -5, 4]) == 6",
+            "assert max_subarray_sum([-5, -2, -8]) == -2",
+            "assert max_subarray_sum([7]) == 7",
+        ],
+    ),
+    (
+        3,
+        "Write a Python function `min_coins(coins, amount)` that returns the minimum number of coins from `coins` needed to make `amount`, or `-1` if impossible.",
+        [
+            "assert min_coins([1, 2, 5], 11) == 3",
+            "assert min_coins([2], 3) == -1",
+            "assert min_coins([1, 3, 4], 6) == 2",
+            "assert min_coins([5], 0) == 0",
+        ],
+    ),
 ]
 
 
+def _gen_parameterized_code_synthesis(rng: random.Random, difficulty: int) -> Tuple[int, str, List[str]]:
+    """Generates non-repeating parameterized Python synthesis tasks with randomized parameters and tests."""
+    if difficulty == 1:
+        k = rng.randint(3, 9)
+        m = rng.randint(2, 5)
+        fn = f"sum_divisible_by_{k}_times_{m}"
+        t1 = [rng.randint(-15, 25) for _ in range(7)]
+        t2 = [k * i for i in range(1, 5)]
+        ans1 = sum(x * m for x in t1 if x % k == 0)
+        ans2 = sum(x * m for x in t2 if x % k == 0)
+        desc = (
+            f"Write a Python function `{fn}(nums)` that finds every integer in `nums` divisible by {k}, "
+            f"multiplies each by {m}, and returns their sum."
+        )
+        tests = [
+            f"assert {fn}({t1!r}) == {ans1}",
+            f"assert {fn}({t2!r}) == {ans2}",
+            f"assert {fn}([]) == 0",
+        ]
+        return 1, desc, tests
+    elif difficulty == 2:
+        win = rng.randint(2, 4)
+        fn = f"sliding_window_max_{win}"
+        arr1 = [rng.randint(-10, 20) for _ in range(win + 4)]
+        arr2 = [rng.randint(1, 9) for _ in range(win)]
+        out1 = [max(arr1[i : i + win]) for i in range(len(arr1) - win + 1)]
+        out2 = [max(arr2)]
+        desc = (
+            f"Write a Python function `{fn}(nums)` that returns a list of maximum values for every contiguous "
+            f"window of length {win} in `nums` (returning `[]` if `len(nums) < {win}`)."
+        )
+        tests = [
+            f"assert {fn}({arr1!r}) == {out1!r}",
+            f"assert {fn}({arr2!r}) == {out2!r}",
+            f"assert {fn}([1]) == []",
+        ]
+        return 2, desc, tests
+    else:
+        shift = rng.randint(1, 13)
+        fn = f"caesar_shift_{shift}"
+        sample_in = rng.choice(["Hello, World!", "Cerebro V5!", "Quick Fox 42"])
+        def _shift_str(s: str) -> str:
+            out = []
+            for ch in s:
+                if "a" <= ch <= "z":
+                    out.append(chr((ord(ch) - ord("a") + shift) % 26 + ord("a")))
+                elif "A" <= ch <= "Z":
+                    out.append(chr((ord(ch) - ord("A") + shift) % 26 + ord("A")))
+                else:
+                    out.append(ch)
+            return "".join(out)
+        desc = (
+            f"Write a Python function `{fn}(text)` that shifts every ASCII English letter in `text` forward by "
+            f"{shift} positions (wrapping around Z->A / z->a) while preserving case and leaving non-letters unchanged."
+        )
+        tests = [
+            f"assert {fn}({sample_in!r}) == {_shift_str(sample_in)!r}",
+            f"assert {fn}('xyzXYZ') == {_shift_str('xyzXYZ')!r}",
+            f"assert {fn}('') == ''",
+        ]
+        return 3, desc, tests
+
+
 def _gen_code_synthesis(rng: random.Random, idx: int, difficulty: int) -> Dict[str, Any]:
-    pool = [item for item in _CODE_SYNTHESIS_BANK if item[0] == difficulty] or _CODE_SYNTHESIS_BANK
-    diff, desc, tests = rng.choice(pool)
+    if rng.random() < 0.45:
+        diff, desc, tests = _gen_parameterized_code_synthesis(rng, difficulty)
+    else:
+        pool = [item for item in _CODE_SYNTHESIS_BANK if item[0] == difficulty] or _CODE_SYNTHESIS_BANK
+        diff, desc, tests = rng.choice(pool)
     prompt = f"{desc} Put your final implementation in a ```python ... ``` code block."
     return {
         "id": f"md_codesyn_{idx:05d}",
@@ -306,6 +427,91 @@ _CODE_DEBUG_BANK = [
             "assert second_largest([7, 7, 7]) is None",
             "assert second_largest([10]) is None",
             "assert second_largest([-1, -5, -2]) == -2",
+        ],
+    ),
+    (
+        1,
+        "def average(nums):\n    return sum(nums) / len(nums)",
+        "Fix `average(nums)` so it returns `0.0` instead of crashing when `nums` is empty.",
+        [
+            "assert average([2, 4, 6]) == 4.0",
+            "assert average([]) == 0.0",
+            "assert average([-2, 2]) == 0.0",
+        ],
+    ),
+    (
+        1,
+        "def count_above(nums, threshold):\n    c = 0\n    for x in nums:\n        if x >= threshold:\n            c += 1\n    return c",
+        "Fix `count_above(nums, threshold)` so it counts elements STRICTLY greater than `threshold`.",
+        [
+            "assert count_above([1, 5, 6, 5, 10], 5) == 2",
+            "assert count_above([5, 5], 5) == 0",
+            "assert count_above([], 0) == 0",
+        ],
+    ),
+    (
+        1,
+        "def append_item(x, bucket=[]):\n    bucket.append(x)\n    return bucket",
+        "Fix the mutable default argument bug in `append_item(x, bucket=None)` so separate calls do not share state.",
+        [
+            "assert append_item(1) == [1]",
+            "assert append_item(2) == [2]",
+            "assert append_item(3, [0]) == [0, 3]",
+        ],
+    ),
+    (
+        2,
+        "def fib(n):\n    if n <= 1:\n        return 1\n    a, b = 1, 1\n    for _ in range(n - 1):\n        a, b = b, a + b\n    return b",
+        "Fix `fib(n)` so `fib(0) == 0`, `fib(1) == 1`, `fib(2) == 1`, `fib(6) == 8`.",
+        [
+            "assert fib(0) == 0",
+            "assert fib(1) == 1",
+            "assert fib(2) == 1",
+            "assert fib(6) == 8",
+            "assert fib(10) == 55",
+        ],
+    ),
+    (
+        2,
+        "def chunk_list(items, size):\n    return [items[i:i+size] for i in range(0, len(items) - size, size)]",
+        "Fix `chunk_list(items, size)` so it includes the final chunk and handles lists shorter than `size` or empty lists.",
+        [
+            "assert chunk_list([1, 2, 3, 4, 5], 2) == [[1, 2], [3, 4], [5]]",
+            "assert chunk_list([1, 2], 5) == [[1, 2]]",
+            "assert chunk_list([], 3) == []",
+        ],
+    ),
+    (
+        3,
+        "def merge_sorted(a, b):\n    i = j = 0\n    out = []\n    while i < len(a) and j < len(b):\n        if a[i] < b[j]:\n            out.append(a[i]); i += 1\n        else:\n            out.append(b[j]); j += 1\n    return out",
+        "Fix `merge_sorted(a, b)` so remaining tail elements from both sorted lists are preserved.",
+        [
+            "assert merge_sorted([1, 3, 5], [2, 4, 6, 7]) == [1, 2, 3, 4, 5, 6, 7]",
+            "assert merge_sorted([], [1, 2]) == [1, 2]",
+            "assert merge_sorted([1, 2], []) == [1, 2]",
+        ],
+    ),
+    (
+        3,
+        "def is_prime(n):\n    if n < 2:\n        return False\n    for d in range(2, int(n ** 0.5)):\n        if n % d == 0:\n            return False\n    return True",
+        "Fix the off-by-one upper bound in `is_prime(n)` so perfect squares of primes (like 4, 9, 25, 49) return False.",
+        [
+            "assert is_prime(2) is True",
+            "assert is_prime(4) is False",
+            "assert is_prime(9) is False",
+            "assert is_prime(25) is False",
+            "assert is_prime(29) is True",
+        ],
+    ),
+    (
+        3,
+        "def longest_common_prefix(strs):\n    if not strs:\n        return ''\n    pref = strs[0]\n    for s in strs[1:]:\n        while not s.startswith(pref):\n            pref = pref[:-1]\n        return pref",
+        "Fix `longest_common_prefix(strs)` so it checks ALL strings in `strs` rather than returning after the second string.",
+        [
+            "assert longest_common_prefix(['flower', 'flow', 'flight']) == 'fl'",
+            "assert longest_common_prefix(['dog', 'racecar', 'car']) == ''",
+            "assert longest_common_prefix(['alone']) == 'alone'",
+            "assert longest_common_prefix([]) == ''",
         ],
     ),
 ]
@@ -419,26 +625,48 @@ def _gen_logical_deduction(rng: random.Random, idx: int, difficulty: int) -> Dic
         )
         gt = target
     else:
-        # Knights (always tell truth) and Knaves (always lie)
+        # Knights (always tell truth) and Knaves (always lie) — balanced 50/50 Knight vs Knave targets
         a, b = rng.sample(_NAMES, 2)
-        case = rng.choice(("same_type", "at_least_one_knave"))
-        if case == "same_type":
-            # A says: "We are both Knaves." -> A cannot be Knight (contradiction), so A is Knave, meaning statement is false -> B must be Knight!
+        case = rng.choice(("both_knaves_ask_b", "or_knight_ask_b", "both_knaves_ask_a", "same_type_different_claim"))
+        if case == "both_knaves_ask_b":
+            # A says: "Both A and B are Knaves." -> A cannot be Knight (contradiction), so A is Knave -> statement is false -> B must be Knight!
             prompt = (
                 f"On an island, Knights always tell the truth and Knaves always lie. "
                 f"{a} says: 'Both {a} and {b} are Knaves.' What is {b} (Knight or Knave)?"
             )
             gt = "Knight"
             distractors = ["Knave"]
-        else:
-            # A says: "I am a Knave or B is a Knight."
-            # If A is Knave, "I am a Knave" is true -> contradiction! So A must be Knight; since "I am a Knave" is false, B must be Knight!
+        elif case == "or_knight_ask_b":
+            # A says: "Either I am a Knave, or B is a Knight." -> A must be Knight -> B must be Knight!
             prompt = (
                 f"On an island, Knights always tell the truth and Knaves always lie. "
                 f"{a} says: 'Either I am a Knave, or {b} is a Knight.' What is {b} (Knight or Knave)?"
             )
             gt = "Knight"
             distractors = ["Knave"]
+        elif case == "both_knaves_ask_a":
+            # A says: "Both A and B are Knaves." -> A cannot be Knight (would contradict truth-telling), so A must be a Knave!
+            prompt = (
+                f"On an island, Knights always tell the truth and Knaves always lie. "
+                f"{a} says: 'Both {a} and {b} are Knaves.' What is {a} (Knight or Knave)?"
+            )
+            gt = "Knave"
+            distractors = ["Knight"]
+        else:
+            # A says: "I am a Knight and B is a Knave." AND B says: "A is a Knave."
+            # Wait—check consistency:
+            # If A is Knight -> A's statement true -> B is Knave -> B's statement ("A is a Knave") is false (consistent!).
+            # If A is Knave -> A's statement false (true regardless of B), and B's statement ("A is a Knave") is true -> B is Knight!
+            # Instead use a uniquely determined Knave puzzle:
+            # A says: "I am a Knave or B is a Knave."
+            # If A is Knave -> "I am a Knave" is true -> contradiction! So A MUST be Knight.
+            # Since A is Knight, "I am a Knave" is false, so "B is a Knave" MUST be true -> B is Knave!
+            prompt = (
+                f"On an island, Knights always tell the truth and Knaves always lie. "
+                f"{a} says: 'Either I am a Knave, or {b} is a Knave.' What is {b} (Knight or Knave)?"
+            )
+            gt = "Knave"
+            distractors = ["Knight"]
 
     return {
         "id": f"md_logic_{idx:05d}",

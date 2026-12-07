@@ -157,6 +157,12 @@ class AutoTuner:
         candidates: Optional[List[Dict[str, Any]]] = None,
         force_tune: bool = False,
         fast: Optional[bool] = None,
+        num_devices: Optional[int] = None,
+        require_remat: bool = False,
+        worst_case_seq_len: Optional[int] = None,
+        model_config: Optional[Any] = None,
+        config_overrides: Optional[Dict[str, Any]] = None,
+        split_by: str = "auto",
     ) -> Dict[str, Any]:
         """
         Executes auto-tuning ONLY when a new architecture or unknown accelerator
@@ -165,16 +171,33 @@ class AutoTuner:
         arch_info = extract_architecture_signature(
             architecture, seq_len=seq_len, prompt_len=prompt_len
         )
+        eff_model_cfg = model_config if model_config is not None else (
+            architecture if not isinstance(architecture, str) else None
+        )
         hw = self.hardware_info if self.hardware_info is not None else self.get_hardware_info_fn()
         sig = hw["hardware_signature"]
+        eff_devs = int(num_devices) if num_devices and num_devices > 0 else int(hw.get("device_count", 1))
+        is_tpu = hw.get("is_tpu", False)
+        raw_split = str(split_by or "auto").lower()
+        eff_split_by = (
+            "shells"
+            if (raw_split == "auto" and is_tpu and eff_devs > 1)
+            else ("none" if raw_split == "auto" else raw_split)
+        )
 
         cache_sig = build_cache_signature(
             hardware_sig=sig,
             seq_len=seq_len,
             prompt_len=prompt_len,
             max_batch_size=max_batch_size,
+            num_devices=eff_devs,
+            require_remat=require_remat,
+            worst_case_seq_len=worst_case_seq_len,
             dtype=dtype,
             tune_objective=self.objective.value,
+            model_config=eff_model_cfg,
+            config_overrides=config_overrides,
+            split_by=eff_split_by,
         )
 
         is_new = force_tune or self.architecture_detector.is_new_architecture(
@@ -188,23 +211,28 @@ class AutoTuner:
 
         if not is_new and self.use_cached_config:
             cached = self.cache_manager.load(arch_info.architecture_name, cache_sig)
-            if cached is None and cache_sig != sig and max_batch_size is None:
+            if cached is None and cache_sig != sig and max_batch_size is None and eff_devs == 1:
                 cached = self.cache_manager.load(arch_info.architecture_name, sig)
 
             if cached and cached.get("tok_per_sec", 0) > 0:
-                if self.verbose:
-                    print("=" * 80)
-                    print(
-                        f"⚡ [AutoTuner] Architecture [{arch_info.architecture_name}] already verified on [{cache_sig}]."
-                    )
-                    print(f"   • Batch Size   : {cached['batch_size']}")
-                    print(f"   • Remat Scan   : {cached['remat']}")
-                    print(f"   • Peak Speed   : {cached.get('tok_per_sec', 0):,.0f} tok/s")
-                    print(
-                        f"⏩ Skipping micro-benchmarks and adopting verified parameters!\n"
-                        + "=" * 80
-                    )
-                return cached
+                if (
+                    cached.get("num_devices", 1) == eff_devs
+                    and (not require_remat or cached.get("remat", False))
+                    and (cached.get("split_by") is None or str(cached.get("split_by")).lower() == eff_split_by)
+                ):
+                    if self.verbose:
+                        print("=" * 80)
+                        print(
+                            f"⚡ [AutoTuner] Architecture [{arch_info.architecture_name}] already verified on [{cache_sig}]."
+                        )
+                        print(f"   • Batch Size   : {cached['batch_size']}")
+                        print(f"   • Remat Scan   : {cached['remat']}")
+                        print(f"   • Peak Speed   : {cached.get('tok_per_sec', 0):,.0f} tok/s")
+                        print(
+                            f"⏩ Skipping micro-benchmarks and adopting verified parameters!\n"
+                            + "=" * 80
+                        )
+                    return cached
 
         if self.verbose:
             print(f"🔍 [AutoTuner] New architecture or altered configuration detected: [{arch_info.architecture_name}]")
@@ -222,6 +250,12 @@ class AutoTuner:
             max_batch_size=max_batch_size,
             benchmark_fn=benchmark_fn,
             fast=self.fast if fast is None else fast,
+            worst_case_seq_len=worst_case_seq_len,
+            model_config=eff_model_cfg,
+            config_overrides=config_overrides,
+            num_devices=eff_devs,
+            require_remat=require_remat,
+            split_by=eff_split_by,
         )
 
     def _tune_bisection(
@@ -347,6 +381,15 @@ class AutoTuner:
 
         if res_anchor.get("status") == "PASS":
             best_pass_idx = mid
+            # For non-monotonic objectives (steps/s, loss_reduction/s, balanced), smaller batches
+            # below the median anchor can outperform larger ones—probe lower bracket too.
+            if obj_name != TuneObjective.TOKENS_PER_SEC.value and mid > low:
+                lower_mid = (low + mid) // 2
+                if lower_mid < mid:
+                    eval_batch(unique_batches[lower_mid])
+                if low < lower_mid:
+                    eval_batch(unique_batches[low])
+
             # Probe highest candidate to find upper bound
             res_high = eval_batch(unique_batches[high])
             if res_high.get("status") == "PASS":
@@ -525,17 +568,40 @@ class AutoTuner:
             cfg_obj = cfg.get("tune_objective")
             if cfg_obj is not None and cfg_obj != obj_name:
                 return False
+            cfg_split = cfg.get("split_by")
+            if cfg_split is not None and str(cfg_split).lower() != eff_split_by:
+                return False
             if worst_case_seq_len and worst_case_seq_len > seq_len:
+                def _cfg_attr(name: str, default_val: int) -> int:
+                    if model_config is not None:
+                        val = getattr(model_config, name, None)
+                        if val is None and isinstance(model_config, dict):
+                            val = model_config.get(name)
+                        if val is not None:
+                            return int(val)
+                    if config_overrides and name in config_overrides and config_overrides[name] is not None:
+                        return int(config_overrides[name])
+                    return default_val
+
+                eff_surface_dim = _cfg_attr("surface_dim", _cfg_attr("hidden_dim", 768))
+                eff_vocab = _cfg_attr("vocab_size", 32000)
+                dt_l = str(dtype).lower()
+                eff_bpt = 4 if ("32" in dt_l or "fp32" in dt_l) else 2
+                est_params = (eff_vocab * eff_surface_dim) + (num_shells_cfg * 4 * eff_surface_dim * eff_surface_dim) + (eff_surface_dim * eff_vocab)
+                est_param_bytes = int(est_params * eff_bpt)
+
                 est = estimate_peak_hbm(
-                    param_bytes=212_000_000,
+                    param_bytes=est_param_bytes,
                     batch_size=cfg["batch_size"],
                     seq_len=worst_case_seq_len,
                     prompt_len=prompt_len,
                     num_shells=num_shells_cfg,
+                    surface_dim=eff_surface_dim,
                     remat=cfg.get("remat", True),
+                    bytes_per_tok=eff_bpt,
                     total_memory_bytes=hw.get("total_memory_bytes"),
                     num_devices=eff_devs,
-                    vocab_size=getattr(model_config, "vocab_size", 32000),
+                    vocab_size=eff_vocab,
                     split_by=eff_split_by,
                     shell_splits=eff_shell_splits,
                 )

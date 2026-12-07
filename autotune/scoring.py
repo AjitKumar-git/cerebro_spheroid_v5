@@ -87,7 +87,12 @@ def score_benchmark_result(
     elif obj == TuneObjective.LOSS_REDUCTION_PER_SEC:
         init_loss = res.get("initial_loss")
         fin_loss = res.get("final_loss")
-        num_steps = res.get("num_steps", 4)
+        if res.get("num_steps") is not None:
+            num_steps = int(res["num_steps"])
+        elif res.get("benchmark_steps") is not None:
+            num_steps = int(res["benchmark_steps"]) + 1
+        else:
+            num_steps = 4
         b = res.get("batch_size", 32)
         base_score = calculate_loss_reduction_velocity(
             initial_loss=init_loss,

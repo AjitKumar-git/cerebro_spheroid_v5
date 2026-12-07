@@ -117,7 +117,11 @@ class SandboxedToolExecutor:
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
     )
-    _SENSITIVE_ENV_SUFFIXES = ("_TOKEN", "_API_KEY", "_SECRET", "_SECRET_KEY", "_PASSWORD", "_CREDENTIAL")
+    _SENSITIVE_ENV_SUFFIXES = ("_TOKEN", "_API_KEY", "_KEY", "_SECRET", "_SECRET_KEY", "_PASSWORD", "_CREDENTIAL")
+    _SENSITIVE_ENV_SUBSTRINGS = (
+        "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD",
+        "AUTH", "CREDENTIAL", "COOKIE", "SESSION", "PRIVATE", "CERT",
+    )
     _ALLOWED_SHELL_BINARIES = frozenset({
         "echo", "pwd", "ls", "cat", "head", "tail", "wc", "grep",
         "date", "uname", "whoami", "basename", "dirname", "sort", "uniq",
@@ -135,12 +139,20 @@ class SandboxedToolExecutor:
     def __init__(self, workspace_root: Optional[str] = None):
         self.workspace_root = os.path.abspath(workspace_root or os.getcwd())
 
+    @classmethod
+    def _is_sensitive_env(cls, key: str) -> bool:
+        upper = key.upper()
+        if upper in cls._SENSITIVE_ENV_KEYS:
+            return True
+        if upper.endswith(cls._SENSITIVE_ENV_SUFFIXES):
+            return True
+        return any(tok in upper for tok in cls._SENSITIVE_ENV_SUBSTRINGS)
+
     def _sanitized_env(self) -> Dict[str, str]:
         return {
             k: v
             for k, v in os.environ.items()
-            if k.upper() not in self._SENSITIVE_ENV_KEYS
-            and not k.upper().endswith(self._SENSITIVE_ENV_SUFFIXES)
+            if not self._is_sensitive_env(k)
         }
 
     def execute_bash(self, command: str, timeout: int = 15) -> str:

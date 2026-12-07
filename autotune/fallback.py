@@ -152,6 +152,21 @@ class MicroBatchSlicer:
                 return new_data
             if new_data is None:
                 return existing
+            # PyTorch tensor concatenation (handles CUDA tensors without losing stashed data)
+            if hasattr(existing, "device") and hasattr(existing, "dim") and hasattr(new_data, "dim"):
+                try:
+                    import torch
+                    if isinstance(existing, torch.Tensor) and isinstance(new_data, torch.Tensor):
+                        return torch.cat([existing, new_data.to(existing.device)], dim=0)
+                except Exception:
+                    pass
+            # JAX array concatenation
+            if type(existing).__module__.startswith("jax") or type(new_data).__module__.startswith("jax"):
+                try:
+                    import jax.numpy as jnp
+                    return jnp.concatenate([existing, new_data], axis=0)
+                except Exception:
+                    pass
             try:
                 import numpy as np
                 e_np = np.asarray(existing)
@@ -224,6 +239,35 @@ class MicroBatchSlicer:
 
         batch_len = p.shape[0] if hasattr(p, "shape") else len(p)
 
+        # If remainder is strictly smaller than micro_bs and a fetch_fn is available,
+        # top up from next_batch_fn so JAX/SPMD never receives an undersized trailing batch.
+        if batch_len < micro_bs and fetch_fn is not None:
+            self.remainder_prompt = p
+            self.remainder_target = t
+            self.remainder_feedback = fb
+            self.remainder_weights = w
+            for _ in range(4):
+                try:
+                    nxt = fetch_fn()
+                except StopIteration:
+                    break
+                if not nxt:
+                    break
+                np_p = nxt[0]
+                np_t = nxt[1]
+                np_fb = nxt[2] if len(nxt) > 2 else None
+                np_w = nxt[3] if len(nxt) > 3 else None
+                self.stash_remainder(np_p, np_t, np_fb, np_w)
+                p, t, fb, w = (
+                    self.remainder_prompt,
+                    self.remainder_target,
+                    self.remainder_feedback,
+                    self.remainder_weights,
+                )
+                batch_len = p.shape[0] if hasattr(p, "shape") else len(p)
+                if batch_len >= micro_bs:
+                    break
+
         if batch_len <= micro_bs:
             # Batch fits completely in micro_bs
             self.remainder_prompt = None
@@ -276,11 +320,17 @@ class TrainingOOMHandler:
         self.history: List[Dict[str, Any]] = []
 
     def clean_memory(self) -> None:
-        """Flushes JAX compiled dispatch caches and triggers Python garbage collection."""
+        """Flushes JAX compiled dispatch caches, PyTorch CUDA cache, and Python GC."""
         try:
             import jax
             if hasattr(jax, "clear_caches"):
                 jax.clear_caches()
+        except Exception:
+            pass
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
         except Exception:
             pass
         try:

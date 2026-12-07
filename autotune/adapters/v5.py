@@ -41,6 +41,7 @@ def benchmark_v5_pytorch_model(
     config_overrides: Optional[Dict[str, Any]] = None,
     worst_case_seq_len: Optional[int] = None,
     num_devices: int = 1,
+    split_by: str = "none",
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Benchmarks PyTorch CerebroSpheroidV5 on CUDA/CPU and returns AutoTuner metrics."""
@@ -70,20 +71,78 @@ def benchmark_v5_pytorch_model(
             cfg_dict.update(config_overrides)
         config = ModelConfigV5(**cfg_dict)
 
+    eff_split_by = str(split_by or "none").lower()
+    if eff_split_by == "auto":
+        eff_split_by = "none"
+    shell_splits = 1
+    eff_seq = max(seq_len, int(worst_case_seq_len) if worst_case_seq_len else 0)
+    dtype_name = str(amp_dtype).replace("torch.", "")
+
+    # Pre-execution theoretical VRAM guard (0ms prune for guaranteed OOMs)
+    theo_mem = estimate_v5_peak_hbm(
+        config=config,
+        params=None,
+        batch_size=batch_size,
+        prompt_len=prompt_len,
+        seq_len=seq_len,
+        remat=remat,
+        dtype=dtype_name,
+        total_memory_bytes=total_mem_bytes,
+        num_devices=1,
+        worst_case_seq_len=worst_case_seq_len,
+        split_by="none",
+        shell_splits=1,
+    )
+    mem_label = "VRAM" if is_gpu else "RAM"
+    if theo_mem.predicted_oom and total_mem_bytes and total_mem_bytes > 0:
+        return {
+            "preset": preset,
+            "batch_size": batch_size,
+            "remat": remat,
+            "seq_len": seq_len,
+            "prompt_len": prompt_len,
+            "dtype": dtype_name,
+            "split_by": eff_split_by,
+            "shell_splits": shell_splits,
+            "compile_time": 0.0,
+            "step_ms": None,
+            "steps_per_sec": 0.0,
+            "tok_per_sec": 0.0,
+            "memory_gb": theo_mem.peak_hbm_gb,
+            "memory_utilization_pct": theo_mem.hbm_utilization_pct,
+            "memory_type": mem_label,
+            "vram_gb": theo_mem.peak_hbm_gb,
+            "vram_utilization_pct": theo_mem.hbm_utilization_pct,
+            "initial_loss": None,
+            "final_loss": None,
+            "delta_loss": 0.0,
+            "loss_reduction_per_sec": 0.0,
+            "status": f"OOM (Theoretical Peak {theo_mem.peak_hbm_gb:.1f}GB exceeds {total_mem_bytes / (1024**3):.1f}GB {mem_label})",
+        }
+
     model = optimizer = prompts = targets = None
     try:
         if use_cuda:
             torch.cuda.set_device(0)
             torch.cuda.reset_peak_memory_stats(0)
+        if hasattr(config, "use_gradient_checkpointing"):
+            setattr(config, "use_gradient_checkpointing", bool(remat))
+        elif hasattr(config, "gradient_checkpointing"):
+            setattr(config, "gradient_checkpointing", bool(remat))
         model = CerebroSpheroidV5(config).to(device)
+        if hasattr(model, "gradient_checkpointing_enable") and remat:
+            model.gradient_checkpointing_enable()
+        elif hasattr(model, "use_gradient_checkpointing"):
+            model.use_gradient_checkpointing = bool(remat)
         optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
-        eff_seq = max(seq_len, worst_case_seq_len or 0)
         prompts = torch.randint(1, min(1000, config.vocab_size), (batch_size, prompt_len), device=device)
         targets = torch.randint(1, min(1000, config.vocab_size), (batch_size, eff_seq), device=device)
 
+        total_iters = max(2, int(num_steps) + 1)
         t0 = time.perf_counter()
+        t_warmup = t0
         init_loss = final_loss = None
-        for s_idx in range(max(1, num_steps)):
+        for s_idx in range(total_iters):
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device.type, enabled=use_cuda and amp_dtype != torch.float32, dtype=amp_dtype):
                 loss, _ = model(prompts, targets=targets, sampling_p=1.0, deliberation_mode="teacher_forcing")
@@ -92,25 +151,27 @@ def benchmark_v5_pytorch_model(
             if use_cuda:
                 torch.cuda.synchronize(0)
             lv = float(loss.detach().item())
+            if not math.isfinite(lv):
+                raise FloatingPointError(f"Non-finite PyTorch benchmark loss: {lv}")
             if s_idx == 0:
                 init_loss = lv
-            final_loss = lv
-            if s_idx == 0:
                 t_warmup = time.perf_counter()
+            final_loss = lv
 
-        compile_t = (t_warmup - t0) if num_steps > 1 else 0.0
-        elapsed = max(1e-6, (time.perf_counter() - (t_warmup if num_steps > 1 else t0)))
-        timed_steps = max(1, num_steps - 1) if num_steps > 1 else 1
+        compile_t = max(0.0, t_warmup - t0)
+        timed_steps = max(1, total_iters - 1)
+        elapsed = max(1e-6, time.perf_counter() - t_warmup)
         steps_per_sec = timed_steps / elapsed
-        tok_per_step = batch_size * (prompt_len + eff_seq) * max(1, num_devices)
+        # Match JAX adapter: measure loss-bearing target tokens on the benchmarked device.
+        tok_per_step = batch_size * eff_seq
         tok_per_sec = steps_per_sec * tok_per_step
-        peak_bytes = float(torch.cuda.max_memory_allocated(device)) if use_cuda else 0.0
+        peak_bytes = float(torch.cuda.max_memory_allocated(device)) if use_cuda else float(theo_mem.peak_hbm_bytes)
         mem_gb = peak_bytes / (1024.0 ** 3)
-        mem_pct = (peak_bytes / max(1.0, float(total_mem_bytes))) * 100.0 if total_mem_bytes else 0.0
+        mem_pct = min(100.0, (peak_bytes / max(1.0, float(total_mem_bytes))) * 100.0) if total_mem_bytes else 0.0
         vel = calculate_loss_reduction_velocity(
             initial_loss=init_loss,
             final_loss=final_loss,
-            num_steps=timed_steps,
+            num_steps=total_iters,
             steps_per_sec=steps_per_sec,
             batch_size=batch_size,
             tok_per_sec=tok_per_sec,
@@ -121,21 +182,26 @@ def benchmark_v5_pytorch_model(
             "remat": remat,
             "seq_len": seq_len,
             "prompt_len": prompt_len,
-            "dtype": str(amp_dtype).replace("torch.", ""),
+            "dtype": dtype_name,
+            "split_by": eff_split_by,
+            "shell_splits": shell_splits,
             "compile_time": compile_t,
             "step_ms": (elapsed / timed_steps) * 1000.0,
             "steps_per_sec": steps_per_sec,
             "tok_per_sec": tok_per_sec,
             "memory_gb": mem_gb,
             "memory_utilization_pct": mem_pct,
-            "memory_type": "VRAM" if is_gpu else "RAM",
+            "memory_type": mem_label,
             "vram_gb": mem_gb,
             "vram_utilization_pct": mem_pct,
             "initial_loss": init_loss,
             "final_loss": final_loss,
-            "delta_loss": (init_loss - final_loss) if (init_loss is not None and final_loss is not None) else 0.0,
+            "delta_loss": max(0.0, (init_loss - final_loss)) if (init_loss is not None and final_loss is not None) else 0.0,
             "loss_reduction_per_sec": vel,
-            "status": "OK",
+            "num_steps": total_iters,
+            "benchmark_steps": timed_steps,
+            "tokens_per_step": tok_per_step,
+            "status": "PASS",
         }
     except Exception as e:
         err_msg = str(e)
@@ -155,7 +221,7 @@ def benchmark_v5_pytorch_model(
             "tok_per_sec": 0.0,
             "memory_gb": 0.0,
             "memory_utilization_pct": 0.0,
-            "memory_type": "VRAM" if is_gpu else "RAM",
+            "memory_type": mem_label,
             "vram_gb": 0.0,
             "vram_utilization_pct": 0.0,
             "initial_loss": None,
@@ -356,11 +422,17 @@ def benchmark_v5_model(
 
         # 3. Ahead-Of-Time XLA Compilation & Warmup. Use the same fixed
         # synthetic batch for baseline and timed steps so loss velocity is comparable.
+        # Release the template cache reference when estimated utilization is high so
+        # benchmark peak HBM does not double-count static weights + optimizer state.
+        if theo_mem.hbm_utilization_pct >= 50.0:
+            _V5_PARAM_TEMPLATE_CACHE.pop(cache_key, None)
+
         key = jax.random.PRNGKey(101)
         key, prompt_key, target_key = jax.random.split(key, 3)
         global_batch = batch_size * fsdp_size if use_shell_spmd else batch_size
+        bench_seq = max(seq_len, int(worst_case_seq_len)) if worst_case_seq_len else seq_len
         dummy_prompts = jax.random.randint(prompt_key, (global_batch, prompt_len), 0, config.vocab_size)
-        dummy_targets = jax.random.randint(target_key, (global_batch, seq_len), 0, config.vocab_size)
+        dummy_targets = jax.random.randint(target_key, (global_batch, bench_seq), 0, config.vocab_size)
         if use_shell_spmd and mesh is not None:
             from src.jax.sharding import get_batch_sharding
             b_shard = get_batch_sharding(mesh, ndim=2)
@@ -378,7 +450,7 @@ def benchmark_v5_model(
         jax.block_until_ready(target_b)
 
         # Training throughput is measured in target/loss-bearing tokens.
-        tokens_per_step = global_batch * seq_len
+        tokens_per_step = global_batch * bench_seq
         step_times = []
         last_loss = init_loss
         steps_to_run = max(1, int(num_steps))
@@ -399,11 +471,13 @@ def benchmark_v5_model(
         steps_per_sec = 1.0 / max(avg_step_sec, 1e-6)
         tok_per_sec = tokens_per_step * steps_per_sec
 
+        # Total executed steps = 1 warmup step (init_loss) + steps_to_run timed steps (final_loss)
+        total_executed_steps = steps_to_run + 1
         delta_loss = max(0.0, (init_loss_val - final_loss_val) if init_loss_val is not None else 0.0)
         loss_red_sec = calculate_loss_reduction_velocity(
             initial_loss=init_loss_val,
             final_loss=final_loss_val,
-            num_steps=steps_to_run,
+            num_steps=total_executed_steps,
             steps_per_sec=steps_per_sec,
             batch_size=batch_size,
             tok_per_sec=tok_per_sec,
@@ -435,6 +509,7 @@ def benchmark_v5_model(
             "batch_size": batch_size,
             "remat": remat,
             "seq_len": seq_len,
+            "bench_seq_len": bench_seq,
             "prompt_len": prompt_len,
             "dtype": dtype_str,
             "split_by": eff_split_by,
@@ -452,6 +527,7 @@ def benchmark_v5_model(
             "final_loss": final_loss_val,
             "delta_loss": delta_loss,
             "loss_reduction_per_sec": loss_red_sec,
+            "num_steps": total_executed_steps,
             "benchmark_steps": steps_to_run,
             "tokens_per_step": tokens_per_step,
             "status": "PASS",

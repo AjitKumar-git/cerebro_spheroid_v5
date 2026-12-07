@@ -134,14 +134,19 @@ def estimate_peak_hbm(
 
     # 1. Static weights and optimizer state (calibrated for FP32 master weights + moments in Spheroid)
     total_static_bytes = int(param_bytes)
-    static_bytes = (
-        max(1, total_static_bytes // eff_shell_splits)
-        if eff_shell_splits > 1
-        else total_static_bytes
-    )
+    if eff_shell_splits > 1:
+        # In 2D FSDP/shell sharding, 1D norms/biases (~5%) remain replicated while multi-D weights shard.
+        replicated_floor = int(total_static_bytes * 0.05)
+        sharded_part = max(0, total_static_bytes - replicated_floor)
+        static_bytes = max(1, replicated_floor + (sharded_part // eff_shell_splits))
+    else:
+        static_bytes = total_static_bytes
     effective_opt_multiplier = float(opt_multiplier)
     if bytes_per_tok <= 2 and effective_opt_multiplier < 4.0:
         effective_opt_multiplier = 4.5
+    elif bytes_per_tok >= 4 and effective_opt_multiplier < 2.5:
+        # FP32 Spheroid still stores master_p (1x) + first moment m (1x) + partial second moment v (~0.5x).
+        effective_opt_multiplier = 2.5
     opt_bytes = int(static_bytes * effective_opt_multiplier)
 
     # 2. Total sequence tokens per batch element
@@ -161,7 +166,10 @@ def estimate_peak_hbm(
     )
 
     # 5. Distributed collective communication headroom (cross-replica pmean / all-reduce / all-gather buffers)
-    collective_bytes = int(static_bytes) if num_devices > 1 else 0
+    if num_devices > 1:
+        collective_bytes = max(int(static_bytes), int(total_static_bytes // max(1, int(num_devices))))
+    else:
+        collective_bytes = 0
 
     peak_bytes = static_bytes + opt_bytes + activation_bytes + collective_bytes
     peak_gb = peak_bytes / (1024**3)

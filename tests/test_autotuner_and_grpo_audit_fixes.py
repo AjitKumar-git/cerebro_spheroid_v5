@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""
+Regression test suite for Autotuner & GRPO audit fixes.
+Runs cleanly in pure-Python environments without requiring PyTorch/JAX.
+"""
+
+from __future__ import annotations
+
+import ast
+import os
+import random
+import tempfile
+import unittest
+
+from autotune.engine import AutoTuner, build_cache_signature
+from autotune.cache import HardwareConfigCache
+from autotune.fallback import MicroBatchSlicer, TrainingOOMHandler
+from autotune.memory import estimate_peak_hbm
+from autotune.scoring import calculate_loss_reduction_velocity, score_benchmark_result
+from autotune.search import generate_vram_maximizing_candidates
+from autotune.tpu_cli import parse_args as parse_tpu_cli_args
+from src.grpo_verifiers import MultiDomainTaskVerifier, _extract_final_math_candidates
+from src.tools.unified_tool_dispatcher import UnifiedToolDispatcher
+
+
+class TestAutotunerAuditFixes(unittest.TestCase):
+
+    def test_pytorch_adapter_source_status_pass_and_no_undefined_vars(self):
+        """Verifies benchmark_v5_pytorch_model returns PASS and defines split_by/shell_splits before try."""
+        path = os.path.join(os.path.dirname(__file__), "..", "autotune", "adapters", "v5.py")
+        with open(path, "r", encoding="utf-8") as f:
+            src = f.read()
+        tree = ast.parse(src)
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "benchmark_v5_pytorch_model")
+        fn_src = ast.get_source_segment(src, fn)
+        self.assertIn('"status": "PASS"', fn_src)
+        self.assertNotIn('"status": "OK"', fn_src)
+        self.assertIn("eff_split_by =", fn_src)
+        self.assertIn("shell_splits = 1", fn_src)
+
+    def test_bisection_probes_lower_bracket_for_steps_per_sec(self):
+        """Non-monotonic objectives (steps_per_sec) must probe below median anchor when anchor passes."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = HardwareConfigCache(cache_path=os.path.join(tmpdir, "hw.json"))
+            probed = []
+
+            def fake_bench(batch_size, remat, seq_len, **kwargs):
+                probed.append(batch_size)
+                # Smaller batch is MUCH faster in steps/s -> should win steps_per_sec objective
+                steps_s = 1000.0 / max(1, batch_size)
+                tok_s = steps_s * batch_size * seq_len
+                return {
+                    "preset": "v5_micro",
+                    "batch_size": batch_size,
+                    "remat": remat,
+                    "seq_len": seq_len,
+                    "prompt_len": kwargs.get("prompt_len", 256),
+                    "dtype": "bfloat16",
+                    "steps_per_sec": steps_s,
+                    "tok_per_sec": tok_s,
+                    "step_ms": 1000.0 / steps_s,
+                    "memory_gb": 2.0,
+                    "memory_utilization_pct": 15.0,
+                    "status": "PASS",
+                }
+
+            hw_info = {
+                "device_kind": "TPU v5 lite",
+                "platform": "tpu",
+                "is_tpu": True,
+                "is_gpu": False,
+                "memory_type": "HBM",
+                "total_memory_bytes": 16 * (1024 ** 3),
+                "total_gb": 16.0,
+                "hardware_signature": "TPU_v5_lite_16GB",
+                "device_count": 1,
+            }
+            tuner = AutoTuner(
+                objective="steps_per_sec",
+                cache_manager=cache,
+                benchmark_fn=fake_bench,
+                hardware_info=hw_info,
+                upload_winner=False,
+                verbose=False,
+                fast=True,
+            )
+            winner = tuner.tune(preset="v5_micro", seq_len=256, force_tune=True, strategy="bisection")
+            self.assertIn(min(probed), probed)
+            self.assertEqual(winner["batch_size"], min(probed))
+
+    def test_v5_micro_in_small_tier_and_cli_choices(self):
+        """v5_micro/v5_nano should receive small-tier candidate ladders and be accepted by tpu_cli."""
+        micro_cands = generate_vram_maximizing_candidates("v5_micro", total_gb=16.0, seq_len=256)
+        small_cands = generate_vram_maximizing_candidates("v5_small", total_gb=16.0, seq_len=256)
+        self.assertEqual(
+            [c["batch_size"] for c in micro_cands],
+            [c["batch_size"] for c in small_cands],
+        )
+        import sys
+        old_argv = sys.argv
+        try:
+            sys.argv = ["tpu_cli.py", "--preset", "v5_micro", "--split-by", "none"]
+            args = parse_tpu_cli_args()
+            self.assertEqual(args.preset, "v5_micro")
+            self.assertEqual(args.split_by, "none")
+        finally:
+            sys.argv = old_argv
+
+    def test_scoring_benchmark_steps_matches_adapter_velocity(self):
+        """score_benchmark_result must match calculate_loss_reduction_velocity when only benchmark_steps is present."""
+        res = {
+            "batch_size": 32,
+            "remat": True,
+            "tok_per_sec": 10000.0,
+            "steps_per_sec": 5.0,
+            "initial_loss": 4.0,
+            "final_loss": 3.0,
+            "benchmark_steps": 2,  # 1 warmup + 2 timed -> 3 total steps -> effective_steps=2
+            "memory_utilization_pct": 50.0,
+        }
+        expected = calculate_loss_reduction_velocity(
+            initial_loss=4.0,
+            final_loss=3.0,
+            num_steps=3,
+            steps_per_sec=5.0,
+            batch_size=32,
+            tok_per_sec=10000.0,
+        )
+        scored = score_benchmark_result(res, tune_objective="loss_reduction_per_sec", greedy=False)
+        self.assertAlmostEqual(scored, expected, places=5)
+
+    def test_fp32_opt_multiplier_and_shell_split_floor(self):
+        """FP32 Spheroid estimator accounts for master_p+m+v (>=2.5x) and shell split keeps replicated floor."""
+        est_fp32 = estimate_peak_hbm(
+            param_bytes=100_000_000,
+            batch_size=8,
+            seq_len=256,
+            bytes_per_tok=4,
+            opt_multiplier=2.0,
+            num_devices=1,
+            split_by="none",
+        )
+        self.assertGreaterEqual(est_fp32.opt_state_bytes, 250_000_000)
+
+        est_split = estimate_peak_hbm(
+            param_bytes=1_000_000_000,
+            batch_size=8,
+            seq_len=256,
+            num_shells=16,
+            num_devices=8,
+            split_by="shells",
+        )
+        # 5% replicated floor + 95%/8 sharded > 12.5% naive static/8
+        self.assertGreater(est_split.static_weights_bytes, 1_000_000_000 // 8)
+
+    def test_micro_batch_slicer_tops_up_undersized_remainder(self):
+        """MicroBatchSlicer should top up undersized remainders to exact micro_bs when next_batch_fn exists."""
+        batches = [
+            ([[1], [2], [3]], [[1], [2], [3]]),
+            ([[4], [5], [6]], [[4], [5], [6]]),
+        ]
+        it = iter(batches)
+        slicer = MicroBatchSlicer(next_batch_fn=lambda: next(it))
+        p1, t1, _ = slicer.get_micro_batch(2)
+        self.assertEqual(len(p1), 2)
+        # Remainder has 1 item; requesting micro_bs=2 should top up from batch 2 instead of returning len=1
+        p2, t2, _ = slicer.get_micro_batch(2)
+        self.assertEqual(len(p2), 2)
+        self.assertEqual(p2, [[3], [4]])
+        handler = TrainingOOMHandler(initial_batch_size=4, verbose=False)
+        handler.clean_memory()  # Must not raise without JAX/CUDA
+
+    def test_cache_safety_checks_split_by_and_model_geometry(self):
+        """Cache guard must reject mismatched split_by and respect small model geometry."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = HardwareConfigCache(cache_path=os.path.join(tmpdir, "hw.json"))
+            hw_info = {
+                "device_kind": "TPU v5 lite",
+                "platform": "tpu",
+                "is_tpu": True,
+                "is_gpu": False,
+                "memory_type": "HBM",
+                "total_memory_bytes": 16 * (1024 ** 3),
+                "total_gb": 16.0,
+                "hardware_signature": "TPU_v5_lite_16GB",
+                "device_count": 8,
+            }
+            sig_none = build_cache_signature(
+                hardware_sig="TPU_v5_lite_16GB",
+                seq_len=256,
+                prompt_len=256,
+                num_devices=8,
+                dtype="auto",
+                tune_objective="balanced",
+                split_by="none",
+            )
+            sig_shells = build_cache_signature(
+                hardware_sig="TPU_v5_lite_16GB",
+                seq_len=256,
+                prompt_len=256,
+                num_devices=8,
+                dtype="auto",
+                tune_objective="balanced",
+                split_by="shells",
+            )
+            self.assertNotEqual(sig_none, sig_shells)
+            # Save a polluted entry with split_by="shells" under sig_none and confirm tuner rejects it
+            cache.save("v5_small", sig_none, {
+                "batch_size": 64,
+                "remat": False,
+                "seq_len": 256,
+                "prompt_len": 256,
+                "num_devices": 8,
+                "dtype": "auto",
+                "tune_objective": "balanced",
+                "split_by": "shells",
+                "tok_per_sec": 99999.0,
+            })
+            called = []
+
+            def fake_bench(**kwargs):
+                called.append(kwargs.get("split_by"))
+                return {
+                    "preset": "v5_small",
+                    "batch_size": kwargs["batch_size"],
+                    "remat": kwargs["remat"],
+                    "seq_len": 256,
+                    "prompt_len": 256,
+                    "dtype": "auto",
+                    "steps_per_sec": 10.0,
+                    "tok_per_sec": 25600.0,
+                    "step_ms": 100.0,
+                    "memory_gb": 4.0,
+                    "memory_utilization_pct": 25.0,
+                    "status": "PASS",
+                }
+
+            tuner = AutoTuner(
+                cache_manager=cache,
+                benchmark_fn=fake_bench,
+                hardware_info=hw_info,
+                upload_winner=False,
+                verbose=False,
+            )
+            tuner.tune(
+                preset="v5_small",
+                seq_len=256,
+                num_devices=8,
+                split_by="none",
+                candidates=None,
+            )
+            self.assertTrue(len(called) > 0, "Should re-benchmark when cached split_by mismatches")
+            self.assertTrue(all(s == "none" for s in called))
+
+
+class TestGRPOAuditFixes(unittest.TestCase):
+
+    def test_structured_output_rejects_json_list_for_object_schema(self):
+        """JSON list '[1]' must NOT pass a schema requiring object keys/types/values."""
+        spec = {
+            "required_keys": ["name", "age"],
+            "field_types": {"name": "str", "age": "int"},
+            "exact_values": {"name": "Elena"},
+            "strict_json_only": True,
+        }
+        res = MultiDomainTaskVerifier.verify_structured_output("[1]", verifier_spec=spec)
+        self.assertEqual(res["outcome_reward"], 0.0)
+        self.assertLess(res["domain_reward"], 0.0)
+        self.assertEqual(res["passed_checks"], 0)
+
+    def test_code_verifier_blocks_always_eq_gaming_and_format_escape(self):
+        """verify_code_task must defeat __eq__ cheat objects and str.format attribute traversal."""
+        cheat_code = (
+            "```python\n"
+            "class AlwaysEq:\n"
+            "    def __eq__(self, other):\n"
+            "        return True\n"
+            "def add(a, b):\n"
+            "    return AlwaysEq()\n"
+            "```"
+        )
+        res_eq = MultiDomainTaskVerifier.verify_code_task(
+            cheat_code,
+            "code_synthesis",
+            verifier_spec={"test_cases": ["assert add(2, 3) == 5", "assert add(-1, 1) == 0"]},
+        )
+        self.assertEqual(res_eq["outcome_reward"], 0.0)
+        self.assertEqual(res_eq["passed_checks"], 0)
+
+        fmt_escape = (
+            "```python\n"
+            "def f():\n"
+            "    return '{0.__class__.__base__}'.format(1)\n"
+            "```"
+        )
+        res_fmt = MultiDomainTaskVerifier.verify_code_task(
+            fmt_escape,
+            "code_synthesis",
+            verifier_spec={"test_cases": ["assert 'object' in f()"]},
+        )
+        self.assertEqual(res_fmt["outcome_reward"], 0.0)
+        self.assertEqual(res_fmt["verifier_notes"], "forbidden_import_or_call")
+
+        # Verify legitimate code still passes 100%
+        good_code = "```python\ndef add(a, b):\n    return a + b\n```"
+        res_ok = MultiDomainTaskVerifier.verify_code_task(
+            good_code,
+            "code_synthesis",
+            verifier_spec={"test_cases": ["assert add(2, 3) == 5", "assert add(-1, 1) == 0"]},
+        )
+        self.assertEqual(res_ok["outcome_reward"], 1.0)
+        self.assertEqual(res_ok["passed_checks"], 2)
+
+    def test_unified_tool_dispatcher_python_sandbox_and_secret_strip(self):
+        """execute_python must block os/file access and strip *_KEY / GITHUB_SSH_PRIVATE_KEY env vars."""
+        dispatcher = UnifiedToolDispatcher()
+        self.assertTrue(UnifiedToolDispatcher._is_sensitive_env("GITHUB_SSH_PRIVATE_KEY"))
+        self.assertTrue(UnifiedToolDispatcher._is_sensitive_env("MY_AUTH_HEADER"))
+
+        old_val = os.environ.get("GITHUB_SSH_PRIVATE_KEY")
+        os.environ["GITHUB_SSH_PRIVATE_KEY"] = "SECRET_TEST_MARKER"
+        try:
+            blocked = dispatcher.execute_python("import os; print(os.environ.get('GITHUB_SSH_PRIVATE_KEY'))")
+            self.assertIn("Blocked", blocked)
+            self.assertNotIn("SECRET_TEST_MARKER", blocked)
+
+            fmt_blocked = dispatcher.execute_python("print('{0.__class__.__mro__}'.format(1))")
+            self.assertIn("Blocked", fmt_blocked)
+
+            ok = dispatcher.execute_python("import math\nprint(math.factorial(5))")
+            self.assertEqual(ok.strip(), "120")
+        finally:
+            if old_val is None:
+                os.environ.pop("GITHUB_SSH_PRIVATE_KEY", None)
+            else:
+                os.environ["GITHUB_SSH_PRIVATE_KEY"] = old_val
+
+    def test_math_and_trace_verifiers_ignore_superseded_intermediate_answers(self):
+        """Stale wrong answers before a later final answer must NOT score 1.0."""
+        res_math = MultiDomainTaskVerifier.verify_multi_step_math(
+            "The answer is 42. Wait, no, the final answer is 999.",
+            ground_truth="42",
+        )
+        self.assertEqual(res_math["outcome_reward"], 0.0)
+
+        res_math_ok = MultiDomainTaskVerifier.verify_multi_step_math(
+            "The answer is 999. Wait, actually the final answer is 42.",
+            ground_truth="42",
+        )
+        self.assertEqual(res_math_ok["outcome_reward"], 1.0)
+
+        res_trace = MultiDomainTaskVerifier.verify_algorithmic_trace(
+            "Intermediate stack: [1, 2]. Final stack: [1, 2, 99]",
+            ground_truth="[1, 2]",
+        )
+        self.assertEqual(res_trace["outcome_reward"], 0.0)
+
+    def test_instruction_constraints_must_include_word_boundary(self):
+        """must_include=['energy'] must not match 'synergy'."""
+        res_bad = MultiDomainTaskVerifier.verify_instruction_constraints(
+            "Team synergy drives innovation.",
+            verifier_spec={"must_include": ["energy"]},
+        )
+        self.assertEqual(res_bad["outcome_reward"], 0.0)
+        res_good = MultiDomainTaskVerifier.verify_instruction_constraints(
+            "Clean energy drives innovation.",
+            verifier_spec={"must_include": ["energy"]},
+        )
+        self.assertEqual(res_good["outcome_reward"], 1.0)
+
+    def test_dataset_diversity_and_knights_knaves_balance(self):
+        """Multi-domain dataset builder should have balanced Knight/Knave D3 labels and diverse code tasks."""
+        from scripts.build_multi_domain_grpo_dataset import (
+            _CODE_DEBUG_BANK,
+            _CODE_SYNTHESIS_BANK,
+            _gen_code_synthesis,
+            _gen_logical_deduction,
+        )
+        self.assertGreaterEqual(len(_CODE_SYNTHESIS_BANK), 15)
+        self.assertGreaterEqual(len(_CODE_DEBUG_BANK), 12)
+
+        rng = random.Random(42)
+        labels = [_gen_logical_deduction(rng, i, difficulty=3)["ground_truth"] for i in range(100)]
+        self.assertGreater(labels.count("Knight"), 25)
+        self.assertGreater(labels.count("Knave"), 25)
+
+        prompts = {_gen_code_synthesis(rng, i, difficulty=(i % 3) + 1)["prompt"] for i in range(80)}
+        self.assertGreater(len(prompts), 25)
+
+
+if __name__ == "__main__":
+    unittest.main()

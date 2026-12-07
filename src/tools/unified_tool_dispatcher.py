@@ -164,30 +164,99 @@ class UnifiedToolDispatcher:
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
     )
-    _SENSITIVE_ENV_SUFFIXES = ("_TOKEN", "_API_KEY", "_SECRET", "_SECRET_KEY", "_PASSWORD", "_CREDENTIAL")
+    _SENSITIVE_ENV_SUBSTRINGS = (
+        "KEY",
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "AUTH",
+        "CREDENTIAL",
+        "COOKIE",
+        "SESSION",
+        "PRIVATE",
+        "CERT",
+    )
 
     @classmethod
     def _is_sensitive_env(cls, key: str) -> bool:
         upper = key.upper()
-        return upper in cls._SENSITIVE_ENV_KEYS or upper.endswith(cls._SENSITIVE_ENV_SUFFIXES)
+        return upper in cls._SENSITIVE_ENV_KEYS or any(sub in upper for sub in cls._SENSITIVE_ENV_SUBSTRINGS)
 
-    def execute_python(self, code: str, timeout: int = 10) -> str:
-        """Executes Python code in a secret-stripped subprocess."""
+    def execute_python(self, code: str, timeout: int = 10, mem_limit_mb: int = 512) -> str:
+        """Executes Python code in a hardened, AST-gated, secret-stripped isolated subprocess."""
+        import tempfile
+        from src.grpo_verifiers import (
+            _ALLOWED_SANDBOX_IMPORTS,
+            _FORBIDDEN_CODE_PATTERNS,
+            _find_forbidden_ast_violation,
+        )
+
         clean_code = str(code).strip().strip("`").strip()
         if clean_code.startswith("python"):
             clean_code = clean_code[6:].strip()
+        if not clean_code:
+            return "[Python Error: Empty code]"
+
+        # 1. Static regex + AST safety check
+        for pat in _FORBIDDEN_CODE_PATTERNS:
+            if re.search(pat, clean_code):
+                return "[Python Error: Blocked unsafe import or builtin]"
+        try:
+            parsed = ast.parse(clean_code)
+        except SyntaxError as e:
+            return f"[Traceback / Error]:\nSyntaxError: {e}"
+
+        violation = _find_forbidden_ast_violation(parsed)
+        if violation is not None:
+            return f"[Python Error: Blocked unsafe operation ({violation})]"
+
+        # 2. Isolated runner with POSIX CPU/memory/file-size limits and restricted builtins
+        runner_script = (
+            "import builtins as _b, math as _m, collections as _col, itertools as _it, "
+            "heapq as _hq, bisect as _bi, re as _re\n"
+            "try:\n"
+            "    import resource as _res\n"
+            f"    _mem = {max(64, int(mem_limit_mb))} * 1024 * 1024\n"
+            "    for _lim_name, _val in ((getattr(_res, 'RLIMIT_AS', None), _mem), "
+            f"(getattr(_res, 'RLIMIT_CPU', None), {max(1, int(math.ceil(timeout)))}), "
+            "(getattr(_res, 'RLIMIT_FSIZE', None), 1024 * 1024)):\n"
+            "        if _lim_name is not None:\n"
+            "            try:\n"
+            "                _cur_s, _cur_h = _res.getrlimit(_lim_name)\n"
+            "                _new_h = _val if _cur_h < 0 else min(_cur_h, _val)\n"
+            "                _new_s = min(_val, _new_h)\n"
+            "                _res.setrlimit(_lim_name, (_new_s, _new_h))\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "except Exception:\n"
+            "    pass\n"
+            f"_ALLOWED = {sorted(_ALLOWED_SANDBOX_IMPORTS)!r}\n"
+            "def _safe_import(_name, _globals=None, _locals=None, _fromlist=(), _level=0):\n"
+            "    if _level != 0 or _name.split('.', 1)[0] not in _ALLOWED:\n"
+            "        raise ImportError(f'Blocked import: {_name}')\n"
+            "    return _b.__import__(_name, _globals, _locals, _fromlist, _level)\n"
+            "_BLOCKED_B = {'__import__', 'breakpoint', 'compile', 'delattr', 'eval', 'exec', "
+            "'getattr', 'globals', 'input', 'locals', 'open', 'setattr', 'vars'}\n"
+            "_SAFE_B = {k: getattr(_b, k) for k in dir(_b) if k not in _BLOCKED_B}\n"
+            "_SAFE_B['__import__'] = _safe_import\n"
+            "_NS = {'__builtins__': _SAFE_B, 'math': _m, 'collections': _col, "
+            "'itertools': _it, 'heapq': _hq, 'bisect': _bi, 're': _re}\n"
+            f"exec(compile({json.dumps(clean_code)}, '<tool_python>', 'exec'), _NS, _NS)\n"
+        )
 
         safe_env = {k: v for k, v in os.environ.items() if not self._is_sensitive_env(k)}
         try:
-            res = subprocess.run(
-                [sys.executable, "-c", clean_code],
-                check=False,
-                cwd=self.workspace_root,
-                env=safe_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-            )
+            with tempfile.TemporaryDirectory(prefix="cerebro_tool_py_") as sandbox_dir:
+                res = subprocess.run(
+                    [sys.executable, "-I", "-c", runner_script],
+                    check=False,
+                    cwd=sandbox_dir,
+                    env=safe_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
             out = res.stdout.strip()
             err = res.stderr.strip()
             if res.returncode == 0:

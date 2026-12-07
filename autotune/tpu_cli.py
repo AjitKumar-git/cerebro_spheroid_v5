@@ -25,9 +25,16 @@ from autotune.auto_tuner import auto_tune_environment
 
 def parse_args():
     parser = argparse.ArgumentParser(description="CerebroSpheroid V5 TPU Auto-Tuner")
-    parser.add_argument("--preset", type=str, default="v5_small", choices=["v5_small", "v5_compact", "v5_base", "v5_test"], help="Model preset (default: v5_small)")
+    parser.add_argument(
+        "--preset",
+        type=str,
+        default="v5_small",
+        choices=["v5_nano", "v5_micro", "v5_small", "v5_compact", "v5_base", "v5_medium", "v5_large", "v5_test"],
+        help="Model preset (default: v5_small)",
+    )
     parser.add_argument("--seq-len", type=int, default=256, help="Sequence length (default: 256)")
     parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp32"], help="Precision (default: auto, bf16 on TPU)")
+    parser.add_argument("--split-by", "--split_by", dest="split_by", type=str, default="auto", choices=["auto", "shells", "none"], help="Multi-device split strategy (default: auto)")
     parser.add_argument(
         "--tune-objective",
         "--tune_objective",
@@ -56,6 +63,7 @@ def main():
         tune_objective=args.tune_objective,
         verbose=True,
         fast=args.fast,
+        split_by=args.split_by,
     )
 
     if args.launch_training:

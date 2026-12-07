@@ -376,6 +376,9 @@ class TestAutotuneLibrary(unittest.TestCase):
 
     def test_v5_benchmark_adapter_graceful_oom_cleanup(self):
         """Verifies benchmark_v5_model catches OOM without raising UnboundLocalError on prompt_b."""
+        import importlib.util
+        if importlib.util.find_spec("jax") is None:
+            self.skipTest("JAX not installed in this environment")
         from autotune.adapters.v5 import benchmark_v5_model, _V5_TRAIN_STEP_CACHE
         with patch("src.jax.spheroid_optimizer.build_train_step_spheroid") as mock_build:
             mock_step = MagicMock(side_effect=RuntimeError("RESOURCE_EXHAUSTED: out of memory on TPU"))

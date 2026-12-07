@@ -24,7 +24,7 @@ def generate_vram_maximizing_candidates(
     Generates a progressive search ladder designed to push hardware memory
     to its optimal capacity (~85-92% HBM on TPU / VRAM on GPU) without leaving free memory on the table.
     """
-    is_small_tier = preset in ("v5_small", "tpu_v5e_1", "tpu_v6e_1", "tpu_v6e", "v5_test")
+    is_small_tier = preset in ("v5_nano", "v5_micro", "v5_small", "tpu_v5e_1", "tpu_v6e_1", "tpu_v6e", "v5_test")
     is_compact_tier = ("compact" in preset) or (preset == "v5_compact")
 
     if total_gb >= 64.0:
@@ -69,8 +69,6 @@ def generate_vram_maximizing_candidates(
                 base_ladder = [8, 16, 32, 64]
             else:
                 base_ladder = [8, 16, 32, 64, 96, 128, 192, 256, 384]
-        elif preset == "v5_test":
-            base_ladder = [8, 16, 32, 64]
         else:  # v5_base / standard
             base_ladder = [8, 16, 32, 48, 64, 96, 128]
     elif total_gb >= 6.0:

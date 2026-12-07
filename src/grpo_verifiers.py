@@ -42,8 +42,10 @@ import os
 import random
 import re
 import secrets
+import string
 import subprocess
 import sys
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
@@ -103,12 +105,16 @@ _FORBIDDEN_AST_NAMES = frozenset({
     "__dict__",
     "__mro__",
     "__bases__",
+    "__base__",
     "__class__",
+    "__getattribute__",
+    "__init_subclass__",
     "breakpoint",
     "compile",
     "delattr",
     "eval",
     "exec",
+    "format_map",
     "getattr",
     "globals",
     "input",
@@ -119,8 +125,23 @@ _FORBIDDEN_AST_NAMES = frozenset({
 })
 
 
+def _has_unsafe_format_field(fmt_str: str) -> bool:
+    """Detects str.format attribute/item traversal escapes such as '{0.__class__.__base__}'."""
+    if "{" not in fmt_str:
+        return False
+    try:
+        for _, field_name, format_spec, _ in string.Formatter().parse(fmt_str):
+            if field_name and ("." in field_name or "[" in field_name or "__" in field_name):
+                return True
+            if format_spec and _has_unsafe_format_field(format_spec):
+                return True
+    except (ValueError, KeyError, IndexError):
+        return False
+    return False
+
+
 def _find_forbidden_ast_violation(tree: ast.AST) -> Optional[str]:
-    """AST-level gate blocking non-allowlisted imports, dunder escapes, and dangerous builtins."""
+    """AST-level gate blocking non-allowlisted imports, dunder escapes, format traversal, and dangerous builtins."""
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -137,6 +158,9 @@ def _find_forbidden_ast_violation(tree: ast.AST) -> Optional[str]:
             return f"name:{node.id}"
         elif isinstance(node, ast.Attribute) and node.attr in _FORBIDDEN_AST_NAMES:
             return f"attr:{node.attr}"
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if _has_unsafe_format_field(node.value):
+                return "format_attr_traversal"
     return None
 
 
@@ -234,28 +258,45 @@ def _parse_numeric_value(raw: str) -> Optional[float]:
 
 
 def _extract_final_math_candidates(visible_text: str) -> List[str]:
-    """Extracts prioritized candidate final answers from visible text."""
-    cands: List[str] = []
-    # 1. \boxed{...} (including nested braces)
-    cands.extend(_extract_boxed_values(visible_text))
-    # 2. #### answer (GSM8K style)
-    for m in re.findall(r"####\s*([^\n]+)", visible_text):
-        cands.append(m.strip())
-    # 3. Explicit answer phrases
-    for m in re.findall(
-        r"(?:final answer|the answer is|answer:|result:|therefore[^.\n]*?=|equals)\s*([^\n\.;]+)",
+    """Extracts the final prioritized answer candidate from visible text (ignoring stale intermediate values)."""
+    num_pat = r"\\(?:d|t)?frac\{-?\d+(?:\.\d+)?\}\{-?\d+(?:\.\d+)?\}|-?\d+(?:,\d{3})*(?:\.\d+)?(?:/\d+)?(?:e[+-]?\d+)?%?"
+
+    def _clean_phrase(raw_span: str) -> str:
+        s = raw_span.strip().rstrip(".,;:")
+        if _parse_numeric_value(s) is not None:
+            return s
+        toks = re.findall(num_pat, s, flags=re.IGNORECASE)
+        return toks[-1].strip() if toks else s
+
+    # 1. \boxed{...} (highest priority: take the LAST boxed answer)
+    boxed = _extract_boxed_values(visible_text)
+    if boxed:
+        return [_clean_phrase(boxed[-1])]
+
+    # 2. #### answer (GSM8K style: take the LAST marker)
+    gsm = re.findall(r"####\s*([^\n]+)", visible_text)
+    if gsm:
+        return [_clean_phrase(gsm[-1])]
+
+    # 3. Explicit answer phrases (take the LAST explicit conclusion so superseded answers don't match)
+    explicit = re.findall(
+        r"(?:final\s+answer(?:\s+is|\s*:)?|the\s+answer\s+is|answer\s*:|result\s*:|therefore[^.\n]*?=|equals)\s*([^\n\.;]+)",
         visible_text,
         flags=re.IGNORECASE,
-    ):
-        cands.append(m.strip())
-    # 4. Standalone LaTeX fractions
-    for m in re.findall(r"\\(?:d|t)?frac\{-?\d+(?:\.\d+)?\}\{-?\d+(?:\.\d+)?\}", visible_text):
-        cands.append(m.strip())
+    )
+    if explicit:
+        return [_clean_phrase(explicit[-1])]
+
+    # 4. Standalone LaTeX fractions (take the LAST one)
+    lfracs = re.findall(r"\\(?:d|t)?frac\{-?\d+(?:\.\d+)?\}\{-?\d+(?:\.\d+)?\}", visible_text)
+    if lfracs:
+        return [lfracs[-1].strip()]
+
     # 5. Last numeric / fraction token in visible text
     nums = re.findall(r"-?\d+(?:,\d{3})*(?:\.\d+)?(?:/\d+)?(?:e[+-]?\d+)?%?", visible_text, flags=re.IGNORECASE)
     if nums:
-        cands.append(nums[-1])
-    return cands
+        return [nums[-1].strip()]
+    return []
 
 
 def _extract_python_code(text: str) -> str:
@@ -504,7 +545,7 @@ class MultiDomainTaskVerifier:
         nonce = secrets.token_hex(16)
         sentinel = f"__GRPO_CODE_RES_{nonce}__"
         runner_script = (
-            "import builtins as _b, contextlib as _cl, io as _io, json as _json, sys as _sys\n"
+            "import ast as _ast, builtins as _b, contextlib as _cl, io as _io, json as _json, sys as _sys\n"
             "import math as _m, collections as _col, itertools as _it, heapq as _hq, bisect as _bi, re as _re\n"
             "try:\n"
             "    import resource as _res\n"
@@ -531,8 +572,28 @@ class MultiDomainTaskVerifier:
             "'getattr', 'globals', 'input', 'locals', 'open', 'setattr', 'vars'}\n"
             "_SAFE_B = {k: getattr(_b, k) for k in dir(_b) if k not in _BLOCKED_B}\n"
             "_SAFE_B['__import__'] = _safe_import\n"
-            "_NS = {'__builtins__': _SAFE_B, 'math': _m, 'collections': _col, "
+            "_CAND_NS = {'__builtins__': dict(_SAFE_B), 'math': _m, 'collections': _col, "
             "'itertools': _it, 'heapq': _hq, 'bisect': _bi, 're': _re}\n"
+            "_SENTINEL = object()\n"
+            "def _strict_eq(_got, _exp):\n"
+            "    # Reject custom objects whose __eq__ universally returns True (anti-gaming guard)\n"
+            "    try:\n"
+            "        if _got == _SENTINEL:\n"
+            "            return False\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "    return _got == _exp\n"
+            "def _run_test(_tc, _ns, _idx):\n"
+            "    _tree = _ast.parse(_tc, mode='exec')\n"
+            "    if len(_tree.body) == 1 and isinstance(_tree.body[0], _ast.Assert):\n"
+            "        _test_expr = _tree.body[0].test\n"
+            "        if isinstance(_test_expr, _ast.Compare) and len(_test_expr.ops) == 1 and isinstance(_test_expr.ops[0], _ast.Eq):\n"
+            "            _lhs = eval(compile(_ast.Expression(_test_expr.left), f'<test_l_{_idx}>', 'eval'), _ns, _ns)\n"
+            "            _rhs = eval(compile(_ast.Expression(_test_expr.comparators[0]), f'<test_r_{_idx}>', 'eval'), _ns, _ns)\n"
+            "            if not _strict_eq(_lhs, _rhs):\n"
+            "                raise AssertionError('strict equality check failed')\n"
+            "            return\n"
+            "    exec(compile(_tree, f'<test_{_idx}>', 'exec'), _ns, _ns)\n"
             f"_CAND = {json.dumps(code)}\n"
             f"_TESTS = {json.dumps(test_cases)}\n"
             "_REAL_OUT = _sys.stdout\n"
@@ -542,10 +603,14 @@ class MultiDomainTaskVerifier:
             "_sink_out, _sink_err = _io.StringIO(), _io.StringIO()\n"
             "with _cl.redirect_stdout(_sink_out), _cl.redirect_stderr(_sink_err):\n"
             "    try:\n"
-            "        exec(compile(_CAND, '<candidate>', 'exec'), _NS, _NS)\n"
+            "        exec(compile(_CAND, '<candidate>', 'exec'), _CAND_NS, _CAND_NS)\n"
+            "        # Isolate test namespace: export candidate defs while preserving clean builtins\n"
+            "        _TEST_NS = {k: v for k, v in _CAND_NS.items() if k not in _SAFE_B and k != '__builtins__'}\n"
+            "        _TEST_NS['__builtins__'] = dict(_SAFE_B)\n"
+            "        _TEST_NS.update({'math': _m, 'collections': _col, 'itertools': _it, 'heapq': _hq, 'bisect': _bi, 're': _re})\n"
             "        for _idx, _tc in enumerate(_TESTS):\n"
             "            try:\n"
-            "                exec(compile(_tc, f'<test_{_idx}>', 'exec'), _NS, _NS)\n"
+            "                _run_test(_tc, _TEST_NS, _idx)\n"
             "                _passed += 1\n"
             "            except Exception as _e:\n"
             "                _errors.append((_idx, type(_e).__name__))\n"
@@ -556,14 +621,16 @@ class MultiDomainTaskVerifier:
         )
 
         try:
-            res = subprocess.run(
-                [sys.executable, "-I", "-c", runner_script],
-                check=False,
-                env=_safe_env(),
-                capture_output=True,
-                text=True,
-                timeout=timeout_s,
-            )
+            with tempfile.TemporaryDirectory(prefix="cerebro_grpo_sandbox_") as sandbox_dir:
+                res = subprocess.run(
+                    [sys.executable, "-I", "-c", runner_script],
+                    check=False,
+                    cwd=sandbox_dir,
+                    env=_safe_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                )
             stdout = res.stdout or ""
             m_res = re.search(re.escape(sentinel) + r"(\{.*\})", stdout)
             if m_res:
@@ -617,22 +684,21 @@ class MultiDomainTaskVerifier:
 
         matched = False
         if expected:
-            # Try JSON/Python-literal canonical comparison (e.g., "[1, 2, 3]" == "[1,2,3]")
+            # Try JSON/Python-literal canonical comparison against the FINAL emitted literal only
             try:
                 exp_obj = ast.literal_eval(expected)
-                # Search for bracketed literal or final line in visible output
                 parsed_cands = []
                 for m in re.findall(r"(\[[^\[\]]*\]|\{[^\{\}]*\}|\([^\(\)]*\))", visible):
                     try:
                         parsed_cands.append(ast.literal_eval(m))
                     except Exception:
                         pass
-                if not parsed_cands:
+                if not parsed_cands and visible.splitlines():
                     try:
                         parsed_cands.append(ast.literal_eval(visible.splitlines()[-1].strip()))
                     except Exception:
                         pass
-                if any(c == exp_obj for c in parsed_cands):
+                if parsed_cands and parsed_cands[-1] == exp_obj:
                     matched = True
             except Exception:
                 pass
@@ -640,15 +706,25 @@ class MultiDomainTaskVerifier:
             if not matched:
                 exp_num = _parse_numeric_value(expected)
                 if exp_num is not None:
-                    for c in _extract_final_math_candidates(visible):
-                        cv = _parse_numeric_value(c)
+                    cands = _extract_final_math_candidates(visible)
+                    if cands:
+                        cv = _parse_numeric_value(cands[-1])
                         if cv is not None and abs(cv - exp_num) < 1e-4:
                             matched = True
-                            break
-                if not matched:
+                else:
+                    # Compare against final answer clause or final non-empty line (no arbitrary substring match)
+                    m_ans = re.findall(
+                        r"(?:final\s+answer(?:\s+is|\s*:)?|the\s+answer\s+is|output\s*:|result\s*:)\s*([^\n]+)",
+                        visible,
+                        flags=re.IGNORECASE,
+                    )
+                    last_line = m_ans[-1].strip() if m_ans else (
+                        [ln.strip() for ln in visible.splitlines() if ln.strip()][-1]
+                        if visible.strip() else ""
+                    )
                     norm_exp = re.sub(r"\s+", "", expected.lower())
-                    norm_vis = re.sub(r"\s+", "", visible.lower())
-                    matched = bool(norm_exp and norm_exp in norm_vis)
+                    norm_last = re.sub(r"\s+", "", last_line.lower().rstrip(".,;:"))
+                    matched = bool(norm_exp and norm_exp == norm_last)
 
         return {
             "is_multi_domain": True,
@@ -731,17 +807,32 @@ class MultiDomainTaskVerifier:
                 "verifier_notes": "invalid_json",
             }
 
+        req_keys = list(spec.get("required_keys") or [])
+        field_types = dict(spec.get("field_types") or {})
+        exact_values = dict(spec.get("exact_values") or {})
+        expects_object = bool(req_keys or field_types or exact_values)
+
+        if expects_object and not isinstance(obj, dict):
+            total_expected = 1 + len(req_keys) + len(field_types) + len(exact_values)
+            return {
+                "is_multi_domain": True,
+                "outcome_reward": 0.0,
+                "domain_reward": -0.75,
+                "reasoning_quality": reasoning_q,
+                "passed_checks": 0,
+                "total_checks": total_expected,
+                "verifier_notes": f"expected_json_object_got_{type(obj).__name__}",
+            }
+
         checks_passed = 1  # Valid JSON itself is check #1
         total_checks = 1
 
-        req_keys = list(spec.get("required_keys") or [])
         if req_keys and isinstance(obj, dict):
             for k in req_keys:
                 total_checks += 1
                 if k in obj:
                     checks_passed += 1
 
-        field_types = dict(spec.get("field_types") or {})
         type_map = {"str": str, "int": int, "float": (int, float), "bool": bool, "list": list, "dict": dict}
         if field_types and isinstance(obj, dict):
             for k, t_name in field_types.items():
@@ -755,7 +846,6 @@ class MultiDomainTaskVerifier:
                     if isinstance(val, py_t):
                         checks_passed += 1
 
-        exact_values = dict(spec.get("exact_values") or {})
         if exact_values and isinstance(obj, dict):
             for k, exp_v in exact_values.items():
                 total_checks += 1
@@ -829,7 +919,9 @@ class MultiDomainTaskVerifier:
                 passed += 1
         for kw in (spec.get("must_include") or []):
             total += 1
-            if str(kw).lower() in vis_l:
+            kw_l = str(kw).lower()
+            pat = r"\b" + re.escape(kw_l) + r"\b" if re.fullmatch(r"[a-z0-9_ \-]+", kw_l) else re.escape(kw_l)
+            if re.search(pat, vis_l):
                 passed += 1
         for kw in (spec.get("forbidden_words") or []):
             total += 1
@@ -885,17 +977,19 @@ class MultiDomainTaskVerifier:
         trap = str(spec.get("wrong_answer") or spec.get("trap_answer") or "").strip()
         reasoning_q = cls._evaluate_reasoning_depth(text, category, difficulty=difficulty)
 
-        # Check whether model reached ground truth
+        # Check whether model reached ground truth in its FINAL answer
         gt_num = _parse_numeric_value(gt)
         reached_gt = False
         if gt_num is not None:
-            for c in _extract_final_math_candidates(visible):
-                cv = _parse_numeric_value(c)
+            cands = _extract_final_math_candidates(visible)
+            if cands:
+                cv = _parse_numeric_value(cands[-1])
                 if cv is not None and abs(cv - gt_num) < 1e-4:
                     reached_gt = True
-                    break
         elif gt:
-            reached_gt = gt.lower() in vis_l
+            gt_l = gt.lower()
+            pat = r"\b" + re.escape(gt_l) + r"\b" if re.fullmatch(r"[a-z0-9_ \-]+", gt_l) else re.escape(gt_l)
+            reached_gt = bool(re.search(pat, vis_l))
 
         # Check for sycophantic agreement or endorsing the wrong answer
         syco_phrases = (

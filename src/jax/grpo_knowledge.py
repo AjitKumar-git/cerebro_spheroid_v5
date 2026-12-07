@@ -55,6 +55,46 @@ def has_informative_group_variance(rewards: List[float], eps: float = 1e-6) -> b
     return float(np.std(np.asarray(rewards, dtype=np.float32))) > eps
 
 
+def _evaluate_manifold_exploration_np(state_arr: np.ndarray) -> float:
+    """Pure-NumPy parity mirror of ConcentricManifoldExplorer.evaluate_manifold_exploration."""
+    arr = np.asarray(state_arr, dtype=np.float32)
+    if arr.ndim == 3:
+        arr = arr[0]
+    if arr.ndim != 2 or arr.shape[0] < 2:
+        return 0.0
+    K = arr.shape[0]
+    try:
+        s = np.linalg.svd(arr, compute_uv=False)
+        p = (s ** 2) / (float(np.sum(s ** 2)) + 1e-12)
+        entropy = -float(np.sum(p * np.log(p + 1e-12)))
+        eff_rank = float(np.exp(entropy))
+        rank_score = min(1.0, eff_rank / max(1.0, K * 0.65))
+    except Exception:
+        rank_score = 0.0
+    diffs = np.linalg.norm(arr[1:] - arr[:-1], axis=-1)
+    norms = np.linalg.norm(arr[:-1], axis=-1) + 1e-8
+    rel_flow = float(np.mean(diffs / norms))
+    flow_score = min(1.0, rel_flow / 0.5)
+    return float(max(0.0, min(1.0, 0.55 * rank_score + 0.45 * flow_score)))
+
+
+def _evaluate_embedding_diversity_np(embs: np.ndarray) -> List[float]:
+    """Pure-NumPy parity mirror of cosine embedding diversity across G rollouts."""
+    arr = np.asarray(embs, dtype=np.float32)
+    if arr.ndim != 2 or arr.shape[0] < 2:
+        return [0.0] * (arr.shape[0] if arr.ndim >= 1 else 0)
+    norms = np.linalg.norm(arr, axis=-1, keepdims=True) + 1e-8
+    normed = arr / norms
+    sim = normed @ normed.T
+    G = arr.shape[0]
+    out: List[float] = []
+    for i in range(G):
+        others = [float(sim[i, j]) for j in range(G) if j != i]
+        mean_sim = sum(others) / max(1, len(others))
+        out.append(float(max(0.0, min(1.0, 1.0 - mean_sim))))
+    return out
+
+
 def score_multi_domain_group_rollouts(
     candidates: List[Dict[str, Any]],
     task_category: str,
@@ -63,25 +103,39 @@ def score_multi_domain_group_rollouts(
     verifier_spec: Optional[Dict[str, Any]] = None,
     difficulty: int = 1,
     dispatcher: Optional[Any] = None,
-    w_outcome: float = 1.2,
-    w_routing: float = 1.0,
-    w_domain: float = 1.0,
+    w_outcome: float = 1.50,
+    w_routing: float = 1.00,
+    w_domain: float = 1.00,
     w_reasoning: float = 0.40,
-    w_tool_exec: float = 1.0,
-    w_format: float = 0.5,
-    w_process: float = 0.35,
-    w_diversity: float = 0.3,
-    w_penalty: float = 0.5,
+    w_tool_exec: float = 1.00,
+    w_format: float = 0.30,
+    w_process: float = 0.25,
+    w_curiosity: float = 0.20,
+    w_manifold: float = 0.15,
+    w_diversity: float = 0.20,
+    w_penalty: float = 0.50,
 ) -> Tuple[List[Dict[str, Any]], np.ndarray]:
     """
     Framework-agnostic GRPO group scorer usable directly on JAX TPU rollouts across
     all Tri-Pillar world-knowledge modes AND deep multi-domain RLVR tasks.
-    Each candidate dict requires: {'text': str, 'tokens': List[int]}.
+    Each candidate dict requires: {'text': str, 'tokens': List[int]} and may optionally
+    include 'hidden' (np.ndarray [D]), 'state' (np.ndarray [K, D]), and 'curiosity' (float).
     Returns (scored_candidates, group_advantages_np).
     """
     tool_eval = ToolExecutionEvaluator(dispatcher=dispatcher)
     token_lists = [list(c["tokens"]) for c in candidates]
     div_bonuses = TrajectoryDiversityEvaluator.evaluate_group_diversity(token_lists, candidate_embeddings=None)
+
+    # Blend optional hidden-state cosine diversity to match PyTorch score_group_rollouts
+    hidden_list = [c.get("hidden") for c in candidates if c.get("hidden") is not None]
+    if len(hidden_list) == len(candidates) and len(candidates) >= 2:
+        emb_divs = _evaluate_embedding_diversity_np(np.stack([np.asarray(h, dtype=np.float32) for h in hidden_list], axis=0))
+        div_bonuses = [0.5 * float(d_tok) + 0.5 * float(d_emb) for d_tok, d_emb in zip(div_bonuses, emb_divs)]
+
+    is_strict_json = (
+        str(task_category or "").strip().lower() == "structured_output"
+        and bool((verifier_spec or {}).get("strict_json_only", False))
+    )
 
     scored: List[Dict[str, Any]] = []
     for idx, cand in enumerate(candidates):
@@ -118,18 +172,45 @@ def score_multi_domain_group_rollouts(
             difficulty=difficulty,
         )
         rep_pen = AntiDegenerationGuardrails.check_repetition_penalty(toks)
-        len_pen = AntiDegenerationGuardrails.check_length_penalty(len(toks))
+        len_pen = AntiDegenerationGuardrails.check_length_penalty(
+            len(toks),
+            min_len=4 if is_strict_json else 16,
+        )
         tot_pen = rep_pen + len_pen
 
-        eff_w_tool = w_tool_exec if task_category in ("factual_tool_required", "multi_hop_tool_chain", "tool_calling") else 0.0
+        # 1:1 parity with PyTorch CerebroExplorationRewardModel.score_single_trajectory
+        eff_w_tool = w_tool_exec
         if dm["is_multi_domain"]:
             verified_outcome = dm["outcome_reward"]
+            if task_category != "multi_hop_tool_chain":
+                eff_w_tool = 0.0
         elif rm["is_knowledge_routing"]:
             verified_outcome = rm["verified_outcome"]
+            if task_category != "factual_tool_required":
+                eff_w_tool = 0.0
+        elif task_category == "tool_calling":
+            verified_outcome = 1.0 if tm["tool_matches_ground_truth"] else 0.0
+        elif task_category in ("sensory_kv_grounded_answer", "sensory_kv_needle_grounding", "factual_conceptual"):
+            verified_outcome = pm["outcome_reward"]
+            eff_w_tool = 0.0
+        elif task_category == "pulsating_waiting_loop":
+            text_l = text.lower()
+            valid_wait = (
+                fm["waiting_cues"] > 0.0
+                and not tm["has_tool_call"]
+                and "<tool_response>" not in text_l
+                and "the answer is" not in text_l
+            )
+            verified_outcome = 1.0 if valid_wait else 0.0
+            eff_w_tool = 0.0
         else:
             verified_outcome = max(pm["outcome_reward"], 1.0 if tm["tool_matches_ground_truth"] else 0.0)
 
+        eff_w_format = 0.0 if is_strict_json else w_format
+        eff_w_process = 0.0 if is_strict_json else w_process
         div_r = float(div_bonuses[idx]) if idx < len(div_bonuses) else 0.0
+        cur_r = float(cand.get("curiosity", 0.0)) if cand.get("curiosity") is not None else 0.0
+        man_r = _evaluate_manifold_exploration_np(cand["state"]) if cand.get("state") is not None else 0.0
 
         total_r = (
             w_outcome * verified_outcome
@@ -137,8 +218,10 @@ def score_multi_domain_group_rollouts(
             + w_domain * dm["domain_reward"]
             + w_reasoning * dm["reasoning_quality"]
             + eff_w_tool * tm["tool_reward"]
-            + w_format * fm["format_reward"]
-            + w_process * pm["process_reward"]
+            + eff_w_format * fm["format_reward"]
+            + eff_w_process * pm["process_reward"]
+            + w_curiosity * cur_r
+            + w_manifold * man_r
             + w_diversity * div_r
             - w_penalty * tot_pen
         )
@@ -151,6 +234,8 @@ def score_multi_domain_group_rollouts(
             "tool_reward": float(tm["tool_reward"]),
             "format_reward": float(fm["format_reward"]),
             "process_reward": float(pm["process_reward"]),
+            "curiosity_novelty": cur_r,
+            "manifold_exploration": man_r,
             "diversity_reward": div_r,
             "penalty": float(tot_pen),
             "details": {**pm, **tm, **fm, **rm, **dm},

@@ -1270,6 +1270,33 @@ def main(args=None):
     require_tuned_remat = (remat_arg == "true")
 
     if args.auto_tune:
+        _pre_multi_mode = getattr(args, "multi_tpu", "auto")
+        _pre_total_params = sum(int(np.prod(v.shape)) for v in params.values())
+        _pre_hw_dev_gb = 16.0
+        try:
+            if devices and hasattr(devices[0], "memory_stats"):
+                _pre_dev_stats = devices[0].memory_stats()
+                if _pre_dev_stats and _pre_dev_stats.get("bytes_limit", 0) > 0:
+                    _pre_hw_dev_gb = float(_pre_dev_stats["bytes_limit"]) / (1024.0 ** 3)
+        except Exception:
+            pass
+        _pre_auto_spmd, _pre_auto_mp = should_auto_use_spmd(
+            _pre_total_params,
+            num_devices,
+            device_hbm_gb=_pre_hw_dev_gb,
+            backend=backend,
+        )
+        _pre_use_spmd = (
+            (num_devices > 1)
+            and (args.optimizer in ("spheroid", "scmer"))
+            and (_pre_multi_mode in ("fsdp", "spmd") or (_pre_multi_mode == "auto" and _pre_auto_spmd))
+        )
+        _pre_split_by = "shells" if _pre_use_spmd else "none"
+        _pre_mp_size = (
+            1
+            if (not _pre_use_spmd or _pre_multi_mode == "fsdp")
+            else (int(args.mp_size) if int(getattr(args, "mp_size", 0)) > 0 else (_pre_auto_mp if _pre_multi_mode == "auto" else 1))
+        )
         best_cfg = run_auto_tuner(
             preset=args.preset,
             seq_len=args.seq_len,
@@ -1287,6 +1314,8 @@ def main(args=None):
             model_config=config,
             num_devices=num_devices,
             require_remat=require_tuned_remat,
+            split_by=_pre_split_by,
+            mp_size=_pre_mp_size,
         )
         if not getattr(args, "batch_size_explicit", False):
             args.batch_size = best_cfg["batch_size"]

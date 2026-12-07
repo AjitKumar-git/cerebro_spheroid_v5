@@ -1097,13 +1097,13 @@ class CerebroExplorationRewardModel(nn.Module):
         surface_dim: int = 768,
         rnd_out_dim: int = 256,
         rnd_lr: float = 1e-4,
-        w_outcome: float = 1.2,
-        w_tool_exec: float = 1.0,
-        w_format: float = 0.5,
-        w_curiosity: float = 0.35,
-        w_manifold: float = 0.30,
-        w_diversity: float = 0.30,
-        w_process: float = 0.35,
+        w_outcome: float = 1.50,
+        w_tool_exec: float = 1.00,
+        w_format: float = 0.30,
+        w_curiosity: float = 0.20,
+        w_manifold: float = 0.15,
+        w_diversity: float = 0.20,
+        w_process: float = 0.25,
         w_penalty: float = 0.50,
         dispatcher: Optional[Any] = None,
     ):
@@ -1236,16 +1236,27 @@ class CerebroExplorationRewardModel(nn.Module):
             manifold_metrics = self.manifold_evaluator.evaluate_manifold_exploration(concentric_state)
 
         # 6. Anti-Degeneration Guardrail Penalties
+        is_strict_json = (
+            str(task_category or "").strip().lower() == "structured_output"
+            and bool((verifier_spec or {}).get("strict_json_only", False))
+        )
         rep_pen = self.guardrails.check_repetition_penalty(token_ids)
-        len_pen = self.guardrails.check_length_penalty(len(token_ids))
+        len_pen = self.guardrails.check_length_penalty(
+            len(token_ids),
+            min_len=4 if is_strict_json else 16,
+        )
         total_penalty = rep_pen + len_pen
+
+        # Strict JSON-only prompts forbid prose/<think> tags, so don't incentivize protocol tags on them.
+        effective_w_format = 0.0 if is_strict_json else self.w_format
+        effective_w_process = 0.0 if is_strict_json else self.w_process
 
         # 7. Composite Reward Formulation
         total_reward = (
             self.w_outcome * verified_outcome
             + effective_w_tool * tool_metrics["tool_reward"]
-            + self.w_format * format_metrics["format_reward"]
-            + self.w_process * proc_metrics["process_reward"]
+            + effective_w_format * format_metrics["format_reward"]
+            + effective_w_process * proc_metrics["process_reward"]
             + self.w_routing * routing_metrics["routing_reward"]
             + self.w_domain * domain_metrics["domain_reward"]
             + self.w_reasoning * domain_metrics["reasoning_quality"]

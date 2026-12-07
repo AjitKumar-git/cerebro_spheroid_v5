@@ -327,23 +327,29 @@ def compute_grpo_loss(
     mask = (completion_ids != pad_id).float()  # [G, L_c]
     amp_dev = "cuda" if dev.type == "cuda" else "cpu"
 
-    # 1. Forward through Reference Model (no grad, AMP)
+    # 1. Forward through Reference Model (no grad, AMP, explicit teacher forcing for PyTorch<->JAX parity)
     with torch.no_grad():
         with torch.amp.autocast(device_type=amp_dev, dtype=torch.bfloat16):
             _, ref_logits = ref_model(
                 prompts=prompt_ids,
                 targets=completion_ids,
+                sampling_p=1.0,
+                deliberation_mode="teacher_forcing",
+                pure_teacher_forcing=True,
                 use_anchor_loss=False,
                 memory_ids=memory_ids,
             )
             ref_log_probs = F.log_softmax(ref_logits.float(), dim=-1)
             ref_tok_lp = torch.gather(ref_log_probs, dim=-1, index=completion_ids.unsqueeze(-1)).squeeze(-1)  # [G, L_c]
 
-    # 2. Forward through Policy Model (with grad, AMP)
+    # 2. Forward through Policy Model (with grad, AMP, explicit teacher forcing for PyTorch<->JAX parity)
     with torch.amp.autocast(device_type=amp_dev, dtype=torch.bfloat16):
         _, policy_logits = policy_model(
             prompts=prompt_ids,
             targets=completion_ids,
+            sampling_p=1.0,
+            deliberation_mode="teacher_forcing",
+            pure_teacher_forcing=True,
             use_anchor_loss=False,
             memory_ids=memory_ids,
         )
@@ -394,10 +400,11 @@ def train_grpo_exploration(
     num_steps: int = 50,
     group_size: int = 4,
     learning_rate: float = 5e-6,
-    max_prompt_len: int = 128,
-    max_new_tokens: int = 48,
+    max_prompt_len: int = 256,
+    max_new_tokens: int = 192,
     temperature: float = 0.85,
     top_p: float = 0.95,
+    rollout_repetition_penalty: float = 1.0,
     clip_ratio: float = 0.20,
     kl_coef: float = 0.04,
     rnd_lr: float = 1e-4,
@@ -405,7 +412,7 @@ def train_grpo_exploration(
     tasks: Optional[List[str]] = None,
     balanced_tasks: bool = False,
     curriculum_mode: str = "adaptive",
-    ppo_epochs: int = 1,
+    ppo_epochs: int = 2,
     skip_zero_var: bool = True,
     max_grad_norm: float = 0.1,
     grad_accum_steps: int = 1,
@@ -434,13 +441,13 @@ def train_grpo_exploration(
         surface_dim=cfg.surface_dim,
         rnd_out_dim=256,
         rnd_lr=rnd_lr,
-        w_outcome=1.2,
-        w_tool_exec=1.0,
-        w_format=0.50,
-        w_curiosity=0.35,
-        w_manifold=0.30,
-        w_diversity=0.30,
-        w_process=0.35,
+        w_outcome=1.50,
+        w_tool_exec=1.00,
+        w_format=0.30,
+        w_curiosity=0.20,
+        w_manifold=0.15,
+        w_diversity=0.20,
+        w_process=0.25,
         w_penalty=0.50,
     ).to(dev)
 
@@ -451,7 +458,9 @@ def train_grpo_exploration(
         weight_decay=1e-3,
     )
     accum = max(1, int(grad_accum_steps))
-    total_opt_steps = max(1, math.ceil(num_steps / accum) * max(1, int(ppo_epochs)))
+    n_epochs = max(1, int(ppo_epochs))
+    # When n_epochs > 1, each non-skipped prompt steps n_epochs times (no cross-prompt accumulation).
+    total_opt_steps = max(1, (num_steps * n_epochs) if n_epochs > 1 else math.ceil(num_steps / accum))
     warmup_steps = int(total_opt_steps * max(0.0, min(0.5, warmup_ratio)))
 
     def _lr_lambda(opt_step: int) -> float:
@@ -462,6 +471,7 @@ def train_grpo_exploration(
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
     optimizer.zero_grad()
+    accum_count = 0
     prompts_dataset = load_exploration_dataset(dataset_path, categories=tasks)
 
     by_category: Dict[str, List[Dict[str, Any]]] = {}
@@ -529,7 +539,7 @@ def train_grpo_exploration(
                     max_new_tokens=max_new_tokens,
                     temperature=temperature,
                     top_p=top_p,
-                    repetition_penalty=1.15,
+                    repetition_penalty=rollout_repetition_penalty,
                     eos_token_id=eos_id,
                     memory_ids=m_tensor,
                     pad_id=pad_id,
@@ -589,14 +599,25 @@ def train_grpo_exploration(
             if c_len > 0:
                 padded_completions[g_idx, :c_len] = torch.tensor(c["tokens"][:max_c_len], dtype=torch.long, device=dev)
 
-        # 6. GRPO Policy Gradient Update (skip zero-variance groups if enabled; optional multi-epoch PPO)
+        # 6. GRPO Policy Gradient Update (skip zero-variance groups if enabled; multi-epoch clipped PPO)
         if skip_zero_var and r_std <= 1e-6:
             skipped_zero_var_steps += 1
             loss_val = 0.0
             metrics = {"policy_loss": 0.0, "kl_div": 0.0, "mean_ratio": 1.0, "clip_fraction": 0.0}
+            # Flush any pending accumulated gradients if the final step was skipped
+            if step == num_steps and accum_count > 0:
+                if accum_count > 1:
+                    inv_scale = 1.0 / float(accum_count)
+                    for p in policy_model.parameters():
+                        if p.grad is not None:
+                            p.grad.mul_(inv_scale)
+                torch.nn.utils.clip_grad_norm_(policy_model.parameters(), max_norm=max_grad_norm)
+                optimizer.step()
+                scheduler.step()
+                optimizer.zero_grad()
+                accum_count = 0
         else:
             old_lp_cache = None
-            n_epochs = max(1, int(ppo_epochs))
             if n_epochs > 1:
                 policy_model.eval()
                 with torch.no_grad():
@@ -604,6 +625,9 @@ def train_grpo_exploration(
                         _, old_logits = policy_model(
                             prompts=p_tensor,
                             targets=padded_completions,
+                            sampling_p=1.0,
+                            deliberation_mode="teacher_forcing",
+                            pure_teacher_forcing=True,
                             use_anchor_loss=False,
                             memory_ids=m_tensor,
                         )
@@ -631,14 +655,26 @@ def train_grpo_exploration(
                     pad_id=pad_id,
                     memory_ids=m_tensor,
                 )
-                scaled_loss = loss / accum if n_epochs == 1 else loss
-                scaled_loss.backward()
+                loss.backward()
                 loss_val = float(loss.item())
-                if n_epochs > 1 or (step % accum == 0) or (step == num_steps):
+                if n_epochs > 1:
                     torch.nn.utils.clip_grad_norm_(policy_model.parameters(), max_norm=max_grad_norm)
                     optimizer.step()
                     scheduler.step()
                     optimizer.zero_grad()
+                else:
+                    accum_count += 1
+                    if accum_count >= accum or step == num_steps:
+                        if accum_count > 1:
+                            inv_scale = 1.0 / float(accum_count)
+                            for p in policy_model.parameters():
+                                if p.grad is not None:
+                                    p.grad.mul_(inv_scale)
+                        torch.nn.utils.clip_grad_norm_(policy_model.parameters(), max_norm=max_grad_norm)
+                        optimizer.step()
+                        scheduler.step()
+                        optimizer.zero_grad()
+                        accum_count = 0
 
         # 7. Dynamic Curiosity Familiarity Decay
         curiosity_loss = reward_model.update_curiosity_with_visited_states(state_representations)
@@ -739,9 +775,10 @@ def parse_args():
     parser.add_argument("--grad_accum_steps", type=int, default=1, help="Gradient accumulation steps across prompts")
     parser.add_argument("--warmup_ratio", type=float, default=0.1, help="Linear warmup fraction before cosine decay")
     parser.add_argument("--max_prompt_len", type=int, default=256, help="Max prompt length")
-    parser.add_argument("--max_new_tokens", type=int, default=128, help="Max rollout tokens per candidate")
+    parser.add_argument("--max_new_tokens", type=int, default=192, help="Max rollout tokens per candidate")
     parser.add_argument("--temperature", type=float, default=0.85, help="Sampling temperature")
     parser.add_argument("--top_p", type=float, default=0.95, help="Nucleus top-p")
+    parser.add_argument("--rollout_repetition_penalty", type=float, default=1.0, help="Repetition penalty during rollout sampling (1.0 matches teacher-forced policy distribution)")
     parser.add_argument("--clip_ratio", type=float, default=0.20, help="GRPO / PPO clip ratio")
     parser.add_argument("--kl_coef", type=float, default=0.04, help="KL divergence penalty coefficient")
     parser.add_argument("--rnd_lr", type=float, default=1e-4, help="RND curiosity predictor learning rate")
@@ -749,7 +786,7 @@ def parse_args():
     parser.add_argument("--tasks", type=str, default="", help="Comma-separated task categories to filter")
     parser.add_argument("--balanced_tasks", action="store_true", help="Sample uniformly across task categories")
     parser.add_argument("--curriculum_mode", type=str, default="adaptive", choices=("adaptive", "balanced", "uniform"), help="Prompt sampling strategy")
-    parser.add_argument("--ppo_epochs", type=int, default=1, help="Number of clipped GRPO updates per rollout batch")
+    parser.add_argument("--ppo_epochs", type=int, default=2, help="Number of clipped GRPO updates per rollout batch (>=2 activates ratio clipping)")
     parser.add_argument("--no_skip_zero_var", action="store_true", help="Disable skipping zero-variance groups")
     return parser.parse_args()
 
@@ -770,6 +807,7 @@ if __name__ == "__main__":
         max_new_tokens=args.max_new_tokens,
         temperature=args.temperature,
         top_p=args.top_p,
+        rollout_repetition_penalty=args.rollout_repetition_penalty,
         clip_ratio=args.clip_ratio,
         kl_coef=args.kl_coef,
         rnd_lr=args.rnd_lr,

@@ -185,7 +185,7 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
                 self.assertIn("Access Denied", executor.execute_file_read(escape))
 
     def test_07_secret_env_stripping_in_subprocesses(self):
-        """Verifies API keys and sync tokens are stripped from child Python sandboxes."""
+        """Verifies API keys, private keys, and sync tokens are stripped from child Python sandboxes and unsafe os imports are blocked."""
         from src.tools.unified_tool_dispatcher import UnifiedToolDispatcher
         from src.agentic_harness import SandboxedToolExecutor
 
@@ -194,15 +194,29 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
             "GEMINI_API_KEY": "secret-gemini",
             "OPENAI_API_KEY": "secret-openai",
             "CUSTOM_SERVICE_SECRET": "secret-custom",
+            "GITHUB_SSH_PRIVATE_KEY": "secret-ssh-privkey",
         }
+        for key in secrets:
+            self.assertTrue(
+                UnifiedToolDispatcher._is_sensitive_env(key),
+                f"Expected sensitive env key to be stripped: {key}",
+            )
+        for benign in ("PATH", "LANG", "PYTHONIOENCODING"):
+            self.assertFalse(UnifiedToolDispatcher._is_sensitive_env(benign))
+
         with patch.dict(os.environ, secrets):
             dispatcher = UnifiedToolDispatcher()
             executor = SandboxedToolExecutor()
             probe = (
                 "import os; "
-                "print([k for k in ('BIOFLO_SYNC_TOKEN','GEMINI_API_KEY','OPENAI_API_KEY','CUSTOM_SERVICE_SECRET') if k in os.environ])"
+                "print([k for k in ('BIOFLO_SYNC_TOKEN','GEMINI_API_KEY','OPENAI_API_KEY','CUSTOM_SERVICE_SECRET','GITHUB_SSH_PRIVATE_KEY') if k in os.environ])"
             )
-            self.assertEqual(dispatcher.execute_python(probe), "[]")
+            disp_out = dispatcher.execute_python(probe)
+            self.assertIn("Blocked", disp_out)
+            for secret_val in secrets.values():
+                self.assertNotIn(secret_val, disp_out)
+            # Safe arithmetic still executes cleanly inside the hardened sandbox
+            self.assertEqual(dispatcher.execute_python("print(sum(range(1, 6)))"), "15")
             self.assertEqual(executor.execute_python(probe), "[]")
 
     def test_08_sync_php_security_and_reliability_invariants(self):
