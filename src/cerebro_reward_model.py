@@ -389,11 +389,17 @@ class ProcessVerificationEvaluator:
         outcome_reward = 0.0
         if ground_truth is not None and ground_truth.strip():
             gt_clean = ground_truth.strip().lower()
-            # Extract boxed or final answer from candidate
+            # Extract boxed, ####, or final answer from candidate
             ans_match = re.findall(r"(?:the answer is|equals|####|result:?)\s*([^\n\.]+)", text_lower)
-            extracted_ans = ans_match[-1].strip() if ans_match else text_lower
+            extracted_ans = ans_match[-1].strip() if ans_match else ""
 
-            if gt_clean in extracted_ans or gt_clean in text_lower:
+            # Prefer exact / word-boundary match on extracted answer, then word-boundary match in full text
+            gt_boundary_pat = rf"(?<![\w.]){re.escape(gt_clean)}(?![\w.])"
+            if extracted_ans and (gt_clean == extracted_ans or re.search(gt_boundary_pat, extracted_ans)):
+                outcome_reward = 1.0
+            elif len(gt_clean) >= 4 and gt_clean in text_lower:
+                outcome_reward = 1.0
+            elif re.search(gt_boundary_pat, text_lower):
                 outcome_reward = 1.0
             else:
                 # Check for numerical equivalence
@@ -402,15 +408,19 @@ class ProcessVerificationEvaluator:
                     gt_nums = re.findall(r"-?\d+(?:\.\d+)?", gt_clean)
                     if gt_nums:
                         gt_num = float(gt_nums[0])
-                        cand_nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", extracted_ans)]
+                        search_span = extracted_ans if extracted_ans else text_lower
+                        cand_nums = [float(x) for x in re.findall(r"-?\d+(?:\.\d+)?", search_span)]
                         if cand_nums and abs(cand_nums[-1] - gt_num) < 1e-4:
                             outcome_reward = 1.0
                             matched_num = True
+                        elif extracted_ans and cand_nums and task_category != "tool_calling":
+                            # Numeric-type shaping bonus (inspired by Unsloth int_reward_func)
+                            outcome_reward = 0.15
                 except Exception:
                     pass
 
                 # Conceptual / multi-word fallback (e.g. factual_conceptual)
-                if not matched_num and (task_category == "factual_conceptual" or len(gt_clean.split()) >= 5):
+                if not matched_num and outcome_reward == 0.0 and (task_category == "factual_conceptual" or len(gt_clean.split()) >= 5):
                     outcome_reward = cls._compute_conceptual_overlap(text_lower, gt_clean)
 
         return {
@@ -688,17 +698,35 @@ class ProtocolAndFormattingEvaluator:
     ) -> Dict[str, float]:
         text_lower = text.lower()
 
-        # 1. Tag balance checks
+        # 1. Exact-1 tag balance & ordering checks (inspired by Unsloth count_xml)
         unbalanced_pen = 0.0
+        duplicate_pen = 0.0
         balanced_bonus = 0.0
+        ordering_bonus = 0.0
 
         for open_tag, close_tag in [("<think>", "</think>"), ("<tool_call>", "</tool_call>"), ("<tool_response>", "</tool_response>")]:
-            has_open = open_tag in text_lower
-            has_close = close_tag in text_lower
-            if has_open and has_close:
+            open_cnt = text_lower.count(open_tag)
+            close_cnt = text_lower.count(close_tag)
+            if open_cnt == 1 and close_cnt == 1 and text_lower.find(open_tag) < text_lower.find(close_tag):
                 balanced_bonus += 0.30
-            elif has_open and not has_close:
+            elif open_cnt > 1 or close_cnt > 1:
+                duplicate_pen += 0.25
+                if open_cnt != close_cnt:
+                    unbalanced_pen += 0.40
+            elif open_cnt > 0 or close_cnt > 0:
                 unbalanced_pen += 0.40
+
+        # Enforce 3-tier cognitive ordering: </think> should precede <tool_call> or final answer
+        if "</think>" in text_lower:
+            think_end = text_lower.find("</think>")
+            tc_start = text_lower.find("<tool_call>")
+            ans_start = text_lower.find("the answer is")
+            next_positions = [p for p in (tc_start, ans_start) if p != -1]
+            if next_positions:
+                if think_end < min(next_positions):
+                    ordering_bonus += 0.10
+                else:
+                    unbalanced_pen += 0.15
 
         # 2. Temporal cues
         temporal_hits = sum(1 for pat in cls.TEMPORAL_PATTERNS if re.search(pat, text_lower))
@@ -717,13 +745,19 @@ class ProtocolAndFormattingEvaluator:
         legacy_penalty = min(1.0, legacy_hits * 0.50)
 
         # 6. Task-specific protocol routing
-        task_violation_pen = 0.0
+        task_violation_pen = duplicate_pen
         if task_category == "tool_calling":
             # Must NOT hallucinate <tool_response> or claim the tool already responded
             if "<tool_response>" in text_lower or "</tool_response>" in text_lower or "the tool has responded" in text_lower:
                 task_violation_pen += 0.60
+            # Penalize excessive trailing chatter after </tool_call> (beyond short waiting cue)
+            if "</tool_call>" in text_lower:
+                trailing = text_lower.split("</tool_call>")[-1].strip()
+                if len(trailing) > 120:
+                    task_violation_pen += min(0.25, (len(trailing) - 120) * 0.002)
             format_reward = (
                 0.35 * min(1.0, balanced_bonus)
+                + ordering_bonus
                 + 0.35 * temporal_score
                 + 0.30 * waiting_score
                 - unbalanced_pen
@@ -736,6 +770,7 @@ class ProtocolAndFormattingEvaluator:
                 task_violation_pen += 0.40
             format_reward = (
                 0.30 * min(1.0, balanced_bonus)
+                + ordering_bonus
                 + 0.70 * grounded_score
                 - unbalanced_pen
                 - legacy_penalty

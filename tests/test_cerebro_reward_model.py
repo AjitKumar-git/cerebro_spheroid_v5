@@ -522,4 +522,38 @@ def test_load_exploration_dataset_task_filtering():
     assert all(r["ground_truth"] == "" for r in wait_recs)
 
 
+def test_unsloth_inspired_reward_shaping_and_tag_guards():
+    # 1. Word-boundary GT matching: "7" must not match "17" as exact outcome=1.0
+    res_fp = ProcessVerificationEvaluator.evaluate_process_and_verification(
+        text="We have 17 items, so the answer is 17.",
+        ground_truth="7",
+    )
+    assert res_fp["outcome_reward"] < 1.0
+    assert res_fp["outcome_reward"] == pytest.approx(0.15)  # numeric-type shaping
+
+    res_exact = ProcessVerificationEvaluator.evaluate_process_and_verification(
+        text="We have 7 items, so the answer is 7.",
+        ground_truth="7",
+    )
+    assert res_exact["outcome_reward"] == 1.0
+
+    # 2. Exact-1 tag count & ordering
+    clean_ordered = "<think>Plan step</think>\nCalling the calculator...\n<tool_call>calc(2+2)</tool_call>"
+    dup_spam = "<think>A</think><think>B</think>\n<tool_call>calc(2+2)</tool_call>"
+    reversed_order = "<tool_call>calc(2+2)</tool_call>\n<think>Late thought</think>"
+
+    r_clean = ProtocolAndFormattingEvaluator.evaluate_protocol_and_formatting(clean_ordered, task_category="tool_calling")
+    r_dup = ProtocolAndFormattingEvaluator.evaluate_protocol_and_formatting(dup_spam, task_category="tool_calling")
+    r_rev = ProtocolAndFormattingEvaluator.evaluate_protocol_and_formatting(reversed_order, task_category="tool_calling")
+
+    assert r_clean["format_reward"] > r_dup["format_reward"]
+    assert r_clean["format_reward"] > r_rev["format_reward"]
+
+    # 3. Trailing-chatter penalty after </tool_call> on tool_calling
+    chatter = clean_ordered + " " + ("extra rambling text " * 15)
+    r_chatter = ProtocolAndFormattingEvaluator.evaluate_protocol_and_formatting(chatter, task_category="tool_calling")
+    assert r_clean["format_reward"] > r_chatter["format_reward"]
+
+
+
 

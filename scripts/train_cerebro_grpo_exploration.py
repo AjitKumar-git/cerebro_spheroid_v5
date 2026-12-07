@@ -393,7 +393,7 @@ def train_grpo_exploration(
     device: str = "cuda",
     num_steps: int = 50,
     group_size: int = 4,
-    learning_rate: float = 1e-5,
+    learning_rate: float = 5e-6,
     max_prompt_len: int = 128,
     max_new_tokens: int = 48,
     temperature: float = 0.85,
@@ -407,6 +407,9 @@ def train_grpo_exploration(
     curriculum_mode: str = "adaptive",
     ppo_epochs: int = 1,
     skip_zero_var: bool = True,
+    max_grad_norm: float = 0.1,
+    grad_accum_steps: int = 1,
+    warmup_ratio: float = 0.1,
 ) -> None:
     """Executes the complete multi-domain exploration-driven GRPO training loop."""
     os.makedirs(output_dir, exist_ok=True)
@@ -441,7 +444,24 @@ def train_grpo_exploration(
         w_penalty=0.50,
     ).to(dev)
 
-    optimizer = torch.optim.AdamW(policy_model.parameters(), lr=learning_rate, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(
+        policy_model.parameters(),
+        lr=learning_rate,
+        betas=(0.9, 0.99),
+        weight_decay=1e-3,
+    )
+    accum = max(1, int(grad_accum_steps))
+    total_opt_steps = max(1, math.ceil(num_steps / accum) * max(1, int(ppo_epochs)))
+    warmup_steps = int(total_opt_steps * max(0.0, min(0.5, warmup_ratio)))
+
+    def _lr_lambda(opt_step: int) -> float:
+        if warmup_steps > 0 and opt_step < warmup_steps:
+            return float(opt_step + 1) / float(warmup_steps)
+        progress = float(opt_step - warmup_steps) / float(max(1, total_opt_steps - warmup_steps))
+        return max(0.1, 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+    optimizer.zero_grad()
     prompts_dataset = load_exploration_dataset(dataset_path, categories=tasks)
 
     by_category: Dict[str, List[Dict[str, Any]]] = {}
@@ -597,7 +617,8 @@ def train_grpo_exploration(
             loss_val = 0.0
             metrics = {"policy_loss": 0.0, "kl_div": 0.0, "mean_ratio": 1.0, "clip_fraction": 0.0}
             for _ in range(n_epochs):
-                optimizer.zero_grad()
+                if n_epochs > 1:
+                    optimizer.zero_grad()
                 loss, metrics = compute_grpo_loss(
                     policy_model=policy_model,
                     ref_model=ref_model,
@@ -610,10 +631,14 @@ def train_grpo_exploration(
                     pad_id=pad_id,
                     memory_ids=m_tensor,
                 )
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(policy_model.parameters(), max_norm=1.0)
-                optimizer.step()
+                scaled_loss = loss / accum if n_epochs == 1 else loss
+                scaled_loss.backward()
                 loss_val = float(loss.item())
+                if n_epochs > 1 or (step % accum == 0) or (step == num_steps):
+                    torch.nn.utils.clip_grad_norm_(policy_model.parameters(), max_norm=max_grad_norm)
+                    optimizer.step()
+                    scheduler.step()
+                    optimizer.zero_grad()
 
         # 7. Dynamic Curiosity Familiarity Decay
         curiosity_loss = reward_model.update_curiosity_with_visited_states(state_representations)
@@ -709,7 +734,10 @@ def parse_args():
     parser.add_argument("--device", type=str, default="cuda", help="cuda or cpu")
     parser.add_argument("--num_steps", type=int, default=50, help="Number of GRPO exploration steps")
     parser.add_argument("--group_size", type=int, default=4, help="Candidate rollouts per prompt (G)")
-    parser.add_argument("--learning_rate", type=float, default=1e-5, help="Policy learning rate")
+    parser.add_argument("--learning_rate", type=float, default=5e-6, help="Policy learning rate")
+    parser.add_argument("--max_grad_norm", type=float, default=0.1, help="Gradient clipping norm")
+    parser.add_argument("--grad_accum_steps", type=int, default=1, help="Gradient accumulation steps across prompts")
+    parser.add_argument("--warmup_ratio", type=float, default=0.1, help="Linear warmup fraction before cosine decay")
     parser.add_argument("--max_prompt_len", type=int, default=256, help="Max prompt length")
     parser.add_argument("--max_new_tokens", type=int, default=128, help="Max rollout tokens per candidate")
     parser.add_argument("--temperature", type=float, default=0.85, help="Sampling temperature")
@@ -751,4 +779,7 @@ if __name__ == "__main__":
         curriculum_mode=args.curriculum_mode,
         ppo_epochs=args.ppo_epochs,
         skip_zero_var=not args.no_skip_zero_var,
+        max_grad_norm=args.max_grad_norm,
+        grad_accum_steps=args.grad_accum_steps,
+        warmup_ratio=args.warmup_ratio,
     )
