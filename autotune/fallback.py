@@ -167,14 +167,15 @@ class MicroBatchSlicer:
                     return jnp.concatenate([existing, new_data], axis=0)
                 except Exception:
                     pass
+            # Preserve plain Python list batches without silently coercing to NumPy
+            if isinstance(existing, list) and isinstance(new_data, list):
+                return existing + new_data
             try:
                 import numpy as np
                 e_np = np.asarray(existing)
                 n_np = np.asarray(new_data)
                 return np.concatenate([e_np, n_np], axis=0)
             except Exception:
-                if isinstance(existing, list) and isinstance(new_data, list):
-                    return existing + new_data
                 return new_data
 
         self.remainder_prompt = _concat(self.remainder_prompt, prompt)

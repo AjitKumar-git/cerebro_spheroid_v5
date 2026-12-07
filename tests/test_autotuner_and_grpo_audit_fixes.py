@@ -165,8 +165,11 @@ class TestAutotunerAuditFixes(unittest.TestCase):
         self.assertEqual(len(p1), 2)
         # Remainder has 1 item; requesting micro_bs=2 should top up from batch 2 instead of returning len=1
         p2, t2, _ = slicer.get_micro_batch(2)
-        self.assertEqual(len(p2), 2)
-        self.assertEqual(p2, [[3], [4]])
+        p2_list = p2.tolist() if hasattr(p2, "tolist") else list(p2)
+        t2_list = t2.tolist() if hasattr(t2, "tolist") else list(t2)
+        self.assertEqual(len(p2_list), 2)
+        self.assertEqual(p2_list, [[3], [4]])
+        self.assertEqual(t2_list, [[3], [4]])
         handler = TrainingOOMHandler(initial_batch_size=4, verbose=False)
         handler.clean_memory()  # Must not raise without JAX/CUDA
 
