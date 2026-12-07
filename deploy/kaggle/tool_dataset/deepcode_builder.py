@@ -23,8 +23,10 @@ import pandas as pd
 
 
 DEFAULT_ENRICHED_SOURCES = [
-    ("HuggingFaceTB/smollm-corpus", "starcoder", "train"),
-    ("bigcode/the-stack-v2-train-smollm", "default", "train"),
+    ("codeparrot/codeparrot-clean", "default", "train"),
+    ("ise-uiuc/Magicoder-OSS-Instruct-75K", "default", "train"),
+    ("ise-uiuc/Magicoder-Evol-Instruct-110K", "default", "train"),
+    ("m-a-p/CodeFeedback-Filtered-Instruction", "default", "train"),
     ("ajibawa-2023/Python-Code-Large", "default", "train"),
     ("nickrosh/Evol-Instruct-Code-80k-v1", "default", "train"),
     ("bigcode/the-stack-dedup", "default", "train"),
@@ -32,23 +34,40 @@ DEFAULT_ENRICHED_SOURCES = [
 
 
 def fetch_hf_token_from_website() -> str:
-    """Fetches HF authentication token dynamically from centralized website vault."""
+    """Fetches HF authentication token dynamically from env, Kaggle Secrets, or website vault."""
     env_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
     if env_token and env_token.strip().startswith("hf_"):
         return env_token.strip()
 
     sync_token = os.environ.get("BIOFLO_SYNC_TOKEN") or os.environ.get("CEREBRO_SYNC_TOKEN") or ""
-    if not sync_token:
-        return None
-    url = "https://bioflo.in/api/cerebro/sync.php?action=get_config&model=v5_small&device=backup_hf_token"
     try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Authorization": f"Bearer {sync_token}",
-                "User-Agent": "DeepCode-Dataset-Builder/2.0",
-            },
-        )
+        from kaggle_secrets import UserSecretsClient
+        client = UserSecretsClient()
+        for key in ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN"):
+            try:
+                val = client.get_secret(key)
+                if val and val.strip().startswith("hf_"):
+                    return val.strip()
+            except Exception:
+                pass
+        if not sync_token:
+            for key in ("BIOFLO_SYNC_TOKEN", "CEREBRO_SYNC_TOKEN"):
+                try:
+                    val = client.get_secret(key)
+                    if val and val.strip():
+                        sync_token = val.strip()
+                        break
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    url = "https://bioflo.in/api/cerebro/sync.php?action=get_config&model=v5_small&device=backup_hf_token"
+    headers = {"User-Agent": "DeepCode-Dataset-Builder/2.0"}
+    if sync_token:
+        headers["Authorization"] = f"Bearer {sync_token}"
+    try:
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             tok = data.get("config", {}).get("dtype", "") or data.get("token") or data.get("value")
@@ -90,9 +109,15 @@ def has_substantive_code(text: str) -> bool:
 
 def extract_code_text(item: dict) -> str:
     """Extracts code or code-instruction text from heterogeneous HF schemas."""
-    text = item.get("content", "") or item.get("text", "")
+    text = item.get("content", "") or item.get("text", "") or item.get("code", "")
     if text:
         return text
+    if "problem" in item and "solution" in item:
+        return f"# Problem:\n# {item['problem']}\n\n{item['solution']}"
+    if "instruction" in item and "response" in item:
+        return f"# Instruction:\n# {item['instruction']}\n\n{item['response']}"
+    if "query" in item and "answer" in item:
+        return f"# Query:\n# {item['query']}\n\n{item['answer']}"
     if "instruction" in item and "output" in item:
         return f"# Instruction:\n# {item['instruction']}\n\n{item['output']}"
     return ""

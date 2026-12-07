@@ -1477,6 +1477,8 @@ def training_rollout(
     memory_kv: Optional[Tuple[jnp.ndarray, jnp.ndarray]] = None,
     memory_valid_mask: Optional[jnp.ndarray] = None,
     memory_keys_pre_rotated: bool = False,
+    prefill_tokens: Optional[jnp.ndarray] = None,
+    prefill_len: Optional[Union[int, jnp.ndarray]] = None,
 ) -> Union[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray]]:
     """Differentiable training and autoregressive generation rollout in pure JAX."""
     # Dual-Pass Twin Resonance: runs teacher-forcing pass and deliberative rollout pass on identical tokens
@@ -1998,6 +2000,11 @@ def training_rollout(
                     jnp.asarray(seed_token_id, dtype=tok_idx.dtype),
                     tok_idx,
                 )
+            if prefill_tokens is not None:
+                safe_pf_idx = jnp.minimum(step_idx, prefill_tokens.shape[1] - 1)
+                pf_tok = prefill_tokens[:, safe_pf_idx]
+                eff_pf_len = prefill_tokens.shape[1] if prefill_len is None else prefill_len
+                tok_idx = jnp.where(step_idx < eff_pf_len, pf_tok, tok_idx)
             # Insert at slot step_idx + 1 to align 1:1 with prev_tokens[1..] and run full cached sensory self-attention
             update_slot = jnp.minimum(step_idx + 1, target_len - 1)
             nxt_sens_valid = sens_valid.at[:, :, :, update_slot].set(True)
@@ -2927,66 +2934,109 @@ def build_fast_generate_fn(
     compiled_by_bucket: Dict[Tuple[str, int, int, int], Callable] = {}
     replicated_buffers = shard_buffers(buffers, mesh) if mesh is not None else buffers
 
-    def _get_compiled(mode: str, mem_bucket_len: int, bucket_len: int, gen_len: int, sample_params: Dict[str, jnp.ndarray]) -> Callable:
-        ckey = (mode, mem_bucket_len, bucket_len, gen_len)
+    def _get_compiled(mode: str, mem_bucket_len: int, pf_bucket_len: int, gen_len: int, sample_params: Dict[str, jnp.ndarray]) -> Callable:
+        ckey = (mode, mem_bucket_len, pf_bucket_len, gen_len)
         if ckey in compiled_by_bucket:
             return compiled_by_bucket[ckey]
 
+        total_steps = pf_bucket_len + gen_len
+
         if mode == "none":
-            def _gen_core_no_mem(p, prompt_ids, temperature_arr, rng_key):
-                _, sampled_toks = training_rollout(
-                    params=p,
-                    prompts=prompt_ids,
-                    target_len=gen_len,
-                    buffers=replicated_buffers,
-                    config=config,
-                    pad_id=pad_id,
-                    repetition_penalty=repetition_penalty,
-                    temperature=temperature_arr,
-                    key=rng_key,
-                    return_tokens=True,
-                    mesh=mesh,
-                )
-                return sampled_toks
+            if pf_bucket_len > 0:
+                def _gen_core_no_mem(p, bos_ids, pf_toks, pf_len_arr, temperature_arr, rng_key):
+                    _, sampled_toks = training_rollout(
+                        params=p,
+                        prompts=bos_ids,
+                        target_len=total_steps,
+                        buffers=replicated_buffers,
+                        config=config,
+                        pad_id=pad_id,
+                        repetition_penalty=repetition_penalty,
+                        temperature=temperature_arr,
+                        key=rng_key,
+                        return_tokens=True,
+                        mesh=mesh,
+                        prefill_tokens=pf_toks,
+                        prefill_len=pf_len_arr,
+                    )
+                    return sampled_toks
+            else:
+                def _gen_core_no_mem(p, bos_ids, temperature_arr, rng_key):
+                    _, sampled_toks = training_rollout(
+                        params=p,
+                        prompts=bos_ids,
+                        target_len=total_steps,
+                        buffers=replicated_buffers,
+                        config=config,
+                        pad_id=pad_id,
+                        repetition_penalty=repetition_penalty,
+                        temperature=temperature_arr,
+                        key=rng_key,
+                        return_tokens=True,
+                        mesh=mesh,
+                    )
+                    return sampled_toks
 
             if mesh is not None:
                 from jax.sharding import NamedSharding, PartitionSpec
                 p_shard = build_param_sharding_tree(sample_params, mesh)
                 b_shard = get_batch_sharding(mesh, ndim=2)
                 rep = NamedSharding(mesh, PartitionSpec())
+                in_sh = (p_shard, b_shard, b_shard, rep, rep, rep) if pf_bucket_len > 0 else (p_shard, b_shard, rep, rep)
                 fn = jax.jit(
                     _gen_core_no_mem,
-                    in_shardings=(p_shard, b_shard, rep, rep),
+                    in_shardings=in_sh,
                     out_shardings=b_shard,
                 )
             else:
                 fn = jax.jit(_gen_core_no_mem)
         elif mode == "mem_ids":
-            def _gen_core_with_mem(p, prompt_ids, mem_ids, temperature_arr, rng_key):
-                _, sampled_toks = training_rollout(
-                    params=p,
-                    prompts=prompt_ids,
-                    target_len=gen_len,
-                    buffers=replicated_buffers,
-                    config=config,
-                    pad_id=pad_id,
-                    repetition_penalty=repetition_penalty,
-                    temperature=temperature_arr,
-                    key=rng_key,
-                    return_tokens=True,
-                    mesh=mesh,
-                    memory_ids=mem_ids,
-                )
-                return sampled_toks
+            if pf_bucket_len > 0:
+                def _gen_core_with_mem(p, bos_ids, pf_toks, pf_len_arr, mem_ids, temperature_arr, rng_key):
+                    _, sampled_toks = training_rollout(
+                        params=p,
+                        prompts=bos_ids,
+                        target_len=total_steps,
+                        buffers=replicated_buffers,
+                        config=config,
+                        pad_id=pad_id,
+                        repetition_penalty=repetition_penalty,
+                        temperature=temperature_arr,
+                        key=rng_key,
+                        return_tokens=True,
+                        mesh=mesh,
+                        memory_ids=mem_ids,
+                        prefill_tokens=pf_toks,
+                        prefill_len=pf_len_arr,
+                    )
+                    return sampled_toks
+            else:
+                def _gen_core_with_mem(p, bos_ids, mem_ids, temperature_arr, rng_key):
+                    _, sampled_toks = training_rollout(
+                        params=p,
+                        prompts=bos_ids,
+                        target_len=total_steps,
+                        buffers=replicated_buffers,
+                        config=config,
+                        pad_id=pad_id,
+                        repetition_penalty=repetition_penalty,
+                        temperature=temperature_arr,
+                        key=rng_key,
+                        return_tokens=True,
+                        mesh=mesh,
+                        memory_ids=mem_ids,
+                    )
+                    return sampled_toks
 
             if mesh is not None:
                 from jax.sharding import NamedSharding, PartitionSpec
                 p_shard = build_param_sharding_tree(sample_params, mesh)
                 b_shard = get_batch_sharding(mesh, ndim=2)
                 rep = NamedSharding(mesh, PartitionSpec())
+                in_sh = (p_shard, b_shard, b_shard, rep, b_shard, rep, rep) if pf_bucket_len > 0 else (p_shard, b_shard, b_shard, rep, rep)
                 fn = jax.jit(
                     _gen_core_with_mem,
-                    in_shardings=(p_shard, b_shard, b_shard, rep, rep),
+                    in_shardings=in_sh,
                     out_shardings=b_shard,
                 )
             else:
@@ -2994,24 +3044,46 @@ def build_fast_generate_fn(
         else:
             pre_rot_flag = (mode == "mem_kv_rot")
 
-            def _gen_core_with_mem_kv(p, prompt_ids, mem_k, mem_v, mem_mask, temperature_arr, rng_key):
-                _, sampled_toks = training_rollout(
-                    params=p,
-                    prompts=prompt_ids,
-                    target_len=gen_len,
-                    buffers=replicated_buffers,
-                    config=config,
-                    pad_id=pad_id,
-                    repetition_penalty=repetition_penalty,
-                    temperature=temperature_arr,
-                    key=rng_key,
-                    return_tokens=True,
-                    mesh=mesh,
-                    memory_kv=(mem_k, mem_v),
-                    memory_valid_mask=mem_mask,
-                    memory_keys_pre_rotated=pre_rot_flag,
-                )
-                return sampled_toks
+            if pf_bucket_len > 0:
+                def _gen_core_with_mem_kv(p, bos_ids, pf_toks, pf_len_arr, mem_k, mem_v, mem_mask, temperature_arr, rng_key):
+                    _, sampled_toks = training_rollout(
+                        params=p,
+                        prompts=bos_ids,
+                        target_len=total_steps,
+                        buffers=replicated_buffers,
+                        config=config,
+                        pad_id=pad_id,
+                        repetition_penalty=repetition_penalty,
+                        temperature=temperature_arr,
+                        key=rng_key,
+                        return_tokens=True,
+                        mesh=mesh,
+                        memory_kv=(mem_k, mem_v),
+                        memory_valid_mask=mem_mask,
+                        memory_keys_pre_rotated=pre_rot_flag,
+                        prefill_tokens=pf_toks,
+                        prefill_len=pf_len_arr,
+                    )
+                    return sampled_toks
+            else:
+                def _gen_core_with_mem_kv(p, bos_ids, mem_k, mem_v, mem_mask, temperature_arr, rng_key):
+                    _, sampled_toks = training_rollout(
+                        params=p,
+                        prompts=bos_ids,
+                        target_len=total_steps,
+                        buffers=replicated_buffers,
+                        config=config,
+                        pad_id=pad_id,
+                        repetition_penalty=repetition_penalty,
+                        temperature=temperature_arr,
+                        key=rng_key,
+                        return_tokens=True,
+                        mesh=mesh,
+                        memory_kv=(mem_k, mem_v),
+                        memory_valid_mask=mem_mask,
+                        memory_keys_pre_rotated=pre_rot_flag,
+                    )
+                    return sampled_toks
 
             if mesh is not None:
                 from jax.sharding import NamedSharding, PartitionSpec
@@ -3020,9 +3092,10 @@ def build_fast_generate_fn(
                 kv_shard = NamedSharding(mesh, PartitionSpec("fsdp", "mp", None, None))
                 m_shard = NamedSharding(mesh, PartitionSpec("fsdp", None, None, None))
                 rep = NamedSharding(mesh, PartitionSpec())
+                in_sh = (p_shard, b_shard, b_shard, rep, kv_shard, kv_shard, m_shard, rep, rep) if pf_bucket_len > 0 else (p_shard, b_shard, kv_shard, kv_shard, m_shard, rep, rep)
                 fn = jax.jit(
                     _gen_core_with_mem_kv,
-                    in_shardings=(p_shard, b_shard, kv_shard, kv_shard, m_shard, rep, rep),
+                    in_shardings=in_sh,
                     out_shardings=b_shard,
                 )
             else:
@@ -3047,13 +3120,23 @@ def build_fast_generate_fn(
             ids = ids[None, :]
         B, L = ids.shape
         target_gen = int(gen_tokens if gen_tokens is not None else max_new_tokens)
-        bucket_len = _select_static_bucket(L, prompt_buckets)
-        if bucket_len > L:
-            pad_blk = jnp.full((B, bucket_len - L), pad_id, dtype=jnp.int32)
-            ids = jnp.concatenate([ids, pad_blk], axis=1)
+        pf_len = max(0, L - 1)
+        bos_ids = ids[:, :1]
+        if pf_len > 0:
+            pf_bucket = _select_static_bucket(pf_len, prompt_buckets)
+            pf_toks = ids[:, 1:]
+            if pf_bucket > pf_len:
+                pad_blk = jnp.full((B, pf_bucket - pf_len), pad_id, dtype=jnp.int32)
+                pf_toks = jnp.concatenate([pf_toks, pad_blk], axis=1)
+        else:
+            pf_bucket = 0
+            pf_toks = None
+        pf_len_arr = jnp.asarray(pf_len, dtype=jnp.int32)
         if mesh is not None:
             b_shard = get_batch_sharding(mesh, ndim=2)
-            ids = jax.device_put(ids, b_shard)
+            bos_ids = jax.device_put(bos_ids, b_shard)
+            if pf_toks is not None:
+                pf_toks = jax.device_put(pf_toks, b_shard)
 
         rng = key if key is not None else jax.random.PRNGKey(42)
         temp_arr = jnp.asarray(float(temperature), dtype=jnp.float32)
@@ -3083,12 +3166,22 @@ def build_fast_generate_fn(
                 mv = jnp.concatenate([mv, pad_v], axis=2)
                 mm = jnp.concatenate([mm, pad_m], axis=-1)
             mode = "mem_kv_rot" if memory_keys_pre_rotated else "mem_kv_raw"
-            fn = _get_compiled(mode, m_bucket, bucket_len, target_gen, params)
-            return fn(params, ids, mk, mv, mm, temp_arr, rng)
+            fn = _get_compiled(mode, m_bucket, pf_bucket, target_gen, params)
+            out = (
+                fn(params, bos_ids, pf_toks, pf_len_arr, mk, mv, mm, temp_arr, rng)
+                if pf_bucket > 0
+                else fn(params, bos_ids, mk, mv, mm, temp_arr, rng)
+            )
+            return out[:, pf_len : pf_len + target_gen]
 
         if memory_ids is None or int(jnp.asarray(memory_ids).size) == 0:
-            fn = _get_compiled("none", 0, bucket_len, target_gen, params)
-            return fn(params, ids, temp_arr, rng)
+            fn = _get_compiled("none", 0, pf_bucket, target_gen, params)
+            out = (
+                fn(params, bos_ids, pf_toks, pf_len_arr, temp_arr, rng)
+                if pf_bucket > 0
+                else fn(params, bos_ids, temp_arr, rng)
+            )
+            return out[:, pf_len : pf_len + target_gen]
 
         m_ids = jnp.asarray(memory_ids, dtype=jnp.int32)
         if m_ids.ndim == 1:
@@ -3103,8 +3196,13 @@ def build_fast_generate_fn(
         if mesh is not None:
             b_shard = get_batch_sharding(mesh, ndim=2)
             m_ids = jax.device_put(m_ids, b_shard)
-        fn = _get_compiled("mem_ids", m_bucket, bucket_len, target_gen, params)
-        return fn(params, ids, m_ids, temp_arr, rng)
+        fn = _get_compiled("mem_ids", m_bucket, pf_bucket, target_gen, params)
+        out = (
+            fn(params, bos_ids, pf_toks, pf_len_arr, m_ids, temp_arr, rng)
+            if pf_bucket > 0
+            else fn(params, bos_ids, m_ids, temp_arr, rng)
+        )
+        return out[:, pf_len : pf_len + target_gen]
 
     return generate
 

@@ -23,30 +23,49 @@ import pandas as pd
 
 
 DEFAULT_ENRICHED_SOURCES = [
-    ("HuggingFaceFW/fineweb-edu", "sample-10BT", "train"),
-    ("HuggingFaceTB/smollm-corpus", "fineweb-edu-dedup", "train"),
+    ("MedRAG/pubmed", "default", "train"),
+    ("HuggingFaceFW/fineweb-edu", "sample-100BT", "train"),
     ("wikimedia/wikipedia", "20231101.en", "train"),
+    ("HuggingFaceTB/smollm-corpus", "fineweb-edu-dedup", "train"),
+    ("HuggingFaceFW/fineweb-edu", "sample-10BT", "train"),
 ]
 
 
 def fetch_hf_token_from_website() -> str:
-    """Fetches HF authentication token dynamically from centralized website vault."""
+    """Fetches HF authentication token dynamically from env, Kaggle Secrets, or website vault."""
     env_token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
     if env_token and env_token.strip().startswith("hf_"):
         return env_token.strip()
 
     sync_token = os.environ.get("BIOFLO_SYNC_TOKEN") or os.environ.get("CEREBRO_SYNC_TOKEN") or ""
-    if not sync_token:
-        return None
-    url = "https://bioflo.in/api/cerebro/sync.php?action=get_config&model=v5_small&device=backup_hf_token"
     try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "Authorization": f"Bearer {sync_token}",
-                "User-Agent": "DeepWeb-Dataset-Builder/2.0",
-            },
-        )
+        from kaggle_secrets import UserSecretsClient
+        client = UserSecretsClient()
+        for key in ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN"):
+            try:
+                val = client.get_secret(key)
+                if val and val.strip().startswith("hf_"):
+                    return val.strip()
+            except Exception:
+                pass
+        if not sync_token:
+            for key in ("BIOFLO_SYNC_TOKEN", "CEREBRO_SYNC_TOKEN"):
+                try:
+                    val = client.get_secret(key)
+                    if val and val.strip():
+                        sync_token = val.strip()
+                        break
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    url = "https://bioflo.in/api/cerebro/sync.php?action=get_config&model=v5_small&device=backup_hf_token"
+    headers = {"User-Agent": "DeepWeb-Dataset-Builder/2.0"}
+    if sync_token:
+        headers["Authorization"] = f"Bearer {sync_token}"
+    try:
+        req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             tok = data.get("config", {}).get("dtype", "") or data.get("token") or data.get("value")
@@ -310,7 +329,9 @@ def main():
     start_all = time.time()
 
     for src_repo, item in stream_web_items():
-        text = item.get("text", "") or item.get("content", "")
+        title = (item.get("title") or "").strip()
+        body = (item.get("text") or item.get("content") or item.get("contents") or "").strip()
+        text = f"{title}\n\n{body}" if (title and body and not body.startswith(title)) else body
         if text and len(text.split()) >= 15:
             if skipped_count < args.skip_docs:
                 skipped_count += 1
