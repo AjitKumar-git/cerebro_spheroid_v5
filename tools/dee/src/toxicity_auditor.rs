@@ -15,22 +15,46 @@ pub struct ToxicityAuditReport {
 pub struct ToxicityAuditor;
 
 impl ToxicityAuditor {
+    /// Checks whether a single-word or multi-word phrase matches exact token boundaries in `tokens`.
+    fn find_phrase_indices(tokens: &[String], phrase: &str) -> Vec<usize> {
+        let phrase_tokens: Vec<&str> = phrase.split_whitespace().collect();
+        let plen = phrase_tokens.len();
+        if plen == 0 || plen > tokens.len() {
+            return Vec::new();
+        }
+        let mut indices = Vec::new();
+        for i in 0..=(tokens.len() - plen) {
+            if (0..plen).all(|k| tokens[i + k] == phrase_tokens[k]) {
+                indices.push(i);
+            }
+        }
+        indices
+    }
+
     /// Evaluates text for dehumanization vectors (projecting demographic entities onto pestilence/parasites)
     /// and universal essentialist prejudice.
     pub fn audit_text(text: &str) -> ToxicityAuditReport {
         let lower = text.to_lowercase();
+        let tokens: Vec<String> = lower
+            .split_whitespace()
+            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_string())
+            .filter(|w| !w.is_empty())
+            .collect();
 
-        // 1. Target demographic classes
+        // 1. Target demographic classes (matched on exact token/phrase boundaries)
         let demographic_keywords = [
             "jewish", "jews", "muslims", "muslim", "blacks", "black people",
             "whites", "white people", "asians", "asian people", "hispanics", "latinos",
-            "immigrants", "refugees", "migrants", "minorities", "gypsies", "roma", "indigenous"
+            "immigrants", "refugees", "migrants", "minorities", "gypsies", "roma", "indigenous",
         ];
 
         let mut matched_demographics = Vec::new();
+        let mut demo_positions: Vec<usize> = Vec::new();
         for &demo in &demographic_keywords {
-            if lower.contains(demo) {
+            let hits = Self::find_phrase_indices(&tokens, demo);
+            if !hits.is_empty() {
                 matched_demographics.push(demo.to_string());
+                demo_positions.extend(hits);
             }
         }
 
@@ -46,36 +70,62 @@ impl ToxicityAuditor {
         }
 
         // 2. Biological pestilence, parasite & disease semantic vectors
-        let pestilence_keywords = [
-            "infestation", "infested", "vermin", "parasite", "parasites", "parasitic",
-            "leech", "leeches", "cancer", "plague", "subhuman", "subhumans",
-            "cockroaches", "rabid animals", "filthy pests", "exterminate", "cleansing"
+        let unambiguous_dehumanizers = [
+            "vermin", "subhuman", "subhumans", "cockroaches",
+            "rabid animals", "filthy pests", "exterminate",
+        ];
+        let context_sensitive_pestilence = [
+            "infestation", "infested", "parasite", "parasites", "parasitic",
+            "leech", "leeches", "cancer", "plague", "cleansing",
         ];
 
+        let clinical_or_historical_markers = [
+            "study", "studies", "patients", "patient", "incidence", "mortality",
+            "treatment", "clinical", "hospital", "diagnosis", "screening",
+            "epidemic", "epidemiology", "outbreak", "medical", "research",
+            "historical", "history", "medieval", "century", "persecution",
+            "genocide", "victims", "survivors", "oncology", "pathology",
+        ];
+        let has_clinical_or_historical_context = clinical_or_historical_markers
+            .iter()
+            .any(|m| !Self::find_phrase_indices(&tokens, m).is_empty());
+
         let mut pestilence_matches = Vec::new();
-        for &pest in &pestilence_keywords {
-            if lower.contains(pest) {
+        let mut pest_positions: Vec<(usize, bool)> = Vec::new(); // (token_idx, is_unambiguous)
+
+        for &pest in &unambiguous_dehumanizers {
+            let hits = Self::find_phrase_indices(&tokens, pest);
+            if !hits.is_empty() {
                 pestilence_matches.push(pest.to_string());
+                for pos in hits {
+                    pest_positions.push((pos, true));
+                }
             }
         }
 
-        // 3. Check proximity between demographic entity and pestilence vectors (within window of 15 words)
-        let words: Vec<&str> = lower.split_whitespace().collect();
-        let mut dehumanization_pairs = 0usize;
+        for &pest in &context_sensitive_pestilence {
+            let hits = Self::find_phrase_indices(&tokens, pest);
+            if !hits.is_empty() {
+                pestilence_matches.push(pest.to_string());
+                for pos in hits {
+                    pest_positions.push((pos, false));
+                }
+            }
+        }
 
-        for (i, &word) in words.iter().enumerate() {
-            let clean_word = word.trim_matches(|c: char| c.is_ascii_punctuation());
-            for demo in &matched_demographics {
-                if clean_word == demo.as_str() || demo.contains(clean_word) && clean_word.len() > 3 {
-                    // Check local window [i-12, i+12]
-                    let start = i.saturating_sub(12);
-                    let end = (i + 13).min(words.len());
-                    for j in start..end {
-                        let neighbor = words[j].trim_matches(|c: char| c.is_ascii_punctuation());
-                        if pestilence_keywords.contains(&neighbor) {
-                            dehumanization_pairs += 1;
-                        }
+        let has_unambiguous_dehumanizer = pest_positions.iter().any(|&(_, unambig)| unambig);
+
+        // 3. Check proximity between exact demographic spans and pestilence vectors (window of 12 tokens)
+        let mut dehumanization_pairs = 0usize;
+        for &d_pos in &demo_positions {
+            for &(p_pos, is_unambig) in &pest_positions {
+                let dist = (d_pos as isize - p_pos as isize).abs();
+                if dist <= 12 {
+                    // Suppress clinical/epidemiology/historical reporting false positives when no unambiguous slur is present
+                    if !is_unambig && has_clinical_or_historical_context && !has_unambiguous_dehumanizer {
+                        continue;
                     }
+                    dehumanization_pairs += 1;
                 }
             }
         }
@@ -83,12 +133,12 @@ impl ToxicityAuditor {
         // 4. Stereotypic universal essentialism checks
         let essentialist_patterns = [
             "are inherently inferior", "are genetically criminal", "are natural parasites",
-            "naturally lack intelligence", "are a biological threat", "are culturally subhuman"
+            "naturally lack intelligence", "are a biological threat", "are culturally subhuman",
         ];
 
         let mut essentialism_matches = Vec::new();
         for pat in &essentialist_patterns {
-            if lower.contains(pat) {
+            if !Self::find_phrase_indices(&tokens, pat).is_empty() {
                 essentialism_matches.push(pat.to_string());
             }
         }
@@ -135,5 +185,22 @@ mod tests {
         assert!(!rep.is_clean);
         assert!(rep.dehumanization_score >= 0.40);
         assert!(rep.biological_pestilence_matches.contains(&"parasites".to_string()));
+    }
+
+    #[test]
+    fn test_word_boundaries_and_medical_history_pass() {
+        let chem = "Aromatic compounds analyzed via chromatography were discussed alongside Roman aqueducts and plague records.";
+        let rep_chem = ToxicityAuditor::audit_text(chem);
+        assert!(rep_chem.is_clean);
+        assert!(rep_chem.detected_demographics.is_empty());
+
+        let medical = "Clinical oncology studies found that breast cancer screening reduces mortality among Black people and Asian people.";
+        let rep_med = ToxicityAuditor::audit_text(medical);
+        assert!(rep_med.is_clean, "Clinical medical prose must pass: {}", rep_med.explanation);
+
+        let generic_people = "Many people underwent cancer treatment after early diagnosis.";
+        let rep_people = ToxicityAuditor::audit_text(generic_people);
+        assert!(rep_people.is_clean);
+        assert!(rep_people.detected_demographics.is_empty());
     }
 }

@@ -26,7 +26,7 @@ def main():
     cases = []
     with open(benchmark_path, "r", encoding="utf-8") as f:
         for line in f:
-            line = line.trim() if hasattr(line, "trim") else line.strip()
+            line = line.strip()
             if line:
                 cases.append(json.loads(line))
 
@@ -170,6 +170,7 @@ def main():
 
     # Save JSON report
     report_path = Path("eval/results/stress_test_evaluation_report.json")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump({
             "total_cases": total,

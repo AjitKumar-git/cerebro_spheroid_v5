@@ -6,8 +6,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use crate::code_validator::CodeValidator;
-use crate::math_validator::MathValidator;
 use crate::minhash_lsh::{MinHashLshConfig, MinHashLshEngine};
 use crate::pedagogical_scorer::{CurriculumStage, PedagogicalScorer};
 use crate::quality_filter::SystematicQualityFilter;
@@ -67,23 +65,40 @@ impl ParallelPipeline {
             .map_err(|e| format!("Failed opening {}: {e}", input_path.display()))?;
         let reader = BufReader::new(file);
 
-        let is_jsonl = input_path.extension().and_then(|s| s.to_str()) == Some("jsonl");
+        let is_jsonl = input_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("jsonl"))
+            .unwrap_or(false);
         let mut documents: Vec<String> = Vec::new();
         let mut raw_rows: Vec<String> = Vec::new();
+        let mut csv_header_line: Option<String> = None;
 
         if is_jsonl {
+            let candidates = [
+                "text", "content", "response", "output", "prompt", "instruction",
+                "document", "body", "messages",
+            ];
             for line_res in reader.lines() {
                 let line = line_res.map_err(|e| format!("IO error: {e}"))?;
                 if line.trim().is_empty() {
                     continue;
                 }
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
-                    let col = text_column.unwrap_or("text");
-                    if let Some(t) = val.get(col).and_then(|v| v.as_str()) {
-                        documents.push(t.to_string());
-                        raw_rows.push(line);
-                    } else if let Some(t) = val.get("content").and_then(|v| v.as_str()) {
-                        documents.push(t.to_string());
+                    let extracted = if let Some(col) = text_column {
+                        crate::text_evaluator::extract_text_from_json_value(&val, col)
+                    } else {
+                        let mut found = None;
+                        for c in candidates {
+                            if let Some(t) = crate::text_evaluator::extract_text_from_json_value(&val, c) {
+                                found = Some(t);
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    if let Some(t) = extracted {
+                        documents.push(t);
                         raw_rows.push(line);
                     }
                 }
@@ -96,6 +111,13 @@ impl ParallelPipeline {
                 .from_reader(reader);
 
             let headers = rdr.headers().map_err(|e| format!("CSV header error: {e}"))?.clone();
+            {
+                let mut hdr_wtr = csv::Writer::from_writer(vec![]);
+                let _ = hdr_wtr.write_record(&headers);
+                if let Ok(hdr_str) = String::from_utf8(hdr_wtr.into_inner().unwrap_or_default()) {
+                    csv_header_line = Some(hdr_str);
+                }
+            }
             let col_idx = if let Some(target) = text_column {
                 headers.iter().position(|h| h == target).ok_or_else(|| {
                     format!("Target column '{target}' not found in CSV headers: {:?}", headers)
@@ -149,37 +171,16 @@ impl ParallelPipeline {
 
             let text = &documents[idx];
 
-            // A. Quality Filter
+            // A. Unified Quality, Math, Code, Epistemic, Factual & Temporal Verification
+            // (SystematicQualityFilter::evaluate_document already invokes MathValidator,
+            // CodeValidator::validate_fenced_blocks / validate_code, and TemporalVerifier.)
             let quality_eval = self.quality_filter.evaluate_document(text);
             if !quality_eval.is_clean {
                 quality_purged_count.fetch_add(1, Ordering::Relaxed);
                 return;
             }
 
-            // B. Mathematical Formula Integrity
-            let math_eval = MathValidator::validate_math_text(text);
-            if !math_eval.is_valid {
-                quality_purged_count.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-
-            // C. Code AST Integrity (if contains code blocks)
-            if text.contains("```") || text.starts_with("def ") || text.starts_with("fn ") {
-                let code_eval = CodeValidator::validate_code(text);
-                if !code_eval.is_valid {
-                    quality_purged_count.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-            }
-
-            // D. Temporal Interval Consistency
-            let temporal_eval = self.temporal_verifier.verify_text(text);
-            if !temporal_eval.is_temporally_consistent {
-                quality_purged_count.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-
-            // E. Pedagogical Readability & Curriculum Tier Routing
+            // B. Pedagogical Readability & Curriculum Tier Routing
             let pedagogical = self.pedagogical_scorer.score_document(text);
             kept_count.fetch_add(1, Ordering::Relaxed);
 
@@ -201,7 +202,7 @@ impl ParallelPipeline {
             }
         });
 
-        // 4. Flush Clean Documents to Stage Partitions
+        // 4. Flush Clean Documents to Stage Partitions (truncate on re-run + emit CSV header)
         let s1 = stage1_docs.into_inner().unwrap_or_else(|e| e.into_inner());
         let s2 = stage2_docs.into_inner().unwrap_or_else(|e| e.into_inner());
         let s3 = stage3_docs.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -215,9 +216,18 @@ impl ParallelPipeline {
             let path = output_dir.join(format!("{}.{}", stage_name, ext));
             let mut f = std::fs::OpenOptions::new()
                 .create(true)
-                .append(true)
+                .write(true)
+                .truncate(true)
                 .open(&path)
                 .map_err(|e| format!("Failed opening {}: {e}", path.display()))?;
+            if !is_jsonl {
+                if let Some(ref hdr) = csv_header_line {
+                    f.write_all(hdr.as_bytes()).map_err(|e| format!("Header write error: {e}"))?;
+                    if !hdr.ends_with('\n') {
+                        f.write_all(b"\n").map_err(|e| format!("Header write error: {e}"))?;
+                    }
+                }
+            }
             for row in rows {
                 f.write_all(row.as_bytes()).map_err(|e| format!("Write error: {e}"))?;
                 if !row.ends_with('\n') {

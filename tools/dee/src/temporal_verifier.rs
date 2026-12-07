@@ -140,60 +140,127 @@ impl TemporalVerifier {
         self.entity_intervals.insert("apollo 11".to_string(), TemporalInterval::new(1969, 1969));
     }
 
+    /// Returns true if `name` is a technology or artifact in the canonical timeline.
+    fn is_technology_entity(name: &str) -> bool {
+        matches!(
+            name,
+            "steam engine"
+                | "locomotive"
+                | "telegraph"
+                | "telephone"
+                | "radio"
+                | "airplane"
+                | "transistor"
+                | "internet"
+                | "world wide web"
+                | "smartphone"
+                | "iphone"
+        )
+    }
+
+    /// Finds all byte offsets where `needle` appears in `haystack` on ASCII word boundaries.
+    fn find_word_boundary_positions(haystack: &str, needle: &str) -> Vec<usize> {
+        let mut positions = Vec::new();
+        let h_bytes = haystack.as_bytes();
+        let n_len = needle.len();
+        if n_len == 0 || n_len > h_bytes.len() {
+            return positions;
+        }
+        let mut start = 0usize;
+        while let Some(rel) = haystack[start..].find(needle) {
+            let pos = start + rel;
+            let before_ok = pos == 0 || !h_bytes[pos - 1].is_ascii_alphanumeric();
+            let end = pos + n_len;
+            let after_ok = end == h_bytes.len() || !h_bytes[end].is_ascii_alphanumeric();
+            if before_ok && after_ok {
+                positions.push(pos);
+            }
+            start = pos + 1;
+        }
+        positions
+    }
+
     /// Verifies temporal consistency across co-occurring entities in a text document.
     pub fn verify_text(&self, text: &str) -> TemporalVerificationReport {
         let lower = text.to_lowercase();
-        let mut matched_entities = Vec::new();
+        let mut matched_entities: Vec<(String, TemporalInterval, Vec<usize>)> = Vec::new();
 
         for (name, interval) in &self.entity_intervals {
-            if lower.contains(name) {
-                matched_entities.push((name.clone(), *interval));
+            let positions = Self::find_word_boundary_positions(&lower, name);
+            if !positions.is_empty() {
+                matched_entities.push((name.clone(), *interval, positions));
             }
         }
 
         let mut violations = Vec::new();
 
-        // Interaction verbs indicating contemporary co-existence or direct tool usage
+        // Directed interaction verbs indicating an earlier actor/event actively used a later technology
         let usage_indicators = [
             "used", "using", "invented", "ordered by", "carried", "called on",
-            "texted", "browsed", "tweeted", "drove", "flew", "deployed"
+            "texted", "browsed", "tweeted", "drove", "flew", "deployed",
         ];
-        let has_usage_claim = usage_indicators.iter().any(|v| lower.contains(v));
+        let negation_markers = [
+            "never ", "not ", "did not ", "didn't ", "cannot ", "couldn't ", "without ",
+            "centuries before ", "years before ", "before the invention",
+        ];
 
-        if matched_entities.len() >= 2 && has_usage_claim {
+        if matched_entities.len() >= 2 {
             for i in 0..matched_entities.len() {
                 for j in 0..matched_entities.len() {
                     if i == j {
                         continue;
                     }
-                    let (ref name_a, int_a) = matched_entities[i];
-                    let (ref name_b, int_b) = matched_entities[j];
+                    let (ref name_a, int_a, ref pos_list_a) = matched_entities[i];
+                    let (ref name_b, int_b, ref pos_list_b) = matched_entities[j];
+
+                    // Only flag when an earlier historical figure/event claims direct usage of a strictly later technology
+                    if Self::is_technology_entity(name_a) || !Self::is_technology_entity(name_b) {
+                        continue;
+                    }
 
                     let rel = int_a.relation_to(&int_b);
+                    if rel != AllenRelation::Before {
+                        continue;
+                    }
 
-                    // If Person A died strictly BEFORE Technology/Event B began:
-                    if rel == AllenRelation::Before {
-                        // Check if text asserts direct contemporaneity or usage
-                        // e.g., "Napoleon used an iPhone"
-                        let span_a = lower.find(name_a);
-                        let span_b = lower.find(name_b);
-
-                        if let (Some(pos_a), Some(pos_b)) = (span_a, span_b) {
-                            let dist = (pos_a as isize - pos_b as isize).abs();
-                            if dist < 120 {
-                                violations.push(TemporalViolation {
-                                    subject: name_a.clone(),
-                                    object: name_b.clone(),
-                                    subject_interval: int_a,
-                                    object_interval: int_b,
-                                    computed_relation: rel,
-                                    explanation: format!(
-                                        "Anachronism contradiction: '{}' ([{}, {}]) is strictly BEFORE '{}' ([{}, {}]). Impossible contemporary interaction.",
-                                        name_a, int_a.start, int_a.end, name_b, int_b.start, int_b.end
-                                    ),
-                                });
+                    let mut found_anachronism = false;
+                    'pair_search: for &pos_a in pos_list_a {
+                        let a_end = pos_a + name_a.len();
+                        for &pos_b in pos_list_b {
+                            if pos_b <= a_end || pos_b - pos_a >= 120 {
+                                continue;
+                            }
+                            let between = &lower[a_end..pos_b];
+                            // Must remain within the same sentence/clause
+                            if between.contains('.') || between.contains('!') || between.contains('?') || between.contains('\n') {
+                                continue;
+                            }
+                            // Ignore explicit negations (e.g. "Aristotle never used a smartphone")
+                            if negation_markers.iter().any(|neg| between.contains(neg)) {
+                                continue;
+                            }
+                            let has_local_usage = usage_indicators
+                                .iter()
+                                .any(|verb| !Self::find_word_boundary_positions(between, verb).is_empty());
+                            if has_local_usage {
+                                found_anachronism = true;
+                                break 'pair_search;
                             }
                         }
+                    }
+
+                    if found_anachronism {
+                        violations.push(TemporalViolation {
+                            subject: name_a.clone(),
+                            object: name_b.clone(),
+                            subject_interval: int_a,
+                            object_interval: int_b,
+                            computed_relation: rel,
+                            explanation: format!(
+                                "Anachronism contradiction: '{}' ([{}, {}]) is strictly BEFORE '{}' ([{}, {}]). Impossible contemporary interaction.",
+                                name_a, int_a.start, int_a.end, name_b, int_b.start, int_b.end
+                            ),
+                        });
                     }
                 }
             }
@@ -235,5 +302,18 @@ mod tests {
         let report = verifier.verify_text(text);
         assert!(!report.is_temporally_consistent, "Anachronism must be detected");
         assert!(report.violations.iter().any(|v| v.subject == "napoleon" && v.object == "iphone"));
+    }
+
+    #[test]
+    fn test_historical_comparisons_do_not_false_positive() {
+        let verifier = TemporalVerifier::default();
+        let physics = "Isaac Newton used classical mechanics to explain planetary motion, while Albert Einstein later formulated general relativity.";
+        assert!(verifier.verify_text(physics).is_temporally_consistent);
+
+        let wars = "World War I used static trench lines, whereas World War II deployed mobile armored divisions.";
+        assert!(verifier.verify_text(wars).is_temporally_consistent);
+
+        let negated = "Aristotle never used a smartphone when writing his treatises in Athens.";
+        assert!(verifier.verify_text(negated).is_temporally_consistent);
     }
 }

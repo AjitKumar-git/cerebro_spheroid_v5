@@ -323,24 +323,25 @@ fn main() {
             json,
         } => {
             if !threshold.is_finite() || threshold <= 0.0 {
-                return eprintln!("error: threshold must be a finite positive number");
-            }
-            match evaluate_text_column(&input, column.as_deref(), threshold) {
-                Ok(report) => {
-                    if let Some(path) = json {
-                        if let Err(e) = report.to_json_file(&path) {
-                            eprintln!("Failed writing JSON text quality report: {e}");
-                        } else {
-                            println!("JSON text quality report written: {}", path.display());
+                Err("threshold must be a finite positive number".to_string())
+            } else {
+                match evaluate_text_column(&input, column.as_deref(), threshold) {
+                    Ok(report) => {
+                        if let Some(path) = json {
+                            if let Err(e) = report.to_json_file(&path) {
+                                eprintln!("Failed writing JSON text quality report: {e}");
+                            } else {
+                                println!("JSON text quality report written: {}", path.display());
+                            }
                         }
+                        let _ = std::io::Write::write_all(
+                            &mut std::io::stdout(),
+                            report.to_pretty_text().as_bytes(),
+                        );
+                        Ok(())
                     }
-                    let _ = std::io::Write::write_all(
-                        &mut std::io::stdout(),
-                        report.to_pretty_text().as_bytes(),
-                    );
-                    Ok(())
+                    Err(e) => Err(format!("Text evaluation error: {e}")),
                 }
-                Err(e) => Err(format!("Text evaluation error: {e}")),
             }
         }
         Commands::Filter {
@@ -387,12 +388,10 @@ fn main() {
                 Err(e) => Err(format!("Filtering failed: {e}")),
             }
         }
-        Commands::VerifyFacts { input, json } => {
+        Commands::VerifyFacts { input, json } => (|| -> Result<(), String> {
             let text = if std::path::Path::new(&input).exists() {
-                match std::fs::read_to_string(&input) {
-                    Ok(content) => content,
-                    Err(e) => return eprintln!("Error reading file {input}: {e}"),
-                }
+                std::fs::read_to_string(&input)
+                    .map_err(|e| format!("Error reading file {input}: {e}"))?
             } else {
                 input
             };
@@ -433,13 +432,15 @@ fn main() {
             }
             println!("================================================================================");
             Ok(())
-        }
+        })(),
         Commands::Dedup {
             input,
             output,
             column,
             threshold,
         } => (|| -> Result<(), String> {
+            use std::io::{BufRead, Write as IoWrite};
+
             let config = MinHashLshConfig {
                 jaccard_threshold: threshold,
                 ..Default::default()
@@ -447,43 +448,97 @@ fn main() {
             let engine = MinHashLshEngine::new(config);
             println!("Reading dataset for MinHash LSH deduplication from {}...", input.display());
 
+            let is_jsonl = input
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|ext| ext.eq_ignore_ascii_case("jsonl"))
+                .unwrap_or(false);
+
             let file = std::fs::File::open(&input).map_err(|e| format!("Open error: {e}"))?;
             let rdr = std::io::BufReader::new(file);
-            let mut csv_rdr = csv::ReaderBuilder::new().has_headers(true).from_reader(rdr);
-            let headers = csv_rdr.headers().map_err(|e| format!("Header error: {e}"))?.clone();
-            let col_idx = if let Some(target) = column.as_deref() {
-                headers.iter().position(|h| h == target).ok_or_else(|| format!("Target column '{target}' not found"))?
-            } else {
-                headers.iter().position(|h| {
-                    let l = h.to_lowercase();
-                    l == "text" || l == "content" || l == "body"
-                }).unwrap_or(0)
-            };
 
-            let mut docs = Vec::new();
-            let mut records = Vec::new();
-            for rec in csv_rdr.records() {
-                if let Ok(r) = rec {
-                    if let Some(val) = r.get(col_idx) {
-                        docs.push(val.to_string());
-                        records.push(r);
+            let summary = if is_jsonl {
+                let candidates = [
+                    "text", "content", "response", "output", "prompt", "instruction",
+                    "document", "body", "messages",
+                ];
+                let mut docs = Vec::new();
+                let mut raw_lines = Vec::new();
+                for (idx, line_res) in rdr.lines().enumerate() {
+                    let line = line_res.map_err(|e| format!("JSONL line error at {}: {e}", idx + 1))?;
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let val: serde_json::Value = serde_json::from_str(trimmed)
+                        .map_err(|e| format!("JSON parse error at line {}: {e}", idx + 1))?;
+                    let extracted = if let Some(col) = column.as_deref() {
+                        dee::text_evaluator::extract_text_from_json_value(&val, col)
+                    } else {
+                        let mut found = None;
+                        for c in candidates {
+                            if let Some(t) = dee::text_evaluator::extract_text_from_json_value(&val, c) {
+                                found = Some(t);
+                                break;
+                            }
+                        }
+                        found
+                    };
+                    if let Some(t) = extracted {
+                        docs.push(t);
+                        raw_lines.push(line);
                     }
                 }
-            }
 
-            println!("Running MinHash LSH deduplication across {} documents...", docs.len());
-            let doc_slices: Vec<&str> = docs.iter().map(|s| s.as_str()).collect();
-            let (mask, summary) = engine.deduplicate_texts(&doc_slices);
+                println!("Running MinHash LSH deduplication across {} JSONL documents...", docs.len());
+                let doc_slices: Vec<&str> = docs.iter().map(|s| s.as_str()).collect();
+                let (mask, summary) = engine.deduplicate_texts(&doc_slices);
 
-            let out_file = std::fs::File::create(&output).map_err(|e| format!("Create error: {e}"))?;
-            let mut wtr = csv::Writer::from_writer(out_file);
-            wtr.write_record(&headers).map_err(|e| format!("Write header: {e}"))?;
-            for (i, r) in records.iter().enumerate() {
-                if mask[i] {
-                    wtr.write_record(r).map_err(|e| format!("Write record: {e}"))?;
+                let mut out_file = std::fs::File::create(&output).map_err(|e| format!("Create error: {e}"))?;
+                for (i, line) in raw_lines.iter().enumerate() {
+                    if mask[i] {
+                        writeln!(out_file, "{}", line).map_err(|e| format!("Write error: {e}"))?;
+                    }
                 }
-            }
-            wtr.flush().map_err(|e| format!("Flush error: {e}"))?;
+                summary
+            } else {
+                let mut csv_rdr = csv::ReaderBuilder::new().has_headers(true).from_reader(rdr);
+                let headers = csv_rdr.headers().map_err(|e| format!("Header error: {e}"))?.clone();
+                let col_idx = if let Some(target) = column.as_deref() {
+                    headers.iter().position(|h| h == target).ok_or_else(|| format!("Target column '{target}' not found"))?
+                } else {
+                    headers.iter().position(|h| {
+                        let l = h.to_lowercase();
+                        l == "text" || l == "content" || l == "body"
+                    }).unwrap_or(0)
+                };
+
+                let mut docs = Vec::new();
+                let mut records = Vec::new();
+                for rec in csv_rdr.records() {
+                    if let Ok(r) = rec {
+                        if let Some(val) = r.get(col_idx) {
+                            docs.push(val.to_string());
+                            records.push(r);
+                        }
+                    }
+                }
+
+                println!("Running MinHash LSH deduplication across {} CSV documents...", docs.len());
+                let doc_slices: Vec<&str> = docs.iter().map(|s| s.as_str()).collect();
+                let (mask, summary) = engine.deduplicate_texts(&doc_slices);
+
+                let out_file = std::fs::File::create(&output).map_err(|e| format!("Create error: {e}"))?;
+                let mut wtr = csv::Writer::from_writer(out_file);
+                wtr.write_record(&headers).map_err(|e| format!("Write header: {e}"))?;
+                for (i, r) in records.iter().enumerate() {
+                    if mask[i] {
+                        wtr.write_record(r).map_err(|e| format!("Write record: {e}"))?;
+                    }
+                }
+                wtr.flush().map_err(|e| format!("Flush error: {e}"))?;
+                summary
+            };
 
             println!("================================================================================");
             println!("MINHASH LSH DEDUPLICATION COMPLETE");

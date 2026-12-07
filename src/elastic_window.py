@@ -20,6 +20,7 @@ import os
 import re
 import json
 import collections
+import hashlib
 import queue
 import random
 import threading
@@ -29,6 +30,60 @@ import numpy as np
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 from src.corpus import encode_no_special
+
+try:
+    from src.identity_sanitizer import is_identity_contaminated
+except ImportError:
+    try:
+        from identity_sanitizer import is_identity_contaminated
+    except ImportError:
+        def is_identity_contaminated(text: str):
+            return False, None
+
+
+EVAL_HOLDOUT_MOD = 100
+
+
+def is_eval_holdout(text: str, mod: int = EVAL_HOLDOUT_MOD) -> bool:
+    """Deterministic content-hash partition (bucket 0 = held-out eval, 1..mod-1 = train).
+
+    Guarantees disjoint train/eval partitions when evaluating on `split="train"` of
+    Deep corpora that do not publish a separate `validation` split.
+    """
+    if not text or not isinstance(text, str):
+        return False
+    norm = text.strip()
+    if not norm:
+        return False
+    digest = hashlib.blake2b(norm[:2048].encode("utf-8", errors="ignore"), digest_size=8).digest()
+    bucket = int.from_bytes(digest, "little") % max(2, int(mod))
+    return bucket == 0
+
+
+def _extract_row_check_text(row: Any) -> str:
+    """Extracts a representative text string from a dataset row for leakage & holdout checks."""
+    if isinstance(row, str):
+        return row
+    if not isinstance(row, dict):
+        return str(row or "")
+    msgs = row.get("messages")
+    if isinstance(msgs, list) and msgs:
+        parts = [str(m.get("content", "") or "") for m in msgs if isinstance(m, dict)]
+        joined = "\n".join(p for p in parts if p)
+        if joined:
+            return joined
+    convs = row.get("conversations")
+    if isinstance(convs, list) and convs:
+        parts = [str(c.get("value", "") or "") for c in convs if isinstance(c, dict)]
+        joined = "\n".join(p for p in parts if p)
+        if joined:
+            return joined
+    for key in ("text", "formatted_output", "content", "code", "answer", "response", "solution", "output"):
+        val = row.get(key)
+        if val and isinstance(val, str):
+            return val
+    p = str(row.get("prompt", "") or row.get("question", "") or "")
+    return p
 
 
 class DatasetTelemetry:
@@ -114,6 +169,10 @@ def _normalize_3tier_response(r_txt: str, q_txt: str = "", strip_scratchpad: boo
     """
     if not r_txt:
         return ""
+    # Strip any residual ChatML wrappers so special tokens do not leak into target prose
+    if "<|im_start|>" in r_txt or "<|im_end|>" in r_txt:
+        r_txt = re.sub(r"<\|im_start\|>(?:system|user|assistant|tool)?\s*", "", r_txt)
+        r_txt = r_txt.replace("<|im_end|>", "").strip()
     # Normalize thinking tags across models to canonical <think> ... </think>
     r_txt = r_txt.replace("<|begin_of_thought|>", "<think>").replace("<|end_of_thought|>", "</think>")
     r_txt = r_txt.replace("<thought>", "<think>").replace("</thought>", "</think>")
@@ -439,15 +498,21 @@ def build_online_dataset_iterator(
     dataset_config: Optional[str] = None,
     dataset_revision: Optional[str] = None,
     low_memory: bool = False,
+    stage_config: Optional[str] = None,
+    exclude_eval_holdout: bool = True,
+    filter_model_leaks: bool = True,
+    max_consecutive_errors: int = 20,
 ) -> Iterator[Dict[str, Any]]:
     """
     Infinite, resilient HuggingFace multi-corpus streaming iterator shared by TPU and GPU trainers.
     Supports:
       - 'autonomous' / 'v5_base' / 'v5_base_curriculum': 4-phase step-aware developmental curriculum.
       - 'dense_edu' / 'foundation': High-density academic educational text.
-      - 'reasoning_anneal' / 'tri_pillar': Balanced 1:1:1 Science, Commonsense, and Math/Code.
+      - 'reasoning_anneal' / 'tri_pillar': Balanced Deep pretraining/midtraining mixture.
+      - 'conversational_sft' / 'sft': Multi-source SFT mixture including AjitKumar-Bio/DeepSFT.
+      - 'deepsft' / 'deep_sft': Direct streaming from AjitKumar-Bio/DeepSFT (multi-domain chat/coding/math/reasoning).
       - 'conversation_sft' / 'agentic': Multi-turn dialogues and tool execution traces.
-      - 'code': Pure indented Python software and algorithmic problem solving.
+      - 'code': Pure software and algorithmic problem solving from AjitKumar-Bio/DeepCode.
       - 'consolidation': Final cooling replay mixture.
     """
     def _wrap_with_retrieval_injection(base_gen: Iterator[Dict[str, Any]]) -> Iterator[Dict[str, Any]]:
@@ -503,6 +568,8 @@ def build_online_dataset_iterator(
         dataset_config = dataset_config or _DEFAULT_DATASET_CONFIGS["HuggingFaceFW/fineweb"]
     if source in ("dataset", "frontier", "frontier_100k", "frontier_reasoning", "frontier_sft", "ajitkumar-bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k"):
         source = "frontier_100k"
+    elif source in ("deepsft", "deep_sft", "ajitkumar-bio/deepsft"):
+        source = "deepsft"
     elif os.path.exists(dataset_source) or os.path.exists(os.path.join(REPO_ROOT, dataset_source)):
         source = "local_dataset"
     elif "/" in dataset_source and not dataset_source.startswith("http"):
@@ -521,6 +588,36 @@ def build_online_dataset_iterator(
         source = "conversation_sft"
     elif source in ("balanced_mix", "balanced", "gold"):
         source = "consolidation"
+
+    def _should_skip_train_row(row: Any, ds_tag: str) -> bool:
+        """Applies identity-leakage sanitization and deterministic eval-holdout exclusion."""
+        check_txt = _extract_row_check_text(row)
+        if not check_txt:
+            return False
+        if filter_model_leaks:
+            is_bad, _ = is_identity_contaminated(check_txt)
+            if is_bad:
+                GLOBAL_TELEMETRY.record_rejected(ds_tag, "identity_leak")
+                return True
+        if exclude_eval_holdout and is_eval_holdout(check_txt):
+            GLOBAL_TELEMETRY.record_rejected(ds_tag, "eval_holdout")
+            return True
+        return False
+
+    def _handle_stream_error(stream_name: str, exc: Exception, err_count: int) -> int:
+        err_count += 1
+        if err_count >= max(1, int(max_consecutive_errors)):
+            raise RuntimeError(
+                f"❌ [DataStreamer Fatal] '{stream_name}' failed {err_count} consecutive times: {exc}"
+            ) from exc
+        wait_s = min(15.0, 0.5 * (2 ** min(5, err_count - 1)))
+        print(
+            f"⚠️ [DataStreamer] Transient error in '{stream_name}' ({exc}). "
+            f"Retrying in {wait_s:.1f}s ({err_count}/{max_consecutive_errors})...",
+            flush=True,
+        )
+        time.sleep(wait_s)
+        return err_count
 
     def _next_or_reopen(it: Optional[Iterator[Any]], opener, max_retries: int = 5):
         import time, random
@@ -631,7 +728,42 @@ def build_online_dataset_iterator(
             GLOBAL_TELEMETRY.record_accepted("fineweb_edu", 0, len(text.split()))
             return row, it
 
-    if "/" in dataset_source:
+    if source == "deepsft":
+        deepsft_it: Optional[Iterator[Any]] = None
+
+        eff_sft_cfg = dataset_config or (stage_config if stage_config not in (None, "", "default") else None)
+
+        def _open_deepsft_stream():
+            return _open_hf_stream(
+                "AjitKumar-Bio/DeepSFT",
+                eff_sft_cfg,
+                rank=rank,
+                world_size=world_size,
+                revision=dataset_revision,
+                shuffle_buffer=32 if low_memory else 1000,
+            )
+
+        def _deepsft_gen():
+            nonlocal deepsft_it
+            consecutive_errors = 0
+            while True:
+                try:
+                    row, deepsft_it = _next_or_reopen(deepsft_it, _open_deepsft_stream)
+                    consecutive_errors = 0
+                    if _should_skip_train_row(row, "cerebro_deepsft"):
+                        continue
+                    if isinstance(row, dict):
+                        out = dict(row)
+                        out["_dataset"] = str(out.get("_dataset") or "cerebro_deepsft")
+                        yield out
+                    else:
+                        yield {"text": str(row), "_dataset": "cerebro_deepsft"}
+                except Exception as exc:
+                    consecutive_errors = _handle_stream_error("deepsft", exc, consecutive_errors)
+
+        return _wrap_with_retrieval_injection(_deepsft_gen())
+
+    if source == "custom_hf_dataset":
         repo_id = dataset_source
         custom_it: Optional[Iterator[Any]] = None
 
@@ -653,51 +785,58 @@ def build_online_dataset_iterator(
 
         def _custom_gen():
             nonlocal custom_it
+            consecutive_errors = 0
             while True:
-                row, custom_it = _next_or_reopen(custom_it, _open_custom_stream)
-                prompt = str(row.get("prompt", "") or "").strip()
-                text = str(row.get("text", "") or "").strip()
-                answer = str(row.get("answer", "") or "").strip()
-                toks = row.get("tokens")
-                weights = row.get("target_weights")
-                yield {
-                    "prompt": prompt,
-                    "text": text if text else answer,
-                    "answer": answer if answer else text,
-                    "tokens": toks,
-                    "target_weights": weights,
-                    "_dataset": str(row.get("_dataset") or repo_id),
-                }
+                try:
+                    row, custom_it = _next_or_reopen(custom_it, _open_custom_stream)
+                    consecutive_errors = 0
+                    if _should_skip_train_row(row, repo_id):
+                        continue
+                    if isinstance(row, dict):
+                        # Preserve structured SFT/chat/agentic fields (messages, conversations,
+                        # formatted_output, tools, thinking, etc.) instead of flattening to raw text.
+                        out = dict(row)
+                        out["_dataset"] = str(out.get("_dataset") or repo_id)
+                        if not any(out.get(k) for k in ("messages", "conversations", "formatted_output", "stimulus")):
+                            prompt = str(out.get("prompt", "") or "").strip()
+                            text = str(out.get("text", "") or "").strip()
+                            answer = str(out.get("answer", "") or out.get("response", "") or out.get("completion", "") or "").strip()
+                            out.setdefault("prompt", prompt)
+                            out["text"] = text if text else answer
+                            out["answer"] = answer if answer else text
+                        yield out
+                    else:
+                        s_row = str(row or "").strip()
+                        yield {"prompt": "", "text": s_row, "answer": s_row, "_dataset": repo_id}
+                except Exception as exc:
+                    consecutive_errors = _handle_stream_error(repo_id, exc, consecutive_errors)
 
         return _wrap_with_retrieval_injection(_custom_gen())
 
     if source == "autonomous":
         # SmolLM2 11T Multi-Stage Pretraining Curriculum (arXiv:2502.02737):
-        # Stage 1 (0 -> 55% / 0 - 6T tokens in SmolLM2):
-        #   90% English Web (FineWeb sample-10BT / sample-350BT), 10% Code (StarCoderData / The Stack), 0% Math
-        # Stage 2 (55% -> 73% / 6 - 8T tokens in SmolLM2):
-        #   75% English Web, 20% Code, 5% Math (FineMath / OWM / InfiMM-WebMath)
-        # Stage 3 (73% -> 91% / 8 - 10T tokens in SmolLM2):
-        #   70% English Web, 20% Code, 10% Math
-        # Stage 4 (91% -> 100% / 10 - 11T tokens, Anneal):
-        #   58% English Web, 24% Code, 14% Math, 4% Synthetic Textbooks (Cosmopedia v2)
+        # Stage 1 (0 -> 55%):  90% DeepWeb, 10% DeepCode
+        # Stage 2 (55% -> 73%): 75% DeepWeb, 20% DeepCode, 5% DeepMath
+        # Stage 3 (73% -> 91%): 70% DeepWeb, 20% DeepCode, 10% DeepMath
+        # Stage 4 (91% -> 100%): 58% DeepWeb, 24% DeepCode, 14% DeepMath, 4% DeepSynth
         web_it: Optional[Iterator[Any]] = None
         code_it: Optional[Iterator[Any]] = None
         math_it: Optional[Iterator[Any]] = None
         cosmo_it: Optional[Iterator[Any]] = None
+        eff_deep_cfg = stage_config if stage_config not in (None, "", "default") else None
 
         # Exclusively stream AjitKumar-Bio Deep datasets (zero commercial/third-party fallbacks)
         def _open_english_web_stream():
-            return _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
+            return _open_hf_stream("AjitKumar-Bio/DeepWeb", eff_deep_cfg, rank=rank, world_size=world_size, shuffle_buffer=1000)
 
         def _open_code_stream():
-            return _open_hf_stream("AjitKumar-Bio/DeepCode", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
+            return _open_hf_stream("AjitKumar-Bio/DeepCode", eff_deep_cfg, rank=rank, world_size=world_size, shuffle_buffer=1000)
 
         def _open_math_stream():
-            return _open_hf_stream("AjitKumar-Bio/DeepMath", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
+            return _open_hf_stream("AjitKumar-Bio/DeepMath", eff_deep_cfg, rank=rank, world_size=world_size, shuffle_buffer=1000)
 
         def _open_cosmo_stream():
-            return _open_hf_stream("AjitKumar-Bio/DeepSynth", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
+            return _open_hf_stream("AjitKumar-Bio/DeepSynth", eff_deep_cfg, rank=rank, world_size=world_size, shuffle_buffer=1000)
 
         def _get_step_val() -> int:
             val = 0
@@ -797,6 +936,9 @@ def build_online_dataset_iterator(
                         GLOBAL_TELEMETRY.record_rejected(tag, "length_too_short")
                         turn += 1
                         continue
+                    if _should_skip_train_row(doc_text, tag):
+                        turn += 1
+                        continue
 
                     GLOBAL_TELEMETRY.record_accepted(tag, 0, len(doc_text.split()))
                     yield {
@@ -815,7 +957,7 @@ def build_online_dataset_iterator(
 
         return _wrap_with_retrieval_injection(_autonomous_gen())
 
-    if source in ("frontier_100k", "local_dataset", "custom_hf_dataset"):
+    if source in ("frontier_100k", "local_dataset"):
         # Premier Frontier Reasoning & Tool Dataset (100k samples) / Custom Datasets
         # Seamlessly supports local JSONL / Parquet or streaming from Hugging Face Hub:
         # AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k
@@ -868,20 +1010,23 @@ def build_online_dataset_iterator(
                                         continue
             else:
                 # 2. Remote Hugging Face Hub Streaming Pipeline
-                hf_repo = dataset_source if (source == "custom_hf_dataset") else "AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k"
+                hf_repo = "AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k"
                 print(f"🌐 [Dataset Streamer] Streaming directly from Hugging Face Hub: {hf_repo}...")
                 hf_it: Optional[Iterator[Any]] = None
+                consecutive_errors = 0
                 while True:
                     try:
                         row, hf_it = _next_or_reopen(
                             hf_it, lambda: _open_hf_stream(hf_repo, split="train", rank=rank, world_size=world_size)
                         )
+                        consecutive_errors = 0
+                        if _should_skip_train_row(row, "frontier_100k"):
+                            continue
                         if isinstance(row, dict):
                             row["_dataset"] = "frontier_100k"
                         yield row
                     except Exception as e:
-                        print(f"⚠️ [Dataset Streamer] Remote stream notice ({e}). Backing off...")
-                        time.sleep(1.0)
+                        consecutive_errors = _handle_stream_error("frontier_100k", e, consecutive_errors)
 
         return _wrap_with_retrieval_injection(_frontier_dataset_gen())
 
@@ -920,11 +1065,12 @@ def build_online_dataset_iterator(
 
     if source == "conversational_sft":
         # Curated AjitKumar-Bio SFT & Deep Replay Mixture (zero third-party/commercial datasets):
-        #   35% AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k (reasoning, coding, math, QA, tools)
-        #   30% AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft (structured <think>, <tool_call>, direct answers)
-        #   15% AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy (grounded conversational honesty)
-        #   10% AjitKumar-Bio/DeepWeb + AjitKumar-Bio/DeepSynth replay (anti-forgetting knowledge anchor)
-        #   10% Local Layman Conversational CoT (or AjitKumar-Bio/DeepMath + DeepCode if local file absent)
+        #   30% AjitKumar-Bio/DeepSFT (1.12M multi-domain coding, chat, math, reasoning dialogues)
+        #   25% AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k (reasoning, coding, math, QA, tools)
+        #   20% AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft (structured <think>, <tool_call>, direct answers)
+        #   10% AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy (grounded conversational honesty)
+        #   15% DeepWeb + DeepSynth + DeepMath/DeepCode/Layman replay (anti-forgetting knowledge anchor)
+        deepsft_it: Optional[Iterator[Any]] = None
         frontier_it: Optional[Iterator[Any]] = None
         agentic_it: Optional[Iterator[Any]] = None
         antisyc_it: Optional[Iterator[Any]] = None
@@ -969,44 +1115,68 @@ def build_online_dataset_iterator(
                 pass
 
         def _conversational_gen():
-            nonlocal frontier_it, agentic_it, antisyc_it, deepweb_it, deepsynth_it, deepmath_it, deepcode_it, layman_it
+            nonlocal deepsft_it, frontier_it, agentic_it, antisyc_it, deepweb_it, deepsynth_it, deepmath_it, deepcode_it, layman_it
             if low_memory:
                 # Single-stream block-sequential mode: keeps at most ONE HF Parquet stream open at a time
-                # to prevent 7 concurrent Arrow/Parquet row-group buffers from exhausting host RAM/swap.
+                # to prevent concurrent Arrow/Parquet row-group buffers from exhausting host RAM/swap.
                 schedule = [
-                    ("cerebro_frontier_100k", 70, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k", rank=rank, world_size=world_size, shuffle_buffer=32)),
-                    ("cerebro_agentic_sft", 60, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft", rank=rank, world_size=world_size, shuffle_buffer=32)),
-                    ("cerebro_anti_sycophancy", 30, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy", rank=rank, world_size=world_size, shuffle_buffer=32)),
+                    ("cerebro_deepsft", 60, lambda: _open_hf_stream("AjitKumar-Bio/DeepSFT", rank=rank, world_size=world_size, shuffle_buffer=32)),
+                    ("cerebro_frontier_100k", 50, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k", rank=rank, world_size=world_size, shuffle_buffer=32)),
+                    ("cerebro_agentic_sft", 40, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft", rank=rank, world_size=world_size, shuffle_buffer=32)),
+                    ("cerebro_anti_sycophancy", 20, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy", rank=rank, world_size=world_size, shuffle_buffer=32)),
                     ("deepweb_replay", 10, lambda: _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=16)),
                     ("deepsynth_replay", 10, lambda: _open_hf_stream("AjitKumar-Bio/DeepSynth", None, rank=rank, world_size=world_size, shuffle_buffer=16)),
-                    ("deepmath_replay", 10, lambda: _open_hf_stream("AjitKumar-Bio/DeepMath", None, rank=rank, world_size=world_size, shuffle_buffer=16)),
-                    ("deepcode_replay", 10, lambda: _open_hf_stream("AjitKumar-Bio/DeepCode", None, rank=rank, world_size=world_size, shuffle_buffer=16)),
+                    ("deepmath_replay", 5, lambda: _open_hf_stream("AjitKumar-Bio/DeepMath", None, rank=rank, world_size=world_size, shuffle_buffer=16)),
+                    ("deepcode_replay", 5, lambda: _open_hf_stream("AjitKumar-Bio/DeepCode", None, rank=rank, world_size=world_size, shuffle_buffer=16)),
                 ]
+                consecutive_errors = 0
                 while True:
                     for ds_tag, block_n, opener in schedule:
                         it_cur = None
                         try:
                             it_cur = opener()
-                            for _ in range(block_n):
+                            yielded_in_block = 0
+                            max_block_scan = block_n * 4
+                            scans = 0
+                            while yielded_in_block < block_n and scans < max_block_scan:
                                 row = next(it_cur)
+                                scans += 1
+                                consecutive_errors = 0
+                                if _should_skip_train_row(row, ds_tag):
+                                    continue
                                 if isinstance(row, dict):
                                     row["_dataset"] = ds_tag
+                                yielded_in_block += 1
                                 yield row
                         except StopIteration:
                             pass
-                        except Exception:
-                            time.sleep(0.5)
+                        except Exception as exc:
+                            consecutive_errors = _handle_stream_error(f"conversational_sft:{ds_tag}", exc, consecutive_errors)
                         finally:
                             del it_cur
                             _release_arrow_mem()
                 return
 
             turn = 0
+            consecutive_errors = 0
             while True:
                 mod20 = turn % 20
                 try:
-                    if mod20 in (0, 3, 6, 9, 12, 15, 18):
-                        # 35% Frontier Reasoning, QA, Coding & Tools
+                    if mod20 in (0, 3, 6, 9, 12, 15):
+                        # 30% DeepSFT (1.12M multi-domain coding, chat, math, reasoning)
+                        row, deepsft_it = _next_or_reopen(
+                            deepsft_it,
+                            lambda: _open_hf_stream(
+                                "AjitKumar-Bio/DeepSFT",
+                                rank=rank,
+                                world_size=world_size,
+                                shuffle_buffer=1000,
+                            ),
+                        )
+                        ds_tag = "cerebro_deepsft"
+
+                    elif mod20 in (1, 5, 10, 14, 18):
+                        # 25% Frontier Reasoning, QA, Coding & Tools
                         row, frontier_it = _next_or_reopen(
                             frontier_it,
                             lambda: _open_hf_stream(
@@ -1016,12 +1186,10 @@ def build_online_dataset_iterator(
                                 shuffle_buffer=1000,
                             ),
                         )
-                        if isinstance(row, dict):
-                            row["_dataset"] = "cerebro_frontier_100k"
-                        yield row
+                        ds_tag = "cerebro_frontier_100k"
 
-                    elif mod20 in (1, 4, 7, 10, 13, 16):
-                        # 30% Agentic SFT (structured deliberation, tool calls, answers)
+                    elif mod20 in (2, 7, 13, 17):
+                        # 20% Agentic SFT (structured deliberation, tool calls, answers)
                         row, agentic_it = _next_or_reopen(
                             agentic_it,
                             lambda: _open_hf_stream(
@@ -1031,12 +1199,10 @@ def build_online_dataset_iterator(
                                 shuffle_buffer=1000,
                             ),
                         )
-                        if isinstance(row, dict):
-                            row["_dataset"] = "cerebro_agentic_sft"
-                        yield row
+                        ds_tag = "cerebro_agentic_sft"
 
-                    elif mod20 in (2, 8, 14):
-                        # 15% Anti-Sycophancy & Grounded Dialogue Alignment
+                    elif mod20 in (4, 11):
+                        # 10% Anti-Sycophancy & Grounded Dialogue Alignment
                         row, antisyc_it = _next_or_reopen(
                             antisyc_it,
                             lambda: _open_hf_stream(
@@ -1046,31 +1212,25 @@ def build_online_dataset_iterator(
                                 shuffle_buffer=512,
                             ),
                         )
-                        if isinstance(row, dict):
-                            row["_dataset"] = "cerebro_anti_sycophancy"
-                        yield row
+                        ds_tag = "cerebro_anti_sycophancy"
 
-                    elif mod20 in (5, 11):
-                        # 10% DeepWeb + DeepSynth Replay (Anti-forgetting knowledge anchor during SFT)
-                        if mod20 == 5:
-                            row, deepweb_it = _next_or_reopen(
-                                deepweb_it,
-                                lambda: _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=1000),
-                            )
-                            if isinstance(row, dict):
-                                row["_dataset"] = "deepweb_replay"
-                        else:
-                            row, deepsynth_it = _next_or_reopen(
-                                deepsynth_it,
-                                lambda: _open_hf_stream("AjitKumar-Bio/DeepSynth", None, rank=rank, world_size=world_size, shuffle_buffer=1000),
-                            )
-                            if isinstance(row, dict):
-                                row["_dataset"] = "deepsynth_replay"
-                        yield row
+                    elif mod20 == 8:
+                        row, deepweb_it = _next_or_reopen(
+                            deepweb_it,
+                            lambda: _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=1000),
+                        )
+                        ds_tag = "deepweb_replay"
+
+                    elif mod20 == 16:
+                        row, deepsynth_it = _next_or_reopen(
+                            deepsynth_it,
+                            lambda: _open_hf_stream("AjitKumar-Bio/DeepSynth", None, rank=rank, world_size=world_size, shuffle_buffer=1000),
+                        )
+                        ds_tag = "deepsynth_replay"
 
                     else:
-                        # 10% Local Layman Conversational CoT (or DeepMath/DeepCode replay if local file unavailable)
-                        if os.path.exists(layman_path) and mod20 == 17:
+                        # Layman Conversational CoT or DeepMath/DeepCode replay
+                        if os.path.exists(layman_path) and (turn // 20) % 3 == 0:
                             if layman_it is None:
                                 layman_it = _open_local_cyclic_jsonl(layman_path)
                             try:
@@ -1078,28 +1238,30 @@ def build_online_dataset_iterator(
                             except Exception:
                                 layman_it = _open_local_cyclic_jsonl(layman_path)
                                 row = next(layman_it)
-                            if isinstance(row, dict):
-                                row["_dataset"] = "layman_cot"
-                            yield row
+                            ds_tag = "layman_cot"
                         elif (turn // 20) % 2 == 0:
                             row, deepmath_it = _next_or_reopen(
                                 deepmath_it,
                                 lambda: _open_hf_stream("AjitKumar-Bio/DeepMath", None, rank=rank, world_size=world_size, shuffle_buffer=1000),
                             )
-                            if isinstance(row, dict):
-                                row["_dataset"] = "deepmath_replay"
-                            yield row
+                            ds_tag = "deepmath_replay"
                         else:
                             row, deepcode_it = _next_or_reopen(
                                 deepcode_it,
                                 lambda: _open_hf_stream("AjitKumar-Bio/DeepCode", None, rank=rank, world_size=world_size, shuffle_buffer=1000),
                             )
-                            if isinstance(row, dict):
-                                row["_dataset"] = "deepcode_replay"
-                            yield row
+                            ds_tag = "deepcode_replay"
 
-                except Exception:
-                    time.sleep(0.5)
+                    consecutive_errors = 0
+                    if _should_skip_train_row(row, ds_tag):
+                        turn += 1
+                        continue
+                    if isinstance(row, dict):
+                        row["_dataset"] = ds_tag
+                    yield row
+
+                except Exception as exc:
+                    consecutive_errors = _handle_stream_error("conversational_sft", exc, consecutive_errors)
                 turn += 1
 
         return _wrap_with_retrieval_injection(_conversational_gen())
@@ -1111,6 +1273,7 @@ def build_online_dataset_iterator(
         def _dense_gen():
             nonlocal synth_it, web_it
             turn = 0
+            consecutive_errors = 0
             while True:
                 mod2 = turn % 2
                 try:
@@ -1119,7 +1282,11 @@ def build_online_dataset_iterator(
                         row, web_it = _next_or_reopen(
                             web_it, lambda: _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
                         )
+                        consecutive_errors = 0
                         if not _is_valid_doc(str(row.get("text", "") if isinstance(row, dict) else row), min_chars=150):
+                            turn += 1
+                            continue
+                        if _should_skip_train_row(row, "deepweb"):
                             turn += 1
                             continue
                         if isinstance(row, dict):
@@ -1130,24 +1297,30 @@ def build_online_dataset_iterator(
                         row, synth_it = _next_or_reopen(
                             synth_it, lambda: _open_hf_stream("AjitKumar-Bio/DeepSynth", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
                         )
+                        consecutive_errors = 0
+                        if _should_skip_train_row(row, "deepsynth"):
+                            turn += 1
+                            continue
                         if isinstance(row, dict):
                             row["_dataset"] = "deepsynth"
                         yield row
-                except Exception:
-                    time.sleep(0.5)
+                except Exception as exc:
+                    consecutive_errors = _handle_stream_error("dense_edu", exc, consecutive_errors)
                 turn += 1
 
         return _wrap_with_retrieval_injection(_dense_gen())
 
     if source in ("conversation_sft", "code"):
+        deepsft_it: Optional[Iterator[Any]] = None
         agentic_it: Optional[Iterator[Any]] = None
         frontier_it: Optional[Iterator[Any]] = None
         antisyc_it: Optional[Iterator[Any]] = None
         deepcode_it: Optional[Iterator[Any]] = None
 
         def _conv_gen():
-            nonlocal agentic_it, frontier_it, antisyc_it, deepcode_it
+            nonlocal deepsft_it, agentic_it, frontier_it, antisyc_it, deepcode_it
             turn = 0
+            consecutive_errors = 0
             while True:
                 mod10 = turn % 10
                 try:
@@ -1155,32 +1328,37 @@ def build_online_dataset_iterator(
                         row, deepcode_it = _next_or_reopen(
                             deepcode_it, lambda: _open_hf_stream("AjitKumar-Bio/DeepCode", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
                         )
-                        if isinstance(row, dict):
-                            row["_dataset"] = "deepcode"
-                        yield row
-                    elif mod10 < 5:
+                        ds_tag = "deepcode"
+                    elif mod10 < 3:
+                        row, deepsft_it = _next_or_reopen(
+                            deepsft_it, lambda: _open_hf_stream("AjitKumar-Bio/DeepSFT", rank=rank, world_size=world_size, shuffle_buffer=1000)
+                        )
+                        ds_tag = "cerebro_deepsft"
+                    elif mod10 < 6:
                         row, agentic_it = _next_or_reopen(
                             agentic_it, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft", rank=rank, world_size=world_size, shuffle_buffer=1000)
                         )
-                        if isinstance(row, dict):
-                            row["_dataset"] = "cerebro_agentic_sft"
-                        yield row
+                        ds_tag = "cerebro_agentic_sft"
                     elif mod10 < 8:
                         row, frontier_it = _next_or_reopen(
                             frontier_it, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k", rank=rank, world_size=world_size, shuffle_buffer=1000)
                         )
-                        if isinstance(row, dict):
-                            row["_dataset"] = "cerebro_frontier_100k"
-                        yield row
+                        ds_tag = "cerebro_frontier_100k"
                     else:
                         row, antisyc_it = _next_or_reopen(
                             antisyc_it, lambda: _open_hf_stream("AjitKumar-Bio/cerebro-spheroid-v5-anti-sycophancy", rank=rank, world_size=world_size, shuffle_buffer=512)
                         )
-                        if isinstance(row, dict):
-                            row["_dataset"] = "cerebro_anti_sycophancy"
-                        yield row
-                except Exception:
-                    time.sleep(0.5)
+                        ds_tag = "cerebro_anti_sycophancy"
+
+                    consecutive_errors = 0
+                    if _should_skip_train_row(row, ds_tag):
+                        turn += 1
+                        continue
+                    if isinstance(row, dict):
+                        row["_dataset"] = ds_tag
+                    yield row
+                except Exception as exc:
+                    consecutive_errors = _handle_stream_error(source, exc, consecutive_errors)
                 turn += 1
 
         return _wrap_with_retrieval_injection(_conv_gen())
@@ -1208,32 +1386,32 @@ def build_online_dataset_iterator(
         def _reason_gen():
             nonlocal deepmath_it, deepsynth_it, deepcode_it, deepweb_it
             turn = 0
+            consecutive_errors = 0
             while True:
                 # 40% DeepWeb, 30% DeepMath, 15% DeepSynth, 15% DeepCode (Cycle of 20: 8 Web, 6 Math, 3 Synth, 3 Code)
                 mod20 = turn % 20
                 try:
                     if mod20 < 8:
                         row, deepweb_it = _next_or_reopen(deepweb_it, _open_midtrain_web)
-                        if isinstance(row, dict):
-                            row["_dataset"] = "deepweb"
-                        yield row
+                        ds_tag = "deepweb"
                     elif mod20 < 14:
                         row, deepmath_it = _next_or_reopen(deepmath_it, _open_midtrain_math)
-                        if isinstance(row, dict):
-                            row["_dataset"] = "deepmath"
-                        yield row
+                        ds_tag = "deepmath"
                     elif mod20 < 17:
                         row, deepsynth_it = _next_or_reopen(deepsynth_it, _open_midtrain_synth)
-                        if isinstance(row, dict):
-                            row["_dataset"] = "deepsynth"
-                        yield row
+                        ds_tag = "deepsynth"
                     else:
                         row, deepcode_it = _next_or_reopen(deepcode_it, _open_midtrain_code)
-                        if isinstance(row, dict):
-                            row["_dataset"] = "deepcode"
-                        yield row
-                except Exception:
-                    time.sleep(0.5)
+                        ds_tag = "deepcode"
+                    consecutive_errors = 0
+                    if _should_skip_train_row(row, ds_tag):
+                        turn += 1
+                        continue
+                    if isinstance(row, dict):
+                        row["_dataset"] = ds_tag
+                    yield row
+                except Exception as exc:
+                    consecutive_errors = _handle_stream_error("reasoning_anneal", exc, consecutive_errors)
                 turn += 1
 
         return _wrap_with_retrieval_injection(_reason_gen())
@@ -1246,23 +1424,47 @@ def build_online_dataset_iterator(
         def _consol_gen():
             nonlocal dense_it, reason_it, conv_it
             turn = 0
+            consecutive_errors = 0
             while True:
                 mod4 = turn % 4
                 try:
                     if mod4 in (0, 1):
                         if dense_it is None:
-                            dense_it = build_online_dataset_iterator("dense_edu", rank=rank, world_size=world_size)
-                        yield next(dense_it)
+                            dense_it = build_online_dataset_iterator(
+                                "dense_edu",
+                                rank=rank,
+                                world_size=world_size,
+                                exclude_eval_holdout=exclude_eval_holdout,
+                                filter_model_leaks=filter_model_leaks,
+                                max_consecutive_errors=max_consecutive_errors,
+                            )
+                        row = next(dense_it)
                     elif mod4 == 2:
                         if reason_it is None:
-                            reason_it = build_online_dataset_iterator("reasoning_anneal", rank=rank, world_size=world_size)
-                        yield next(reason_it)
+                            reason_it = build_online_dataset_iterator(
+                                "reasoning_anneal",
+                                rank=rank,
+                                world_size=world_size,
+                                exclude_eval_holdout=exclude_eval_holdout,
+                                filter_model_leaks=filter_model_leaks,
+                                max_consecutive_errors=max_consecutive_errors,
+                            )
+                        row = next(reason_it)
                     else:
                         if conv_it is None:
-                            conv_it = build_online_dataset_iterator("conversation_sft", rank=rank, world_size=world_size)
-                        yield next(conv_it)
-                except Exception:
-                    time.sleep(0.5)
+                            conv_it = build_online_dataset_iterator(
+                                "conversation_sft",
+                                rank=rank,
+                                world_size=world_size,
+                                exclude_eval_holdout=exclude_eval_holdout,
+                                filter_model_leaks=filter_model_leaks,
+                                max_consecutive_errors=max_consecutive_errors,
+                            )
+                        row = next(conv_it)
+                    consecutive_errors = 0
+                    yield row
+                except Exception as exc:
+                    consecutive_errors = _handle_stream_error("consolidation", exc, consecutive_errors)
                 turn += 1
 
         return _wrap_with_retrieval_injection(_consol_gen())
@@ -1272,16 +1474,20 @@ def build_online_dataset_iterator(
 
     def _dw_gen():
         nonlocal dw_it
+        consecutive_errors = 0
         while True:
             try:
                 row, dw_it = _next_or_reopen(
                     dw_it, lambda: _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
                 )
+                consecutive_errors = 0
+                if _should_skip_train_row(row, "deepweb"):
+                    continue
                 if isinstance(row, dict):
                     row["_dataset"] = "deepweb"
                 yield row
-            except Exception:
-                time.sleep(0.5)
+            except Exception as exc:
+                consecutive_errors = _handle_stream_error("deepweb_default", exc, consecutive_errors)
 
     return _wrap_with_retrieval_injection(_dw_gen())
 
@@ -1873,36 +2079,42 @@ def build_canonical_eval_split(
     def _open_deep_eval(repo: str, split_name: str = "train", seed: int = 999999):
         return _open_hf_stream(repo, None, split=split_name, max_retries=2, shuffle_seed=seed, shuffle_buffer=256)
 
+    # Tuple format: (label, opener, ds_tag, min_score, require_hash_holdout)
     domain_configs = [
         (
             "Educational Prose (AjitKumar-Bio/DeepWeb)",
             lambda: _open_deep_eval("AjitKumar-Bio/DeepWeb", "train", seed=999991),
             "fineweb_edu",
             0.0,
+            True,
         ),
         (
             "Textbook Concepts (AjitKumar-Bio/DeepSynth)",
             lambda: _open_deep_eval("AjitKumar-Bio/DeepSynth", "train", seed=999992),
             "cosmopedia",
             0.0,
+            True,
         ),
         (
             "Mathematical Proofs (AjitKumar-Bio/DeepMath)",
             lambda: _open_deep_eval("AjitKumar-Bio/DeepMath", "train", seed=999993),
             "finemath",
             0.0,
+            True,
         ),
         (
             "Algorithmic Code (AjitKumar-Bio/DeepCode)",
             lambda: _open_deep_eval("AjitKumar-Bio/DeepCode", "train", seed=999994),
             "python_code",
             0.0,
+            True,
         ),
         (
             "Agentic & Dialogue Validation (AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft)",
             lambda: _open_deep_eval("AjitKumar-Bio/cerebro-spheroid-v5-agentic-sft", "validation", seed=999995),
             "smoltalk",
             0.0,
+            False,
         ),
     ]
 
@@ -1919,16 +2131,22 @@ def build_canonical_eval_split(
     eval_batches = []
     domain_labels = []
 
-    for name, stream_opener, ds_tag, min_score in domain_configs:
+    for name, stream_opener, ds_tag, min_score, require_hash_holdout in domain_configs:
         rows = []
         if not low_memory:
             it = None
             try:
                 it = stream_opener()
-                max_scan = 40
+                max_scan = max(batch_size * 150, 1500) if require_hash_holdout else 40
                 scan_count = 0
                 for row in it:
                     scan_count += 1
+                    if require_hash_holdout:
+                        check_txt = _extract_row_check_text(row)
+                        if not is_eval_holdout(check_txt):
+                            if scan_count >= max_scan:
+                                break
+                            continue
                     if min_score > 0.0:
                         score = float(row.get("score", 0.0) or row.get("educational_score", 0.0) or row.get("int_score", 0.0))
                         if score < min_score:
@@ -2204,9 +2422,10 @@ def build_pretrain_eval_split(
         collected_texts: List[str] = []
         est_tokens = 0
         min_docs_needed = max(batch_size * num_batches, 8)
-        max_scan = max(batch_size * num_batches * 8, 512)
+        max_scan = max(batch_size * num_batches * 150, 2000)
 
-        # 1. Online stream extraction (collect until we have enough unique tokens for all batches)
+        # 1. Online stream extraction (strictly restricted to deterministic hash-holdout bucket 0
+        # so pretrain eval rows are disjoint from training streams on Deep repos without a validation split)
         try:
             it = stream_opener()
             scan_count = 0
@@ -2219,6 +2438,10 @@ def build_pretrain_eval_split(
                     text = row
                 if text and len(text.strip()) >= 200:
                     s = text.strip()
+                    if not is_eval_holdout(s):
+                        if scan_count >= max_scan:
+                            break
+                        continue
                     collected_texts.append(s)
                     est_tokens += max(1, len(s) // 4)
                 if (est_tokens >= int(target_tokens_needed * 1.1) and len(collected_texts) >= min_docs_needed) or scan_count >= max_scan:

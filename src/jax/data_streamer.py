@@ -4,8 +4,8 @@ CerebroSpheroid V5: High-Throughput Linguistic Data Streamer & Queue
 
 Streams real structured linguistic sequences into TPU MXU buffers:
 1. First Priority: Local cognitive datasets (e.g. data/cerebro_cognitive_8k/*.parquet).
-2. Second Priority: Hugging Face streaming datasets (e.g. TinyStories / FineWeb-Edu / wikitext).
-3. Third Priority: Deterministic structured linguistic Markov-syntactic generator.
+2. Second Priority: Curated AjitKumar-Bio Deep streaming datasets (DeepWeb / DeepCode / DeepMath / DeepSynth).
+3. Third Priority: Deterministic structured linguistic fallback generator (when explicitly enabled).
 
 Maintains an asynchronous background prefetch queue so TPU systolic units
 operate at maximum sustained tok/s without I/O or tokenization stalls.
@@ -123,9 +123,18 @@ class LinguisticDataStreamer:
 
         # 2. Second priority: Remote LLaMA candidates (strictly 32k vocab, never 50k GPT-2)
         if HAS_TRANSFORMERS:
+            hf_token = None
+            try:
+                from src.hf_utils import get_hf_token
+                hf_token = get_hf_token()
+            except Exception:
+                hf_token = None
             for cand in ["huggyllama/llama-7b", "openlm-research/open_llama_7b", "TinyLlama/TinyLlama-1.1B-Chat-v1.0"]:
                 try:
-                    tok = AutoTokenizer.from_pretrained(cand, local_files_only=False)
+                    tok_kw = {"local_files_only": False}
+                    if hf_token:
+                        tok_kw["token"] = hf_token
+                    tok = AutoTokenizer.from_pretrained(cand, **tok_kw)
                     if tok.pad_token_id is None:
                         tok.pad_token_id = 0
                     self._validate_tokenizer_vocab(tok)

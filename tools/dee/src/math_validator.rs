@@ -15,6 +15,37 @@ pub struct MathIntegrityReport {
 pub struct MathValidator;
 
 impl MathValidator {
+    /// Returns true if a `$` at `bytes[i]` starts a currency amount such as `$50`, `$1,200.50`, or `$5M`.
+    fn is_currency_dollar(bytes: &[u8], i: usize) -> bool {
+        let len = bytes.len();
+        if i + 1 >= len || !bytes[i + 1].is_ascii_digit() {
+            return false;
+        }
+        // Scan numeric amount: digits, commas, decimal points
+        let mut j = i + 1;
+        while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b',' || bytes[j] == b'.') {
+            j += 1;
+        }
+        // Optional currency magnitude/percentage suffix (e.g. $5M, $1.2B, $10K)
+        if j < len && matches!(bytes[j], b'k' | b'K' | b'm' | b'M' | b'b' | b'B' | b't' | b'T' | b'%') {
+            j += 1;
+        }
+        // If immediately followed by closing '$', treat as inline math like `$100$`
+        if j < len && bytes[j] == b'$' {
+            return false;
+        }
+        // Must end at EOF, whitespace, or non-math punctuation
+        if j == len {
+            return true;
+        }
+        let next = bytes[j];
+        next.is_ascii_whitespace()
+            || matches!(
+                next,
+                b',' | b'.' | b';' | b':' | b')' | b']' | b'!' | b'?' | b'/' | b'-' | b'"' | b'\''
+            )
+    }
+
     /// Validates LaTeX mathematical delimiter balance, environment scopes, and filters OCR math junk.
     pub fn validate_math_text(text: &str) -> MathIntegrityReport {
         let mut defects = Vec::new();
@@ -23,11 +54,24 @@ impl MathValidator {
 
         let mut inline_count = 0usize;
         let mut display_count = 0usize;
+        let mut has_latex_env = false;
         let mut in_single_dollar = false;
         let mut in_double_dollar = false;
+        let mut in_fenced_code = false;
 
         let mut i = 0;
         while i < len {
+            // Skip Markdown fenced code blocks (``` ... ```) so shell variables / regexes are not treated as LaTeX
+            if bytes[i] == b'`' && i + 2 < len && bytes[i + 1] == b'`' && bytes[i + 2] == b'`' {
+                in_fenced_code = !in_fenced_code;
+                i += 3;
+                continue;
+            }
+            if in_fenced_code {
+                i += 1;
+                continue;
+            }
+
             // Escaped dollar: \$ -> skip
             if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1] == b'$' {
                 i += 2;
@@ -54,7 +98,7 @@ impl MathValidator {
                 if !in_double_dollar {
                     if in_single_dollar {
                         in_single_dollar = false;
-                    } else {
+                    } else if !Self::is_currency_dollar(bytes, i) {
                         in_single_dollar = true;
                         inline_count += 1;
                     }
@@ -65,6 +109,7 @@ impl MathValidator {
 
             // Environment begin / end check
             if bytes[i] == b'\\' && text[i..].starts_with("\\begin{") {
+                has_latex_env = true;
                 if let Some(close_brace) = text[i..].find('}') {
                     let env_name = &text[i + 7..i + close_brace];
                     let end_tag = format!("\\end{{{}}}", env_name);
@@ -84,21 +129,47 @@ impl MathValidator {
             defects.push("Unclosed display LaTeX math block '$$'".to_string());
         }
 
-        // Bracket balance check for curly braces
-        let mut brace_depth = 0i32;
-        for &b in bytes {
-            if b == b'{' {
-                brace_depth += 1;
-            } else if b == b'}' {
-                brace_depth -= 1;
-                if brace_depth < 0 {
-                    defects.push("Unexpected closing brace '}' without opening '{'".to_string());
-                    break;
+        // Curly-brace balance check: only run when document contains LaTeX math constructs,
+        // skipping fenced code blocks and escaped braces (\{ and \}).
+        let has_latex_math = inline_count > 0
+            || display_count > 0
+            || has_latex_env
+            || text.contains("\\frac{")
+            || text.contains("\\sqrt{")
+            || text.contains("\\[");
+
+        if has_latex_math {
+            let mut brace_depth = 0i32;
+            let mut in_fence = false;
+            let mut j = 0;
+            while j < len {
+                if bytes[j] == b'`' && j + 2 < len && bytes[j + 1] == b'`' && bytes[j + 2] == b'`' {
+                    in_fence = !in_fence;
+                    j += 3;
+                    continue;
                 }
+                if in_fence {
+                    j += 1;
+                    continue;
+                }
+                if bytes[j] == b'\\' && j + 1 < len && (bytes[j + 1] == b'{' || bytes[j + 1] == b'}' || bytes[j + 1] == b'\\') {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'{' {
+                    brace_depth += 1;
+                } else if bytes[j] == b'}' {
+                    brace_depth -= 1;
+                    if brace_depth < 0 {
+                        defects.push("Unexpected closing brace '}' without opening '{'".to_string());
+                        break;
+                    }
+                }
+                j += 1;
             }
-        }
-        if brace_depth > 0 {
-            defects.push(format!("{} unclosed curly braces '{{' in text", brace_depth));
+            if brace_depth > 0 {
+                defects.push(format!("{} unclosed curly braces '{{' in text", brace_depth));
+            }
         }
 
         // OCR Math Garbage Filter (detect isolated broken unicode math operator strings)
@@ -145,5 +216,20 @@ mod tests {
         let report = MathValidator::validate_math_text(broken);
         assert!(!report.is_valid);
         assert!(report.defect_explanations.iter().any(|d| d.contains("Unclosed inline")));
+    }
+
+    #[test]
+    fn test_currency_amounts_do_not_trigger_unclosed_math() {
+        let finance = "The annual license costs $50 for students, $1,200.50 for labs, and raised $5M in seed funding.";
+        let report = MathValidator::validate_math_text(finance);
+        assert!(report.is_valid, "Currency prose must pass: {:?}", report.defect_explanations);
+        assert_eq!(report.inline_math_blocks, 0);
+    }
+
+    #[test]
+    fn test_escaped_latex_braces_and_code_fences_pass() {
+        let text = "Define the set $S = \\{ x \\in \\mathbb{R} \\mid x > 0 \\}$.\n```bash\necho $HOME\n```";
+        let report = MathValidator::validate_math_text(text);
+        assert!(report.is_valid, "Escaped braces and fenced shell vars must pass: {:?}", report.defect_explanations);
     }
 }

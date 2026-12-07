@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import collections
 import glob
+import hashlib
 import json
 import os
 import queue
@@ -39,6 +40,18 @@ except ImportError:
     except ImportError:
         def is_identity_contaminated(text: str):
             return False, None
+
+try:
+    from src.elastic_window import is_eval_holdout
+except ImportError:
+    def is_eval_holdout(text: str, mod: int = 100) -> bool:
+        if not text or not isinstance(text, str):
+            return False
+        norm = text.strip()
+        if not norm:
+            return False
+        digest = hashlib.blake2b(norm[:2048].encode("utf-8", errors="ignore"), digest_size=8).digest()
+        return (int.from_bytes(digest, "little") % max(2, int(mod))) == 0
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
@@ -183,10 +196,13 @@ class RectifiedContiguousPretrainStreamer:
         vocab_size: int = 32000,
         shuffle_seed: Optional[int] = None,
         shuffle_buffer: int = 1000,
+        config_name: Optional[str] = None,
+        exclude_eval_holdout: bool = True,
     ):
         self.tokenizer = tokenizer
         self.batch_size = batch_size
         self.block_size = block_size
+        self._config_lock = threading.Lock()
         self.vocab_size = int(vocab_size)
         self.bos_token_id = bos_token_id
         self.eos_token_id = eos_token_id
@@ -205,6 +221,8 @@ class RectifiedContiguousPretrainStreamer:
         self.domain_loss_weights = domain_loss_weights or {}
         self.reasoning_weight = float(reasoning_weight)
         self.filter_model_leaks = filter_model_leaks
+        self.config_name = config_name if config_name not in (None, "", "default") else None
+        self.exclude_eval_holdout = bool(exclude_eval_holdout)
         self.progress_getter = progress_getter
         self.total_steps = max(1, int(total_steps))
         self.tokens_getter = tokens_getter
@@ -388,10 +406,11 @@ class RectifiedContiguousPretrainStreamer:
                 if hf_tok:
                     kw["token"] = hf_tok
                 if epoch == 0 and consecutive_failures == 0:
-                    print(f"{emoji} [Streamer] Connecting to {repo_id}...", flush=True)
+                    cfg_suffix = f"/{self.config_name}" if self.config_name else ""
+                    print(f"{emoji} [Streamer] Connecting to {repo_id}{cfg_suffix}...", flush=True)
                 else:
                     print(f"🔄 [Streamer] Reconnecting to {repo_id} (epoch={epoch}, retry={consecutive_failures})...", flush=True)
-                ds = load_dataset(repo_id, **kw)
+                ds = load_dataset(repo_id, self.config_name, **kw) if self.config_name else load_dataset(repo_id, **kw)
                 if self.shuffle_buffer > 0 and hasattr(ds, "shuffle"):
                     seed_val = (self.shuffle_seed + domain_offset + epoch * 7919 + consecutive_failures * 313) & 0x7FFFFFFF
                     try:
@@ -495,8 +514,9 @@ class RectifiedContiguousPretrainStreamer:
 
             while self.running:
                 self._refresh_curriculum_shares()
-                cur_block_size = int(self.block_size)
-                cur_batch_size = int(self.batch_size)
+                with self._config_lock:
+                    cur_block_size = int(self.block_size)
+                    cur_batch_size = int(self.batch_size)
                 # Assemble one batch of cur_batch_size blocks
                 batch_prompts = []
                 batch_targets = []
@@ -519,11 +539,13 @@ class RectifiedContiguousPretrainStreamer:
                         except StopIteration:
                             raise RuntimeError(f"❌ [Streamer Fatal] Online stream for domain '{chosen_domain}' exhausted unexpectedly.")
 
-                        # Online Third-Party Model Leak Sanitization
+                        # Online Third-Party Model Leak Sanitization & Deterministic Eval Holdout Exclusion
                         if self.filter_model_leaks:
                             is_bad, _ = is_identity_contaminated(doc_text)
                             if is_bad:
                                 continue
+                        if self.exclude_eval_holdout and is_eval_holdout(doc_text):
+                            continue
 
                         # Tokenize in bounded character chunks (<= 16k chars) to prevent HF >100k sequence length warnings
                         CHUNK_CHAR_SIZE = 16384
@@ -589,8 +611,14 @@ class RectifiedContiguousPretrainStreamer:
                 t_arr = np.asarray(batch_targets, dtype=np.int32)
                 w_arr = np.asarray(batch_weights, dtype=np.float32)
 
-                # Feed to bounded queue
-                self.batch_queue.put({"prompt": p_arr, "target": t_arr, "weights": w_arr}, block=True)
+                # Feed to bounded queue without deadlocking on stop()
+                payload = {"prompt": p_arr, "target": t_arr, "weights": w_arr}
+                while self.running:
+                    try:
+                        self.batch_queue.put(payload, block=True, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
         except Exception as e:
             self.fatal_error = e
             self.running = False
@@ -621,7 +649,10 @@ class RectifiedContiguousPretrainStreamer:
                 raise RuntimeError(f"❌ [Streamer Fatal] Streamer worker encountered error: {batch['error']}") from batch["error"]
 
             # If a curriculum transition occurred while a batch was in-flight, discard stale-dimension batch
-            if batch["target"].shape[1] == self.block_size and batch["target"].shape[0] == self.batch_size:
+            with self._config_lock:
+                exp_block = self.block_size
+                exp_batch = self.batch_size
+            if batch["target"].shape[1] == exp_block and batch["target"].shape[0] == exp_batch:
                 return batch
 
         if self.fatal_error is not None:
@@ -643,14 +674,20 @@ class RectifiedContiguousPretrainStreamer:
         return batch["prompt"], batch["target"], None
 
     def stop(self):
-        """Stops background worker thread."""
+        """Stops background worker thread cleanly without deadlocking on a full queue."""
         self.running = False
+        while True:
+            try:
+                self.batch_queue.get_nowait()
+            except (queue.Empty, Exception):
+                break
 
     def update_block_size(self, new_block_size: int, new_batch_size: Optional[int] = None):
         """Dynamically updates block size and batch size for curriculum transitions."""
-        self.block_size = int(new_block_size)
-        if new_batch_size is not None:
-            self.batch_size = int(new_batch_size)
+        with self._config_lock:
+            self.block_size = int(new_block_size)
+            if new_batch_size is not None:
+                self.batch_size = int(new_batch_size)
         # Drain any buffered old-sized batches so trainer immediately receives new-sized batches
         while True:
             try:

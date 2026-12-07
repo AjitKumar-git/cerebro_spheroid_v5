@@ -491,7 +491,26 @@ impl SystematicQualityFilter {
         }
 
         // 3e. Code Block Structural Integrity
-        if text.contains("```") || text.starts_with("def ") || text.starts_with("fn ") {
+        let trimmed_text = text.trim_start();
+        let is_pure_code_doc = trimmed_text.starts_with("def ")
+            || trimmed_text.starts_with("fn ")
+            || trimmed_text.starts_with("pub fn ")
+            || trimmed_text.starts_with("import ")
+            || trimmed_text.starts_with("from ")
+            || trimmed_text.starts_with("#include ")
+            || trimmed_text.starts_with("package ")
+            || trimmed_text.starts_with("class ")
+            || trimmed_text.starts_with("function ")
+            || trimmed_text.starts_with("use ");
+        let has_fenced_code = text.contains("```");
+
+        if has_fenced_code {
+            let code_eval = CodeValidator::validate_fenced_blocks(text);
+            if !code_eval.is_valid {
+                purge_reasons.push(PurgeReason::CodeSyntaxOrMinifiedCollapse);
+                explanations.push(format!("Code integrity errors: {}", code_eval.syntax_defects.join("; ")));
+            }
+        } else if is_pure_code_doc {
             let code_eval = CodeValidator::validate_code(text);
             if !code_eval.is_valid {
                 purge_reasons.push(PurgeReason::CodeSyntaxOrMinifiedCollapse);
@@ -541,8 +560,19 @@ impl SystematicQualityFilter {
             }
         }
 
-        // 5. Fast Grammar & Syntactic Coherence Scorer
-        let (grammar_score, grammar_defects) = GrammarScorer::score(text);
+        // 5. Fast Grammar & Syntactic Coherence Scorer (bypassed for pure or code-dominant source files)
+        let code_dominant = is_pure_code_doc || (has_fenced_code && {
+            let fenced_len: usize = CodeValidator::extract_fenced_code_blocks(text)
+                .iter()
+                .map(|(_, b)| b.len())
+                .sum();
+            fenced_len * 2 > text.len()
+        });
+        let (grammar_score, grammar_defects) = if code_dominant {
+            (1.0, Vec::new())
+        } else {
+            GrammarScorer::score(text)
+        };
         if grammar_score < self.min_grammar_score {
             purge_reasons.push(PurgeReason::GrammarAndSyntacticCollapse);
             explanations.push(format!(

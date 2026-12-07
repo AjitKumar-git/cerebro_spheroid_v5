@@ -59,6 +59,10 @@ impl DisjointSet {
     }
 }
 
+fn default_max_bucket_size() -> usize {
+    256
+}
+
 /// MinHash LSH Configuration parameters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MinHashLshConfig {
@@ -72,6 +76,9 @@ pub struct MinHashLshConfig {
     pub rows_per_band: usize,
     /// Minimum Jaccard similarity threshold for pairwise deduplication confirmation. Default: 0.80.
     pub jaccard_threshold: f64,
+    /// Maximum number of documents compared within a single LSH bucket to prevent O(N^2) blowups.
+    #[serde(default = "default_max_bucket_size")]
+    pub max_bucket_size: usize,
 }
 
 impl Default for MinHashLshConfig {
@@ -82,6 +89,7 @@ impl Default for MinHashLshConfig {
             num_bands: 16,
             rows_per_band: 8,
             jaccard_threshold: 0.80,
+            max_bucket_size: default_max_bucket_size(),
         }
     }
 }
@@ -162,11 +170,12 @@ impl MinHashLshEngine {
         shingles
     }
 
-    /// Computes m-dimensional MinHash signature vector for a document.
-    pub fn compute_signature(&self, text: &str) -> Vec<u64> {
+    /// Computes m-dimensional MinHash signature vector for a document, along with a flag
+    /// indicating whether the document produced at least one non-empty shingle.
+    fn compute_signature_with_presence(&self, text: &str) -> (Vec<u64>, bool) {
         let shingles = self.extract_shingles(text);
         if shingles.is_empty() {
-            return vec![u64::MAX; self.config.num_hashes];
+            return (vec![u64::MAX; self.config.num_hashes], false);
         }
 
         let mut signature = vec![u64::MAX; self.config.num_hashes];
@@ -178,7 +187,12 @@ impl MinHashLshEngine {
                 }
             }
         }
-        signature
+        (signature, true)
+    }
+
+    /// Computes m-dimensional MinHash signature vector for a document.
+    pub fn compute_signature(&self, text: &str) -> Vec<u64> {
+        self.compute_signature_with_presence(text).0
     }
 
     /// Estimates exact Jaccard similarity between two MinHash signatures.
@@ -188,19 +202,25 @@ impl MinHashLshEngine {
         matches as f64 / sig1.len() as f64
     }
 
-    /// Computes true Jaccard similarity between two texts using exact shingle set intersection.
-    pub fn exact_jaccard_similarity(&self, text1: &str, text2: &str) -> f64 {
-        let s1: HashSet<u64> = self.extract_shingles(text1).into_iter().collect();
-        let s2: HashSet<u64> = self.extract_shingles(text2).into_iter().collect();
+    /// Computes Jaccard similarity directly from pre-extracted shingle sets.
+    fn shingle_set_jaccard(s1: &HashSet<u64>, s2: &HashSet<u64>) -> f64 {
         if s1.is_empty() && s2.is_empty() {
             return 1.0;
         }
         if s1.is_empty() || s2.is_empty() {
             return 0.0;
         }
-        let intersection = s1.intersection(&s2).count();
-        let union = s1.union(&s2).count();
+        let (smaller, larger) = if s1.len() <= s2.len() { (s1, s2) } else { (s2, s1) };
+        let intersection = smaller.iter().filter(|k| larger.contains(k)).count();
+        let union = s1.len() + s2.len() - intersection;
         intersection as f64 / union as f64
+    }
+
+    /// Computes true Jaccard similarity between two texts using exact shingle set intersection.
+    pub fn exact_jaccard_similarity(&self, text1: &str, text2: &str) -> f64 {
+        let s1: HashSet<u64> = self.extract_shingles(text1).into_iter().collect();
+        let s2: HashSet<u64> = self.extract_shingles(text2).into_iter().collect();
+        Self::shingle_set_jaccard(&s1, &s2)
     }
 
     /// Parallel deduplication across a slice of document texts.
@@ -220,19 +240,22 @@ impl MinHashLshEngine {
             );
         }
 
-        // 1. Parallel signature generation
-        let signatures: Vec<Vec<u64>> = docs
+        // 1. Parallel signature generation (tracking whether each doc has shingles)
+        let sig_results: Vec<(Vec<u64>, bool)> = docs
             .par_iter()
-            .map(|text| self.compute_signature(text))
+            .map(|text| self.compute_signature_with_presence(text))
             .collect();
 
-        // 2. LSH Band Bucketing
+        // 2. LSH Band Bucketing (skip empty/shingle-less documents so they do not collide via u64::MAX)
         let b = self.config.num_bands;
         let r = self.config.rows_per_band;
 
         // Band hash buckets: (band_idx, band_hash) -> Vec<doc_id>
         let mut buckets: HashMap<(usize, u64), Vec<usize>> = HashMap::new();
-        for (doc_id, sig) in signatures.iter().enumerate() {
+        for (doc_id, (sig, has_shingles)) in sig_results.iter().enumerate() {
+            if !*has_shingles {
+                continue;
+            }
             for band_idx in 0..b {
                 let start = band_idx * r;
                 let end = start + r;
@@ -243,30 +266,44 @@ impl MinHashLshEngine {
             }
         }
 
-        // 3. Candidate Pair Verification & DSU Clustering
+        // 3. Candidate Pair Verification & DSU Clustering (bounded per bucket + lazy shingle cache)
         let mut dsu = DisjointSet::new(n);
-        let mut verified_pairs = HashSet::new();
+        let mut verified_pairs: HashSet<(usize, usize)> = HashSet::new();
+        let mut shingle_cache: HashMap<usize, HashSet<u64>> = HashMap::new();
+        let bucket_cap = self.config.max_bucket_size.max(2);
 
         for bucket in buckets.values() {
             if bucket.len() < 2 {
                 continue;
             }
-            // Check candidate pairs in bucket
-            for i in 0..bucket.len() {
-                for j in (i + 1)..bucket.len() {
+            let effective_len = bucket.len().min(bucket_cap);
+            // Check candidate pairs within the bounded bucket window
+            for i in 0..effective_len {
+                for j in (i + 1)..effective_len {
                     let u = bucket[i];
                     let v = bucket[j];
-                    let pair_key = (u.min(v), u.max(v));
-                    if verified_pairs.contains(&pair_key) {
+
+                    // Fast short-circuit: already in the same duplicate cluster
+                    if dsu.find(u) == dsu.find(v) {
                         continue;
                     }
-                    verified_pairs.insert(pair_key);
+
+                    let pair_key = (u.min(v), u.max(v));
+                    if !verified_pairs.insert(pair_key) {
+                        continue;
+                    }
 
                     // Check MinHash signature similarity first
-                    let sig_sim = Self::signature_jaccard_similarity(&signatures[u], &signatures[v]);
+                    let sig_sim = Self::signature_jaccard_similarity(&sig_results[u].0, &sig_results[v].0);
                     if sig_sim >= (self.config.jaccard_threshold - 0.08) {
-                        // Confirm with exact Jaccard similarity
-                        let exact_sim = self.exact_jaccard_similarity(docs[u], docs[v]);
+                        // Lazily cache shingle sets so repeated comparisons do not re-tokenize docs
+                        shingle_cache
+                            .entry(u)
+                            .or_insert_with(|| self.extract_shingles(docs[u]).into_iter().collect());
+                        shingle_cache
+                            .entry(v)
+                            .or_insert_with(|| self.extract_shingles(docs[v]).into_iter().collect());
+                        let exact_sim = Self::shingle_set_jaccard(&shingle_cache[&u], &shingle_cache[&v]);
                         if exact_sim >= self.config.jaccard_threshold {
                             dsu.union(u, v);
                         }
@@ -364,5 +401,15 @@ mod tests {
         // Out of doc1 and doc2, the longer one (doc2) should be kept
         assert!(mask[1]);
         assert!(!mask[0]);
+    }
+
+    #[test]
+    fn test_empty_documents_do_not_collide_in_lsh_buckets() {
+        let engine = MinHashLshEngine::new(MinHashLshConfig::default());
+        let docs = vec!["", "   ", "!!!", "A real document with meaningful words for testing."];
+        let (mask, summary) = engine.deduplicate_texts(&docs);
+        assert_eq!(summary.duplicate_clusters_count, 0);
+        assert_eq!(summary.unique_documents_kept, 4);
+        assert!(mask.iter().all(|&k| k));
     }
 }
