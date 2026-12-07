@@ -63,6 +63,7 @@ from .benchmark import (
 from .memory import (
     MemoryBreakdown,
     estimate_peak_hbm,
+    resolve_shell_splits,
 )
 from .fallback import (
     is_oom_error,
@@ -98,6 +99,7 @@ __all__ = [
     "BenchmarkResult",
     "BenchmarkRunner",
     "MemoryBreakdown",
+    "resolve_shell_splits",
     "estimate_peak_hbm",
     "is_oom_error",
     "compute_fallback_batch_size",

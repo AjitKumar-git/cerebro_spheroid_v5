@@ -16,6 +16,7 @@ class ArchitectureInfo:
     param_count: Optional[int] = None
     hidden_dim: Optional[int] = None
     num_layers: Optional[int] = None
+    num_shells: Optional[int] = None
     num_heads: Optional[int] = None
     vocab_size: Optional[int] = None
     seq_len: int = 256
@@ -42,7 +43,9 @@ class ArchitectureInfo:
 
         if self.hidden_dim:
             components.append(f"d{self.hidden_dim}")
-        if self.num_layers:
+        if self.num_shells:
+            components.append(f"s{self.num_shells}")
+        elif self.num_layers:
             components.append(f"l{self.num_layers}")
 
         sig = "_".join(components)
@@ -66,6 +69,7 @@ def extract_architecture_signature(
     param_count = None
     hidden_dim = None
     num_layers = None
+    num_shells = None
     num_heads = None
     vocab_size = None
     metadata: Dict[str, Any] = {}
@@ -82,9 +86,9 @@ def extract_architecture_signature(
             or model_or_config.get("d_model")
             or model_or_config.get("dim")
         )
+        num_shells = model_or_config.get("num_shells")
         num_layers = (
             model_or_config.get("num_layers")
-            or model_or_config.get("num_shells")
             or model_or_config.get("n_layers")
             or model_or_config.get("depth")
         )
@@ -104,9 +108,9 @@ def extract_architecture_signature(
             or getattr(model_or_config, "d_model", None)
             or getattr(model_or_config, "dim", None)
         )
+        num_shells = getattr(model_or_config, "num_shells", None)
         num_layers = (
             getattr(model_or_config, "num_layers", None)
-            or getattr(model_or_config, "num_shells", None)
             or getattr(model_or_config, "n_layers", None)
             or getattr(model_or_config, "depth", None)
         )
@@ -123,6 +127,7 @@ def extract_architecture_signature(
         param_count=param_count,
         hidden_dim=hidden_dim,
         num_layers=num_layers,
+        num_shells=num_shells,
         num_heads=num_heads,
         vocab_size=vocab_size,
         seq_len=seq_len,

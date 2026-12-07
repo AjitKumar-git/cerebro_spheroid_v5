@@ -35,6 +35,8 @@ class MemoryBreakdown:
     collective_gb: float = 0.0
     headroom_gb: float = 0.0
     is_greedy_safe: bool = False
+    split_by: str = "none"
+    shell_splits: int = 1
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -52,7 +54,36 @@ class MemoryBreakdown:
             "hbm_utilization_pct": self.hbm_utilization_pct,
             "predicted_oom": self.predicted_oom,
             "is_greedy_safe": self.is_greedy_safe,
+            "split_by": self.split_by,
+            "shell_splits": self.shell_splits,
         }
+
+
+def resolve_shell_splits(
+    num_shells: int,
+    num_devices: int,
+    split_by: str = "shells",
+) -> int:
+    """
+    Resolves how many multi-TPU devices split the concentric shells.
+
+    When `split_by` is `"shells"` (or `"auto"` with `num_devices > 1`), returns
+    the largest clean divisor of `num_shells` and `num_devices` (i.e. `num_devices`
+    when `num_shells % num_devices == 0`, otherwise `gcd(num_shells, num_devices)`).
+    """
+    n_dev = max(1, int(num_devices))
+    n_shells = max(1, int(num_shells))
+    mode = str(split_by or "none").lower()
+    if n_dev <= 1 or n_shells <= 1 or mode in ("none", "replicated", "off"):
+        return 1
+    if mode in ("shells", "auto"):
+        if n_shells % n_dev == 0:
+            return n_dev
+        g = math.gcd(n_shells, n_dev)
+        return g if g > 1 else 1
+    if mode == "layers":
+        return 1
+    return 1
 
 
 def estimate_peak_hbm(
@@ -69,28 +100,45 @@ def estimate_peak_hbm(
     safety_margin: float = 0.90,
     vocab_size: int = 0,
     num_devices: int = 1,
+    split_by: str = "auto",
+    shell_splits: Optional[int] = None,
 ) -> MemoryBreakdown:
     """
     Computes exact theoretical peak accelerator memory based on tensor shapes:
 
     1. Static Weights:
-       W_bytes = sum(size * itemsize)
+       W_bytes = sum(size * itemsize) (divided across shell_splits when split_by="shells")
 
     2. Optimizer State:
        O_bytes = W_bytes * opt_multiplier (typically 4.5x for Spheroid in BF16:
        stores FP32 master weights (2x), FP32 first moments (2x), plus second moments (0.5x))
 
     3. Activation Footprint:
-       - remat=False: all shell intermediate activations held simultaneously:
-         A_bytes = Batch × (PromptLen + SeqLen) × SurfaceDim × BytesPerTok × (NumShells × 2)
-       - remat=True: only shell boundary checkpoints stored; intermediate layers recomputed:
+       - remat=False: local shell intermediate activations held simultaneously:
+         A_bytes = Batch × (PromptLen + SeqLen) × SurfaceDim × BytesPerTok × (LocalShells × 2)
+       - remat=True: only shell boundary checkpoints stored; intermediate shells recomputed:
          A_bytes = Batch × (PromptLen + SeqLen) × SurfaceDim × BytesPerTok × 4
 
     4. Distributed Collective & Replica Buffers:
-       - num_devices > 1: reserves cross-device pmean / all-reduce buffer capacity
+       - num_devices > 1: reserves cross-device pmean / all-reduce / all-gather buffer capacity
     """
+    eff_split_mode = str(split_by or "auto").lower()
+    if eff_split_mode == "auto":
+        eff_split_mode = "shells" if (num_devices > 1 and num_shells > 1) else "none"
+
+    eff_shell_splits = (
+        max(1, int(shell_splits))
+        if shell_splits is not None
+        else resolve_shell_splits(num_shells=num_shells, num_devices=num_devices, split_by=eff_split_mode)
+    )
+
     # 1. Static weights and optimizer state (calibrated for FP32 master weights + moments in Spheroid)
-    static_bytes = int(param_bytes)
+    total_static_bytes = int(param_bytes)
+    static_bytes = (
+        max(1, total_static_bytes // eff_shell_splits)
+        if eff_shell_splits > 1
+        else total_static_bytes
+    )
     effective_opt_multiplier = float(opt_multiplier)
     if bytes_per_tok <= 2 and effective_opt_multiplier < 4.0:
         effective_opt_multiplier = 4.5
@@ -99,11 +147,12 @@ def estimate_peak_hbm(
     # 2. Total sequence tokens per batch element
     total_tokens = max(1, prompt_len + seq_len)
 
-    # 3. Activation multiplier:
+    # 3. Activation multiplier (per-TPU local shells when split by shells):
+    local_shells = max(1, math.ceil(num_shells / eff_shell_splits)) if eff_shell_splits > 1 else num_shells
     if remat:
         act_factor = 4
     else:
-        act_factor = max(4, num_shells * 2)
+        act_factor = max(4, local_shells * 2)
 
     # 4. Activation bytes & materialized logits cross-entropy projection
     logits_bytes = int(batch_size * seq_len * vocab_size * bytes_per_tok) if vocab_size > 0 else 0
@@ -111,7 +160,7 @@ def estimate_peak_hbm(
         batch_size * total_tokens * surface_dim * bytes_per_tok * act_factor + logits_bytes
     )
 
-    # 5. Distributed collective communication headroom (cross-replica pmean / all-reduce buffers)
+    # 5. Distributed collective communication headroom (cross-replica pmean / all-reduce / all-gather buffers)
     collective_bytes = int(static_bytes) if num_devices > 1 else 0
 
     peak_bytes = static_bytes + opt_bytes + activation_bytes + collective_bytes
@@ -144,6 +193,8 @@ def estimate_peak_hbm(
         hbm_utilization_pct=util_pct,
         predicted_oom=predicted_oom,
         is_greedy_safe=is_greedy_safe,
+        split_by=eff_split_mode if eff_shell_splits > 1 else "none",
+        shell_splits=eff_shell_splits,
     )
 
 
@@ -158,6 +209,8 @@ def estimate_v5_peak_hbm(
     total_memory_bytes: Optional[int] = None,
     num_devices: int = 1,
     worst_case_seq_len: Optional[int] = None,
+    split_by: str = "auto",
+    shell_splits: Optional[int] = None,
 ) -> MemoryBreakdown:
     """Convenience wrapper tailored for CerebroSpheroid V5 configurations."""
     # Determine bytes per token / element
@@ -193,4 +246,6 @@ def estimate_v5_peak_hbm(
         total_memory_bytes=total_memory_bytes,
         vocab_size=vocab,
         num_devices=num_devices,
+        split_by=split_by,
+        shell_splits=shell_splits,
     )

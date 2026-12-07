@@ -124,6 +124,7 @@ def benchmark_config(
         model_config=model_config,
         config_overrides=config_overrides,
         num_devices=num_devices,
+        split_by=split_by,
         **kwargs,
     )
 
@@ -148,6 +149,7 @@ def auto_tune_environment(
     model_config: Optional[Any] = None,
     config_overrides: Optional[Dict[str, Any]] = None,
     num_devices: Optional[int] = None,
+    split_by: str = "auto",
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """
@@ -190,6 +192,7 @@ def auto_tune_environment(
         model_config=model_config,
         config_overrides=config_overrides,
         num_devices=num_devices,
+        split_by=split_by,
         **kwargs,
     )
 

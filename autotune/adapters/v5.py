@@ -16,11 +16,11 @@ from typing import Any, Dict, Optional, Tuple
 
 from ..hardware import get_hardware_info, resolve_jax_compute_dtype
 from ..scoring import calculate_loss_reduction_velocity
-from ..memory import estimate_v5_peak_hbm
+from ..memory import estimate_v5_peak_hbm, resolve_shell_splits
 
 # Module-level template cache: avoids re-initializing identical random weight matrices
-_V5_PARAM_TEMPLATE_CACHE: Dict[Tuple[str, str], Tuple[Any, Any, Any]] = {}
-_V5_TRAIN_STEP_CACHE: Dict[Tuple[str, bool], Any] = {}
+_V5_PARAM_TEMPLATE_CACHE: Dict[Tuple[Any, ...], Tuple[Any, Any, Any]] = {}
+_V5_TRAIN_STEP_CACHE: Dict[Tuple[Any, ...], Any] = {}
 
 
 def clear_v5_adapter_cache() -> None:
@@ -147,6 +147,8 @@ def benchmark_v5_pytorch_model(
             "seq_len": seq_len,
             "prompt_len": prompt_len,
             "dtype": str(dtype),
+            "split_by": eff_split_by,
+            "shell_splits": shell_splits,
             "compile_time": None,
             "step_ms": None,
             "steps_per_sec": 0.0,
@@ -181,6 +183,8 @@ def benchmark_v5_model(
     config_overrides: Optional[Dict[str, Any]] = None,
     worst_case_seq_len: Optional[int] = None,
     num_devices: int = 1,
+    split_by: str = "auto",
+    mp_size: int = 1,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """
@@ -231,16 +235,34 @@ def benchmark_v5_model(
     final_loss_val: Optional[float] = None
     dummy_prompts = dummy_targets = prompt_b = target_b = None
 
+    raw_split = str(split_by or "auto").lower()
+    eff_split_by = "shells" if (raw_split == "auto" and is_tpu and num_devices > 1) else ("none" if raw_split == "auto" else raw_split)
+    num_shells_cfg = int(getattr(config, "num_shells", 16))
+    shell_splits = resolve_shell_splits(num_shells_cfg, num_devices, eff_split_by)
+
     try:
+        avail_devices = jax.devices()
+        use_shell_spmd = (
+            num_devices > 1
+            and eff_split_by == "shells"
+            and len(avail_devices) >= num_devices
+        )
+        mesh = None
+        fsdp_size = 1
+
         # 1. Parameter & Step Function Retrieval / Initialization (with warm template caching)
         cfg_sig = (
             tuple(sorted((k, str(v)) for k, v in config.__dict__.items()))
             if hasattr(config, "__dict__")
             else str(config)
         )
-        cache_key = (preset, dtype_str, cfg_sig)
+        cache_key = (preset, dtype_str, cfg_sig, eff_split_by, num_devices if use_shell_spmd else 1, mp_size if use_shell_spmd else 1)
         if cache_key in _V5_PARAM_TEMPLATE_CACHE:
             params, buffers, opt_state = _V5_PARAM_TEMPLATE_CACHE[cache_key]
+            if use_shell_spmd:
+                from src.jax.sharding import create_v5_mesh, get_mesh_axis_sizes
+                mesh = create_v5_mesh(devices=avail_devices[:num_devices], mp_size=mp_size, config=config)
+                fsdp_size, _ = get_mesh_axis_sizes(mesh)
         else:
             key = jax.random.PRNGKey(42)
             key, init_key = jax.random.split(key)
@@ -251,19 +273,39 @@ def benchmark_v5_model(
                     for k, v in params.items()
                 }
             opt_state = init_spheroid_opt_state(params)
+            if use_shell_spmd:
+                from src.jax.sharding import create_v5_mesh, shard_params, shard_opt_state, get_mesh_axis_sizes
+                mesh = create_v5_mesh(devices=avail_devices[:num_devices], mp_size=mp_size, config=config)
+                fsdp_size, _ = get_mesh_axis_sizes(mesh)
+                params = shard_params(params, mesh)
+                opt_state = shard_opt_state(opt_state, mesh)
             _V5_PARAM_TEMPLATE_CACHE[cache_key] = (params, buffers, opt_state)
 
-        step_fn_key = (preset, remat, dtype_str, cfg_sig)
+        step_fn_key = (preset, remat, dtype_str, cfg_sig, eff_split_by, num_devices if use_shell_spmd else 1, mp_size if use_shell_spmd else 1)
         if step_fn_key in _V5_TRAIN_STEP_CACHE:
             train_step_fn = _V5_TRAIN_STEP_CACHE[step_fn_key]
         else:
-            train_step_fn = build_train_step_spheroid(
-                config=config,
-                buffers=buffers,
-                pad_id=0,
-                weight_decay=1e-4,
-                remat=remat,
-            )
+            if use_shell_spmd and mesh is not None:
+                from src.jax.spheroid_optimizer import build_spmd_train_step_spheroid
+                train_step_fn = build_spmd_train_step_spheroid(
+                    config=config,
+                    buffers=buffers,
+                    mesh=mesh,
+                    sample_params=params,
+                    sample_opt_state=opt_state,
+                    pad_id=0,
+                    weight_decay=1e-4,
+                    remat=remat,
+                    donate=False,
+                )
+            else:
+                train_step_fn = build_train_step_spheroid(
+                    config=config,
+                    buffers=buffers,
+                    pad_id=0,
+                    weight_decay=1e-4,
+                    remat=remat,
+                )
             _V5_TRAIN_STEP_CACHE[step_fn_key] = train_step_fn
 
         # 2. Accurate Theoretical HBM Memory Calculation based on tensor shapes:
@@ -279,6 +321,8 @@ def benchmark_v5_model(
             total_memory_bytes=total_mem_bytes,
             num_devices=num_devices,
             worst_case_seq_len=worst_case_seq_len,
+            split_by=eff_split_by,
+            shell_splits=shell_splits,
         )
 
         mem_label = "HBM" if is_tpu else ("VRAM" if is_gpu else "RAM")
@@ -292,6 +336,8 @@ def benchmark_v5_model(
                 "seq_len": seq_len,
                 "prompt_len": prompt_len,
                 "dtype": dtype_str,
+                "split_by": eff_split_by,
+                "shell_splits": shell_splits,
                 "compile_time": 0.0,
                 "step_ms": None,
                 "steps_per_sec": 0.0,
@@ -312,8 +358,14 @@ def benchmark_v5_model(
         # synthetic batch for baseline and timed steps so loss velocity is comparable.
         key = jax.random.PRNGKey(101)
         key, prompt_key, target_key = jax.random.split(key, 3)
-        dummy_prompts = jax.random.randint(prompt_key, (batch_size, prompt_len), 0, config.vocab_size)
-        dummy_targets = jax.random.randint(target_key, (batch_size, seq_len), 0, config.vocab_size)
+        global_batch = batch_size * fsdp_size if use_shell_spmd else batch_size
+        dummy_prompts = jax.random.randint(prompt_key, (global_batch, prompt_len), 0, config.vocab_size)
+        dummy_targets = jax.random.randint(target_key, (global_batch, seq_len), 0, config.vocab_size)
+        if use_shell_spmd and mesh is not None:
+            from src.jax.sharding import get_batch_sharding
+            b_shard = get_batch_sharding(mesh, ndim=2)
+            dummy_prompts = jax.device_put(dummy_prompts, b_shard)
+            dummy_targets = jax.device_put(dummy_targets, b_shard)
 
         t0_compile = time.time()
         params, opt_state, init_loss = train_step_fn(params, opt_state, dummy_prompts, dummy_targets, 5e-4)
@@ -326,7 +378,7 @@ def benchmark_v5_model(
         jax.block_until_ready(target_b)
 
         # Training throughput is measured in target/loss-bearing tokens.
-        tokens_per_step = batch_size * seq_len
+        tokens_per_step = global_batch * seq_len
         step_times = []
         last_loss = init_loss
         steps_to_run = max(1, int(num_steps))
@@ -385,6 +437,8 @@ def benchmark_v5_model(
             "seq_len": seq_len,
             "prompt_len": prompt_len,
             "dtype": dtype_str,
+            "split_by": eff_split_by,
+            "shell_splits": shell_splits,
             "compile_time": compile_time,
             "step_ms": avg_step_sec * 1000.0,
             "steps_per_sec": steps_per_sec,
@@ -424,6 +478,8 @@ def benchmark_v5_model(
             "seq_len": seq_len,
             "prompt_len": prompt_len,
             "dtype": str(dtype),
+            "split_by": eff_split_by,
+            "shell_splits": shell_splits,
             "compile_time": None,
             "step_ms": None,
             "steps_per_sec": 0.0,

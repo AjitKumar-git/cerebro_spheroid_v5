@@ -392,6 +392,113 @@ class TestAutotuneLibrary(unittest.TestCase):
             self.assertIn("OOM", res["status"])
             self.assertEqual(res["steps_per_sec"], 0.0)
 
+    def test_multitpu_shell_splitting_resolution_and_memory(self):
+        """Verifies shell-based splitting resolution and per-device HBM reduction in multi-TPU setups."""
+        from autotune.memory import resolve_shell_splits, estimate_peak_hbm
+
+        self.assertEqual(resolve_shell_splits(num_shells=16, num_devices=8, split_by="shells"), 8)
+        self.assertEqual(resolve_shell_splits(num_shells=12, num_devices=8, split_by="shells"), 4)
+        self.assertEqual(resolve_shell_splits(num_shells=8, num_devices=8, split_by="shells"), 8)
+        self.assertEqual(resolve_shell_splits(num_shells=16, num_devices=1, split_by="shells"), 1)
+        self.assertEqual(resolve_shell_splits(num_shells=16, num_devices=8, split_by="none"), 1)
+        self.assertEqual(resolve_shell_splits(num_shells=16, num_devices=8, split_by="layers"), 1)
+
+        replicated = estimate_peak_hbm(
+            param_bytes=1_000_000_000,
+            batch_size=16,
+            seq_len=512,
+            num_shells=16,
+            surface_dim=640,
+            remat=False,
+            num_devices=8,
+            split_by="none",
+        )
+        shell_split = estimate_peak_hbm(
+            param_bytes=1_000_000_000,
+            batch_size=16,
+            seq_len=512,
+            num_shells=16,
+            surface_dim=640,
+            remat=False,
+            num_devices=8,
+            split_by="shells",
+        )
+        self.assertEqual(shell_split.split_by, "shells")
+        self.assertEqual(shell_split.shell_splits, 8)
+        self.assertLess(shell_split.static_weights_bytes, replicated.static_weights_bytes)
+        self.assertLess(shell_split.opt_state_bytes, replicated.opt_state_bytes)
+        self.assertLess(shell_split.activation_bytes, replicated.activation_bytes)
+        self.assertLess(shell_split.peak_hbm_bytes, replicated.peak_hbm_bytes)
+
+    def test_architecture_signature_uses_shells_when_present(self):
+        """Verifies shell-based architectures fingerprint with s<num_shells> instead of l<num_layers>."""
+        v5_cfg = {
+            "name": "cerebro_v5_small",
+            "surface_dim": 640,
+            "num_shells": 16,
+        }
+        sig = extract_architecture_signature(v5_cfg, seq_len=512)
+        self.assertEqual(sig.num_shells, 16)
+        self.assertIsNone(sig.num_layers)
+        self.assertIn("s16", sig.architecture_signature)
+        self.assertNotIn("l16", sig.architecture_signature)
+
+    def test_autotuner_multitpu_defaults_to_split_by_shells(self):
+        """Verifies AutoTuner defaults split_by='auto' to 'shells' on multi-TPU setups."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = HardwareConfigCache(cache_path=os.path.join(tmpdir, "hw.json"))
+            seen_kwargs = []
+
+            def fake_bench(**kwargs):
+                seen_kwargs.append(dict(kwargs))
+                return {
+                    "preset": kwargs["preset"],
+                    "batch_size": kwargs["batch_size"],
+                    "remat": kwargs["remat"],
+                    "seq_len": kwargs["seq_len"],
+                    "prompt_len": kwargs["prompt_len"],
+                    "dtype": kwargs["dtype"],
+                    "split_by": kwargs.get("split_by"),
+                    "compile_time": 0.1,
+                    "step_ms": 10.0,
+                    "steps_per_sec": 100.0,
+                    "tok_per_sec": 100.0 * kwargs["batch_size"] * kwargs["seq_len"],
+                    "memory_gb": 4.0,
+                    "memory_utilization_pct": 25.0,
+                    "memory_type": "HBM",
+                    "status": "PASS",
+                }
+
+            hw_info = {
+                "device_kind": "TPU v5 lite",
+                "platform": "tpu",
+                "is_tpu": True,
+                "is_gpu": False,
+                "memory_type": "HBM",
+                "total_memory_bytes": 16 * (1024 ** 3),
+                "total_gb": 16.0,
+                "hardware_signature": "TPU_v5_lite_16GB",
+                "device_count": 8,
+            }
+            tuner = AutoTuner(
+                cache_manager=cache,
+                benchmark_fn=fake_bench,
+                hardware_info=hw_info,
+                upload_winner=False,
+                verbose=False,
+            )
+            winner = tuner.tune(
+                preset="v5_small",
+                candidates=[{"batch_size": 32, "remat": False}],
+                seq_len=256,
+                num_devices=8,
+                model_config={"num_shells": 16, "surface_dim": 640},
+            )
+            self.assertEqual(len(seen_kwargs), 1)
+            self.assertEqual(seen_kwargs[0]["split_by"], "shells")
+            self.assertEqual(winner["split_by"], "shells")
+            self.assertEqual(winner["shell_splits"], 8)
+
 
 
 if __name__ == "__main__":

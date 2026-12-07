@@ -30,7 +30,7 @@ from .cache import (
     save_local_hardware_config,
 )
 from .benchmark import BenchmarkRunner
-from .memory import estimate_peak_hbm
+from .memory import estimate_peak_hbm, resolve_shell_splits
 
 
 def extract_model_shape_hash(
@@ -64,9 +64,12 @@ def build_cache_signature(
     tune_objective: str = "balanced",
     model_config: Optional[Any] = None,
     config_overrides: Optional[Dict[str, Any]] = None,
+    split_by: str = "none",
 ) -> str:
     """Builds a deterministic unique cache signature capturing all architectural and hardware dimensions."""
     dev_suffix = f"_dev{num_devices}" if num_devices > 1 else ""
+    norm_split = str(split_by or "none").lower()
+    split_suffix = f"_split{norm_split}" if (num_devices > 1 and norm_split not in ("none", "auto", "")) else ""
     seq_suffix = f"_seq{seq_len}" if seq_len != 256 else ""
     cap_suffix = f"_cap{int(max_batch_size)}" if max_batch_size is not None else ""
     remat_suffix = "_remat1" if require_remat else ""
@@ -77,7 +80,7 @@ def build_cache_signature(
     model_hash = extract_model_shape_hash(model_config, config_overrides)
 
     return (
-        f"{hardware_sig}{seq_suffix}{cap_suffix}{dev_suffix}{remat_suffix}"
+        f"{hardware_sig}{seq_suffix}{cap_suffix}{dev_suffix}{split_suffix}{remat_suffix}"
         f"{prompt_suffix}{worst_suffix}{dtype_suffix}{objective_suffix}{model_hash}"
     )
 
@@ -428,6 +431,7 @@ class AutoTuner:
         config_overrides: Optional[Dict[str, Any]] = None,
         num_devices: Optional[int] = None,
         require_remat: bool = False,
+        split_by: str = "auto",
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Explores candidate configurations and selects the optimal hyperparameter settings."""
@@ -457,6 +461,19 @@ class AutoTuner:
         total_gb = hw["total_gb"]
         sig = hw["hardware_signature"]
         eff_devs = int(num_devices) if num_devices and num_devices > 0 else int(hw.get("device_count", 1))
+        raw_split = str(split_by or "auto").lower()
+        eff_split_by = (
+            "shells"
+            if (raw_split == "auto" and is_tpu and eff_devs > 1)
+            else ("none" if raw_split == "auto" else raw_split)
+        )
+        num_shells_cfg = int(
+            getattr(model_config, "num_shells", None)
+            or (model_config.get("num_shells") if isinstance(model_config, dict) else None)
+            or (config_overrides or {}).get("num_shells")
+            or 16
+        )
+        eff_shell_splits = resolve_shell_splits(num_shells_cfg, eff_devs, eff_split_by)
         model_hash = extract_model_shape_hash(model_config, config_overrides)
 
         runner_kwargs = {
@@ -464,6 +481,7 @@ class AutoTuner:
             "model_config": model_config,
             "config_overrides": config_overrides,
             "num_devices": eff_devs,
+            "split_by": eff_split_by,
             **kwargs,
         }
         cache_sig = build_cache_signature(
@@ -478,6 +496,7 @@ class AutoTuner:
             tune_objective=obj_name,
             model_config=model_config,
             config_overrides=config_overrides,
+            split_by=eff_split_by,
         )
         mem_type = hw.get("memory_type", "HBM" if is_tpu else ("VRAM" if is_gpu else "RAM"))
 
@@ -512,10 +531,13 @@ class AutoTuner:
                     batch_size=cfg["batch_size"],
                     seq_len=worst_case_seq_len,
                     prompt_len=prompt_len,
+                    num_shells=num_shells_cfg,
                     remat=cfg.get("remat", True),
                     total_memory_bytes=hw.get("total_memory_bytes"),
                     num_devices=eff_devs,
                     vocab_size=getattr(model_config, "vocab_size", 32000),
+                    split_by=eff_split_by,
+                    shell_splits=eff_shell_splits,
                 )
                 if est.predicted_oom:
                     if verbose:
@@ -583,6 +605,8 @@ class AutoTuner:
             print(f"Detected Memory    : {total_gb:.1f} GB Available {mem_type}")
             cap_str = f", MaxBatch: {max_batch_size}" if max_batch_size is not None else ""
             print(f"Target Preset/Arch : {preset} (PromptLen: {prompt_len}, SeqLen: {seq_len}{cap_str})")
+            if eff_devs > 1 and eff_split_by != "none":
+                print(f"Split Strategy     : {eff_split_by} ({eff_shell_splits}-way across {eff_devs} devices)")
             print(f"Tune Objective     : {obj_enum.label}")
             print("-" * 80)
 
@@ -782,6 +806,8 @@ class AutoTuner:
 
             # Save locally
             best_config["num_devices"] = eff_devs
+            best_config["split_by"] = eff_split_by
+            best_config["shell_splits"] = eff_shell_splits
             best_config["prompt_len"] = prompt_len
             best_config["dtype"] = str(dtype)
             best_config["tune_objective"] = obj_name
@@ -835,6 +861,7 @@ def auto_tune_environment(
     config_overrides: Optional[Dict[str, Any]] = None,
     num_devices: Optional[int] = None,
     require_remat: bool = False,
+    split_by: str = "auto",
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Functional convenience entrypoint matching legacy CerebroSpheroid auto_tune_environment."""
@@ -866,6 +893,7 @@ def auto_tune_environment(
         config_overrides=config_overrides,
         num_devices=num_devices,
         require_remat=require_remat,
+        split_by=split_by,
         **kwargs,
     )
 
