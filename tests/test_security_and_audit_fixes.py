@@ -1749,6 +1749,14 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
             v5_jax_src = f.read()
         self.assertIn("attn_mask=target_valid[:, :, :, 1:].at[:, :, :, 0].set(True)", v5_jax_src)
         self.assertIn("tf_k = (tf_k * valid_kv).astype(target_dtype)", v5_jax_src)
+        self.assertIn("inner_w = jax.nn.softmax(shell_score[1:inner_end].astype(jnp.float32), axis=0)", v5_jax_src)
+        self.assertIn("def _parallel_delib_probe(p_in_all):", v5_jax_src)
+
+        with open(os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_v5.py"), "r", encoding="utf-8") as f:
+            v5_pt_src = f.read()
+        self.assertIn("inner_w = F.softmax(self.shell_score[1:inner_end].float(), dim=0).view(1, -1, 1)", v5_pt_src)
+        self.assertIn("def _apply_causal_deliberation_probe_step(", v5_pt_src)
+        self.assertIn("def _compute_causal_deliberation_probe_seq(", v5_pt_src)
 
 
 if __name__ == "__main__":

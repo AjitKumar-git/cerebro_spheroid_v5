@@ -1091,13 +1091,18 @@ def _extract_surface_readout_jax(
     state: jnp.ndarray,
     config: Optional[ModelConfigV5] = None,
     encephalization_alpha: float = 1.0,
+    shell_score: Optional[jnp.ndarray] = None,
 ) -> jnp.ndarray:
     """Extracts motor surface vector [B, D], reading post-cascade inner shells [1..K//2) when sync inward cascade is active."""
     K = state.shape[1]
     use_sync_inward = bool(getattr(config, "use_sync_inward_cascade", False)) if config is not None else False
     if use_sync_inward and K >= 2:
         inner_end = max(2, K // 2)
-        return jnp.mean(state[:, 1:inner_end, :].astype(jnp.float32), axis=1).astype(state.dtype)
+        inner_shells = state[:, 1:inner_end, :].astype(jnp.float32)
+        if shell_score is not None and shell_score.shape[0] >= inner_end:
+            inner_w = jax.nn.softmax(shell_score[1:inner_end].astype(jnp.float32), axis=0)
+            return jnp.sum(inner_shells * inner_w[None, :, None], axis=1).astype(state.dtype)
+        return jnp.mean(inner_shells, axis=1).astype(state.dtype)
     if K > 16:
         return (1.0 - encephalization_alpha) * state[:, 15, :] + encephalization_alpha * state[:, -1, :]
     return state[:, -1, :]
@@ -1129,14 +1134,58 @@ def emit_step(
     B, K, D = state.shape
     st_dtype = state.dtype
     base_state = state
+    num_heads = config.num_heads if config is not None else 8
+    head_dim = D // num_heads
+    top_k_res = getattr(config, "top_k_resonance", 0) if config is not None else 0
+    q_pos = step_idx if query_position is None else query_position
+
+    keys, values = sensory_kv
+    keys = constrain_sharding(keys, ("fsdp", "mp", None, None), mesh)
+    values = constrain_sharding(values, ("fsdp", "mp", None, None), mesh)
+    if config is not None and config.use_rope and not keys_pre_rotated:
+        keys = apply_rope(keys, jnp.arange(keys.shape[2], dtype=jnp.int32), theta=config.rope_theta)
+
     if getattr(config, "use_sensory_core_coupling", False) and auditory_feedback is not None:
         rad_prof = _compute_radial_profile_jax(K, config=config, dtype=st_dtype)
         coupled_s = base_state + (0.1 * auditory_feedback[:, None, :].astype(st_dtype) * rad_prof)
+        if (
+            getattr(config, "use_deliberation_probe", False)
+            and ("core.deliberation_probe.weight" in params)
+            and ("core.deliberation_probe_norm.weight" in params)
+        ):
+            probe_in = coupled_s[:, 0, :] if getattr(config, "use_core_inquiry", True) else jnp.mean(coupled_s, axis=1)
+            q_probe = jnp.matmul(probe_in, params["core.deliberation_probe.weight"].T).reshape(B, 1, num_heads, head_dim)
+            q_probe = constrain_sharding(jnp.swapaxes(q_probe, 1, 2), ("fsdp", "mp", None, None), mesh)
+            if config is not None and config.use_rope:
+                q_probe = apply_rope(q_probe, q_pos, theta=config.rope_theta)
+            p_scores = jnp.matmul(q_probe, jnp.swapaxes(keys, -1, -2)) / math.sqrt(head_dim)
+            if attn_mask is not None:
+                p_scores = jnp.where(attn_mask, p_scores, -1e4)
+            if top_k_res > 0 and p_scores.shape[-1] > top_k_res:
+                p_top, _ = lax.top_k(p_scores, top_k_res)
+                p_scores = jnp.where(p_scores >= p_top[..., -1:], p_scores, -1e4)
+            p_weights = jax.nn.softmax(p_scores.astype(jnp.float32), axis=-1).astype(st_dtype)
+            p_ret = jnp.matmul(p_weights, values)
+            p_ret = constrain_sharding(jnp.swapaxes(p_ret, 1, 2).reshape(B, D), ("fsdp", "mp"), mesh)
+            p_normed = rms_norm(p_ret, params["core.deliberation_probe_norm.weight"])
+            if getattr(config, "use_dual_evidence_grounding", True) and "core.evidence_core_gate" in params:
+                beta_core = jnp.tanh(params.get("core.evidence_core_gate", jnp.zeros(1, dtype=jnp.float32))).astype(st_dtype)
+                ev_scale = float(getattr(config, "sensory_evidence_core_scale", 0.05))
+                c_core = coupled_s[:, :1, :] + beta_core * ev_scale * p_normed[:, None, :]
+                c_mantle = coupled_s[:, -1:, :] + ev_scale * p_normed[:, None, :]
+                coupled_s = (
+                    jnp.concatenate([c_core, coupled_s[:, 1:-1, :], c_mantle], axis=1)
+                    if K > 2
+                    else jnp.concatenate([c_core, c_mantle], axis=1)
+                )
+            else:
+                c_mantle = coupled_s[:, -1:, :] + 0.1 * p_normed[:, None, :]
+                coupled_s = jnp.concatenate([coupled_s[:, :-1, :], c_mantle], axis=1)
         state = deliberate_step(params, coupled_s, buffers, config=config, mesh=mesh)
     core = state[:, 0, :]
-    surface = _extract_surface_readout_jax(state, config=config, encephalization_alpha=encephalization_alpha)
-    num_heads = config.num_heads if config is not None else 8
-    head_dim = D // num_heads
+    surface = _extract_surface_readout_jax(
+        state, config=config, encephalization_alpha=encephalization_alpha, shell_score=params.get("motor.shell_score")
+    )
 
     # 1. Learnable Scaled Phase Injection
     max_phase = params["motor.phase_embed.weight"].shape[0]
@@ -1157,20 +1206,13 @@ def emit_step(
         query_surface = (motor_surface + auditory_feedback.astype(st_dtype)) if auditory_feedback is not None else motor_surface
 
     # 2. Multi-Head Arcuate Fasciculus Cross-Resonance with Causal Prefix (O(1) RoPE when keys_pre_rotated=True)
-    keys, values = sensory_kv
-    keys = constrain_sharding(keys, ("fsdp", "mp", None, None), mesh)
-    values = constrain_sharding(values, ("fsdp", "mp", None, None), mesh)
     q = jnp.matmul(query_surface, params["motor.q_proj.weight"].T).reshape(B, 1, num_heads, head_dim)
     q = constrain_sharding(jnp.swapaxes(q, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, 1, head_dim]
     if config is not None and config.use_rope:
-        q_pos = step_idx if query_position is None else query_position
         q = apply_rope(q, q_pos, theta=config.rope_theta)
-        if not keys_pre_rotated:
-            keys = apply_rope(keys, jnp.arange(keys.shape[2], dtype=jnp.int32), theta=config.rope_theta)
     scores = jnp.matmul(q, jnp.swapaxes(keys, -1, -2)) / math.sqrt(head_dim)
     if attn_mask is not None:
         scores = jnp.where(attn_mask, scores, -1e4)
-    top_k_res = getattr(config, "top_k_resonance", 0) if config is not None else 0
     if top_k_res > 0 and scores.shape[-1] > top_k_res:
         top_vals, _ = lax.top_k(scores, top_k_res)
         min_top = top_vals[..., -1:]
@@ -2130,10 +2172,19 @@ def training_rollout(
             shell_weights = jnp.zeros(num_shells, dtype=target_dtype)
             w_shell_scaled = jnp.zeros_like(w_shell_t)
 
+        total_len = causal_keys.shape[2]
+        keys_att = (
+            causal_keys
+            if (delib_keys_pre_rotated or config is None or not config.use_rope)
+            else apply_rope(causal_keys, jnp.arange(total_len, dtype=jnp.int32), theta=config.rope_theta)
+        )
+        top_k_res = getattr(config, "top_k_resonance", 0) if config is not None else 0
+
         if use_core_coupling:
             # Chunked parallel per-token concentric core coupling from teacher-forced tf_flux (zero recurrent h_t drift)
             rad_prof = _compute_radial_profile_jax(num_shells, config=config, dtype=target_dtype)
-            tf_flat = tf_flux.astype(target_dtype).reshape(B * T, surface_dim)
+            tf_seq_dt = tf_flux.astype(target_dtype)
+            tf_flat = tf_seq_dt.reshape(B * T, surface_dim)
             base_s_flat = jnp.broadcast_to(state[:, None, :, :], (B, T, num_shells, surface_dim)).reshape(B * T, num_shells, surface_dim)
             tot_bt = B * T
             c_chunk = tot_bt if tot_bt <= 2048 else next(
@@ -2141,11 +2192,68 @@ def training_rollout(
                 tot_bt,
             )
 
-            def _couple_step(bs_c, tf_c):
+            use_delib_probe_cpl = (
+                bool(getattr(config, "use_deliberation_probe", False))
+                and ("core.deliberation_probe.weight" in params)
+                and ("core.deliberation_probe_norm.weight" in params)
+            )
+            use_dual_ground = bool(getattr(config, "use_dual_evidence_grounding", True)) and ("core.evidence_core_gate" in params)
+            beta_core_val = (
+                jnp.tanh(params.get("core.evidence_core_gate", jnp.zeros(1, dtype=jnp.float32))).astype(target_dtype)
+                if use_dual_ground
+                else jnp.zeros(1, dtype=target_dtype)
+            )
+            ev_scale_val = float(getattr(config, "sensory_evidence_core_scale", 0.05))
+
+            if use_delib_probe_cpl:
+                if getattr(config, "use_core_inquiry", True):
+                    probe_in_all = state[:, None, 0, :] + (0.1 * tf_seq_dt * rad_prof[0, 0, 0])
+                else:
+                    probe_in_all = jnp.mean(state, axis=1)[:, None, :] + (0.1 * tf_seq_dt * jnp.mean(rad_prof))
+
+                def _parallel_delib_probe(p_in_all):
+                    qp_all = jnp.matmul(p_in_all, params["core.deliberation_probe.weight"].T).reshape(B, T, num_heads, head_dim)
+                    qp_all = jnp.swapaxes(qp_all, 1, 2)
+                    if config is not None and config.use_rope:
+                        qp_all = apply_rope(qp_all, total_prompt_L + jnp.arange(T, dtype=jnp.int32), theta=config.rope_theta)
+                    p_heads = _chunked_mha_jax(
+                        qp_all,
+                        keys_att,
+                        causal_values,
+                        attn_mask=all_valid,
+                        is_causal=True,
+                        query_pos_offset=total_prompt_L,
+                        top_k_res=top_k_res,
+                        chunk_size=512,
+                        use_remat=use_remat,
+                        mesh=mesh,
+                    )
+                    return rms_norm(p_heads, params["core.deliberation_probe_norm.weight"])
+
+                probe_fn = jax.checkpoint(_parallel_delib_probe) if use_remat else _parallel_delib_probe
+                probe_flat = probe_fn(probe_in_all).reshape(tot_bt, surface_dim)
+            else:
+                probe_flat = jnp.zeros((tot_bt, surface_dim), dtype=target_dtype)
+
+            def _couple_step(bs_c, tf_c, pr_c):
                 coupled = bs_c + (0.1 * tf_c[:, None, :] * rad_prof)
+                if use_delib_probe_cpl:
+                    if use_dual_ground:
+                        c_core = coupled[:, :1, :] + beta_core_val * ev_scale_val * pr_c[:, None, :]
+                        c_mantle = coupled[:, -1:, :] + ev_scale_val * pr_c[:, None, :]
+                        coupled = (
+                            jnp.concatenate([c_core, coupled[:, 1:-1, :], c_mantle], axis=1)
+                            if num_shells > 2
+                            else jnp.concatenate([c_core, c_mantle], axis=1)
+                        )
+                    else:
+                        c_mantle = coupled[:, -1:, :] + 0.1 * pr_c[:, None, :]
+                        coupled = jnp.concatenate([coupled[:, :-1, :], c_mantle], axis=1)
                 st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh)
                 c0 = transform_spectral_core_jax(st_out[:, 0, :], params, config) if use_cent_readout else st_out[:, 0, :]
-                sf = _extract_surface_readout_jax(st_out, config=config, encephalization_alpha=encephalization_alpha)
+                sf = _extract_surface_readout_jax(
+                    st_out, config=config, encephalization_alpha=encephalization_alpha, shell_score=params.get("motor.shell_score")
+                )
                 if use_shell_tap:
                     sp = jnp.sum(shell_weights[None, :, None] * jnp.matmul(st_out, w_shell_scaled), axis=1)
                 else:
@@ -2154,13 +2262,17 @@ def training_rollout(
 
             couple_fn = jax.checkpoint(_couple_step) if use_remat else _couple_step
             if c_chunk == tot_bt:
-                eff_core_flat, surface_flat, shell_pool_flat = couple_fn(base_s_flat, tf_flat)
+                eff_core_flat, surface_flat, shell_pool_flat = couple_fn(base_s_flat, tf_flat, probe_flat)
             else:
                 n_c = tot_bt // c_chunk
                 _, (eff_core_flat, surface_flat, shell_pool_flat) = lax.scan(
-                    lambda _, inp: (None, couple_fn(inp[0], inp[1])),
+                    lambda _, inp: (None, couple_fn(inp[0], inp[1], inp[2])),
                     None,
-                    (base_s_flat.reshape(n_c, c_chunk, num_shells, surface_dim), tf_flat.reshape(n_c, c_chunk, surface_dim)),
+                    (
+                        base_s_flat.reshape(n_c, c_chunk, num_shells, surface_dim),
+                        tf_flat.reshape(n_c, c_chunk, surface_dim),
+                        probe_flat.reshape(n_c, c_chunk, surface_dim),
+                    ),
                 )
                 eff_core_flat = eff_core_flat.reshape(tot_bt, surface_dim)
                 surface_flat = surface_flat.reshape(tot_bt, surface_dim)
@@ -2178,7 +2290,9 @@ def training_rollout(
                 motor_surface_all = surface_all + p_scaled_all[None, :, :]
                 query_surface_all = motor_surface_all + tf_flux.astype(target_dtype)
         else:
-            surface = _extract_surface_readout_jax(state, config=config, encephalization_alpha=encephalization_alpha)
+            surface = _extract_surface_readout_jax(
+                state, config=config, encephalization_alpha=encephalization_alpha, shell_score=params.get("motor.shell_score")
+            )
             init_core = state[:, 0, :]
             eff_core = transform_spectral_core_jax(init_core, params, config) if use_cent_readout else init_core
             eff_core_all = jnp.broadcast_to(eff_core[:, None, :], (B, T, surface_dim))
@@ -2192,13 +2306,6 @@ def training_rollout(
                 query_surface_all = motor_surface_all + tf_flux.astype(target_dtype)
 
         # 2. Query-Chunked Multi-Head Arcuate Cross-Resonance (hoist RoPE keys outside remat boundary)
-        total_len = causal_keys.shape[2]
-        keys_att = (
-            causal_keys
-            if (delib_keys_pre_rotated or config is None or not config.use_rope)
-            else apply_rope(causal_keys, jnp.arange(total_len, dtype=jnp.int32), theta=config.rope_theta)
-        )
-        top_k_res = getattr(config, "top_k_resonance", 0) if config is not None else 0
 
         def _parallel_cross_resonance(ms_all):
             q_all = jnp.matmul(ms_all, params["motor.q_proj.weight"].T).reshape(B, T, num_heads, head_dim)

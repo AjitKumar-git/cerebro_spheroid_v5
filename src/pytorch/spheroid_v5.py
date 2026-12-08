@@ -1291,7 +1291,11 @@ class PremotorMotorDecoderV5(nn.Module):
         K = state.shape[1]
         if getattr(self, "use_sync_inward_cascade", False) and K >= 2:
             inner_end = max(2, K // 2)
-            return state[:, 1:inner_end, :].float().mean(dim=1).to(state.dtype)
+            inner_shells = state[:, 1:inner_end, :].float()
+            if getattr(self, "shell_score", None) is not None and self.shell_score.shape[0] >= inner_end:
+                inner_w = F.softmax(self.shell_score[1:inner_end].float(), dim=0).view(1, -1, 1)
+                return torch.sum(inner_shells * inner_w, dim=1).to(state.dtype)
+            return inner_shells.mean(dim=1).to(state.dtype)
         return state[:, -1, :]
 
     def forward(
@@ -2093,6 +2097,197 @@ class CerebroSpheroidV5(nn.Module):
             state_mantle = state[:, -1:, :] + 0.1 * ret_normed.unsqueeze(1)
             return torch.cat([state[:, :-1, :], state_mantle], dim=1)
 
+    def _ground_probe_evidence(self, coupled_s: torch.Tensor, ret_normed: torch.Tensor) -> torch.Tensor:
+        """Injects normalized deliberation probe evidence into coupled concentric shells [N, K, D]."""
+        K = coupled_s.shape[1]
+        if (
+            getattr(self.config, "use_dual_evidence_grounding", True)
+            and hasattr(self, "evidence_core_gate")
+            and self.evidence_core_gate is not None
+        ):
+            beta_core = torch.tanh(self.evidence_core_gate).to(coupled_s.dtype)
+            scale = float(getattr(self.config, "sensory_evidence_core_scale", 0.05))
+            state_core = coupled_s[:, :1, :] + beta_core * scale * ret_normed.unsqueeze(1)
+            state_mantle = coupled_s[:, -1:, :] + scale * ret_normed.unsqueeze(1)
+            if K > 2:
+                return torch.cat([state_core, coupled_s[:, 1:-1, :], state_mantle], dim=1)
+            return torch.cat([state_core, state_mantle], dim=1)
+        state_mantle = coupled_s[:, -1:, :] + 0.1 * ret_normed.unsqueeze(1)
+        return torch.cat([coupled_s[:, :-1, :], state_mantle], dim=1)
+
+    def _apply_causal_deliberation_probe_step(
+        self,
+        coupled_s: torch.Tensor,
+        sensory_kv: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        causal_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        prompt_valid_mask: Optional[torch.Tensor] = None,
+        causal_kv_mask: Optional[torch.Tensor] = None,
+        step_idx: int = 0,
+        keys_pre_rotated: bool = False,
+        query_position: Optional[int] = None,
+    ) -> torch.Tensor:
+        """Applies single-step causal cross-attention deliberation probe before per-token shell deliberation."""
+        if (
+            not getattr(self.config, "use_deliberation_probe", False)
+            or self.deliberation_probe is None
+            or self.deliberation_probe_norm is None
+            or sensory_kv is None
+        ):
+            return coupled_s
+
+        B, K, D = coupled_s.shape
+        keys, values = sensory_kv
+        prompt_len_k = keys.shape[2]
+        causal_len = 0
+        if causal_kv is not None and causal_kv[0].shape[2] > 0:
+            c_k, c_v = causal_kv
+            causal_len = c_k.shape[2]
+            keys = torch.cat([keys, c_k], dim=2)
+            values = torch.cat([values, c_v], dim=2)
+        L = keys.shape[2]
+
+        query_vec = coupled_s[:, 0, :] if getattr(self.config, "use_core_inquiry", True) else coupled_s.mean(dim=1)
+        q = self.deliberation_probe(query_vec).view(B, self.config.num_heads, 1, self.sensory_dnn.head_dim)
+        if self.motor_decoder.use_rope:
+            q_offset = int(prompt_len_k + int(step_idx)) if query_position is None else int(query_position)
+            q_rot = apply_rope(
+                q,
+                self.motor_decoder.rope_cos,
+                self.motor_decoder.rope_sin,
+                offset=q_offset,
+                theta=self.motor_decoder.rope_theta,
+            )
+            k_rot = (
+                keys
+                if keys_pre_rotated
+                else apply_rope(
+                    keys,
+                    self.motor_decoder.rope_cos,
+                    self.motor_decoder.rope_sin,
+                    offset=0,
+                    theta=self.motor_decoder.rope_theta,
+                )
+            )
+        else:
+            q_rot, k_rot = q, keys
+
+        scores = torch.matmul(q_rot.to(keys.dtype), k_rot.transpose(-1, -2)) / math.sqrt(self.sensory_dnn.head_dim)
+        if prompt_valid_mask is not None or (causal_len > 0 and causal_kv_mask is not None):
+            p_valid = (
+                prompt_valid_mask.bool()
+                if prompt_valid_mask is not None
+                else torch.ones(B, prompt_len_k, dtype=torch.bool, device=scores.device)
+            )
+            p_valid = torch.where(p_valid.any(dim=1, keepdim=True), p_valid, torch.ones_like(p_valid))
+            if causal_len > 0:
+                c_valid = (
+                    causal_kv_mask[:, :causal_len].bool()
+                    if causal_kv_mask is not None
+                    else torch.ones(B, causal_len, dtype=torch.bool, device=scores.device)
+                )
+                k_valid = torch.cat([p_valid, c_valid], dim=1).view(B, 1, 1, L)
+            else:
+                k_valid = p_valid.view(B, 1, 1, L)
+            scores = torch.where(k_valid, scores, torch.full_like(scores, -1e4))
+
+        if self.config.top_k_resonance > 0 and L > self.config.top_k_resonance:
+            topk_v, _ = torch.topk(scores, self.config.top_k_resonance, dim=-1)
+            scores = torch.where(scores < topk_v[..., -1, None], torch.full_like(scores, -1e4), scores)
+
+        attn_w = F.softmax(scores.float(), dim=-1).to(scores.dtype)
+        retrieved = torch.matmul(attn_w, values).transpose(1, 2).contiguous().view(B, D)
+        ret_normed = self.deliberation_probe_norm(retrieved.to(coupled_s.dtype))
+        return self._ground_probe_evidence(coupled_s, ret_normed)
+
+    def _compute_causal_deliberation_probe_seq(
+        self,
+        probe_in: torch.Tensor,
+        sensory_kv: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        target_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        prompt_valid_mask: Optional[torch.Tensor] = None,
+        target_kv_mask: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """Computes vectorized causal cross-attention deliberation probe evidence [B, T_q, D] across sequence."""
+        if (
+            not getattr(self.config, "use_deliberation_probe", False)
+            or self.deliberation_probe is None
+            or self.deliberation_probe_norm is None
+            or sensory_kv is None
+        ):
+            return None
+
+        B, T_q, D = probe_in.shape
+        prompt_k, prompt_v = sensory_kv
+        L_prompt = prompt_k.shape[2]
+        if target_kv is not None and target_kv[0].shape[2] > 0:
+            t_k, t_v = target_kv
+            all_k = torch.cat([prompt_k, t_k], dim=2)
+            all_v = torch.cat([prompt_v, t_v], dim=2)
+        else:
+            t_k = None
+            all_k, all_v = prompt_k, prompt_v
+
+        q = self.deliberation_probe(probe_in).view(B, T_q, self.config.num_heads, self.sensory_dnn.head_dim).transpose(1, 2)
+        if self.motor_decoder.use_rope:
+            q_att = apply_rope(
+                q,
+                self.motor_decoder.rope_cos,
+                self.motor_decoder.rope_sin,
+                offset=L_prompt,
+                theta=self.motor_decoder.rope_theta,
+            )
+            k_att = apply_rope(
+                all_k,
+                self.motor_decoder.rope_cos,
+                self.motor_decoder.rope_sin,
+                offset=0,
+                theta=self.motor_decoder.rope_theta,
+            )
+        else:
+            q_att, k_att = q, all_k
+
+        total_k = all_k.shape[2]
+        q_pos = L_prompt + torch.arange(T_q, device=q.device).unsqueeze(1)
+        k_pos = torch.arange(total_k, device=q.device).unsqueeze(0)
+        prefix_mask = (k_pos <= q_pos).unsqueeze(0).unsqueeze(0)
+
+        if prompt_valid_mask is not None or (t_k is not None and target_kv_mask is not None):
+            p_valid = (
+                prompt_valid_mask.bool()
+                if prompt_valid_mask is not None
+                else torch.ones(B, L_prompt, dtype=torch.bool, device=q.device)
+            )
+            p_valid = torch.where(p_valid.any(dim=1, keepdim=True), p_valid, torch.ones_like(p_valid))
+            if t_k is not None:
+                t_valid = (
+                    target_kv_mask[:, : t_k.shape[2]].bool()
+                    if target_kv_mask is not None
+                    else torch.ones(B, t_k.shape[2], dtype=torch.bool, device=q.device)
+                )
+                k_valid = torch.cat([p_valid, t_valid], dim=1)[:, None, None, :]
+            else:
+                k_valid = p_valid[:, None, None, :]
+            prefix_mask = prefix_mask & k_valid
+
+        if self.config.top_k_resonance > 0 and total_k > self.config.top_k_resonance:
+            scores = torch.matmul(q_att.to(k_att.dtype), k_att.transpose(-1, -2)) / math.sqrt(self.sensory_dnn.head_dim)
+            scores = torch.where(prefix_mask, scores, torch.full_like(scores, -1e4))
+            topk_v, _ = torch.topk(scores, self.config.top_k_resonance, dim=-1)
+            scores = torch.where(scores < topk_v[..., -1, None], torch.full_like(scores, -1e4), scores)
+            attn_w = F.softmax(scores.float(), dim=-1).to(scores.dtype)
+            res = torch.matmul(attn_w, all_v)
+        else:
+            res = F.scaled_dot_product_attention(
+                q_att.to(all_k.dtype),
+                k_att,
+                all_v,
+                attn_mask=prefix_mask,
+                dropout_p=0.0,
+            )
+
+        res = res.transpose(1, 2).contiguous().view(B, T_q, D)
+        return self.deliberation_probe_norm(res.to(probe_in.dtype))
+
     def _compute_radial_profile(self, device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
         """Computes [1, K, 1] radial depth taper; uses balanced [0.5 .. 1.0] for synchronous inward cascade."""
         num_shells = self.config.num_shells
@@ -2583,9 +2778,23 @@ class CerebroSpheroidV5(nn.Module):
                 use_stap = getattr(self.config, "use_shell_tap", True) and (not use_cent)
                 sh_w = F.softmax(self.motor_decoder.shell_score.float(), dim=0).to(state.dtype) if use_stap else None
                 sh_scale = (self.motor_decoder.shell_scale.to(state.dtype) * math.sqrt(float(K))) if use_stap else None
+                if getattr(self.config, "use_core_inquiry", True):
+                    probe_in_seq = state[:, 0, :].unsqueeze(1) + (0.1 * tf_seq * rad_prof[0, 0, 0])
+                else:
+                    probe_in_seq = state.mean(dim=1, keepdim=True) + (0.1 * tf_seq * rad_prof.mean())
+                probe_seq = self._compute_causal_deliberation_probe_seq(
+                    probe_in=probe_in_seq,
+                    sensory_kv=sensory_kv,
+                    target_kv=(tf_keys[:, :, :t_len, :], tf_values[:, :, :t_len, :]) if tf_keys is not None else None,
+                    prompt_valid_mask=prompt_valid_mask,
+                    target_kv_mask=fb_valid_mask[:, :t_len] if fb_valid_mask is not None else None,
+                )
+                probe_flat = probe_seq.reshape(tot_bt, self.config.surface_dim) if probe_seq is not None else None
                 for cs in range(0, tot_bt, c_chunk):
                     ce = min(cs + c_chunk, tot_bt)
                     coupled = base_s_flat[cs:ce] + (0.1 * tf_flat[cs:ce].unsqueeze(1) * rad_prof)
+                    if probe_flat is not None:
+                        coupled = self._ground_probe_evidence(coupled, probe_flat[cs:ce])
                     st_out = self.volumetric_core.deliberate_step(coupled)
                     c0 = self.motor_decoder.transform_spectral_core(st_out[:, 0, :]) if use_cent else st_out[:, 0, :]
                     sf = self.motor_decoder._extract_surface_readout(st_out)
@@ -2690,6 +2899,14 @@ class CerebroSpheroidV5(nn.Module):
                 step_state = state
                 if use_core_coupling and auditory_in is not None:
                     coupled_s = state + (0.1 * auditory_in.unsqueeze(1).to(state.dtype) * rad_prof_seq)
+                    coupled_s = self._apply_causal_deliberation_probe_step(
+                        coupled_s,
+                        sensory_kv=sensory_kv,
+                        causal_kv=causal_kv,
+                        prompt_valid_mask=prompt_valid_mask,
+                        causal_kv_mask=causal_kv_mask,
+                        step_idx=t,
+                    )
                     step_state = self.volumetric_core.deliberate_step(coupled_s)
 
                 step_aff = (
@@ -3074,6 +3291,15 @@ class CerebroSpheroidV5(nn.Module):
             step_state = state
             if use_core_coupling and auditory_in is not None:
                 coupled_s = state + (0.1 * auditory_in.unsqueeze(1).to(state.dtype) * rad_prof_gen)
+                coupled_s = self._apply_causal_deliberation_probe_step(
+                    coupled_s,
+                    sensory_kv=sensory_kv,
+                    causal_kv=causal_kv,
+                    prompt_valid_mask=prompt_valid_mask,
+                    causal_kv_mask=causal_kv_mask,
+                    step_idx=t,
+                    keys_pre_rotated=delib_keys_pre_rotated,
+                )
                 step_state = self.volumetric_core.deliberate_step(coupled_s)
 
             step_aff = None
@@ -3366,6 +3592,14 @@ class CerebroSpheroidV5(nn.Module):
             if use_core_coupling:
                 fb_vec = feed_in if feed_in is not None else torch.zeros_like(state[:, 0, :])
                 coupled_s = state + (0.1 * fb_vec.unsqueeze(1).to(state.dtype) * rad_prof_cpl)
+                coupled_s = self._apply_causal_deliberation_probe_step(
+                    coupled_s,
+                    sensory_kv=kv_view,
+                    prompt_valid_mask=mask_view,
+                    step_idx=t,
+                    keys_pre_rotated=use_rope_gen,
+                    query_position=L_mem + t + 1,
+                )
                 step_state = self.volumetric_core.deliberate_step(coupled_s)
 
             _, efference, refractory, plan = self.motor_decoder(
@@ -3407,6 +3641,14 @@ class CerebroSpheroidV5(nn.Module):
             if use_core_coupling:
                 fb_vec = feed_in if feed_in is not None else torch.zeros_like(state[:, 0, :])
                 coupled_s = state + (0.1 * fb_vec.unsqueeze(1).to(state.dtype) * rad_prof_cpl)
+                coupled_s = self._apply_causal_deliberation_probe_step(
+                    coupled_s,
+                    sensory_kv=kv_view,
+                    prompt_valid_mask=mask_view,
+                    step_idx=t,
+                    keys_pre_rotated=use_rope_gen,
+                    query_position=L_mem + t + 1,
+                )
                 step_state = self.volumetric_core.deliberate_step(coupled_s)
 
             logits, efference, refractory, plan = self.motor_decoder(
