@@ -215,7 +215,7 @@ def run_extensive_benchmark(
             if m_id not in all_cerebro_results:
                 continue
             p_data = all_cerebro_results[m_id].get("by_category", {}).get(p, {})
-            reg_acc = p_data.get("regex_accuracy", 0.0)
+            reg_acc = p_data.get("regex_accuracy_percent", p_data.get("regex_accuracy", 0.0))
             row += f"{reg_acc:5.1f}%          | "
         print(row)
 
@@ -226,7 +226,7 @@ def run_extensive_benchmark(
         if m_id not in all_cerebro_results:
             continue
         tot = all_cerebro_results[m_id].get("overall", {})
-        acc = tot.get("regex_accuracy", 0.0)
+        acc = tot.get("regex_accuracy_percent", tot.get("regex_accuracy", 0.0))
         ppl = tot.get("perplexity", 999.0)
         overall_row += f"{acc:4.1f}% (PPL:{ppl:<5.1f})| "
     print(overall_row)
