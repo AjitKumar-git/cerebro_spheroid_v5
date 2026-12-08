@@ -575,5 +575,109 @@ class TestGRPOAuditFixes(unittest.TestCase):
         self.assertIn('default="compact"', trainer_src)
 
 
+class TestEndToEndAuditFixes(unittest.TestCase):
+    """Regression coverage for bugs discovered during the full end-to-end audit."""
+
+    def test_benchmark_config_accepts_split_by_without_name_error(self):
+        """benchmark_config must accept and forward split_by instead of raising NameError."""
+        import inspect
+        import autotune.auto_tuner as auto_tuner_mod
+
+        sig = inspect.signature(auto_tuner_mod.benchmark_config)
+        self.assertIn("split_by", sig.parameters)
+        self.assertEqual(sig.parameters["split_by"].default, "auto")
+
+        captured = {}
+        orig = auto_tuner_mod.benchmark_v5_model
+        try:
+            def _stub(**kwargs):
+                captured.update(kwargs)
+                return {"status": "PASS"}
+
+            auto_tuner_mod.benchmark_v5_model = _stub
+            res = auto_tuner_mod.benchmark_config(preset="v5_base", num_devices=8, split_by="shells")
+            self.assertEqual(res["status"], "PASS")
+            self.assertEqual(captured["split_by"], "shells")
+            self.assertEqual(captured["num_devices"], 8)
+        finally:
+            auto_tuner_mod.benchmark_v5_model = orig
+
+    def test_build_cache_signature_separates_opt_memory_modes(self):
+        """AutoTuner cache signatures must distinguish compact, exact, and fp32 optimizer modes."""
+        sig_compact = build_cache_signature("TPU_v5_lite_16GB", seq_len=2048, num_devices=8, split_by="shells", opt_memory_mode="compact")
+        sig_exact = build_cache_signature("TPU_v5_lite_16GB", seq_len=2048, num_devices=8, split_by="shells", opt_memory_mode="exact")
+        sig_fp32 = build_cache_signature("TPU_v5_lite_16GB", seq_len=2048, num_devices=8, split_by="shells", opt_memory_mode="fp32")
+        self.assertEqual(len({sig_compact, sig_exact, sig_fp32}), 3)
+        self.assertIn("_optexact", sig_exact)
+        self.assertIn("_optfp32", sig_fp32)
+
+    def test_merge_spheroid_replicas_and_sft_opt_memory_mode_invariants(self):
+        """merge_spheroid_replicas must handle master_low16/compact cleanly and train_v5_sft must expose --opt_memory_mode."""
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as f:
+            opt_src = f.read()
+        merge_idx = opt_src.index("def merge_spheroid_replicas(")
+        next_idx = opt_src.index("def replicate_for_pmap(", merge_idx)
+        merge_block = opt_src[merge_idx:next_idx]
+        self.assertIn('has_low16 = "master_low16" in opt_s', merge_block)
+        self.assertIn("_merge_bf16_and_low16_to_fp32(param, opt_low16[k])", merge_block)
+        self.assertIn("_split_fp32_to_bf16_and_low16(avg_master)", merge_block)
+        self.assertIn('merged_opt_state["master_low16"] = merged_low16', merge_block)
+
+        with open(os.path.join(repo_root, "training", "train_v5_sft.py"), "r", encoding="utf-8") as f:
+            sft_src = f.read()
+        self.assertIn('"--opt_memory_mode"', sft_src)
+        self.assertIn('memory_mode=getattr(args, "opt_memory_mode", "compact")', sft_src)
+
+    def test_fixed_scripts_have_zero_undefined_name_regressions(self):
+        """Verifies previously broken scripts no longer reference undefined names (asdict, st_dtype, vocab_size)."""
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "scripts", "audit_agi_emergence.py"), "r", encoding="utf-8") as f:
+            src1 = f.read()
+        self.assertIn("from dataclasses import asdict", src1)
+
+        with open(os.path.join(repo_root, "scripts", "export_jax_to_pytorch.py"), "r", encoding="utf-8") as f:
+            src2 = f.read()
+        self.assertNotIn("st_dtype", src2)
+
+        with open(os.path.join(repo_root, "scripts", "train_v5_compact_growth_sft.py"), "r", encoding="utf-8") as f:
+            src3 = f.read()
+        self.assertIn("vocab_size: Optional[int] = None", src3)
+
+    def test_recent_jax_local_sft_grpo_and_bf16_loader_fixes(self):
+        """Verifies right-padding, -100 target masking, think-tag preservation, and shared bf16 loader."""
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "scripts", "train_v5_micro_local_sft.py"), "r", encoding="utf-8") as f:
+            local_sft = f.read()
+        self.assertIn("torch.full((len(batch), max_t), -100", local_sft)
+        self.assertIn("p_ten[i, :len(p)]", local_sft)
+        self.assertNotIn("p_ten[i, -len(p):]", local_sft)
+        self.assertIn('"config": asdict(cfg)', local_sft)
+
+        with open(os.path.join(repo_root, "scripts", "train_v5_micro_sft_jax.py"), "r", encoding="utf-8") as f:
+            jax_sft = f.read()
+        self.assertIn("p_arr[i, :len(p)]", jax_sft)
+        self.assertNotIn("p_arr[i, -len(p):]", jax_sft)
+        self.assertIn('"--opt_memory_mode"', jax_sft)
+        self.assertIn('"config": cfg', jax_sft)
+
+        with open(os.path.join(repo_root, "scripts", "train_v5_grpo_jax.py"), "r", encoding="utf-8") as f:
+            jax_grpo = f.read()
+        self.assertIn("p_arr[:, :len(p_ids)]", jax_grpo)
+        self.assertNotIn("p_arr[:, -len(p_ids):]", jax_grpo)
+        self.assertIn("cleaned_comp = np.full_like(comp_np, -100)", jax_grpo)
+        self.assertIn("skip_special_tokens=False", jax_grpo)
+        self.assertIn("pad_id=pad_id", jax_grpo)
+
+        with open(os.path.join(repo_root, "src", "jax", "grpo_knowledge.py"), "r", encoding="utf-8") as f:
+            grpo_k = f.read()
+        self.assertIn("((completion_ids != pad_id) & (completion_ids >= 0))", grpo_k)
+
+        with open(os.path.join(repo_root, "src", "pytorch", "spheroid_v5.py"), "r", encoding="utf-8") as f:
+            pt_src = f.read()
+        self.assertIn("def _to_torch_tensor(val: Any)", pt_src)
+        self.assertIn("src_tensor = _to_torch_tensor(src_val)", pt_src)
+
+
 if __name__ == "__main__":
     unittest.main()

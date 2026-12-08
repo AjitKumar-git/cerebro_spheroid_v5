@@ -217,7 +217,14 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
                 self.assertNotIn(secret_val, disp_out)
             # Safe arithmetic still executes cleanly inside the hardened sandbox
             self.assertEqual(dispatcher.execute_python("print(sum(range(1, 6)))"), "15")
-            self.assertEqual(executor.execute_python(probe), "[]")
+            exec_out = executor.execute_python(probe)
+            self.assertIn("Blocked", exec_out)
+            for secret_val in secrets.values():
+                self.assertNotIn(secret_val, exec_out)
+            sanitized_env = executor._sanitized_env()
+            for secret_key in secrets:
+                self.assertNotIn(secret_key, sanitized_env)
+            self.assertEqual(executor.execute_python("print(7 * 6)"), "42")
 
     def test_08_sync_php_security_and_reliability_invariants(self):
         """Verifies critical security, method, Range, chunk, and atomic-write invariants in deploy/bioflo/sync.php."""
@@ -254,6 +261,8 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertIn("hash('sha256',", php)
         self.assertIn("exchange_pair_code", php)
         self.assertIn("/data/.sync_token", php)
+        # Safe DOM construction instead of innerHTML for pair code display
+        self.assertNotIn("box.innerHTML", php)
 
     def test_09_rust_dee_zero_unsafe_and_no_readme_invariant(self):
         """Verifies Rust minhash_lsh has zero unsafe blocks and repository obeys AGENTS.md no-README rule."""

@@ -200,6 +200,7 @@ def load_tokenized_dataset(
     max_samples: int = 30000,
     max_prompt_len: int = 2048,
     max_target_len: int = 1024,
+    vocab_size: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     print(f"📦 Loading & tokenizing step-by-step reasoning dataset from: {parquet_path}")
     if not os.path.exists(parquet_path):
@@ -212,6 +213,9 @@ def load_tokenized_dataset(
 
     entries = []
     eos_id = getattr(tokenizer, "eos_token_id", 2) or 2
+    if vocab_size is None or int(vocab_size) <= 0:
+        vocab_size = getattr(tokenizer, "vocab_size", None) or (len(tokenizer) if hasattr(tokenizer, "__len__") else 32000)
+    vocab_size = max(1, int(vocab_size))
 
     for _, r in df.iterrows():
         prompt = str(r["prompt"]).strip()
@@ -339,8 +343,8 @@ def run_growth_and_sft(
     tokenizer = build_tokenizer(DEFAULT_TOKENIZER_DIR)
 
     # 3. Datasets
-    train_entries = load_tokenized_dataset(train_path, tokenizer, max_samples=30000)
-    val_entries = load_tokenized_dataset(val_path, tokenizer, max_samples=2000)
+    train_entries = load_tokenized_dataset(train_path, tokenizer, max_samples=30000, vocab_size=cfg.vocab_size)
+    val_entries = load_tokenized_dataset(val_path, tokenizer, max_samples=2000, vocab_size=cfg.vocab_size)
 
     # 4. Parameter Separation for Freeze & Differential LR
     core_params = []

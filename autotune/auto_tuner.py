@@ -109,6 +109,7 @@ def benchmark_config(
     model_config: Optional[Any] = None,
     config_overrides: Optional[Dict[str, Any]] = None,
     num_devices: int = 1,
+    split_by: str = "auto",
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Benchmarks a single training configuration using CerebroSpheroid V5 adapter."""

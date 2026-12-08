@@ -158,6 +158,7 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--loss_ceiling", "--loss-ceiling", dest="loss_ceiling", type=float, default=2.50, help="Loss ceiling threshold for governor")
     parser.add_argument("--loss_floor", "--loss-floor", dest="loss_floor", type=float, default=0.40, help="Loss floor threshold for governor")
     parser.add_argument("--encephalization_warmup_steps", "--encephalization-warmup-steps", dest="encephalization_warmup_steps", type=int, default=1000, help="Steps to smoothly transition motor surface readout from core to outer mantle")
+    parser.add_argument("--opt_memory_mode", "--opt-memory-mode", dest="opt_memory_mode", type=str, default="compact", choices=["compact", "exact", "fp32"], help="Optimizer memory mode: compact (BF16 m + stochastic rounding, default), exact (BF16 m + uint16 low-bit residual), or fp32")
 
     parsed = parser.parse_args(args_list)
     raw_args = args_list if args_list is not None else sys.argv[1:]
@@ -314,6 +315,7 @@ def main(args=None):
             tune_objective=getattr(args, "tune_objective", "tok_per_sec"),
             prompt_len=args.prompt_len,
             max_batch_size=max_bs,
+            opt_memory_mode=getattr(args, "opt_memory_mode", "compact"),
         )
         if not getattr(args, "batch_size_explicit", False) or args.batch_size is None:
             args.batch_size = best_cfg["batch_size"]
@@ -600,7 +602,7 @@ def main(args=None):
         return new_p, new_opt_s, loss_val
 
     # Initialize fresh Spheroid optimizer state
-    opt_state = init_spheroid_opt_state(params)
+    opt_state = init_spheroid_opt_state(params, memory_mode=getattr(args, "opt_memory_mode", "compact"))
 
     # 6. SFT Multi-Corpus Data Ingestion & Prefetching
     host_ram_gb = 64.0

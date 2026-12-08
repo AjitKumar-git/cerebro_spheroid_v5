@@ -4385,27 +4385,29 @@ def infer_v5_config_from_state_dict(
     return ModelConfigV5(**cfg_kwargs)
 
 
+def _to_torch_tensor(val: Any) -> Optional[torch.Tensor]:
+    """Converts Python/NumPy/JAX/ml_dtypes bfloat16 arrays safely to a torch.Tensor."""
+    if isinstance(val, torch.Tensor):
+        return val
+    try:
+        return torch.as_tensor(val)
+    except Exception:
+        try:
+            import numpy as np
+            if "bfloat16" in str(getattr(val, "dtype", "")):
+                u16 = np.ascontiguousarray(np.asarray(val).view(np.uint16))
+                return torch.from_numpy(u16).view(torch.bfloat16)
+            return torch.as_tensor(np.asarray(val, dtype=np.float32))
+        except Exception:
+            return None
+
+
 def _adapt_jax_state_to_torch(raw_state: Dict[str, Any], target_sd: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
     """Maps JAX-format V5 state dicts (sensory.*/core.*/motor.*, 3D intra_swiglu) to PyTorch keys/layouts."""
     mapped: Dict[str, torch.Tensor] = {}
 
-    def _to_tensor(val: Any) -> Optional[torch.Tensor]:
-        if isinstance(val, torch.Tensor):
-            return val
-        try:
-            return torch.as_tensor(val)
-        except Exception:
-            try:
-                import numpy as np
-                if "bfloat16" in str(getattr(val, "dtype", "")):
-                    u16 = np.ascontiguousarray(np.asarray(val).view(np.uint16))
-                    return torch.from_numpy(u16).view(torch.bfloat16)
-                return torch.as_tensor(np.asarray(val, dtype=np.float32))
-            except Exception:
-                return None
-
     for k, v in raw_state.items():
-        t = _to_tensor(v)
+        t = _to_torch_tensor(v)
         if t is None:
             continue
 
@@ -4517,7 +4519,10 @@ def load_v5_checkpoint_into_torch(
         if k not in adapted:
             continue
         src_val = adapted[k]
-        src_tensor = src_val if isinstance(src_val, torch.Tensor) else torch.as_tensor(src_val)
+        src_tensor = _to_torch_tensor(src_val)
+        if src_tensor is None:
+            skipped.append(f"{k} (unsupported type {type(src_val).__name__})")
+            continue
         if src_tensor.shape != dst_tensor.shape and dst_tensor.ndim == 0 and src_tensor.numel() == 1:
             src_tensor = src_tensor.reshape(())
         if src_tensor.shape == dst_tensor.shape:

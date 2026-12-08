@@ -87,7 +87,7 @@ def export_checkpoint(
         with open(output_path, "wb") as f:
             f.write(raw_bytes)
         size_mb = os.path.getsize(output_path) / (1024 * 1024)
-        print(f"✅ Exported PyTorch-keyed Safetensors: {output_path} ({size_mb:.2f} MB, dtype={st_dtype})")
+        print(f"✅ Exported PyTorch-keyed Safetensors: {output_path} ({size_mb:.2f} MB, dtype={dtype})")
     else:
         try:
             import torch

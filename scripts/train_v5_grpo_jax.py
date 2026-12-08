@@ -86,6 +86,7 @@ def main() -> None:
     parser.add_argument("--save_interval", type=int, default=50)
     parser.add_argument("--curriculum_mode", type=str, default="adaptive", choices=["adaptive", "uniform"])
     parser.add_argument("--tasks", type=str, default="", help="Comma-separated category filter")
+    parser.add_argument("--opt_memory_mode", type=str, default="compact", choices=["compact", "exact", "fp32"])
     args = parser.parse_args()
 
     tok_dir = os.path.join(WORKSPACE_ROOT, "data", "tokenizer")
@@ -114,10 +115,12 @@ def main() -> None:
 
     task_list = [t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else None
     prompts_data = load_grpo_prompts(args.dataset_path, tasks=task_list)
+    if not prompts_data:
+        raise RuntimeError(f"No GRPO prompts loaded from {args.dataset_path} (tasks={task_list})")
     sampler = AdaptiveCurriculumSampler(prompts_data) if args.curriculum_mode == "adaptive" else None
     print(f"📖 Loaded {len(prompts_data):,} GRPO prompts from {args.dataset_path}")
 
-    opt_state = init_spheroid_opt_state(params, key=jax.random.PRNGKey(42))
+    opt_state = init_spheroid_opt_state(params, key=jax.random.PRNGKey(42), memory_mode=args.opt_memory_mode)
 
     @jax.jit
     def rollout_group(p, p_batch, rng_key):
@@ -127,6 +130,7 @@ def main() -> None:
             target_len=args.max_new_tokens,
             buffers=buffers,
             config=cfg,
+            pad_id=pad_id,
             pure_teacher_forcing=False,
             deliberation_mode="scheduled",
             sampling_p=0.0,
@@ -191,7 +195,8 @@ def main() -> None:
         p_ids = encode_no_special(tokenizer, fmt_p)[-args.prompt_len:]
 
         p_arr = np.full((args.group_size, args.prompt_len), pad_id, dtype=np.int32)
-        p_arr[:, -len(p_ids):] = np.asarray(p_ids, dtype=np.int32)
+        if p_ids:
+            p_arr[:, :len(p_ids)] = np.asarray(p_ids, dtype=np.int32)
         p_jnp = jnp.asarray(p_arr)
 
         rng, subkey = jax.random.split(rng)
@@ -199,13 +204,19 @@ def main() -> None:
         comp_np = np.asarray(jax.device_get(comp_jnp), dtype=np.int32)
 
         candidates: List[Dict[str, Any]] = []
-        cleaned_comp = np.full_like(comp_np, pad_id)
+        cleaned_comp = np.full_like(comp_np, -100)
+        boundary_tokens = ("<|im_end|>", "<|im_start|>", "<|endoftext|>", "</s>", "<s>", "<pad>")
         for g in range(args.group_size):
             toks = comp_np[g].tolist()
             if eos_id in toks:
                 toks = toks[: toks.index(eos_id) + 1]
-            cleaned_comp[g, : len(toks)] = np.asarray(toks, dtype=np.int32)
-            text_g = tokenizer.decode(toks, skip_special_tokens=True).strip()
+            if toks:
+                cleaned_comp[g, : len(toks)] = np.asarray(toks, dtype=np.int32)
+            # Preserve <think>/<tool_call> structural special tokens while stripping EOS/PAD boundaries
+            text_g = tokenizer.decode(toks, skip_special_tokens=False)
+            for btok in boundary_tokens:
+                text_g = text_g.replace(btok, "")
+            text_g = text_g.strip()
             candidates.append({"text": text_g, "tokens": toks})
 
         task_cat = sample.get("category", "multi_step_math")
@@ -259,16 +270,18 @@ def main() -> None:
 
         if step % args.save_interval == 0 or step == args.num_steps:
             ckpt_out = os.path.join(args.output_dir, f"{args.preset}_grpo_step_{step}.safetensors")
+            recent_out = float(np.mean(outcomes_hist[-20:])) if outcomes_hist else 0.0
             save_jax_safetensors(
                 params=params,
                 buffers=buffers,
                 save_path=ckpt_out,
-                meta={"step": step, "mean_outcome": float(np.mean(outcomes_hist[-20:])), "preset": args.preset},
+                meta={"step": step, "mean_outcome": recent_out, "preset": args.preset, "config": cfg},
                 bare_bf16=True,
             )
             print(f"💾 Saved {ckpt_out}", flush=True)
 
-    print(f"\n✅ Pure-JAX GRPO Complete | Mean Outcome (last 20): {np.mean(outcomes_hist[-20:]):.3f} | Skipped: {skipped}/{args.num_steps}")
+    final_out = float(np.mean(outcomes_hist[-20:])) if outcomes_hist else 0.0
+    print(f"\n✅ Pure-JAX GRPO Complete | Mean Outcome (last 20): {final_out:.3f} | Skipped: {skipped}/{args.num_steps}")
 
 
 if __name__ == "__main__":

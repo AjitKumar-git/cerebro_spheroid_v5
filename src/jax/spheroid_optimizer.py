@@ -759,13 +759,25 @@ def merge_spheroid_replicas(
 ) -> Tuple[Dict[str, jnp.ndarray], Dict[str, Any]]:
     """
     Synchronizes replicated parameters and optimizer states across TPU cores via pmean,
-    preserving recurrent spectral bounds (<= 1.0) under convex averaging.
+    preserving recurrent spectral bounds (<= 1.0) under convex averaging across all
+    optimizer memory modes ('compact', 'exact', and 'fp32').
     """
     has_master = "master_p" in opt_s
-    merged_m = jax.tree_util.tree_map(lambda x: lax.pmean(x, axis_name=axis_name), opt_s["m"])
-    merged_v = jax.tree_util.tree_map(lambda x: lax.pmean(x, axis_name=axis_name), opt_s["v"])
+    has_low16 = "master_low16" in opt_s
+    opt_master = opt_s.get("master_p", {}) if has_master else {}
+    opt_low16 = opt_s.get("master_low16", {}) if has_low16 else {}
+
+    merged_m = jax.tree_util.tree_map(
+        lambda x: lax.pmean(x.astype(jnp.float32), axis_name=axis_name).astype(x.dtype),
+        opt_s["m"],
+    )
+    merged_v = jax.tree_util.tree_map(
+        lambda x: lax.pmean(x.astype(jnp.float32), axis_name=axis_name).astype(x.dtype),
+        opt_s["v"],
+    )
 
     merged_master: Dict[str, jnp.ndarray] = {}
+    merged_low16: Dict[str, jnp.ndarray] = {}
     merged_power_v: Dict[str, jnp.ndarray] = {}
     merged_params: Dict[str, jnp.ndarray] = {}
 
@@ -777,10 +789,19 @@ def merge_spheroid_replicas(
         if not jnp.issubdtype(param.dtype, jnp.inexact):
             merged_params[k] = param
             continue
-        m_p = opt_s["master_p"][k] if has_master else param.astype(jnp.float32)
-        avg_master = lax.pmean(m_p.astype(jnp.float32), axis_name=axis_name)
 
-        sq_drift = sq_drift + jnp.sum(jnp.square(m_p.astype(jnp.float32) - avg_master))
+        in_master = k in opt_master
+        in_low16 = k in opt_low16
+        if in_master:
+            m_p = opt_master[k].astype(jnp.float32)
+        elif in_low16:
+            m_p = _merge_bf16_and_low16_to_fp32(param, opt_low16[k])
+        else:
+            m_p = param.astype(jnp.float32)
+
+        avg_master = lax.pmean(m_p, axis_name=axis_name)
+
+        sq_drift = sq_drift + jnp.sum(jnp.square(m_p - avg_master))
         sq_norm = sq_norm + jnp.sum(jnp.square(avg_master))
 
         if k in RECURRENT_KEYS and k in opt_s.get("power_v", {}):
@@ -788,8 +809,16 @@ def merge_spheroid_replicas(
             v_norm = v_avg / jnp.sqrt(jnp.sum(jnp.square(v_avg), axis=1, keepdims=True) + 1e-6)
             avg_master, v_next = clamp_spectral_norm_jax(avg_master, v_norm, max_spec_norm=1.0)
             merged_power_v[k] = v_next.astype(opt_s["power_v"][k].dtype)
-        merged_master[k] = avg_master.astype(jnp.float32)
-        merged_params[k] = avg_master.astype(param.dtype)
+
+        if in_master:
+            merged_master[k] = avg_master.astype(jnp.float32)
+            merged_params[k] = avg_master.astype(param.dtype)
+        elif in_low16:
+            new_bf16, new_low16 = _split_fp32_to_bf16_and_low16(avg_master)
+            merged_params[k] = new_bf16.astype(param.dtype)
+            merged_low16[k] = new_low16
+        else:
+            merged_params[k] = avg_master.astype(param.dtype)
 
     local_drift = jnp.sqrt(sq_drift / (sq_norm + 1e-12))
     mean_drift = lax.pmean(local_drift, axis_name=axis_name)
@@ -816,7 +845,7 @@ def merge_spheroid_replicas(
         if k not in merged_diag:
             merged_diag[k] = lax.pmean(v, axis_name=axis_name)
 
-    merged_opt_state = {
+    merged_opt_state: Dict[str, Any] = {
         "step": opt_s["step"],
         "m": merged_m,
         "v": merged_v,
@@ -825,6 +854,8 @@ def merge_spheroid_replicas(
     }
     if has_master:
         merged_opt_state["master_p"] = merged_master
+    if has_low16:
+        merged_opt_state["master_low16"] = merged_low16
     return merged_params, merged_opt_state
 
 

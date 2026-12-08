@@ -1272,9 +1272,12 @@ if ($action === 'dashboard' || $action === 'tracker' || $action === 'view') {
             });
             const data = await res.json();
             if (data.success && data.pair_code) {
-                box.innerHTML = `Colab Pairing Code (valid ${Math.round((data.expires_in || 900)/60)}m): <code>${data.pair_code}</code>`;
+                box.textContent = `Colab Pairing Code (valid ${Math.round((data.expires_in || 900)/60)}m): `;
+                const codeEl = document.createElement('code');
+                codeEl.textContent = String(data.pair_code);
+                box.appendChild(codeEl);
             } else {
-                box.innerText = data.error || 'Failed to issue pairing code.';
+                box.textContent = data.error || 'Failed to issue pairing code.';
             }
         }
 

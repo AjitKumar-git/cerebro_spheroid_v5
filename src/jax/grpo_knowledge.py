@@ -333,7 +333,7 @@ def grpo_policy_loss_jax(
     Pure JAX GRPO clipped surrogate loss + unbiased non-negative KL penalty,
     matching PyTorch `compute_grpo_loss` 1:1 with `memory_ids` Resonance injection support.
     """
-    mask = (completion_ids != pad_id).astype(jnp.float32)  # [G, L_c]
+    mask = ((completion_ids != pad_id) & (completion_ids >= 0)).astype(jnp.float32)  # [G, L_c]
     ref_tok_lp = jax.lax.stop_gradient(
         _compute_completion_log_probs_jax(
             params=ref_params,

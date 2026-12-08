@@ -10,6 +10,7 @@ before GRPO/RLFT.
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import math
 import os
 import random
@@ -21,13 +22,12 @@ from typing import Any, Dict, List, Tuple
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
-from transformers import AutoTokenizer
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if WORKSPACE_ROOT not in sys.path:
     sys.path.insert(0, WORKSPACE_ROOT)
 
-from src.corpus import encode_no_special
+from src.corpus import build_tokenizer, encode_no_special
 from src.jax.checkpoint import load_raw_checkpoint_dict
 from src.pytorch.spheroid_v5 import (
     CerebroSpheroidV5,
@@ -123,10 +123,12 @@ def collate_batch(
     max_p = max(len(p) for p, _ in batch)
     max_t = max(len(t) for _, t in batch)
     p_ten = torch.full((len(batch), max_p), pad_id, dtype=torch.long, device=device)
-    t_ten = torch.full((len(batch), max_t), pad_id, dtype=torch.long, device=device)
+    t_ten = torch.full((len(batch), max_t), -100, dtype=torch.long, device=device)
     for i, (p, t) in enumerate(batch):
-        p_ten[i, -len(p):] = torch.tensor(p, dtype=torch.long, device=device)
-        t_ten[i, :len(t)] = torch.tensor(t, dtype=torch.long, device=device)
+        if p:
+            p_ten[i, :len(p)] = torch.tensor(p, dtype=torch.long, device=device)
+        if t:
+            t_ten[i, :len(t)] = torch.tensor(t, dtype=torch.long, device=device)
     return p_ten, t_ten
 
 
@@ -146,8 +148,9 @@ def main() -> None:
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tok_dir = os.path.join(WORKSPACE_ROOT, "data", "tokenizer")
-    tokenizer = AutoTokenizer.from_pretrained(tok_dir)
+    tokenizer = build_tokenizer(tok_dir if os.path.exists(tok_dir) else "llama")
     pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
+    eos_id = getattr(tokenizer, "eos_token_id", 2) or 2
 
     print(f"⏳ Loading {args.base_ckpt}...")
     ckpt = load_raw_checkpoint_dict(args.base_ckpt)
@@ -228,11 +231,11 @@ def main() -> None:
     probe_p = "<|im_start|>user\nNatalia sold clips to 48 of her friends in April, and then she sold half as many clips in May. How many clips did Natalia sell altogether in April and May?<|im_end|>\n<|im_start|>assistant\n"
     p_ids = torch.tensor([encode_no_special(tokenizer, probe_p)], dtype=torch.long, device=dev)
     with torch.no_grad(), torch.amp.autocast(device_type=amp_dev, dtype=torch.bfloat16):
-        out_ids = model.generate(p_ids, max_new_tokens=96, temperature=0.0, top_p=1.0)
+        out_ids = model.generate(p_ids, max_new_tokens=96, temperature=0.0, top_p=1.0, pad_id=pad_id, eos_token_id=eos_id)
     print("\n🔍 Post-SFT Probe:", tokenizer.decode(out_ids[0].tolist(), skip_special_tokens=False))
 
     torch.save({
-        "config": cfg,
+        "config": asdict(cfg),
         "model_state": {k: v.detach().cpu().to(torch.bfloat16) if v.is_floating_point() else v.detach().cpu() for k, v in model.state_dict().items()},
         "step": args.steps,
         "loss": step_loss,

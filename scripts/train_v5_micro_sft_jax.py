@@ -129,8 +129,10 @@ def collate_fixed(
     t_arr = np.full((B, target_len), -100, dtype=np.int32)
     fb_arr = np.full((B, target_len), -100, dtype=np.int32)
     for i, (p, t) in enumerate(batch):
-        p_arr[i, -len(p):] = np.asarray(p, dtype=np.int32)
-        t_arr[i, :len(t)] = np.asarray(t, dtype=np.int32)
+        if p:
+            p_arr[i, :len(p)] = np.asarray(p, dtype=np.int32)
+        if t:
+            t_arr[i, :len(t)] = np.asarray(t, dtype=np.int32)
         if len(t) > 1:
             fb_arr[i, 1:len(t)] = np.asarray(t[:-1], dtype=np.int32)
     return jnp.asarray(p_arr), jnp.asarray(t_arr), jnp.asarray(fb_arr)
@@ -149,6 +151,7 @@ def main() -> None:
     parser.add_argument("--max_gsm8k", type=int, default=7473)
     parser.add_argument("--max_smoltalk", type=int, default=8000)
     parser.add_argument("--save_interval", type=int, default=500)
+    parser.add_argument("--opt_memory_mode", type=str, default="compact", choices=["compact", "exact", "fp32"])
     args = parser.parse_args()
 
     tok_dir = os.path.join(WORKSPACE_ROOT, "data", "tokenizer")
@@ -189,7 +192,7 @@ def main() -> None:
         coeff = 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
         return float(args.lr * 0.1 + (args.lr - args.lr * 0.1) * coeff)
 
-    opt_state = init_spheroid_opt_state(params, key=jax.random.PRNGKey(42))
+    opt_state = init_spheroid_opt_state(params, key=jax.random.PRNGKey(42), memory_mode=args.opt_memory_mode)
     compute_grad_step, apply_opt_step = build_spheroid_train_engine(
         config=cfg,
         buffers=buffers,
@@ -242,7 +245,7 @@ def main() -> None:
                 params=params,
                 buffers=buffers,
                 save_path=args.out_ckpt,
-                meta={"step": step, "loss": step_loss, "preset": "v5_micro", "model": "v5_micro_sft"},
+                meta={"step": step, "loss": step_loss, "preset": "v5_micro", "model": "v5_micro_sft", "config": cfg},
                 bare_bf16=True,
             )
             print(f"💾 Checkpoint saved at step {step} -> {args.out_ckpt}", flush=True)
@@ -256,6 +259,7 @@ def main() -> None:
         target_len=64,
         buffers=buffers,
         config=cfg,
+        pad_id=pad_id,
         pure_teacher_forcing=False,
         deliberation_mode="teacher_forcing",
         repetition_penalty=1.15,
@@ -267,7 +271,7 @@ def main() -> None:
         params=params,
         buffers=buffers,
         save_path=args.out_ckpt,
-        meta={"step": args.steps, "loss": step_loss, "preset": "v5_micro", "model": "v5_micro_sft"},
+        meta={"step": args.steps, "loss": step_loss, "preset": "v5_micro", "model": "v5_micro_sft", "config": cfg},
         bare_bf16=True,
     )
     print(f"💾 Saved bare bf16 JAX SFT checkpoint to {args.out_ckpt}")

@@ -271,13 +271,12 @@ def setup_model_and_tokenizer(
     print(f"🖥️ Execution target device: {dev}")
 
     cfg = None
-    state = None
+    ckpt = None
     if model_path and os.path.exists(model_path):
         print(f"⏳ Loading policy checkpoint from: {model_path}")
         from src.jax.checkpoint import load_raw_checkpoint_dict
         ckpt = load_raw_checkpoint_dict(model_path)
         cfg = ckpt.get("config")
-        state = ckpt.get("model_state", ckpt.get("model", ckpt))
         if cfg is None or not hasattr(cfg, "surface_dim"):
             cfg = infer_v5_config_from_state_dict(ckpt, preset_name=preset)
     else:
@@ -288,8 +287,8 @@ def setup_model_and_tokenizer(
     cfg.use_sensory_self_attn = True
 
     policy_model = CerebroSpheroidV5(cfg)
-    if state is not None:
-        matched, total = load_v5_checkpoint_into_torch(policy_model, state, verbose=False)
+    if ckpt is not None:
+        matched, total = load_v5_checkpoint_into_torch(policy_model, ckpt, verbose=False)
         print(f"✓ Loaded {matched}/{total} parameters into policy model.")
 
     policy_model.to(dev)

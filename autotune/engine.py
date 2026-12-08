@@ -65,6 +65,7 @@ def build_cache_signature(
     model_config: Optional[Any] = None,
     config_overrides: Optional[Dict[str, Any]] = None,
     split_by: str = "none",
+    opt_memory_mode: str = "compact",
 ) -> str:
     """Builds a deterministic unique cache signature capturing all architectural and hardware dimensions."""
     dev_suffix = f"_dev{num_devices}" if num_devices > 1 else ""
@@ -77,11 +78,13 @@ def build_cache_signature(
     worst_suffix = f"_wc{worst_case_seq_len}" if worst_case_seq_len else ""
     dtype_suffix = f"_dtype{str(dtype).lower().replace(' ', '')}"
     objective_suffix = f"_obj{tune_objective}"
+    norm_opt_mode = str(opt_memory_mode or "compact").lower()
+    opt_suffix = f"_opt{norm_opt_mode}" if norm_opt_mode != "compact" else ""
     model_hash = extract_model_shape_hash(model_config, config_overrides)
 
     return (
         f"{hardware_sig}{seq_suffix}{cap_suffix}{dev_suffix}{split_suffix}{remat_suffix}"
-        f"{prompt_suffix}{worst_suffix}{dtype_suffix}{objective_suffix}{model_hash}"
+        f"{prompt_suffix}{worst_suffix}{dtype_suffix}{objective_suffix}{opt_suffix}{model_hash}"
     )
 
 
@@ -519,6 +522,7 @@ class AutoTuner:
         eff_shell_splits = resolve_shell_splits(num_shells_cfg, eff_devs, eff_split_by)
         model_hash = extract_model_shape_hash(model_config, config_overrides)
 
+        eff_opt_mode = str(kwargs.get("opt_memory_mode") or "compact").lower()
         runner_kwargs = {
             "worst_case_seq_len": worst_case_seq_len,
             "model_config": model_config,
@@ -540,6 +544,7 @@ class AutoTuner:
             model_config=model_config,
             config_overrides=config_overrides,
             split_by=eff_split_by,
+            opt_memory_mode=eff_opt_mode,
         )
         mem_type = hw.get("memory_type", "HBM" if is_tpu else ("VRAM" if is_gpu else "RAM"))
 
@@ -570,6 +575,9 @@ class AutoTuner:
                 return False
             cfg_split = cfg.get("split_by")
             if cfg_split is not None and str(cfg_split).lower() != eff_split_by:
+                return False
+            cfg_opt_mode = cfg.get("opt_memory_mode")
+            if cfg_opt_mode is not None and str(cfg_opt_mode).lower() != eff_opt_mode:
                 return False
             if worst_case_seq_len and worst_case_seq_len > seq_len:
                 def _cfg_attr(name: str, default_val: int) -> int:
@@ -604,6 +612,7 @@ class AutoTuner:
                     vocab_size=eff_vocab,
                     split_by=eff_split_by,
                     shell_splits=eff_shell_splits,
+                    opt_memory_mode=eff_opt_mode,
                 )
                 if est.predicted_oom:
                     if verbose:
@@ -878,6 +887,7 @@ class AutoTuner:
             best_config["dtype"] = str(dtype)
             best_config["tune_objective"] = obj_name
             best_config["require_remat"] = require_remat
+            best_config["opt_memory_mode"] = eff_opt_mode
             if model_hash:
                 best_config["model_hash"] = model_hash
             if worst_case_seq_len:
