@@ -62,17 +62,6 @@ def get_hardware_info() -> Dict[str, Any]:
     except Exception:
         pass
 
-    # 2. Try PyTorch if JAX is unavailable or detected CPU
-    if platform == "cpu" or not devices:
-        try:
-            import torch
-            if torch.cuda.is_available():
-                platform = "gpu"
-                dev_kind = torch.cuda.get_device_name(0)
-                devices = [f"cuda:{i}" for i in range(torch.cuda.device_count())]
-        except Exception:
-            pass
-
     is_tpu = "tpu" in platform or "tpu" in dev_kind.lower()
     is_gpu = "gpu" in platform or "cuda" in platform or "rocm" in platform or "gpu" in dev_kind.lower() or "nvidia" in dev_kind.lower()
 
@@ -102,15 +91,6 @@ def get_hardware_info() -> Dict[str, Any]:
             total_memory_bytes = 8 * (1024**3)
         else:
             total_memory_bytes = 16 * (1024**3)
-
-    # Method 3: PyTorch CUDA probe for GPUs
-    if is_gpu and not total_memory_bytes:
-        try:
-            import torch
-            if torch.cuda.is_available():
-                total_memory_bytes = torch.cuda.get_device_properties(0).total_memory
-        except Exception:
-            pass
 
     # Fallback conservative defaults
     if not total_memory_bytes:

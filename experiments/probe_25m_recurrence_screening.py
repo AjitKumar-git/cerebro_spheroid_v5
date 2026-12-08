@@ -21,7 +21,6 @@ import argparse
 import subprocess
 from typing import Dict, Tuple, List, Optional
 import numpy as np
-import torch
 from transformers import AutoTokenizer
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -32,7 +31,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from src.spheroid_v5 import ModelConfigV5
+from src.v5_config import ModelConfigV5
 from src.jax.v5_model import (
     init_params_v5,
     deliberate_step,

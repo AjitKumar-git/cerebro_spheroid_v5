@@ -84,7 +84,7 @@ try:
 except Exception:
     pass
 
-# Claim TPU for JAX first before importing PyTorch so torch/torch_xla cannot steal TPU devices
+# Initialize JAX runtime and accelerator devices
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -95,13 +95,6 @@ except Exception:
     pass
 
 os.environ.setdefault("PJRT_DEVICE", "CPU")
-os.environ.setdefault("TORCH_XLA_DISABLE_DISTRIBUTED", "1")
-
-try:
-    import torch
-    HAS_TORCH = True
-except ImportError:
-    HAS_TORCH = False
 
 try:
     import optax
@@ -148,9 +141,7 @@ from src.jax.checkpoint import (
     save_jax_safetensors,
     save_jax_cloud_bundle,
     load_raw_checkpoint_dict,
-    save_jax_to_torch_pt,
-    load_torch_pt_to_jax,
-    safe_torch_load,
+    load_jax_checkpoint,
     adapt_and_load_checkpoint_weights,
     discover_latest_checkpoint,
     AsyncCheckpointManager,
@@ -198,6 +189,7 @@ def apply_from_scratch_arch_upgrades(cfg_kwargs: Dict[str, Any], args: Any) -> D
     cfg_kwargs["use_parallel_plan_scan"] = True
     cfg_kwargs["use_sequential_cascade"] = True
     cfg_kwargs["use_sync_inward_cascade"] = True
+    cfg_kwargs["use_sparse_mot"] = True
     cfg_kwargs["top_k_resonance"] = 0
     cfg_kwargs["preserve_shell_norm_clamp"] = True
     cfg_kwargs["use_core_halting"] = True
@@ -234,6 +226,7 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
         ("use_sensory_core_coupling", True),
         ("use_sequential_cascade", True),
         ("use_sync_inward_cascade", bool(isinstance(raw_state, dict) and ("volumetric_core.sync_inward_alpha" in raw_state or "core.sync_inward_alpha" in raw_state))),
+        ("use_sparse_mot", True),
         ("preserve_shell_norm_clamp", True),
         ("use_core_halting", True),
     ):
@@ -3464,6 +3457,7 @@ def main(args=None):
                         "use_parallel_plan_scan": config.use_parallel_plan_scan,
                         "use_sequential_cascade": config.use_sequential_cascade,
                         "use_sync_inward_cascade": config.use_sync_inward_cascade,
+                        "use_sparse_mot": config.use_sparse_mot,
                         "preserve_shell_norm_clamp": config.preserve_shell_norm_clamp,
                         "use_core_halting": config.use_core_halting,
                         "top_k_resonance": config.top_k_resonance,
@@ -3538,6 +3532,7 @@ def main(args=None):
                     "use_parallel_plan_scan": config.use_parallel_plan_scan,
                     "use_sequential_cascade": config.use_sequential_cascade,
                     "use_sync_inward_cascade": config.use_sync_inward_cascade,
+                    "use_sparse_mot": config.use_sparse_mot,
                     "preserve_shell_norm_clamp": config.preserve_shell_norm_clamp,
                     "use_core_halting": config.use_core_halting,
                     "top_k_resonance": config.top_k_resonance,

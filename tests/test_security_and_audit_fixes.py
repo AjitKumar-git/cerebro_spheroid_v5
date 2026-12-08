@@ -392,12 +392,11 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
 
     def test_16_reward_teacher_checkpoint_and_rust_pipeline_hardening(self):
         """Verifies nested-paren tool parsing, teacher_digester defaults, checkpoint sidecar/atomic writes, and poison-safe Rust mutexes."""
-        # 1. Reward model source checks (no torch required in stdlib test env)
+        # 1. Reward model source checks (pure NumPy, zero torch)
         with open(os.path.join(REPO_ROOT, "src", "cerebro_reward_model.py"), "r", encoding="utf-8") as f:
             rm_src = f.read()
-        self.assertIn("class RunningMeanStd(nn.Module):", rm_src)
-        self.assertIn("self.register_buffer(\"mean\"", rm_src)
-        self.assertIn("if x.numel() == 0 or x.shape[0] == 0:", rm_src)
+        self.assertIn("class RunningMeanStd:", rm_src)
+        self.assertIn("if x_f.size == 0 or (x_f.ndim > 0 and x_f.shape[0] == 0):", rm_src)
         self.assertIn("def _extract_balanced_fn_calls", rm_src)
 
         # Execute the balanced parser directly via AST/exec on just that pure helper logic
@@ -415,12 +414,8 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         parsed_calls = ns["_extract_balanced_fn_calls"]("Compute calc((12 + 8) * (5 - 2)) and python(print(sum([1, 2])))")
         self.assertEqual(parsed_calls, ["calc((12 + 8) * (5 - 2))", "python(print(sum([1, 2])))"])
 
-        # 2. Teacher digester checks
-        with open(os.path.join(REPO_ROOT, "src", "teacher_digester.py"), "r", encoding="utf-8") as f:
-            td_src = f.read()
-        self.assertIn('os.environ.setdefault("HF_HOME"', td_src)
-        self.assertIn("trust_remote_code: bool = False", td_src)
-        self.assertIn("resp_start_idx = len(prompt_clean) + 1", td_src)
+        # 2. Legacy PyTorch teacher_digester removed
+        self.assertFalse(os.path.exists(os.path.join(REPO_ROOT, "src", "teacher_digester.py")))
 
         # 3. JAX checkpoint sidecar & 0-byte checks
         with open(os.path.join(REPO_ROOT, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as f:
@@ -462,16 +457,6 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
                             os_sys_hits.append(f"{rel}:{idx}")
         self.assertEqual(trc_hits, [], f"Unconditional trust_remote_code=True in: {trc_hits}")
         self.assertEqual(os_sys_hits, [], f"os.system() calls in: {os_sys_hits}")
-
-        # Verify distillation scripts preserve opt-in --trust-remote-code CLI flag and default False
-        for script_rel in (
-            os.path.join("colab", "distill_gemma_to_v5_small.py"),
-            os.path.join("scripts", "distill_gemma_to_stream_dataset.py"),
-        ):
-            with open(os.path.join(REPO_ROOT, script_rel), "r", encoding="utf-8") as f:
-                src = f.read()
-            self.assertIn("trust_remote_code: bool = False", src, f"Missing safe default in {script_rel}")
-            self.assertIn("--trust-remote-code", src, f"Missing CLI opt-in flag in {script_rel}")
 
     def test_18_cloud_sync_graceful_without_token_and_dotenv_fallback(self):
         """Verifies training never stalls or crashes when sync token is absent, and .env file fallback works."""
@@ -573,13 +558,6 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         # 5. Parallel associative_scan preserves persona/initial plan across all timesteps
         self.assertIn("b_seq = b_seq.at[:, 0, :].add(plan_decay.astype(jnp.float32) * init_plan.astype(jnp.float32))", jax_src)
 
-        # 6. PyTorch forward() applies NaN-safe causal + valid boolean mask to sensory_dnn on prev_tokens
-        with open(os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_v5.py"), "r", encoding="utf-8") as f:
-            pt_src = f.read()
-        self.assertIn("row_has_any = comb_mask.any(dim=-1, keepdim=True)", pt_src)
-        self.assertIn("fb_attn_mask = torch.where(row_has_any, comb_mask, diag_mask)", pt_src)
-        self.assertIn("safe_feedback, is_causal=True, pos_offset=prompt_pos_offset, attn_mask=fb_attn_mask", pt_src)
-
     def test_20_sft_masking_position_parity_and_launcher_invariants(self):
         """Verifies SFT masks target padding with -100, aligns response positions across padded/unpadded prompts, uses multi-corpus replay default, and supports v5_micro."""
         with open(os.path.join(REPO_ROOT, "training", "train_v5_sft.py"), "r", encoding="utf-8") as f:
@@ -606,10 +584,6 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertIn("safe_feed[:, 1:]", jax_src)
         self.assertIn("use_remat: bool = False", jax_src)
         self.assertIn("resp_pos_offset + step_idx + 1", jax_src)
-
-        with open(os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_v5.py"), "r", encoding="utf-8") as f:
-            pt_src = f.read()
-        self.assertIn("prompt_pos_offset = torch.where(prompt_valid_mask.any(dim=1), last_vp + 1, torch.zeros_like(last_vp))", pt_src)
 
         with open(os.path.join(REPO_ROOT, "src", "elastic_window.py"), "r", encoding="utf-8") as f:
             ew_src = f.read()
@@ -764,52 +738,12 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertIn("ZipArchive::ER_INCONS", php_src)
         self.assertIn("ZipArchive::RDONLY", php_src)
 
-    def test_24_pytorch_jax_full_parity_invariants(self):
-        """Regression test for complete PyTorch <-> JAX architectural, numerical, and checkpoint parity."""
-        with open(os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_v5.py"), "r", encoding="utf-8") as f:
-            pt_src = f.read()
+    def test_24_jax_checkpoint_and_tri_head_invariants(self):
+        """Regression test for JAX checkpoint loading invariants and tri-head default initialization."""
         with open(os.path.join(REPO_ROOT, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as f:
             ckpt_src = f.read()
-
-        # 1. Dead motor_decoder.plan_init removed; efference_gate & efference_proj gated on use_per_token_efference
-        self.assertNotIn("self.plan_init =", pt_src)
-        self.assertIn("self.efference_gate = nn.Linear(surface_dim, surface_dim, bias=False) if use_per_token_efference else None", pt_src)
-        self.assertIn("self.efference_proj = nn.Linear(surface_dim, surface_dim, bias=False) if use_per_token_efference else None", pt_src)
-        self.assertIn('use_per_token_efference=getattr(self.config, "use_per_token_efference", False)', pt_src)
-        self.assertIn('use_parallel_plan_scan=getattr(self.config, "use_parallel_plan_scan", False)', pt_src)
-
-        # 2. step_efference_fast depth-decay gamma schedule mirrors JAX emit_step
-        self.assertIn("decay_rate = math.exp(math.log(gamma_end / gamma_0) / float(max(K - 2, 1)))", pt_src)
-        self.assertIn("gamma_vals = [gamma_0 * (decay_rate ** k) for k in range(K - 1)] + [0.0]", pt_src)
-        self.assertIn("gamma_vals[15] = 0.0", pt_src)
-
-        # 3. Parallel plan scan parity in BOTH single-step forward() and sequence Hillis-Steele scan
-        self.assertIn('use_par_plan = bool(getattr(self, "use_parallel_plan_scan", False)) and not bool(getattr(self, "use_per_token_efference", False))', pt_src)
-        self.assertIn("h = self.norm_mid(h_pre + gate[4] * plan) if use_par_plan else h_pre", pt_src)
-        self.assertIn("b_seq = torch.cat([b_seq[:, :1, :] + (pd * cur_plan.float()).unsqueeze(1), b_seq[:, 1:, :]], dim=1)", pt_src)
-
-        # 4. Tri-head per-token affine parity (affine_scale * affine_{think,act,answer}) in forward, forward_sequence, emit_tri_head_logits, generate, and generate_causal_prefill
-        self.assertIn("per_token_affine: Optional[torch.Tensor] = None", pt_src)
-        self.assertIn("affine_scale_override: Optional[torch.Tensor] = None", pt_src)
-        self.assertIn("aff_th = self.affine_scale * self.affine_think if self.affine_think is not None else self.affine_scale", pt_src)
-        self.assertIn("aff_ac = self.affine_scale * self.affine_act if self.affine_act is not None else self.affine_scale", pt_src)
-        self.assertIn("aff_an = self.affine_scale * self.affine_answer if self.affine_answer is not None else self.affine_scale", pt_src)
-        self.assertIn("per_token_affine=per_token_affine", pt_src)
         # Missing legacy tri-head modulators default to identity (ones_like), never squaring affine_scale
-        self.assertIn("mapped[tri_k] = torch.ones_like(base_affine)", pt_src)
-        self.assertIn("adapted[tri_k] = torch.ones_like(base_affine)", pt_src)
         self.assertIn("target_params[tri_k] = jnp.ones_like(base_affine)", ckpt_src)
-
-        # 5. PyTorch generate() uses causal fb_history sensory self-attention, prompt_pos_offset, and use_sensory_core_coupling
-        self.assertIn("fb_history: Optional[torch.Tensor] = None", pt_src)
-        self.assertIn('use_core_coupling = bool(getattr(self.config, "use_sensory_core_coupling", False))', pt_src)
-        self.assertIn("pos_offset=prompt_pos_offset", pt_src)
-        self.assertIn("theta=self.rope_theta", pt_src)
-
-        # 6. Bidirectional checkpoint key mappings (JAX <-> PyTorch) for sync_inward_phi, perceptual, and MTP heads
-        self.assertIn('if k.startswith("core.sync_inward_phi.") and t.ndim == 3:', pt_src)
-        self.assertIn('"perceptual.norm_in.weight": "perceptual_projector.0.weight"', pt_src)
-        self.assertIn('if k.startswith("motor.mtp."):', pt_src)
         self.assertIn('if target_k.startswith("mtp_heads."):', ckpt_src)
         self.assertIn('("sensory.extra_layers.", "sensory_dnn.extra_layers.")', ckpt_src)
 
@@ -985,11 +919,10 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
             self.assertNotIn("\nimport torch\n", src, f"{os.path.basename(script_path)} must not hard-import torch")
             self.assertNotIn("\nimport torch.nn", src, f"{os.path.basename(script_path)} must not hard-import torch.nn")
 
-        # Architecture test is JAX-native with torch strictly optional
+        # Architecture test is pure JAX-native
         with open(os.path.join(REPO_ROOT, "training", "test_v5_architecture.py"), "r", encoding="utf-8") as f:
             arch_test_src = f.read()
         self.assertIn("class TestCerebroSpheroidV5JAX", arch_test_src)
-        self.assertIn("@unittest.skipUnless(HAS_TORCH", arch_test_src)
         self.assertIn("save_jax_cloud_bundle", arch_test_src)
 
         # Trainers switched to Safetensors + compressed cloud bundles
@@ -1010,17 +943,11 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertIn("def save_jax_cloud_bundle(", ckpt_src)
         self.assertIn("ZIP_DEFLATED", ckpt_src)
 
-        # PyTorch compatibility & export bridge exists and supports loading Safetensors directly
-        self.assertTrue(os.path.exists(os.path.join(REPO_ROOT, "scripts", "export_jax_to_pytorch.py")))
-        with open(os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_v5.py"), "r", encoding="utf-8") as f:
-            pt_src = f.read()
-        self.assertIn("load_raw_checkpoint_dict", pt_src)
-
-        # Requirements include safetensors and do not force torch installation
+        # Requirements include safetensors and do not reference torch
         with open(os.path.join(REPO_ROOT, "requirements.txt"), "r", encoding="utf-8") as f:
             req_src = f.read()
         self.assertIn("safetensors", req_src)
-        self.assertNotIn("\ntorch>=2.0.0\n", req_src)
+        self.assertNotIn("torch", req_src)
 
     def test_27_autotuner_remat_respect_and_multi_gpu_spmd_invariants(self):
         """Regression test for T4/multi-GPU OOM & NCCL rendezvous fixes:
@@ -1460,29 +1387,23 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
             self.assertEqual([c[0] for c in donate_calls], [()])
 
     def test_30_shell_collapse_and_outer_relay_bypass_fixes(self):
-        """Regression test for v5_micro weight collapse and outer-shell relay bypass fixes:
+        """Regression test for v5_micro weight collapse and outer-shell relay bypass fixes in JAX:
         1) SwiGLU MLPs (core.intra_swiglu.*, core.sync_inward_phi.*) are excluded from
-           RECURRENT_KEYS spectral clamping in both JAX & PyTorch optimizers, while linear
+           RECURRENT_KEYS spectral clamping in JAX optimizer, while linear
            recurrent operators retain contractive spectral bounds;
         2) shell_gains floor is raised to 0.15 and sync_inward_beta is clamped in [-2.0, 1.2]
-           in both JAX and PyTorch SpheroidOptimizer (matching non-collapsing inits);
-        3) Under use_sync_inward_cascade=True, both JAX and PyTorch use the balanced [0.5 .. 1.0]
-           radial profile and read motor surface from post-cascade inner shells [1..max(2, K//2));
+           in JAX SpheroidOptimizer (matching non-collapsing inits);
+        3) Under use_sync_inward_cascade=True, JAX uses the balanced [0.5 .. 1.0]
+           radial profile and reads motor surface from post-cascade inner shells [1..max(2, K//2));
         4) JAX Pure-TF skips vectorized precompute when efference mutates post-cascade surface.
         """
         jax_opt_path = os.path.join(REPO_ROOT, "src", "jax", "spheroid_optimizer.py")
-        pt_opt_path = os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_optimizer.py")
         jax_model_path = os.path.join(REPO_ROOT, "src", "jax", "v5_model.py")
-        pt_model_path = os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_v5.py")
 
         with open(jax_opt_path, "r", encoding="utf-8") as f:
             jax_opt_src = f.read()
-        with open(pt_opt_path, "r", encoding="utf-8") as f:
-            pt_opt_src = f.read()
         with open(jax_model_path, "r", encoding="utf-8") as f:
             jax_model_src = f.read()
-        with open(pt_model_path, "r", encoding="utf-8") as f:
-            pt_model_src = f.read()
 
         # 1. Inspect RECURRENT_KEYS in JAX optimizer AST without requiring full JAX runtime
         jax_opt_tree = ast.parse(jax_opt_src)
@@ -1504,41 +1425,16 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         for lin_k in ("core.w_radial_in", "core.w_radial_out", "core.shortcut_weight"):
             self.assertIn(lin_k, recurrent_keys)
 
-        # 2. Verify JAX & PyTorch structural clamp bounds & functional _get_scalar_bounds parity
+        # 2. Verify JAX structural clamp bounds
         self.assertIn('elif "shell_gains" in k:\n                    p_updated = jnp.clip(p_updated, 0.15, 2.0)', jax_opt_src)
         self.assertNotIn("jnp.clip(p_updated, 0.02, 2.0)", jax_opt_src)
         self.assertIn('elif "sync_inward_beta" in k:\n                    p_updated = jnp.clip(p_updated, -2.0, 1.2)', jax_opt_src)
 
-        pt_opt_tree = ast.parse(pt_opt_src)
-        bounds_fn_node = None
-        for node in ast.walk(pt_opt_tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_get_scalar_bounds":
-                bounds_fn_node = node
-                break
-        self.assertIsNotNone(bounds_fn_node)
-        bounds_ns = {"Optional": None, "Tuple": None}
-        bounds_mod = ast.Module(body=[ast.fix_missing_locations(bounds_fn_node)], type_ignores=[])
-        bounds_fn_node.returns = None
-        for arg in bounds_fn_node.args.args:
-            arg.annotation = None
-        exec(compile(bounds_mod, pt_opt_path, "exec"), bounds_ns)
-        get_bounds = bounds_ns["_get_scalar_bounds"]
-        self.assertEqual(get_bounds("volumetric_core.shell_gains"), (0.15, 2.0))
-        self.assertEqual(get_bounds("volumetric_core.sync_inward_beta"), (-2.0, 1.2))
-        self.assertEqual(get_bounds("volumetric_core.radial_mix_scale"), (0.02, 1.0))
-        self.assertEqual(get_bounds("volumetric_core.shortcut_mix_scale"), (0.01, 1.0))
-        self.assertEqual(get_bounds("motor_decoder.shell_scale"), (0.05, 5.0))
-        self.assertIsNone(get_bounds("motor_decoder.head.weight"))
-        self.assertIn('"param_bounds": scalar_bounds', pt_opt_src)
-        self.assertIn("work_p.clamp_(b_min, b_max)", pt_opt_src)
-
-        # 3. Verify init values match clamp floors/ceilings in both JAX and PyTorch
+        # 3. Verify init values match clamp floors/ceilings in JAX
         self.assertIn('"core.shell_gains": jnp.ones(K, dtype=jnp.float32) * 0.15', jax_model_src)
         self.assertIn('params["core.sync_inward_beta"] = jnp.full((K - 1,), 1.0, dtype=jnp.float32)', jax_model_src)
-        self.assertIn("self.shell_gains = nn.Parameter(torch.ones(num_shells) * 0.15)", pt_model_src)
-        self.assertIn("self.sync_inward_beta = nn.Parameter(torch.full((num_shells - 1,), 1.0, dtype=torch.float32))", pt_model_src)
 
-        # 4. Verify balanced radial profile & post-cascade inner-shell surface readout in both models
+        # 4. Verify balanced radial profile & post-cascade inner-shell surface readout in JAX
         self.assertIn("def _compute_radial_profile_jax(", jax_model_src)
         self.assertIn("def _extract_surface_readout_jax(", jax_model_src)
         self.assertIn("0.5 + 0.5 * (jnp.arange(num_shells, dtype=jnp.float32) / float(num_shells - 1))", jax_model_src)
@@ -1548,13 +1444,6 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertEqual(jax_model_src.count("_compute_radial_profile_jax("), 6)  # 1 def + 5 call sites
         self.assertEqual(jax_model_src.count("_extract_surface_readout_jax("), 4)  # 1 def + 3 call sites
         self.assertIn("not (use_per_tok_eff_cfg and (use_cent_readout_cfg or use_sync_inward_cfg))", jax_model_src)
-
-        self.assertIn("def _extract_surface_readout(self, state: torch.Tensor)", pt_model_src)
-        self.assertIn("def _compute_radial_profile(self, device: torch.device, dtype: torch.dtype = torch.float32)", pt_model_src)
-        self.assertIn("use_sync_inward_cascade=getattr(self.config, \"use_sync_inward_cascade\", False)", pt_model_src)
-        self.assertIn("sf = self.motor_decoder._extract_surface_readout(st_out)", pt_model_src)
-        self.assertNotIn("sf = st_out[:, -1, :]", pt_model_src)
-        self.assertEqual(pt_model_src.count("self._compute_radial_profile("), 4)  # 4 call sites
 
         # Verify numerical math invariant for radial profile & surface slice ranges across K=1,2,4,8,32
         for k in (1, 2, 4, 8, 32):
@@ -1622,11 +1511,6 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
             and any(a.name == "adapt_jax_to_torch_state_dict" for a in n.names)
         ]
         self.assertEqual(bad_kv_imports, [], f"test_kv_cache_v5_micro.py still imports adapt_jax_to_torch_state_dict from src.jax.v5_model at lines {bad_kv_imports}")
-
-        with open(os.path.join(REPO_ROOT, "scripts", "train_cerebro_grpo_exploration.py"), "r", encoding="utf-8") as f:
-            pt_grpo_src = f.read()
-        self.assertIn("torch.clamp(policy_tok_lp - ref_tok_lp, min=-10.0, max=10.0)", pt_grpo_src)
-        self.assertIn("masked_mean_ratio = (ratio * mask).sum() / valid_tok_denom", pt_grpo_src)
 
         with open(os.path.join(REPO_ROOT, "src", "jax", "grpo_knowledge.py"), "r", encoding="utf-8") as f:
             jax_grpo_src = f.read()
@@ -1744,15 +1628,10 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertEqual(prompt_stim.count("</stim>"), 2)
         self.assertTrue(prompt_stim.endswith("<act>"))
 
-        # 3. Verify frontier suite boundary slicing, extensive benchmark key lookup, and JAX v5_model mask guard
+        # 3. Verify frontier suite boundary slicing and JAX v5_model mask guard
         with open(os.path.join(REPO_ROOT, "scripts", "benchmark_frontier_suite.py"), "r", encoding="utf-8") as f:
             frontier_src = f.read()
         self.assertIn('full_raw = tokenizer.encode(f"{ctx} {cont}", add_special_tokens=False)', frontier_src)
-
-        with open(os.path.join(REPO_ROOT, "scripts", "run_extensive_full_benchmark.py"), "r", encoding="utf-8") as f:
-            ext_src = f.read()
-        self.assertIn('p_data.get("regex_accuracy_percent"', ext_src)
-        self.assertIn('tot.get("regex_accuracy_percent"', ext_src)
 
         with open(os.path.join(REPO_ROOT, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
             v5_jax_src = f.read()
@@ -1761,11 +1640,41 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertIn("inner_w = jax.nn.softmax(shell_score[1:inner_end].astype(jnp.float32), axis=0)", v5_jax_src)
         self.assertIn("def _parallel_delib_probe(p_in_all):", v5_jax_src)
 
-        with open(os.path.join(REPO_ROOT, "src", "pytorch", "spheroid_v5.py"), "r", encoding="utf-8") as f:
-            v5_pt_src = f.read()
-        self.assertIn("inner_w = F.softmax(self.shell_score[1:inner_end].float(), dim=0).view(1, -1, 1)", v5_pt_src)
-        self.assertIn("def _apply_causal_deliberation_probe_step(", v5_pt_src)
-        self.assertIn("def _compute_causal_deliberation_probe_seq(", v5_pt_src)
+    def test_33_zero_pytorch_backend_regression(self):
+        """Verifies the PyTorch backend is completely removed and zero torch imports exist in the ML codebase."""
+        self.assertFalse(os.path.exists(os.path.join(REPO_ROOT, "src", "pytorch")))
+        for removed_shim in (
+            "spheroid_v5.py",
+            "spheroid_optimizer.py",
+            "scm_optimizer.py",
+            "emergence_detector.py",
+            "v5_dataset_loader.py",
+            "teacher_digester.py",
+        ):
+            self.assertFalse(
+                os.path.exists(os.path.join(REPO_ROOT, "src", removed_shim)),
+                f"Removed PyTorch module should not exist: src/{removed_shim}",
+            )
+
+        forbidden_re = re.compile(
+            r"^\s*(?:import\s+torch\b|from\s+torch\b|from\s+src\.pytorch\b|import\s+src\.pytorch\b|from\s+src\.spheroid_v5\b)",
+            re.MULTILINE,
+        )
+        violations = []
+        for sub in ("src", "autotune", "training", "eval", "scripts", "experiments", "colab"):
+            base = os.path.join(REPO_ROOT, sub)
+            if not os.path.isdir(base):
+                continue
+            for root, dirs, files in os.walk(base):
+                dirs[:] = [d for d in dirs if d not in ("__pycache__", ".git")]
+                for fname in files:
+                    if not fname.endswith(".py"):
+                        continue
+                    fpath = os.path.join(root, fname)
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        if forbidden_re.search(f.read()):
+                            violations.append(os.path.relpath(fpath, REPO_ROOT))
+        self.assertEqual(violations, [], f"Forbidden PyTorch imports found in: {violations}")
 
 
 if __name__ == "__main__":

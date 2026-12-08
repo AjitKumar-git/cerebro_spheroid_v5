@@ -49,9 +49,8 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
+import numpy as np
 import pyarrow.parquet as pq
-import torch
-from torch.utils.data import IterableDataset
 
 from src.corpus import format_motor_response, format_stimulus_prompt
 from src.elastic_window import (
@@ -275,15 +274,17 @@ class GradedCurriculumStreamer:
         q, a = self.rng.choice(topics)
         return f"Question: {q}\nAnswer: {a}"
 
-    def _generate_synthetic_multimodal(self, phase: CurriculumPhase) -> Tuple[str, int, torch.Tensor]:
+    def _generate_synthetic_multimodal(self, phase: CurriculumPhase) -> Tuple[str, int, np.ndarray]:
         """Generates paired perceptual visual patches and multimodal reasoning dialogue."""
         P = getattr(self.config, "num_visual_patches", 16)
         V = getattr(self.config, "visual_dim", 512)
         spatial_freq = self.rng.uniform(0.5, 4.0)
-        t = torch.linspace(0, math.pi * spatial_freq, P)
-        patches = torch.zeros(P, V)
+        t = np.linspace(0.0, math.pi * spatial_freq, P, dtype=np.float32)
+        np_rng = np.random.default_rng(self.rng.randint(0, 2**31 - 1))
+        patches = np.zeros((P, V), dtype=np.float32)
+        v_idx = np.arange(V, dtype=np.float32) * 0.05
         for p in range(P):
-            patches[p] = torch.sin(t[p] + torch.arange(V) * 0.05) + 0.05 * torch.randn(V)
+            patches[p] = np.sin(t[p] + v_idx) + 0.05 * np_rng.standard_normal(V).astype(np.float32)
 
         if phase == CurriculumPhase.PHASE_1_BASIC:
             entities = [
@@ -545,7 +546,7 @@ class GradedCurriculumStreamer:
 
     def get_pair_for_phase(
         self, phase: CurriculumPhase
-    ) -> Tuple[str, str, int, Optional[torch.Tensor]]:
+    ) -> Tuple[str, str, int, Optional[np.ndarray]]:
         """Sample a `(prompt_text, response_text, action_label, perceptual_flux)` tuple."""
         active_phase = self._resolve_active_phase(phase)
 
@@ -609,7 +610,7 @@ class GradedCurriculumStreamer:
             return pair[0], pair[1], 0, None
         return self._split_legacy_text(self._generate_synthetic_basic()) + (0, None)
 
-    def get_sample_for_phase(self, phase: CurriculumPhase) -> Tuple[str, int, Optional[torch.Tensor]]:
+    def get_sample_for_phase(self, phase: CurriculumPhase) -> Tuple[str, int, Optional[np.ndarray]]:
         """Legacy string wrapper returning `(combined_text, action_label, perceptual_flux)`."""
         q_txt, r_txt, act, patches = self.get_pair_for_phase(phase)
         return f"{q_txt}\n\n{r_txt}", act, patches
@@ -617,9 +618,10 @@ class GradedCurriculumStreamer:
     def get_batch(
         self,
         step: int,
-        device: torch.device,
+        device: Optional[Any] = None,
         batch_size: Optional[int] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], CurriculumPhase]:
+        framework: str = "numpy",
+    ) -> Tuple[Any, Any, Any, Optional[Any], CurriculumPhase]:
         """
         Generates a Strategy-A formatted fixed-length batch on-the-fly.
         Returns: (input_ids, targets, action_labels, perceptual_inputs, current_phase)
@@ -677,29 +679,38 @@ class GradedCurriculumStreamer:
             else:
                 batch_patches.append(None)
 
-        input_ids = torch.tensor(batch_input_ids, dtype=torch.long, device=device)
-        targets = torch.tensor(batch_targets, dtype=torch.long, device=device)
-        action_labels = torch.tensor(batch_actions, dtype=torch.long, device=device)
+        input_ids = np.asarray(batch_input_ids, dtype=np.int32)
+        targets = np.asarray(batch_targets, dtype=np.int32)
+        action_labels = np.asarray(batch_actions, dtype=np.int32)
 
         perceptual_inputs = None
         if has_any_patches:
             P = getattr(self.config, "num_visual_patches", 16)
             V = getattr(self.config, "visual_dim", 512)
-            filled = [p if p is not None else torch.zeros(P, V) for p in batch_patches]
-            perceptual_inputs = torch.stack(filled, dim=0).to(device)
+            filled = [p if p is not None else np.zeros((P, V), dtype=np.float32) for p in batch_patches]
+            perceptual_inputs = np.stack(filled, axis=0)
+
+        if framework == "jax":
+            import jax.numpy as jnp
+            input_ids = jnp.asarray(input_ids)
+            targets = jnp.asarray(targets)
+            action_labels = jnp.asarray(action_labels)
+            if perceptual_inputs is not None:
+                perceptual_inputs = jnp.asarray(perceptual_inputs)
 
         return input_ids, targets, action_labels, perceptual_inputs, phase
 
     def get_elastic_batch(
         self,
         step: int,
-        device: torch.device,
+        device: Optional[Any] = None,
         batch_size: Optional[int] = None,
         total_window: int = 1024,
         tail_probability: float = 0.25,
         target_pad_id: int = -100,
         buckets: Optional[List[Tuple[str, int, int]]] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], CurriculumPhase, str]:
+        framework: str = "numpy",
+    ) -> Tuple[Any, Any, Any, Any, Optional[Any], CurriculumPhase, str]:
         """
         Strategy-A Elastic / Static Sliding Context Window batcher with teacher feedback.
         Pass explicit `buckets=[("static", prompt_len, seq_len)]` for exact TPU sequence parity.
@@ -780,16 +791,25 @@ class GradedCurriculumStreamer:
             batch_targets.append([tok if tok == target_pad_id else (tok % vocab_size) for tok in r_padded])
             batch_feedback.append([tok if tok == target_pad_id else (tok % vocab_size) for tok in feed_row])
 
-        prompts = torch.tensor(batch_prompts, dtype=torch.long, device=device)
-        targets = torch.tensor(batch_targets, dtype=torch.long, device=device)
-        feedback = torch.tensor(batch_feedback, dtype=torch.long, device=device)
-        action_labels = torch.tensor(batch_actions, dtype=torch.long, device=device)
+        prompts = np.asarray(batch_prompts, dtype=np.int32)
+        targets = np.asarray(batch_targets, dtype=np.int32)
+        feedback = np.asarray(batch_feedback, dtype=np.int32)
+        action_labels = np.asarray(batch_actions, dtype=np.int32)
 
         perceptual_inputs = None
         if has_any_patches:
             P = getattr(self.config, "num_visual_patches", 16)
             V = getattr(self.config, "visual_dim", 512)
-            filled = [p if p is not None else torch.zeros(P, V) for p in batch_patches]
-            perceptual_inputs = torch.stack(filled, dim=0).to(device)
+            filled = [p if p is not None else np.zeros((P, V), dtype=np.float32) for p in batch_patches]
+            perceptual_inputs = np.stack(filled, axis=0)
+
+        if framework == "jax":
+            import jax.numpy as jnp
+            prompts = jnp.asarray(prompts)
+            targets = jnp.asarray(targets)
+            feedback = jnp.asarray(feedback)
+            action_labels = jnp.asarray(action_labels)
+            if perceptual_inputs is not None:
+                perceptual_inputs = jnp.asarray(perceptual_inputs)
 
         return prompts, targets, feedback, action_labels, perceptual_inputs, phase, bucket_name

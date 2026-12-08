@@ -406,19 +406,18 @@ def test_chunked_mha_exact_parity():
     assert jnp.allclose(out_full, out_chunk16, atol=1e-5)
 
 
-def test_gpu_tpu_1to1_parity():
-    """Verifies PyTorch GPU model, AutoTuner framework='pytorch', and GPU trainer CLI match TPU V5.1 flags."""
+def test_v51_config_defaults_and_jax_autotuner_benchmark():
+    """Verifies JAX V5.1 ModelConfigV5 defaults and AutoTuner JAX benchmark."""
     from autotune.adapters.v5 import benchmark_v5_model
-    from scripts.train_v5_graded_curriculum import parse_args as parse_gpu_args
-    from src.spheroid_v5 import ModelConfigV5 as TorchCfg
+    from src.v5_config import ModelConfigV5
 
-    t_cfg = TorchCfg(vocab_size=64, num_shells=4, surface_dim=32, radial_dim=16, num_heads=4, max_phase_steps=32)
-    assert t_cfg.use_sensory_core_coupling is True
-    assert t_cfg.use_parallel_plan_scan is True
-    assert t_cfg.use_sync_inward_cascade is True
-    assert t_cfg.use_sequential_cascade is True
-    assert t_cfg.preserve_shell_norm_clamp is True
-    assert t_cfg.use_core_halting is True
+    cfg = ModelConfigV5(vocab_size=64, num_shells=4, surface_dim=32, radial_dim=16, num_heads=4, max_phase_steps=32)
+    assert cfg.use_sensory_core_coupling is True
+    assert cfg.use_parallel_plan_scan is True
+    assert cfg.use_sync_inward_cascade is True
+    assert cfg.use_sequential_cascade is True
+    assert cfg.preserve_shell_norm_clamp is True
+    assert cfg.use_core_halting is True
 
     res = benchmark_v5_model(
         preset="v5_small",
@@ -427,18 +426,10 @@ def test_gpu_tpu_1to1_parity():
         prompt_len=4,
         num_steps=2,
         dtype="float32",
-        model_config=t_cfg,
-        framework="pytorch",
+        model_config=cfg,
     )
     assert res["status"] in ("OK", "PASS")
     assert res["tok_per_sec"] > 0.0
-
-    gpu_args = parse_gpu_args(["--dataset_source", "pretrain", "--auto_tune", "--selective_loss", "--z_loss_weight", "1e-4"])
-    assert gpu_args.dataset_source == "pretrain"
-    assert gpu_args.auto_tune is True
-    assert gpu_args.selective_loss is True
-    assert gpu_args.z_loss_weight == 1e-4
-    assert gpu_args.target_tokens == 100_000_000_000
 
 
 def test_from_scratch_coupled_core_and_parallel_plan_forward_grad():

@@ -416,16 +416,8 @@ def _to_runtime_tensors(
     dtype: str = "bfloat16",
     device: Optional[Any] = None,
 ) -> Tuple[Tuple[Any, Any], Any]:
-    """Converts canonical arrays into NumPy, PyTorch, or JAX runtime KV tensors + mask."""
+    """Converts canonical arrays into NumPy or JAX runtime KV tensors + mask."""
     backend_l = (backend or "numpy").lower()
-    if backend_l == "torch":
-        import torch
-
-        t_dtype = torch.bfloat16 if dtype in ("bf16", "bfloat16") else torch.float32
-        k_t = torch.as_tensor(k_arr, dtype=t_dtype, device=device)
-        v_t = torch.as_tensor(v_arr, dtype=t_dtype, device=device)
-        m_t = torch.as_tensor(mask_2d, dtype=torch.bool, device=device)
-        return (k_t, v_t), m_t
     if backend_l == "jax":
         import jax.numpy as jnp
 
@@ -926,7 +918,6 @@ class MasterKVBankStore:
         domain: str,
         tokenizer: Any,
         encoder: Any,
-        torch_model: Optional[Any] = None,
         jax_params: Optional[Dict[str, Any]] = None,
         config: Optional[Any] = None,
         pad_id: int = 0,
@@ -937,8 +928,7 @@ class MasterKVBankStore:
     ) -> KVBankRecord:
         """
         Packs raw text (a skill, system prompt, workspace context, or domain KB chunk)
-        into a persistent KV bank using either PyTorch `pack_sensory_memory_kv` or
-        JAX `pack_sensory_memory_kv_jax`.
+        into a persistent KV bank using JAX `pack_sensory_memory_kv_jax`.
 
         Defaults to `pre_rotate=False` and `memory_buckets=None` so banks are tightly
         packed and freely composable into `[system_kv | skill_kv | domain_kv]` stacks.
@@ -954,18 +944,7 @@ class MasterKVBankStore:
         ckpt_sig = encoder.checkpoint_signature() if encoder is not None else "unknown"
         q_vec = encoder.encode_token_batches([tok_ids], batch_size=1)[0] if encoder is not None else None
 
-        if torch_model is not None:
-            import torch
-
-            dev = next(torch_model.parameters()).device
-            m_ids = torch.tensor([tok_ids], dtype=torch.long, device=dev)
-            (k_mem, v_mem), m_valid = torch_model.pack_sensory_memory_kv(
-                m_ids,
-                pad_id=pad_id,
-                memory_buckets=memory_buckets,
-                pre_rotate=pre_rotate,
-            )
-        elif jax_params is not None:
+        if jax_params is not None:
             import jax.numpy as jnp
             from src.jax.v5_model import pack_sensory_memory_kv_jax
 
@@ -979,7 +958,7 @@ class MasterKVBankStore:
                 pre_rotate=pre_rotate,
             )
         else:
-            raise ValueError("pack_and_store_text requires either `torch_model` or `jax_params`.")
+            raise ValueError("pack_and_store_text requires `jax_params`.")
 
         return self.put_bank(
             bank_id=bank_id,
@@ -1177,7 +1156,6 @@ class MasterKVBankStore:
         *,
         tokenizer: Any,
         encoder: Any,
-        torch_model: Optional[Any] = None,
         jax_params: Optional[Dict[str, Any]] = None,
         config: Optional[Any] = None,
         pad_id: int = 0,
@@ -1200,7 +1178,6 @@ class MasterKVBankStore:
                 domain=rec.domain,
                 tokenizer=tokenizer,
                 encoder=encoder,
-                torch_model=torch_model,
                 jax_params=jax_params,
                 config=config,
                 pad_id=pad_id,

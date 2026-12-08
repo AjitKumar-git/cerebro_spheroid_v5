@@ -1,23 +1,23 @@
 """
-CerebroSpheroid V5: High-Performance Cortical Architecture
-==========================================================
+CerebroSpheroid V5: High-Performance Cortical Architecture (JAX-Native)
+=======================================================================
 Unified functional namespace providing modular isolation across core subsystems:
 
-1. MODEL & COGNITIVE ARCHITECTURE (`src.model` / `spheroid_v5`, `cortical_expansion`, `cerebro_reward_model`)
+1. MODEL & COGNITIVE ARCHITECTURE (`src.model` / `src.jax.v5_model`, `cortical_expansion`, `cerebro_reward_model`)
    - Concentric cortical shells, radial manifold dynamics, and recurrent latent deliberation cycles.
    - Net2Net cortical expansion with parameter inheritance.
    - Cognitive reasoning and exploration reward verification.
 
-2. OPTIMIZATION & MANIFOLD REGULARIZATION (`src.optimizer` / `spheroid_optimizer`, `src.jax.scmer_optimizer`)
+2. OPTIMIZATION & MANIFOLD REGULARIZATION (`src.optimizer` / `src.jax.scmer_optimizer`, `src.jax.spheroid_optimizer`)
    - SCMER (Selective Cosine-Margin Embedding Regularization) with Polar Order-5 Newton-Schulz orthogonalization.
    - Spectral norm clamping and rank-adaptive gating acceleration.
-   - Native JAX TPU SCMER and optax training step builders.
+   - Native JAX TPU/GPU SCMER and Spheroid training step builders.
 
 3. DATA & CONTEXT CURRICULUM (`src.data` / `rectified_streamer`, `corpus`, `elastic_window`, `graded_curriculum`)
    - 100% loss-bearing contiguous pretraining data streamer.
    - SmolLM2 4-stage developmental context curriculum (512 -> 1024 -> 2048 -> 4096 tokens).
    - Multi-corpus streaming abstractions (FineWeb, The Stack v2, Cosmopedia v2).
-   - Elastic context window scheduling and teacher distillation digestion.
+   - Elastic context window scheduling.
 
 4. CLOUD SYNCHRONIZATION & REMOTE VAULT (`src.cloud` / `cloud_sync`, `hf_utils`, `src.jax.checkpoint`)
    - Sequential chunked streaming checkpoint mirror to bioflo.in (Cloudflare 100MB safe).
@@ -38,8 +38,8 @@ _NAMESPACE_ALIASES = {
     "corpus": "corpus",
     "elastic_window": "elastic_window",
     "hf_utils": "hf_utils",
-    "model": "spheroid_v5",
-    "optimizer": "spheroid_optimizer",
+    "model": "jax.v5_model",
+    "optimizer": "jax.scmer_optimizer",
     "agentic": "agentic_harness",
     "jax": "jax",
 }
@@ -59,10 +59,9 @@ _SYMBOL_MODULES = {
     "fetch_hf_token_from_website": "hf_utils",
     # rectified_streamer
     "RectifiedContiguousPretrainStreamer": "rectified_streamer",
-    # spheroid_optimizer
-    "SCMEROptimizer": "spheroid_optimizer",
-    "newton_schulz5": "spheroid_optimizer",
-    "build_scmer_optimizer": "spheroid_optimizer",
+    # jax.scmer_optimizer / jax.spheroid_optimizer
+    "zeropower_via_newtonschulz5_jax": "jax.spheroid_optimizer",
+    "build_scmer_optimizer": "jax.scmer_optimizer",
     # cortical_expansion
     "build_cortical_expansion_masks": "cortical_expansion",
     "apply_net2net_cortical_init": "cortical_expansion",
@@ -71,10 +70,10 @@ _SYMBOL_MODULES = {
     "compute_cortical_anneal_factor": "cortical_expansion",
     # cerebro_reward_model
     "CerebroExplorationRewardModel": "cerebro_reward_model",
-    "CerebroCuriosityRND": "cerebro_reward_model",
     "ConcentricManifoldExplorer": "cerebro_reward_model",
     # agentic_harness
-    "AgenticSpheroidHarness": "agentic_harness",
+    "ActionType": "agentic_harness",
+    "ACTION_NAMES": "agentic_harness",
     "SandboxedToolExecutor": "agentic_harness",
     "execute_agentic_tool": "agentic_harness",
     # factual_knowledge_engine
@@ -104,8 +103,7 @@ __all__ = [
     "get_hf_token",
     "fetch_hf_token_from_website",
     "RectifiedContiguousPretrainStreamer",
-    "SCMEROptimizer",
-    "newton_schulz5",
+    "zeropower_via_newtonschulz5_jax",
     "build_scmer_optimizer",
     "build_cortical_expansion_masks",
     "apply_net2net_cortical_init",
@@ -113,9 +111,9 @@ __all__ = [
     "count_cortical_expansion_params",
     "compute_cortical_anneal_factor",
     "CerebroExplorationRewardModel",
-    "CerebroCuriosityRND",
     "ConcentricManifoldExplorer",
-    "AgenticSpheroidHarness",
+    "ActionType",
+    "ACTION_NAMES",
     "SandboxedToolExecutor",
     "execute_agentic_tool",
     "FactualKnowledgeEngine",

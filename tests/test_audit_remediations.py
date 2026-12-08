@@ -20,7 +20,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-import torch
 
 from autotune.fallback import (
     compute_fallback_batch_size,
@@ -30,53 +29,40 @@ from autotune.fallback import (
     is_oom_error,
 )
 from src.cloud_sync import get_sync_token
-from src.jax.checkpoint import safe_torch_load
+from src.jax.checkpoint import (
+    is_safetensors_file,
+    is_safetensors_zip_bundle,
+    load_raw_checkpoint_dict,
+    save_jax_safetensors,
+)
 
 
 class TestAuditRemediations(unittest.TestCase):
 
-    def test_finding_1_safe_torch_load(self):
-        """Verifies checkpoint loading uses safe tensor-only deserialization."""
-        with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tmp:
-            tmp_path = tmp.name
-
-        try:
-            # Valid dict checkpoint
-            valid_ckpt = {
-                "step": 100,
-                "loss": 3.25,
-                "model_state": {"w": torch.tensor([1.0, 2.0, 3.0])},
-            }
-            torch.save(valid_ckpt, tmp_path)
-
-            loaded = safe_torch_load(tmp_path, weights_only=True)
+    def test_finding_1_safe_safetensors_checkpoint_load(self):
+        """Verifies checkpoint loading uses safe tensor-only Safetensors deserialization (zero pickle)."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            st_path = os.path.join(tmpdir, "valid.safetensors")
+            save_jax_safetensors(
+                {"w": np.array([1.0, 2.0, 3.0], dtype=np.float32)},
+                (np.array([0], dtype=np.int32), np.array([1], dtype=np.int32)),
+                st_path,
+                meta={"step": 100, "loss": 3.25},
+            )
+            self.assertTrue(is_safetensors_file(st_path))
+            loaded = load_raw_checkpoint_dict(st_path)
             self.assertIsInstance(loaded, dict)
             self.assertEqual(loaded["step"], 100)
             self.assertAlmostEqual(loaded["loss"], 3.25)
             self.assertIn("model_state", loaded)
 
-            # Invalid non-dict checkpoint must be rejected
-            torch.save([1, 2, 3], tmp_path)
-            with self.assertRaises(ValueError):
-                safe_torch_load(tmp_path, weights_only=True)
-
-            class UnsafePayload:
-                def __reduce__(self):
-                    return (os.system, ("touch /tmp/cerebro_unsafe_marker",))
-
-            torch.save({"model_state": UnsafePayload()}, tmp_path)
-            marker_path = "/tmp/cerebro_unsafe_marker"
-            if os.path.exists(marker_path):
-                os.remove(marker_path)
-            from src.cloud_sync import _ensure_bfloat16_checkpoint
-            _ensure_bfloat16_checkpoint(tmp_path)
-            self.assertFalse(
-                os.path.exists(marker_path),
-                "Unsafe weights_only=False deserialization fallback must never execute",
-            )
-        finally:
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
+            # Corrupted non-safetensors file must be rejected
+            bad_path = os.path.join(tmpdir, "corrupt.safetensors")
+            with open(bad_path, "wb") as f:
+                f.write(b"not a valid safetensors payload")
+            self.assertFalse(is_safetensors_file(bad_path))
+            with self.assertRaises((ValueError, RuntimeError)):
+                load_raw_checkpoint_dict(bad_path)
 
     def test_finding_2_cloud_sync_token_vault_resolution(self):
         """Verifies get_sync_token resolves dynamically from env and never returns a hardcoded secret."""
@@ -215,31 +201,27 @@ class TestAuditRemediations(unittest.TestCase):
 
     def test_push_checkpoint_strictly_sequential_ordering(self):
         """Verifies push_checkpoint delivers chunks strictly sequentially (0, 1, ..., N-1) to eliminate 400 race conditions."""
+        import zipfile
         from src.cloud_sync import push_checkpoint
 
-        with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tmp:
+        with tempfile.NamedTemporaryFile(suffix=".safetensors.zip", delete=False) as tmp:
             valid_path = tmp.name
 
         try:
-            # Create a valid PyTorch zip checkpoint > 2.5 MB using random float tensors
-            torch.save(
-                {"model_state": {"layer.weight": torch.randn(1200, 1200, dtype=torch.bfloat16)}},
-                valid_path
-            )
+            # Create a valid ZIP checkpoint > 2.5 MB using random bytes
+            with zipfile.ZipFile(valid_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("model.safetensors", os.urandom(2_600_000))
 
             uploaded_indices = []
             def mock_upload_chunk(*args, **kwargs):
-                # args: upload_url, sync_token, upload_id, target_type, chunk_idx, total_chunks, step, loss, node_name, model, file_path, offset, length
                 chunk_idx = args[4]
                 uploaded_indices.append(chunk_idx)
                 return args[12]
 
             with patch("src.cloud_sync._upload_single_chunk", side_effect=mock_upload_chunk):
-                # Push with 1 MB chunks to create at least 2-3 chunks
                 res = push_checkpoint(valid_path, step=200, loss=4.2, target_type="latest", model="v5_small", chunk_size_mb=1)
                 self.assertTrue(res)
                 self.assertGreaterEqual(len(uploaded_indices), 2)
-                # Verify strictly monotonically increasing sequential chunk indices [0, 1, 2, ...]
                 self.assertEqual(uploaded_indices, list(range(len(uploaded_indices))))
         finally:
             if os.path.exists(valid_path):
@@ -247,12 +229,14 @@ class TestAuditRemediations(unittest.TestCase):
 
     def test_push_checkpoint_skips_concurrent_same_slot_upload(self):
         """Concurrent uploads to one server slot must not interleave chunk streams."""
+        import zipfile
         import src.cloud_sync as cloud_sync
 
-        with tempfile.NamedTemporaryFile(suffix=".upload.12345.pt", delete=False) as tmp:
+        with tempfile.NamedTemporaryFile(suffix=".upload.12345.safetensors.zip", delete=False) as tmp:
             staged_path = tmp.name
         try:
-            torch.save({"model_state": {"layer.weight": torch.ones((2, 2), dtype=torch.bfloat16)}}, staged_path)
+            with zipfile.ZipFile(staged_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("model.safetensors", b"dummy_payload")
             slot_key = "v5_small_latest"
             old_uploads = dict(cloud_sync._IN_FLIGHT_UPLOADS)
             old_times = dict(cloud_sync._IN_FLIGHT_UPLOAD_TIMES)
@@ -275,17 +259,16 @@ class TestAuditRemediations(unittest.TestCase):
                 os.remove(staged_path)
 
     def test_finding_9_cloud_weights_only_option_a(self):
-        """Verifies Option A: cloud_weights_only=True uploads pure weights while keeping local checkpoints intact."""
-        from src.jax.checkpoint import AsyncCheckpointManager, restore_spheroid_opt_state
+        """Verifies Option A: cloud_weights_only=True uploads pure weights while keeping local opt_state intact."""
+        from src.jax.checkpoint import AsyncCheckpointManager, _opt_safetensors_path
 
         with tempfile.TemporaryDirectory() as local_dir, tempfile.TemporaryDirectory() as target_dir:
             uploaded_files = []
 
             def mock_push(file_path, **kwargs):
                 self.assertTrue(os.path.exists(file_path))
-                # Check contents of staged upload file
-                ckpt = torch.load(file_path, map_location="cpu", weights_only=True)
-                # Cloud upload must NOT contain bloated opt_state when cloud_weights_only=True
+                self.assertTrue(is_safetensors_zip_bundle(file_path))
+                ckpt = load_raw_checkpoint_dict(file_path)
                 self.assertNotIn("opt_state", ckpt, "Cloud upload should be weights-only under Option A!")
                 self.assertIn("model_state", ckpt)
                 uploaded_files.append(file_path)
@@ -310,21 +293,19 @@ class TestAuditRemediations(unittest.TestCase):
             }
 
             with patch("src.cloud_sync.push_checkpoint_async", side_effect=mock_push):
-                # Worker save
                 mgr._worker(
                     dummy_params,
                     dummy_buffers,
-                    "test_latest.pt",
+                    "test_latest.safetensors",
                     meta_dict={"step": 1234, "loss": 3.14},
                     force_cloud=True,
                     opt_state_cpu=dummy_opt_state,
                 )
 
-            # Local checkpoint MUST have preserved opt_state
-            local_ckpt_path = os.path.join(local_dir, "test_latest.pt")
+            # Local checkpoint MUST have preserved companion .opt.safetensors
+            local_ckpt_path = os.path.join(local_dir, "test_latest.safetensors")
             self.assertTrue(os.path.exists(local_ckpt_path))
-            local_ckpt = torch.load(local_ckpt_path, map_location="cpu", weights_only=True)
-            self.assertIn("opt_state", local_ckpt, "Local checkpoint should preserve opt_state!")
+            self.assertTrue(os.path.exists(_opt_safetensors_path(local_ckpt_path)), "Local checkpoint should preserve companion .opt.safetensors!")
             self.assertEqual(len(uploaded_files), 1)
 
     def test_checkpoint_discovery_preset_isolation(self):
@@ -333,27 +314,26 @@ class TestAuditRemediations(unittest.TestCase):
         import json
 
         with tempfile.TemporaryDirectory() as ckpt_dir:
-            # Create a v5_small_latest.pt and sidecar json with high step
-            small_pt = os.path.join(ckpt_dir, "v5_small_latest.pt")
+            small_st = os.path.join(ckpt_dir, "v5_small_latest.safetensors")
             small_json = os.path.join(ckpt_dir, "v5_small_latest.json")
-            torch.save({"step": 95000}, small_pt)
+            save_jax_safetensors({"w": np.ones((2,), dtype=np.float32)}, (np.array([0]), np.array([1])), small_st, meta={"step": 95000})
             with open(small_json, "w") as f:
                 json.dump({"step": 95000, "loss": 2.1}, f)
 
-            # Query for v5_compact: should NOT pick v5_small_latest.pt!
+            # Query for v5_compact: should NOT pick v5_small_latest.safetensors!
             path, step, loss = discover_latest_checkpoint(ckpt_dir, preset="v5_compact")
             self.assertIsNone(path, "v5_compact discovery should not pick up v5_small checkpoint!")
             self.assertEqual(step, 0)
 
-            # Create a v5_compact_latest.pt
-            compact_pt = os.path.join(ckpt_dir, "v5_compact_latest.pt")
+            # Create a v5_compact_latest.safetensors
+            compact_st = os.path.join(ckpt_dir, "v5_compact_latest.safetensors")
             compact_json = os.path.join(ckpt_dir, "v5_compact_latest.json")
-            torch.save({"step": 1200}, compact_pt)
+            save_jax_safetensors({"w": np.ones((2,), dtype=np.float32)}, (np.array([0]), np.array([1])), compact_st, meta={"step": 1200})
             with open(compact_json, "w") as f:
                 json.dump({"step": 1200, "loss": 3.4}, f)
 
             path, step, loss = discover_latest_checkpoint(ckpt_dir, preset="v5_compact")
-            self.assertEqual(path, compact_pt)
+            self.assertEqual(path, compact_st)
             self.assertEqual(step, 1200)
 
     def test_streamer_clean_stop_no_mock_fallback(self):
@@ -478,7 +458,7 @@ class TestAuditRemediations(unittest.TestCase):
 
             def slow_worker(params_cpu, buffers_cpu, filename, meta_dict, force_cloud=False, opt_state_cpu=None):
                 executed_files.append((filename, meta_dict.get("step") if meta_dict else None))
-                if filename == "step100_latest.pt":
+                if filename == "step100_latest.safetensors":
                     worker_started_event.set()
                     worker_release_event.wait(timeout=5.0)
                 else:
@@ -491,21 +471,21 @@ class TestAuditRemediations(unittest.TestCase):
 
             # 1. Dispatch first job
             t0 = time.time()
-            res1 = mgr.dispatch(dummy_params, dummy_buffers, "step100_latest.pt", meta_dict={"step": 100}, block_if_busy=False)
+            res1 = mgr.dispatch(dummy_params, dummy_buffers, "step100_latest.safetensors", meta_dict={"step": 100}, block_if_busy=False)
             self.assertTrue(res1)
             self.assertTrue(worker_started_event.wait(timeout=2.0))
 
             # 2. Dispatch critical save while worker is busy: must NOT pause/block caller!
             t_crit_start = time.time()
-            res_crit = mgr.dispatch(dummy_params, dummy_buffers, "v5_small_best.pt", meta_dict={"step": 110}, block_if_busy=False)
+            res_crit = mgr.dispatch(dummy_params, dummy_buffers, "v5_small_best.safetensors", meta_dict={"step": 110}, block_if_busy=False)
             t_crit_elapsed = time.time() - t_crit_start
             self.assertTrue(res_crit)
             self.assertLess(t_crit_elapsed, 0.5, "Critical save dispatch must be non-blocking (zero TPU pause)!")
 
             # 3. Dispatch noncritical latest at step 120, then step 140 (should coalesce into step 140)
-            res_lat1 = mgr.dispatch(dummy_params, dummy_buffers, "v5_small_latest.pt", meta_dict={"step": 120}, block_if_busy=False)
+            res_lat1 = mgr.dispatch(dummy_params, dummy_buffers, "v5_small_latest.safetensors", meta_dict={"step": 120}, block_if_busy=False)
             self.assertTrue(res_lat1)
-            res_lat2 = mgr.dispatch(dummy_params, dummy_buffers, "v5_small_latest.pt", meta_dict={"step": 140}, block_if_busy=False)
+            res_lat2 = mgr.dispatch(dummy_params, dummy_buffers, "v5_small_latest.safetensors", meta_dict={"step": 140}, block_if_busy=False)
             self.assertTrue(res_lat2)
 
             # Check that pending latest is step 140
@@ -522,9 +502,9 @@ class TestAuditRemediations(unittest.TestCase):
             # Both critical best and coalesced latest step 140 must have executed
             saved_names = [f[0] for f in executed_files]
             saved_steps = [f[1] for f in executed_files]
-            self.assertIn("v5_small_best.pt", saved_names)
+            self.assertIn("v5_small_best.safetensors", saved_names)
             self.assertIn(110, saved_steps)
-            self.assertIn("v5_small_latest.pt", saved_names)
+            self.assertIn("v5_small_latest.safetensors", saved_names)
             self.assertIn(140, saved_steps)
 
     def test_cloud_sync_accepts_already_completed_status(self):

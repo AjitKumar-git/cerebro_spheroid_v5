@@ -20,9 +20,9 @@ from typing import Dict, Any, Tuple, List
 os.environ["JAX_PLATFORMS"] = "cpu"
 import jax
 import jax.numpy as jnp
+from src.jax.checkpoint import load_raw_checkpoint_dict
 from jax import lax
 import numpy as np
-import torch
 
 from src.jax.v5_model import (
     ModelConfigV5,
@@ -43,7 +43,7 @@ CHECKPOINT_PATH = "checkpoints/v5_small_latest.pt"
 
 def load_checkpoint_and_model():
     print(f"Loading checkpoint: {CHECKPOINT_PATH} (read-only)...")
-    ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=True)
+    ckpt = load_raw_checkpoint_dict(CHECKPOINT_PATH)
     ms = ckpt["model_state"]
     cfg = ModelConfigV5(
         surface_dim=640,
@@ -55,8 +55,8 @@ def load_checkpoint_and_model():
         max_seq_len=4096,
         thinking_cycles=1,
     )
-    # Convert all torch tensors to float32 jax arrays
-    params = {k: jnp.array(v.float().numpy()) for k, v in ms.items() if hasattr(v, "numpy")}
+    # Convert all checkpoint arrays to float32 jax arrays
+    params = {k: jnp.asarray(v, dtype=jnp.float32) for k, v in ms.items() if hasattr(v, "shape")}
     src_idx, dst_idx = generate_small_world_indices(cfg.num_shells, cfg.num_shortcut_tracts)
     buffers = (src_idx, dst_idx)
     return params, cfg, buffers

@@ -2,12 +2,13 @@
 Shared CerebroSpheroid V5 Configuration & Presets
 =================================================
 
-Single source of truth for ModelConfigV5 and PRESETS_V5 imported by both
-PyTorch (src/spheroid_v5.py) and JAX (src/jax/v5_model.py) implementations.
+Single source of truth for ModelConfigV5 and PRESETS_V5 used across
+the JAX runtime (`src/jax/v5_model.py`), checkpointing, and tooling.
 """
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
@@ -28,7 +29,7 @@ LEGACY_V5_CONFIG_ARCHIVE: Dict[str, Any] = {
 
 @dataclass
 class ModelConfigV5:
-    """Architectural hyperparameters for CerebroSpheroid V5.1 (PyTorch & JAX)."""
+    """Architectural hyperparameters for CerebroSpheroid V5.1 (JAX)."""
     vocab_size: int = 32000            # LLaMA Byte-Fallback BPE
     surface_dim: int = 768             # Spheroid boundary dimension (D)
     radial_dim: int = 512              # Radial wave channel depth (D_r)
@@ -39,7 +40,7 @@ class ModelConfigV5:
     sensory_position_steps: int = 2048 # Learned sensory position embedding capacity
     thinking_cycles: int = 4           # Subconscious deliberation steps before emission
     phase_scale: float = 2.0           # Normalized phase clock signal amplitude
-    dropout: float = 0.0               # Regularization dropout (PyTorch)
+    dropout: float = 0.0               # Regularization dropout (reserved)
     use_tied_embeddings: bool = True   # Affine-tied sensory-motor dictionary
     use_swiglu: bool = True            # SwiGLU non-linear gating
     use_shell_tap: bool = True         # Multi-shell efferent tap
@@ -109,7 +110,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
-        "use_sparse_mot": False,
+        "use_sparse_mot": True,
         "use_deliberation_probe": True,
         "use_adaptive_thinking": False,
         "use_energy_regularization": False,
@@ -124,7 +125,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
-        "use_sparse_mot": False,
+        "use_sparse_mot": True,
         "use_deliberation_probe": True,
         "use_adaptive_thinking": False,
         "use_energy_regularization": False,
@@ -139,7 +140,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
-        "use_sparse_mot": False,
+        "use_sparse_mot": True,
         "use_deliberation_probe": True,
         "use_adaptive_thinking": False,
         "use_energy_regularization": False,
@@ -154,7 +155,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
-        "use_sparse_mot": False,
+        "use_sparse_mot": True,
         "use_deliberation_probe": True,
         "use_adaptive_thinking": False,
         "use_energy_regularization": False,
@@ -169,7 +170,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
-        "use_sparse_mot": False,
+        "use_sparse_mot": True,
         "use_deliberation_probe": True,
         "use_adaptive_thinking": False,
         "use_energy_regularization": False,
@@ -184,7 +185,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
-        "use_sparse_mot": False,
+        "use_sparse_mot": True,
         "use_deliberation_probe": True,
         "use_adaptive_thinking": False,
         "use_energy_regularization": False,
@@ -199,7 +200,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
-        "use_sparse_mot": False,
+        "use_sparse_mot": True,
         "use_deliberation_probe": True,
         "use_adaptive_thinking": False,
         "use_energy_regularization": False,
@@ -218,3 +219,101 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "visual_dim": 128,
     },
 }
+
+
+def infer_v5_config_from_state_dict(
+    state_dict: Dict[str, Any],
+    base_config: Optional[ModelConfigV5] = None,
+) -> ModelConfigV5:
+    """Infers exact ModelConfigV5 dimensions and feature flags from any flat JAX/safetensors state dict."""
+    cfg = dataclasses.replace(base_config) if base_config is not None else ModelConfigV5()
+    if not isinstance(state_dict, dict):
+        return cfg
+
+    def _shape(key: str) -> Optional[Tuple[int, ...]]:
+        val = state_dict.get(key)
+        if val is None or not hasattr(val, "shape"):
+            return None
+        return tuple(int(s) for s in val.shape)
+
+    emb_shape = _shape("sensory.embedding.weight") or _shape("sensory_dnn.embedding.weight")
+    if emb_shape and len(emb_shape) == 2:
+        cfg.vocab_size, cfg.surface_dim = emb_shape[0], emb_shape[1]
+
+    pos_shape = _shape("sensory.pos_embed.weight") or _shape("sensory_dnn.pos_embed.weight")
+    if pos_shape and len(pos_shape) >= 1:
+        cfg.sensory_position_steps = pos_shape[0]
+
+    phase_shape = _shape("motor.phase_embed.weight") or _shape("motor_dnn.phase_embed.weight")
+    if phase_shape and len(phase_shape) >= 1:
+        cfg.max_phase_steps = phase_shape[0]
+
+    shell_shape = (
+        _shape("core.shell_w_up")
+        or _shape("core.shell_w1")
+        or _shape("volumetric_core.shell_w_up")
+        or _shape("volumetric_core.shell_w1")
+    )
+    if shell_shape and len(shell_shape) >= 2:
+        cfg.num_shells = shell_shape[0]
+
+    conv_shape = _shape("core.inward_w1") or _shape("volumetric_core.inward_w1")
+    if conv_shape and len(conv_shape) >= 2:
+        cfg.radial_dim = conv_shape[-1] if conv_shape[-2] == cfg.surface_dim else conv_shape[-2]
+        if shell_shape is None:
+            cfg.num_shells = conv_shape[0] + 1
+
+    tract_shape = _shape("core.tract_w1") or _shape("volumetric_core.tract_w1")
+    if tract_shape and len(tract_shape) >= 1:
+        cfg.num_shortcut_tracts = tract_shape[0]
+
+    # Count stacked sensory self-attention layers if present
+    sensory_layer_indices = set()
+    for k in state_dict.keys():
+        if k.startswith("sensory.attn_layers."):
+            parts = k.split(".")
+            if len(parts) > 2 and parts[2].isdigit():
+                sensory_layer_indices.add(int(parts[2]))
+    if sensory_layer_indices:
+        cfg.num_sensory_layers = max(sensory_layer_indices) + 1
+        cfg.use_sensory_self_attn = True
+    elif any(k.startswith("sensory.self_attn_") for k in state_dict.keys()):
+        cfg.num_sensory_layers = 1
+        cfg.use_sensory_self_attn = True
+
+    cfg.use_tied_embeddings = not (
+        "motor.vocab_head.weight" in state_dict or "motor_dnn.vocab_head.weight" in state_dict
+    )
+    cfg.use_swiglu = any(k.endswith("shell_w_up") or k.endswith("shell_w_gate") for k in state_dict.keys())
+    cfg.use_shell_tap = any("shell_score" in k for k in state_dict.keys())
+    cfg.use_plan = any("plan_w" in k or "plan_gate" in k for k in state_dict.keys())
+    cfg.use_deliberation_probe = any("delib_probe" in k for k in state_dict.keys())
+    cfg.use_laminar_transport = any("laminar_" in k for k in state_dict.keys())
+    if any("tract_router" in k for k in state_dict.keys()):
+        cfg.use_sparse_mot = True
+    cfg.use_adaptive_thinking = any("halt_proj" in k or "halt_gate" in k for k in state_dict.keys())
+    cfg.use_bidirectional_tracts = any("rev_tract_" in k or "outward_tract_" in k for k in state_dict.keys())
+    return cfg
+
+
+def infer_v5_config_from_checkpoint(
+    ckpt: Dict[str, Any],
+    default_preset: str = "v5_small",
+) -> ModelConfigV5:
+    """Infers ModelConfigV5 from a checkpoint dictionary (config metadata + state tensors)."""
+    base = ModelConfigV5(**PRESETS_V5[default_preset]) if default_preset in PRESETS_V5 else ModelConfigV5()
+    if not isinstance(ckpt, dict):
+        return base
+    cfg_raw = ckpt.get("config")
+    if isinstance(cfg_raw, ModelConfigV5):
+        base = dataclasses.replace(cfg_raw)
+    elif isinstance(cfg_raw, dict):
+        valid = {f.name for f in dataclasses.fields(ModelConfigV5)}
+        filtered = {k: v for k, v in cfg_raw.items() if k in valid}
+        if filtered:
+            base = dataclasses.replace(base, **filtered)
+    state = ckpt.get("model_state") or ckpt.get("model_state_dict") or ckpt.get("state_dict") or ckpt
+    if isinstance(state, dict):
+        return infer_v5_config_from_state_dict(state, base_config=base)
+    return base
+

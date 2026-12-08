@@ -11,7 +11,6 @@ import sys
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-import torch
 from src.graded_curriculum import (
     CurriculumPhase,
     CurriculumScheduleConfig,
@@ -106,11 +105,9 @@ def test_streaming_batch_generation():
         search_dirs=[],
     )
 
-    device = torch.device("cpu")
-
     # Test sampling across each phase
     for test_step in [1_000, 100_000, 600_000, 950_000]:
-        inp, tgt, act, vis, ph = streamer.get_batch(step=test_step, device=device)
+        inp, tgt, act, vis, ph = streamer.get_batch(step=test_step)
         assert inp.shape == (2, 64), f"Expected (2, 64), got {inp.shape}"
         assert tgt.shape == (2, 64), f"Expected (2, 64), got {tgt.shape}"
         assert act.shape == (2,), f"Expected (2,), got {act.shape}"
@@ -138,18 +135,16 @@ def test_elastic_window_batching():
         search_dirs=[],
     )
 
-    device = torch.device("cpu")
     prompts, targets, feedback, act, vis, ph, b_name = streamer.get_elastic_batch(
         step=5000,
-        device=device,
         batch_size=2,
         total_window=512,
         tail_probability=0.25,
     )
 
-    assert prompts.dim() == 2 and prompts.shape[0] == 2
-    assert targets.dim() == 2 and targets.shape[0] == 2
-    assert feedback.dim() == 2 and feedback.shape == targets.shape
+    assert prompts.ndim == 2 and prompts.shape[0] == 2
+    assert targets.ndim == 2 and targets.shape[0] == 2
+    assert feedback.ndim == 2 and feedback.shape == targets.shape
     assert act.shape == (2,)
     print(f"✓ Elastic window batching passed: bucket={b_name}, prompts={prompts.shape}, targets={targets.shape}")
 

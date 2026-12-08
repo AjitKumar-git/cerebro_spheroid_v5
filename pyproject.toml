@@ -11,7 +11,7 @@ authors = [
     { name = "Ajit Kumar", email = "meajitsheoran@gmail.com" }
 ]
 keywords = [
-    "deep-learning", "jax", "pytorch", "tpu", "gpu", "autotune", "vram", "throughput", "pareto"
+    "deep-learning", "jax", "tpu", "gpu", "autotune", "vram", "throughput", "pareto"
 ]
 dependencies = [
     "typing-extensions>=4.0.0; python_version<'3.10'",
@@ -24,9 +24,6 @@ dependencies = [
 jax = [
     "jax>=0.4.20",
     "jaxlib>=0.4.20",
-]
-torch = [
-    "torch>=2.0.0",
 ]
 dev = [
     "pytest>=8.0.0",

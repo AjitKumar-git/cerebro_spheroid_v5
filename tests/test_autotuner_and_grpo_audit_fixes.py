@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Regression test suite for Autotuner & GRPO audit fixes.
-Runs cleanly in pure-Python environments without requiring PyTorch/JAX.
+Runs cleanly in pure-Python environments without requiring JAX.
 """
 
 from __future__ import annotations
@@ -25,18 +25,16 @@ from src.tools.unified_tool_dispatcher import UnifiedToolDispatcher
 
 class TestAutotunerAuditFixes(unittest.TestCase):
 
-    def test_pytorch_adapter_source_status_pass_and_no_undefined_vars(self):
-        """Verifies benchmark_v5_pytorch_model returns PASS and defines split_by/shell_splits before try."""
+    def test_v5_adapter_is_pure_jax_and_returns_pass(self):
+        """Verifies autotune/adapters/v5.py has removed benchmark_v5_pytorch_model and returns PASS."""
         path = os.path.join(os.path.dirname(__file__), "..", "autotune", "adapters", "v5.py")
         with open(path, "r", encoding="utf-8") as f:
             src = f.read()
         tree = ast.parse(src)
-        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "benchmark_v5_pytorch_model")
-        fn_src = ast.get_source_segment(src, fn)
-        self.assertIn('"status": "PASS"', fn_src)
-        self.assertNotIn('"status": "OK"', fn_src)
-        self.assertIn("eff_split_by =", fn_src)
-        self.assertIn("shell_splits = 1", fn_src)
+        fn_names = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+        self.assertNotIn("benchmark_v5_pytorch_model", fn_names)
+        self.assertIn("benchmark_v5_model", fn_names)
+        self.assertIn('"status": "PASS"', src)
 
     def test_bisection_probes_lower_bracket_for_steps_per_sec(self):
         """Non-monotonic objectives (steps_per_sec) must probe below median anchor when anchor passes."""
@@ -479,6 +477,38 @@ class TestGRPOAuditFixes(unittest.TestCase):
         self.assertIn("memory_mode=opt_mem_mode", trainer_src)
         self.assertIn('jax.devices("cpu")', trainer_src)
 
+    def test_v51_core_coupling_speed_optimizations(self):
+        """Verify sparse MoT defaults, removal of redundant sync-cascade radial pass, and no nested remat."""
+        from src.v5_config import PRESETS_V5, ModelConfigV5, infer_v5_config_from_state_dict
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for preset_name in ("v5_micro", "v5_small", "tpu_v5e_1", "tpu_v6e_1", "tpu_v6e", "v5_compact", "v5_base"):
+            self.assertTrue(PRESETS_V5[preset_name]["use_sparse_mot"], f"{preset_name} should enable use_sparse_mot")
+
+        inferred = infer_v5_config_from_state_dict({"core.shortcut_gate": None}, base_config=ModelConfigV5())
+        self.assertTrue(inferred.use_sparse_mot)
+
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            v5_src = f.read()
+
+        # 1. sync_inward_cascade branch must go straight from h_rad to _apply_shortcut_tracts (no redundant w_radial_in/out)
+        sync_start = v5_src.index('if getattr(config, "use_sync_inward_cascade", False)')
+        seq_start = v5_src.index('if getattr(config, "use_sequential_cascade", False):')
+        sync_block = v5_src[sync_start:seq_start]
+        self.assertNotIn('core.w_radial_in', sync_block)
+        self.assertNotIn('core.w_radial_out', sync_block)
+        self.assertIn('_apply_shortcut_tracts(work, h_rad', sync_block)
+
+        # 2. Outer checkpointed _couple_step must pass use_remat=False into deliberate_step (no nested double-remat)
+        self.assertIn(
+            'st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh, use_remat=False)',
+            v5_src,
+        )
+        self.assertIn(
+            'max_local_bt = 512 if num_shells >= 32 else (1024 if num_shells >= 16 else 2048)',
+            v5_src,
+        )
+
     def test_spheroid_compact_and_exact_optimizer_memory_modes(self):
         """Verify Option 2 ('compact' default) and Option 1 ('exact' backup) optimizer memory shrinkage."""
         import struct
@@ -629,31 +659,9 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn('"--opt_memory_mode"', sft_src)
         self.assertIn('memory_mode=getattr(args, "opt_memory_mode", "compact")', sft_src)
 
-    def test_fixed_scripts_have_zero_undefined_name_regressions(self):
-        """Verifies previously broken scripts no longer reference undefined names (asdict, st_dtype, vocab_size)."""
+    def test_recent_jax_sft_and_grpo_fixes(self):
+        """Verifies right-padding, -100 target masking, think-tag preservation, and opt_memory_mode in JAX SFT & GRPO."""
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with open(os.path.join(repo_root, "scripts", "audit_agi_emergence.py"), "r", encoding="utf-8") as f:
-            src1 = f.read()
-        self.assertIn("from dataclasses import asdict", src1)
-
-        with open(os.path.join(repo_root, "scripts", "export_jax_to_pytorch.py"), "r", encoding="utf-8") as f:
-            src2 = f.read()
-        self.assertNotIn("st_dtype", src2)
-
-        with open(os.path.join(repo_root, "scripts", "train_v5_compact_growth_sft.py"), "r", encoding="utf-8") as f:
-            src3 = f.read()
-        self.assertIn("vocab_size: Optional[int] = None", src3)
-
-    def test_recent_jax_local_sft_grpo_and_bf16_loader_fixes(self):
-        """Verifies right-padding, -100 target masking, think-tag preservation, and shared bf16 loader."""
-        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        with open(os.path.join(repo_root, "scripts", "train_v5_micro_local_sft.py"), "r", encoding="utf-8") as f:
-            local_sft = f.read()
-        self.assertIn("torch.full((len(batch), max_t), -100", local_sft)
-        self.assertIn("p_ten[i, :len(p)]", local_sft)
-        self.assertNotIn("p_ten[i, -len(p):]", local_sft)
-        self.assertIn('"config": asdict(cfg)', local_sft)
-
         with open(os.path.join(repo_root, "scripts", "train_v5_micro_sft_jax.py"), "r", encoding="utf-8") as f:
             jax_sft = f.read()
         self.assertIn("p_arr[i, :len(p)]", jax_sft)
@@ -672,11 +680,6 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         with open(os.path.join(repo_root, "src", "jax", "grpo_knowledge.py"), "r", encoding="utf-8") as f:
             grpo_k = f.read()
         self.assertIn("((completion_ids != pad_id) & (completion_ids >= 0))", grpo_k)
-
-        with open(os.path.join(repo_root, "src", "pytorch", "spheroid_v5.py"), "r", encoding="utf-8") as f:
-            pt_src = f.read()
-        self.assertIn("def _to_torch_tensor(val: Any)", pt_src)
-        self.assertIn("src_tensor = _to_torch_tensor(src_val)", pt_src)
 
 
 if __name__ == "__main__":

@@ -27,38 +27,21 @@ from src.kv_bank_store import MasterKVBankStore, VALID_BANK_KINDS, VALID_WIRE_DT
 
 
 def _load_runtime_and_encoder(
-    backend: str,
     checkpoint_path: str,
     tokenizer_dir: Optional[str],
     preset: str = "v5_small",
-) -> Tuple[Any, Any, Optional[Any], Optional[Any], Optional[Any]]:
-    """Loads tokenizer, SensoryEncoderAdapter, and PyTorch model or JAX params."""
+) -> Tuple[Any, Any, Any, Any]:
+    """Loads tokenizer, SensoryEncoderAdapter, and JAX params."""
     from transformers import AutoTokenizer
     from src.sensory_memory_retriever import SensoryEncoderAdapter
+    from src.jax.checkpoint import load_jax_checkpoint
 
     tok_src = tokenizer_dir or str(REPO_ROOT / "data" / "tokenizer")
     tokenizer = AutoTokenizer.from_pretrained(tok_src, local_files_only=Path(tok_src).exists())
 
-    if backend == "torch":
-        import torch
-        from src.pytorch.spheroid_v5 import CerebroSpheroidV5, infer_v5_config_from_checkpoint
-
-        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-        cfg = infer_v5_config_from_checkpoint(ckpt, default_preset=preset)
-        model = CerebroSpheroidV5(cfg)
-        state = ckpt.get("model_state_dict", ckpt.get("state_dict", ckpt))
-        model.load_state_dict(state, strict=False)
-        model.eval()
-        encoder = SensoryEncoderAdapter.from_torch(model)
-        return tokenizer, encoder, model, None, cfg
-
-    from src.jax.checkpoint import load_jax_checkpoint
-    from src.v5_config import ModelConfigV5, PRESETS_V5
-
-    cfg = ModelConfigV5(**PRESETS_V5[preset])
-    params, _, _ = load_jax_checkpoint(checkpoint_path, config=cfg)
+    params, _, cfg, _ = load_jax_checkpoint(checkpoint_path, default_preset=preset)
     encoder = SensoryEncoderAdapter.from_jax(params, cfg)
-    return tokenizer, encoder, None, params, cfg
+    return tokenizer, encoder, params, cfg
 
 
 def cmd_list(args: argparse.Namespace) -> None:
@@ -124,8 +107,7 @@ def cmd_pack_text(args: argparse.Namespace) -> None:
     if not raw_text.strip():
         raise ValueError("Provide either --input-file or --text with non-empty content.")
 
-    tokenizer, encoder, torch_model, jax_params, cfg = _load_runtime_and_encoder(
-        backend=args.backend,
+    tokenizer, encoder, jax_params, cfg = _load_runtime_and_encoder(
         checkpoint_path=args.checkpoint,
         tokenizer_dir=args.tokenizer_dir,
         preset=args.preset,
@@ -138,7 +120,6 @@ def cmd_pack_text(args: argparse.Namespace) -> None:
             domain=args.domain,
             tokenizer=tokenizer,
             encoder=encoder,
-            torch_model=torch_model,
             jax_params=jax_params,
             config=cfg,
             max_tokens=args.max_tokens,
@@ -153,8 +134,7 @@ def cmd_pack_text(args: argparse.Namespace) -> None:
 
 
 def cmd_repack(args: argparse.Namespace) -> None:
-    tokenizer, encoder, torch_model, jax_params, cfg = _load_runtime_and_encoder(
-        backend=args.backend,
+    tokenizer, encoder, jax_params, cfg = _load_runtime_and_encoder(
         checkpoint_path=args.checkpoint,
         tokenizer_dir=args.tokenizer_dir,
         preset=args.preset,
@@ -163,7 +143,6 @@ def cmd_repack(args: argparse.Namespace) -> None:
         stats = store.repack_for_checkpoint(
             tokenizer=tokenizer,
             encoder=encoder,
-            torch_model=torch_model,
             jax_params=jax_params,
             config=cfg,
             max_tokens=args.max_tokens,
@@ -212,7 +191,6 @@ def main() -> None:
     p_pack.add_argument("--domain", type=str, default="general")
     p_pack.add_argument("--input-file", type=str, default=None)
     p_pack.add_argument("--text", type=str, default=None)
-    p_pack.add_argument("--backend", choices=("torch", "jax"), default="torch")
     p_pack.add_argument("--checkpoint", required=True)
     p_pack.add_argument("--tokenizer-dir", type=str, default=None)
     p_pack.add_argument("--preset", type=str, default="v5_small")
@@ -222,7 +200,6 @@ def main() -> None:
     p_pack.set_defaults(func=cmd_pack_text)
 
     p_repack = sub.add_parser("repack", help="Re-pack stale banks from stored raw_text for a new checkpoint")
-    p_repack.add_argument("--backend", choices=("torch", "jax"), default="torch")
     p_repack.add_argument("--checkpoint", required=True)
     p_repack.add_argument("--tokenizer-dir", type=str, default=None)
     p_repack.add_argument("--preset", type=str, default="v5_small")

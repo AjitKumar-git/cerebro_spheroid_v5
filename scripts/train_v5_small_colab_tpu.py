@@ -54,7 +54,6 @@ WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if WORKSPACE_ROOT not in sys.path:
     sys.path.insert(0, WORKSPACE_ROOT)
 
-# Preempt PyTorch from grabbing TPU before JAX
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -65,13 +64,6 @@ except Exception:
     pass
 
 os.environ.setdefault("PJRT_DEVICE", "TPU")
-os.environ.setdefault("TORCH_XLA_DISABLE_DISTRIBUTED", "1")
-
-try:
-    import torch
-    HAS_TORCH = True
-except ImportError:
-    HAS_TORCH = False
 
 from src.jax.v5_model import (
     ModelConfigV5,
@@ -87,8 +79,9 @@ from src.jax.spheroid_optimizer import (
     replicate_for_pmap,
 )
 from src.jax.checkpoint import (
-    save_jax_to_torch_pt,
-    load_torch_pt_to_jax,
+    save_jax_safetensors,
+    save_jax_cloud_bundle,
+    load_jax_checkpoint,
     discover_latest_checkpoint,
 )
 from src.cloud_sync import (
@@ -404,28 +397,26 @@ def main(args=None):
 
     # Resume check if explicitly requested
     if args.resume:
-        latest_pt = discover_latest_checkpoint(primary_ckpt_dir)
-        if not latest_pt and args.cloud_sync:
-            # Check bioflo.in and pull latest.pt if available
+        latest_ckpt = discover_latest_checkpoint(primary_ckpt_dir)
+        if not latest_ckpt and args.cloud_sync:
+            # Check bioflo.in and pull latest bundle if available
             print(f"🌐 [cloud_sync] Checking bioflo.in for remote v5_small checkpoint...")
             try:
                 manifest_resp = check_remote_manifest("v5_small", url=args.cloud_url, token=args.cloud_token)
                 if manifest_resp.get("has_latest", False):
-                    remote_dest = os.path.join(primary_ckpt_dir, "v5_small_scratch_latest.pt")
+                    remote_dest = os.path.join(primary_ckpt_dir, "v5_small_scratch_latest.safetensors.zip")
                     if pull_checkpoint(remote_dest, target_type="latest", model="v5_small", url=args.cloud_url, token=args.cloud_token):
-                        latest_pt = remote_dest
+                        latest_ckpt = remote_dest
             except Exception as e_pull:
                 print(f"⚠️ [cloud_sync] Could not pull from bioflo.in: {e_pull}")
 
-        if latest_pt and os.path.exists(latest_pt):
-            print(f"🔄 Resuming from checkpoint: {latest_pt}")
-            params, buffers, meta = load_torch_pt_to_jax(latest_pt, config, target_dtype=target_dtype)
+        if latest_ckpt and os.path.exists(latest_ckpt):
+            print(f"🔄 Resuming from checkpoint: {latest_ckpt}")
+            params, buffers, _, meta = load_jax_checkpoint(latest_ckpt, config, target_dtype=target_dtype)
             step = meta.get("step", 0)
             best_eval_loss = meta.get("eval_loss", float("inf"))
             from src.jax.checkpoint import restore_spheroid_opt_state
-            opt_pt = latest_pt.replace(".pt", "_opt.pt")
-            opt_src = opt_pt if os.path.exists(opt_pt) else latest_pt
-            opt_state = restore_spheroid_opt_state(opt_src, params)
+            opt_state = restore_spheroid_opt_state(latest_ckpt, params)
             print(f"✓ Resumed at Step {step:,} (Best Eval Loss: {best_eval_loss:.4f})")
         else:
             print(f"ℹ️  No checkpoint found locally or on bioflo.in. Starting clean from Step 0.")
@@ -688,22 +679,19 @@ def main(args=None):
                 "timestamp": time.time(),
             }
 
-            # 1. Save local latest checkpoint (bare BF16 weights for upload per Directive #5)
-            save_path = os.path.join(primary_ckpt_dir, "v5_small_scratch_latest.pt")
-            save_jax_to_torch_pt(active_params, buffers, save_path, meta=meta, opt_state=None)
-            json_path = save_path.replace(".pt", ".json")
-            with open(json_path, "w") as f:
-                json.dump(meta, f, indent=2)
+            # 1. Save local safetensors + companion .opt.safetensors + compressed BF16 cloud bundle
+            save_path = os.path.join(primary_ckpt_dir, "v5_small_scratch_latest.safetensors")
+            save_jax_safetensors(active_params, buffers, save_path, meta=meta, opt_state=active_opt_state)
+            json_path = save_path.replace(".safetensors", ".json")
 
-            # Save local optimizer state separately on scratch disk for seamless node resumption
-            opt_save_path = os.path.join(primary_ckpt_dir, "v5_small_scratch_latest_opt.pt")
-            save_jax_to_torch_pt(active_params, buffers, opt_save_path, meta=meta, opt_state=active_opt_state)
+            cloud_bundle_path = os.path.join(primary_ckpt_dir, "v5_small_scratch_latest.safetensors.zip")
+            save_jax_cloud_bundle(active_params, buffers, cloud_bundle_path, meta=meta)
 
             # 2. Async Cloud Upload to bioflo.in
             if args.cloud_sync:
                 try:
                     push_checkpoint_async(
-                        save_path,
+                        cloud_bundle_path,
                         step=step,
                         loss=loss_scalar,
                         target_type="latest",
@@ -711,20 +699,23 @@ def main(args=None):
                         url=args.cloud_url,
                         token=args.cloud_token,
                     )
-                    print(f"☁️ [cloud_sync] Uploaded latest.pt to bioflo.in (Step {step:,})")
+                    print(f"☁️ [cloud_sync] Uploaded latest bundle to bioflo.in (Step {step:,})")
                 except Exception as e_cloud:
                     print(f"⚠️ [cloud_sync] Upload notice: {e_cloud}")
 
             # 3. Check if Best Eval Loss
             if loss_scalar < best_eval_loss:
                 best_eval_loss = loss_scalar
-                best_path = os.path.join(primary_ckpt_dir, "v5_small_scratch_best.pt")
+                best_path = os.path.join(primary_ckpt_dir, "v5_small_scratch_best.safetensors")
+                best_bundle = os.path.join(primary_ckpt_dir, "v5_small_scratch_best.safetensors.zip")
                 shutil.copy2(save_path, best_path)
-                shutil.copy2(json_path, best_path.replace(".pt", ".json"))
+                shutil.copy2(cloud_bundle_path, best_bundle)
+                if os.path.exists(json_path):
+                    shutil.copy2(json_path, best_path.replace(".safetensors", ".json"))
                 if args.cloud_sync:
                     try:
                         push_checkpoint_async(
-                            best_path,
+                            best_bundle,
                             step=step,
                             loss=loss_scalar,
                             target_type="best",
@@ -732,15 +723,16 @@ def main(args=None):
                             url=args.cloud_url,
                             token=args.cloud_token,
                         )
-                        print(f"🏆 [cloud_sync] Uploaded new best.pt to bioflo.in (Loss: {loss_scalar:.4f})")
+                        print(f"🏆 [cloud_sync] Uploaded new best bundle to bioflo.in (Loss: {loss_scalar:.4f})")
                     except Exception:
                         pass
 
             # 4. Save Milestone Archive
             if step % args.milestone_every == 0:
-                milestone_path = os.path.join(primary_ckpt_dir, f"v5_small_scratch_step_{step:07d}.pt")
+                milestone_path = os.path.join(primary_ckpt_dir, f"v5_small_scratch_step_{step:07d}.safetensors")
                 shutil.copy2(save_path, milestone_path)
-                shutil.copy2(json_path, milestone_path.replace(".pt", ".json"))
+                if os.path.exists(json_path):
+                    shutil.copy2(json_path, milestone_path.replace(".safetensors", ".json"))
                 print(f"📦 [Milestone] Saved permanent archive: {milestone_path}")
 
             print(f"💾 [Checkpoint] Saved Step {step:,} (Loss: {loss_scalar:.4f}) -> {save_path}")

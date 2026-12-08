@@ -104,22 +104,6 @@ def test_normalize_3tier_response_gsm8k_derivation():
     assert "Answer: 5" in norm_gsm
 
 
-def test_suppress_premature_act_penalty():
-    import torch
-    from src.spheroid_v5 import CerebroSpheroidV5, ModelConfigV5
-
-    cfg = ModelConfigV5(vocab_size=1000, surface_dim=64, radial_dim=32, num_shells=4, num_shortcut_tracts=4, num_heads=2, tool_token_id=33)
-    model = CerebroSpheroidV5(cfg)
-    
-    prompts = torch.tensor([[10, 20, 30]])
-    targets = torch.tensor([[40, 50, 60]]) # No tool (33) in target
-    
-    loss_standard, _ = model(prompts=prompts, targets=targets, suppress_premature_act=False)
-    loss_penalized, _ = model(prompts=prompts, targets=targets, suppress_premature_act=True, act_penalty_weight=1.0)
-    
-    assert loss_penalized >= loss_standard
-
-
 def test_tokenizer_tool_delimiters_are_atomic_tokens():
     """Verifies that <tool_call> and <tool_response> are registered as atomic single tokens."""
     from src.corpus import build_tokenizer, get_special_token_ids
@@ -150,59 +134,3 @@ def test_tokenizer_tool_delimiters_are_atomic_tokens():
         enc = tok.encode(tag, add_special_tokens=False)
         assert enc == [expected_id], f"{tag} expected [{expected_id}], but got {enc}"
         assert tok.decode([expected_id]) == tag
-
-
-def test_collate_cerebro_v5_batch_target_padding_minus_100():
-    """Verifies that collate_cerebro_v5_batch strictly pads targets with -100 (never 0 / <unk>)."""
-    import torch
-    from src.v5_dataset_loader import collate_cerebro_v5_batch
-
-    batch = [
-        {
-            "prompt_ids": torch.tensor([10, 11]),
-            "target_ids": torch.tensor([20, 21, 22, 23]),
-            "weights": torch.tensor([1.0, 1.0, 1.0, 1.0]),
-            "thinking_level": 1,
-        },
-        {
-            "prompt_ids": torch.tensor([10, 11, 12, 13]),
-            "target_ids": torch.tensor([20, 21]),
-            "weights": torch.tensor([1.0, 1.0]),
-            "thinking_level": 0,
-        },
-    ]
-
-    collated = collate_cerebro_v5_batch(batch)
-    targets = collated["targets"]
-
-    assert targets.shape == (2, 4)
-    # Sample 0 has all 4 target tokens
-    assert targets[0].tolist() == [20, 21, 22, 23]
-    # Sample 1 has 2 target tokens and 2 padded positions
-    assert targets[1, :2].tolist() == [20, 21]
-    assert targets[1, 2:].tolist() == [-100, -100], "Target padding MUST be -100 to avoid training on <unk> (0)!"
-
-
-def test_cross_entropy_ignores_minus_100_padding():
-    """Verifies that F.cross_entropy with ignore_index=-100 ignores all -100 padding."""
-    import torch
-    import torch.nn.functional as F
-
-    logits = torch.randn(2, 6, 100)
-    # Both samples have identical first 3 tokens
-    targets = torch.tensor([
-        [15, 25, 35, -100, -100, -100],
-        [15, 25, 35, -100, -100, -100],
-    ])
-
-    loss1 = F.cross_entropy(logits.view(-1, 100), targets.view(-1), ignore_index=-100)
-
-    # If targets had 0 (<unk>), loss would be totally different and wrong
-    targets_with_zeros = torch.tensor([
-        [15, 25, 35, 0, 0, 0],
-        [15, 25, 35, 0, 0, 0],
-    ])
-    loss_zeros = F.cross_entropy(logits.view(-1, 100), targets_with_zeros.view(-1), ignore_index=-100)
-
-    assert not torch.isclose(loss1, loss_zeros), "Padding with 0 (<unk>) pollutes loss vs ignoring -100!"
-

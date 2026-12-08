@@ -2,7 +2,7 @@
 CerebroSpheroid V5: JAX-Native Safetensors Checkpointing & Compressed Cloud Sync Suite.
 
 Features:
-1. Pure JAX-Native Safetensors Format (.safetensors) — ZERO PyTorch dependency required:
+1. Pure JAX-Native Safetensors Format (.safetensors):
    - Atomic single-file weight + buffer checkpoints with embedded JSON `__metadata__`.
    - Separate companion `.opt.safetensors` for float32 SCMER/Spheroid optimizer state so
      weight checkpoints stay compact and immediately usable for inference & HF export.
@@ -11,14 +11,9 @@ Features:
 2. Minimal-Size Cloud Sync Bundles (.safetensors.zip):
    - Bare BF16 weights + compact int16 tract indices + lossless BF16 byte-plane shuffle
      (high exponent bytes grouped separately from low mantissa bytes) + ZIP_DEFLATED.
-   - Cuts cloud upload sizes by ~30-35% vs raw BF16 .pt (~85% vs full checkpoints),
-     passes strict ZIP_CHECKCONS validation on bioflo.in with zero PyTorch needed.
-3. Seamless Backward Compatibility & PyTorch Export:
-   - Transparently loads native `.safetensors`, compressed `.safetensors.zip` cloud bundles,
-     and legacy PyTorch `.pt` checkpoints (when `torch` is available).
-   - Preserves `adapt_jax_to_torch_state_dict` and `save_jax_to_torch_pt` for on-demand
-     PyTorch compatibility/inference export.
-4. Asynchronous Background Checkpoint Manager (AsyncCheckpointManager):
+   - Cuts cloud upload sizes by ~30-35% vs raw BF16 (~85% vs full checkpoints),
+     passes strict ZIP_CHECKCONS validation on bioflo.in.
+3. Asynchronous Background Checkpoint Manager (AsyncCheckpointManager):
    - Zero-stall CPU thread pool for disk serialization and compressed cloud uploads.
 """
 
@@ -62,15 +57,6 @@ except Exception:
     jax = None
     jnp = None
     HAS_JAX = False
-
-try:
-    import torch
-    HAS_TORCH = True
-    _TORCH_ERR = None
-except (ImportError, SystemError, Exception) as e:
-    torch = None
-    HAS_TORCH = False
-    _TORCH_ERR = str(e)
 
 try:
     from src.cortical_expansion import apply_net2net_cortical_init, generate_expanded_tract_wiring
@@ -214,14 +200,9 @@ def _tensor_to_safetensors_bytes(
     force_bf16: bool = False,
     compact_int: bool = False,
 ) -> Tuple[str, List[int], bytes]:
-    """Converts a JAX/NumPy/PyTorch tensor to (safetensors_dtype, shape, raw_le_bytes)."""
+    """Converts a JAX/NumPy array to (safetensors_dtype, shape, raw_le_bytes)."""
     if HAS_JAX and hasattr(arr, "addressable_shards"):
         arr = jax.device_get(arr)
-    if HAS_TORCH and isinstance(arr, torch.Tensor):
-        if arr.dtype == torch.bfloat16:
-            u16 = arr.detach().cpu().view(torch.uint16).numpy()
-            return "BF16", list(arr.shape), np.ascontiguousarray(u16, dtype="<u2").tobytes()
-        arr = arr.detach().cpu().numpy()
 
     dtype_name = str(getattr(arr, "dtype", ""))
     if dtype_name == "bfloat16":
@@ -694,20 +675,10 @@ def load_raw_checkpoint_dict(ckpt_path: str) -> Dict[str, Any]:
                 pass
         return ckpt
 
-    # 3. Legacy PyTorch .pt checkpoint fallback
-    ckpt = safe_torch_load(ckpt_path, map_location="cpu", weights_only=True)
-    ckpt["_checkpoint_format"] = "legacy_pt"
-    json_path = _sidecar_json_path(ckpt_path)
-    if os.path.exists(json_path):
-        try:
-            with open(json_path, "r", encoding="utf-8") as jf:
-                side = json.load(jf)
-                if isinstance(side, dict):
-                    for sk, sv in side.items():
-                        ckpt.setdefault(sk, sv)
-        except Exception:
-            pass
-    return ckpt
+    raise ValueError(
+        f"Unsupported checkpoint format at {ckpt_path!r}. "
+        "Expected native `.safetensors` or compressed `.safetensors.zip` archive."
+    )
 
 
 def infer_v5_config_from_checkpoint(
@@ -925,146 +896,6 @@ def canonicalize_pt_zip(file_path: str) -> bool:
     return False
 
 
-def _safe_torch_tensor(arr, dtype=None):
-    """Safely converts an array (including ml_dtypes.bfloat16 from TPU/JAX) into a torch.Tensor."""
-    if not HAS_TORCH:
-        raise RuntimeError(
-            f"PyTorch is required for .pt checkpoint conversion: {_TORCH_ERR}.\n"
-            "Use native .safetensors checkpoints for zero-PyTorch JAX operation."
-        )
-    if isinstance(arr, torch.Tensor):
-        if dtype is not None and arr.is_floating_point():
-            return arr.to(dtype)
-        return arr
-    if hasattr(arr, "dtype") and str(arr.dtype) == "bfloat16":
-        np_f32 = np.array(arr, dtype=np.float32)
-        t = torch.from_numpy(np_f32).to(torch.bfloat16)
-        if dtype is not None and dtype != torch.bfloat16 and t.is_floating_point():
-            return t.to(dtype)
-        return t
-    np_arr = np.array(arr)
-    t = torch.from_numpy(np_arr)
-    if dtype is not None and t.is_floating_point():
-        return t.to(dtype)
-    return t
-
-
-def safe_torch_load(
-    ckpt_path_or_file: Any,
-    map_location: str = "cpu",
-    weights_only: bool = True,
-) -> Dict[str, Any]:
-    """Safely loads a legacy PyTorch `.pt` checkpoint with tensor-only loading (weights_only=True)."""
-    if not HAS_TORCH:
-        raise RuntimeError(
-            f"PyTorch is required to load legacy .pt checkpoint: {_TORCH_ERR}. "
-            "Convert checkpoints to native .safetensors for zero-PyTorch loading."
-        )
-    if isinstance(ckpt_path_or_file, str) and not os.path.exists(ckpt_path_or_file):
-        raise FileNotFoundError(f"Checkpoint not found at: {ckpt_path_or_file}")
-
-    try:
-        if weights_only and hasattr(torch.serialization, "safe_globals"):
-            safe_classes = []
-            try:
-                from src.spheroid_v5 import ModelConfigV5 as PTModelConfigV5
-                safe_classes.append(PTModelConfigV5)
-            except Exception:
-                pass
-            try:
-                from src.jax.v5_model import ModelConfigV5 as JXModelConfigV5
-                safe_classes.append(JXModelConfigV5)
-            except Exception:
-                pass
-            if safe_classes:
-                with torch.serialization.safe_globals(safe_classes):
-                    ckpt = torch.load(ckpt_path_or_file, map_location=map_location, weights_only=weights_only)
-            else:
-                ckpt = torch.load(ckpt_path_or_file, map_location=map_location, weights_only=weights_only)
-        else:
-            ckpt = torch.load(ckpt_path_or_file, map_location=map_location, weights_only=weights_only)
-    except Exception as e:
-        raise ValueError(f"Safe tensor-only checkpoint loading failed for {ckpt_path_or_file}: {e}") from e
-
-    if not isinstance(ckpt, dict):
-        raise ValueError(
-            f"Invalid checkpoint format in {ckpt_path_or_file}: expected dictionary, got {type(ckpt).__name__}"
-        )
-
-    return ckpt
-
-
-def save_jax_to_torch_pt(
-    params: Dict[str, Any],
-    buffers: Tuple[Any, Any],
-    save_path: str,
-    meta: Optional[dict] = None,
-    opt_state: Optional[Dict[str, Any]] = None,
-    bare_bf16: bool = False,
-) -> None:
-    """On-demand compatibility exporter: saves JAX PyTree into legacy PyTorch `.pt` format."""
-    if not HAS_TORCH:
-        raise RuntimeError(f"PyTorch is required to export .pt checkpoints: {_TORCH_ERR}.")
-    os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
-    target_float_dtype = torch.bfloat16 if bare_bf16 else None
-
-    torch_state: Dict[str, Any] = {}
-    for k, v in params.items():
-        torch_state[k] = _safe_torch_tensor(v, dtype=target_float_dtype)
-
-    torch_state["core.src_indices"] = _safe_torch_tensor(buffers[0])
-    torch_state["core.dst_indices"] = _safe_torch_tensor(buffers[1])
-
-    checkpoint = {
-        "model_state": torch_state,
-        "step": meta.get("step", 0) if meta else 0,
-        "loss": meta.get("loss", 0.0) if meta else 0.0,
-        "eval_loss": meta.get("eval_loss", 0.0) if meta else 0.0,
-        "timestamp": time.time(),
-    }
-    if meta:
-        if bare_bf16:
-            for mk in ["model", "sync_model", "preset", "best_eval_loss"]:
-                if mk in meta:
-                    checkpoint[mk] = meta[mk]
-        else:
-            for mk, mv in meta.items():
-                if mk not in checkpoint:
-                    checkpoint[mk] = mv
-
-    if not bare_bf16 and opt_state is not None and isinstance(opt_state, dict):
-        try:
-            torch_opt: Dict[str, Any] = {}
-            if "step" in opt_state:
-                step_val = opt_state["step"]
-                if HAS_JAX and hasattr(step_val, "addressable_shards"):
-                    step_val = jax.device_get(step_val)
-                torch_opt["step"] = int(np.asarray(step_val).item()) if hasattr(step_val, "item") else int(step_val)
-            for sub_name in ["m", "v", "master_p", "master_low16", "power_v"]:
-                if sub_name in opt_state and isinstance(opt_state[sub_name], dict):
-                    torch_opt[sub_name] = {k: _safe_torch_tensor(v) for k, v in opt_state[sub_name].items()}
-            checkpoint["opt_state"] = torch_opt
-        except Exception as e_opt:
-            print(f"⚠️ [save_checkpoint] Could not serialize optimizer state: {e_opt}")
-
-    tmp_path = f"{save_path}.tmp.{os.getpid()}.{time.time_ns()}"
-    torch.save(checkpoint, tmp_path)
-    if bare_bf16:
-        canonicalize_pt_zip(tmp_path)
-    os.replace(tmp_path, save_path)
-
-    if meta and not bare_bf16:
-        meta_path = _sidecar_json_path(save_path)
-        def _json_default(obj):
-            if dataclasses.is_dataclass(obj):
-                return dataclasses.asdict(obj)
-            return str(obj)
-        tmp_meta = f"{meta_path}.tmp.{os.getpid()}.{time.time_ns()}"
-        with open(tmp_meta, "w", encoding="utf-8") as f:
-            json.dump(meta, f, indent=2, default=_json_default)
-        os.replace(tmp_meta, meta_path)
-
-
 def restore_spheroid_opt_state(
     ckpt_or_path: Union[Dict[str, Any], str],
     params: Dict[str, Any],
@@ -1165,11 +996,7 @@ def restore_spheroid_opt_state(
 
 
 def _to_numpy(t):
-    """Safely converts a NumPy, JAX, or PyTorch tensor (including bfloat16) to NumPy."""
-    if HAS_TORCH and isinstance(t, torch.Tensor):
-        if t.dtype == torch.bfloat16:
-            return t.detach().cpu().to(torch.float32).numpy()
-        return t.detach().cpu().numpy()
+    """Safely converts a NumPy or JAX array (including bfloat16) to NumPy."""
     if hasattr(t, "dtype") and str(t.dtype).endswith("bfloat16"):
         if hasattr(t, "astype"):
             return np.asarray(t, dtype=np.float32)
@@ -1433,115 +1260,6 @@ def adapt_and_load_checkpoint_weights(
     return len(restored_keys)
 
 
-def adapt_jax_to_torch_state_dict(
-    jax_state: Dict[str, Any],
-    config: ModelConfigV5,
-) -> Dict[str, Any]:
-    """Losslessly converts JAX parameter dictionary (or loaded safetensors dict) into PyTorch state_dict."""
-    if not HAS_TORCH:
-        raise RuntimeError(f"PyTorch is required for PyTorch state_dict export: {_TORCH_ERR}")
-
-    raw_state = jax_state.get("model_state", jax_state) if isinstance(jax_state, dict) else jax_state
-    new_state: Dict[str, Any] = {}
-    K = config.num_shells
-    s_dim = config.surface_dim
-
-    if "core.intra_swiglu.w_gate" in raw_state:
-        g = _safe_torch_tensor(raw_state["core.intra_swiglu.w_gate"])
-        v = _safe_torch_tensor(raw_state["core.intra_swiglu.w_val"])
-        d = _safe_torch_tensor(raw_state["core.intra_swiglu.w_down"])
-        for k in range(K):
-            g_k = g[k].t() if g[k].shape == (s_dim, s_dim * 2) else g[k]
-            v_k = v[k].t() if v[k].shape == (s_dim, s_dim * 2) else v[k]
-            d_k = d[k].t() if d[k].shape == (s_dim * 2, s_dim) else d[k]
-            new_state[f"volumetric_core.intra_shell_swiglu.{k}.fc_gate.weight"] = g_k
-            new_state[f"volumetric_core.intra_shell_swiglu.{k}.fc_val.weight"] = v_k
-            new_state[f"volumetric_core.intra_shell_swiglu.{k}.fc_down.weight"] = d_k
-
-    if "core.intra_norms.weight" in raw_state:
-        norms = _safe_torch_tensor(raw_state["core.intra_norms.weight"])
-        for k in range(K):
-            new_state[f"volumetric_core.intra_norms.{k}.weight"] = norms[k]
-
-    if "core.sync_inward_phi.w_gate" in raw_state and K >= 2:
-        sg = _safe_torch_tensor(raw_state["core.sync_inward_phi.w_gate"])
-        sv = _safe_torch_tensor(raw_state["core.sync_inward_phi.w_val"])
-        sd = _safe_torch_tensor(raw_state["core.sync_inward_phi.w_down"])
-        for k in range(K - 1):
-            new_state[f"volumetric_core.sync_inward_phi.{k}.fc_gate.weight"] = sg[k].t()
-            new_state[f"volumetric_core.sync_inward_phi.{k}.fc_val.weight"] = sv[k].t()
-            new_state[f"volumetric_core.sync_inward_phi.{k}.fc_down.weight"] = sd[k].t()
-
-    if "core.src_indices" in raw_state:
-        new_state["volumetric_core.src_indices"] = _safe_torch_tensor(raw_state["core.src_indices"]).to(torch.long)
-    if "core.dst_indices" in raw_state:
-        new_state["volumetric_core.dst_indices"] = _safe_torch_tensor(raw_state["core.dst_indices"]).to(torch.long)
-
-    pfx_map = [
-        ("motor.swiglu.fc_gate.weight", "motor_decoder.motor_swiglu.fc_gate.weight"),
-        ("motor.swiglu.fc_val.weight", "motor_decoder.motor_swiglu.fc_val.weight"),
-        ("motor.swiglu.fc_down.weight", "motor_decoder.motor_swiglu.fc_down.weight"),
-        ("perceptual.norm_in.weight", "perceptual_projector.0.weight"),
-        ("perceptual.linear.weight", "perceptual_projector.1.weight"),
-        ("perceptual.swiglu.fc_gate.weight", "perceptual_projector.2.fc_gate.weight"),
-        ("perceptual.swiglu.fc_val.weight", "perceptual_projector.2.fc_val.weight"),
-        ("perceptual.swiglu.fc_down.weight", "perceptual_projector.2.fc_down.weight"),
-        ("perceptual.norm_out.weight", "perceptual_projector.3.weight"),
-        ("sensory.", "sensory_dnn."),
-        ("core.halting_gate.", "halting_gate."),
-        ("core.deliberation_probe.", "deliberation_probe."),
-        ("core.deliberation_probe_norm.", "deliberation_probe_norm."),
-        ("core.evidence_core_gate", "evidence_core_gate"),
-        ("core.", "volumetric_core."),
-        ("motor.", "motor_decoder."),
-    ]
-
-    for k, val in raw_state.items():
-        if k in (
-            "core.intra_swiglu.w_gate",
-            "core.intra_swiglu.w_val",
-            "core.intra_swiglu.w_down",
-            "core.intra_norms.weight",
-            "core.sync_inward_phi.w_gate",
-            "core.sync_inward_phi.w_val",
-            "core.sync_inward_phi.w_down",
-            "core.src_indices",
-            "core.dst_indices",
-        ):
-            continue
-        if k.startswith("motor.mtp."):
-            parts = k.split(".", 3)
-            if len(parts) == 4 and parts[2].isdigit():
-                m_pt = int(parts[2]) - 1
-                sub = parts[3]
-                if sub == "norm.weight":
-                    new_state[f"mtp_heads.{m_pt}.norm_out.weight"] = _safe_torch_tensor(val)
-                elif sub == "affine_scale":
-                    new_state[f"mtp_heads.{m_pt}.affine_scale"] = _safe_torch_tensor(val)
-                else:
-                    new_state[f"mtp_heads.{m_pt}.swiglu.{sub}"] = _safe_torch_tensor(val)
-                continue
-        mapped_k = k
-        for old_p, new_p in pfx_map:
-            if mapped_k.startswith(old_p):
-                mapped_k = mapped_k.replace(old_p, new_p, 1)
-                break
-        new_state[mapped_k] = _safe_torch_tensor(val)
-
-    return new_state
-
-
-def load_torch_pt_to_jax(
-    ckpt_path: str,
-    config: ModelConfigV5,
-    target_dtype=None,
-    seed: int = 42,
-) -> Tuple[Dict[str, Any], Tuple[Any, Any], dict]:
-    """Loads any checkpoint (`.safetensors`, `.safetensors.zip`, or legacy `.pt`) directly into JAX V5."""
-    params, buffers, _, meta = load_jax_checkpoint(ckpt_path, config=config, target_dtype=target_dtype, seed=seed)
-    return params, buffers, meta
-
-
 def discover_latest_checkpoint(
     ckpt_dir: str,
     preset: Optional[str] = None,
@@ -1693,10 +1411,7 @@ class AsyncCheckpointManager:
             local_path = os.path.join(self.local_dir, eff_filename)
             save_opt = opt_state_cpu if self.save_optimizer_state else None
 
-            if eff_filename.endswith(".pt") and HAS_TORCH:
-                save_jax_to_torch_pt(params_cpu, buffers_cpu, local_path, meta=meta_dict, opt_state=save_opt)
-            else:
-                save_jax_safetensors(params_cpu, buffers_cpu, local_path, meta=meta_dict, opt_state=save_opt)
+            save_jax_safetensors(params_cpu, buffers_cpu, local_path, meta=meta_dict, opt_state=save_opt)
 
             # Atomically mirror weights, companion opt.safetensors, and sidecar .json to target_dir
             target_path = os.path.join(self.target_dir, eff_filename)

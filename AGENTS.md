@@ -26,7 +26,7 @@ This document establishes the mandatory operational rules, architectural invaria
 5. **ALWAYS UPLOAD B16 WEIGHTS ONLY WITHOUT OPTIMIZER MOMENTUM**:
    - **BARE BF16 SERIALIZATION ONLY**: Checkpoint synchronization to `bioflo.in` or remote cloud storage must strictly upload bare `bfloat16` weights (`model_state`) with minimal scalar metadata (`step`, `loss`, `eval_loss`, `model`).
    - **STRICT FLUFF & MOMENTUM PURGE**: Never serialize or upload optimizer momentum (`opt_state`, moments `m`, `v`, `master_p`, `power_v`, or gradient buffers) to remote storage. Local scratch disk may preserve optimizer state for resuming on the same node, but remote uploads are strictly bare `bfloat16` weights (~2 bytes per parameter) to prevent multi-GB transfer stalls.
-   - All floating-point tensors in the checkpoint payload must be strictly verified and converted to `torch.bfloat16`.
+   - All floating-point tensors in the checkpoint payload must be strictly verified and converted to `jnp.bfloat16`.
 
 6. **ALWAYS FETCH HF TOKEN FROM WEBSITE**:
    - Hugging Face authentication tokens (`HF_TOKEN`) must always be retrieved dynamically from the centralized secure vault on the website endpoint:

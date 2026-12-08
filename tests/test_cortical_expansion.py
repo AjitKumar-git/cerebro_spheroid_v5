@@ -163,18 +163,18 @@ def test_net2net_initialization_properties():
 
 def test_zero_regression_step_0_equivalence():
     import os
-    import torch
+    from src.jax.checkpoint import load_raw_checkpoint_dict
     from src.jax.v5_model import deliberate_step, emit_step, encode_sensory
 
-    ckpt_path = "checkpoints/v5_small_best.pt"
+    ckpt_path = "checkpoints/v5_small_best.safetensors"
     if not os.path.exists(ckpt_path):
-        archive_path = os.environ.get("CEREBRO_ARCHIVE_CKPT", "checkpoints/v5_small_best.pt")
+        archive_path = os.environ.get("CEREBRO_ARCHIVE_CKPT", "checkpoints/v5_small_best.safetensors")
         if os.path.exists(archive_path):
             ckpt_path = archive_path
         else:
             pytest.skip(f"Checkpoint {ckpt_path} not available for zero-regression integration test.")
 
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+    ckpt = load_raw_checkpoint_dict(ckpt_path)
 
     cfg16 = ModelConfigV5(**PRESETS_V5["v5_small"])
     cfg16.use_centralized_readout = False

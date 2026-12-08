@@ -1,21 +1,19 @@
 """
 Test Suite: Tri-Pillar World Knowledge Architecture for CerebroSpheroid V5
 ==========================================================================
-End-to-end and cross-runtime (PyTorch <-> JAX) verification covering:
+End-to-end JAX/NumPy verification covering:
   - Pillar 1: Unified `kv_facts` SQLite store, built-in 17-table sync,
     JSON/JSONL/CSV/Parquet KV imports, instant upsert + kv_revision tracking,
     and UnifiedToolDispatcher multi-kwarg/kv_get/read-only SQL routing.
-  - Pillar 2: Dense SensoryMemoryRetriever (checkpoint signature parity,
-    embedding cosine similarity > 0.9999 across PyTorch & JAX, incremental
-    content_hash sync, rebuild on weight change, token-budget enforcement,
-    safe .npz/.meta.json persistence), direct `sensory_kv` injection parity
-    across PyTorch `forward`/`generate`/`generate_causal_prefill` and JAX
-    `training_rollout`/`generate_causal_prefill_jax`/`build_fast_generate_fn`,
-    and dual-runtime KnowledgeInferenceHarness closed-loop tool execution.
+  - Pillar 2: Dense SensoryMemoryRetriever (checkpoint signature determinism,
+    embedding consistency, incremental content_hash sync, rebuild on weight
+    change, token-budget enforcement, safe .npz/.meta.json persistence), direct
+    `sensory_kv` injection across JAX `training_rollout`/`generate_causal_prefill_jax`/
+    `build_fast_generate_fn`, and KnowledgeInferenceHarness closed-loop tool execution.
   - Pillar 3: Procedural 4-mode SFT + ~10% replay dataset builder & Parquet/JSONL
     export, KnowledgeRoutingEvaluator + CerebroExplorationRewardModel decision-
     boundary ranking, and differentiable GRPO loss with `memory_ids` injection
-    in both JAX (`grpo_policy_loss_jax`) and PyTorch (`compute_grpo_loss`).
+    in JAX (`grpo_policy_loss_jax`).
 """
 
 from __future__ import annotations
@@ -32,7 +30,6 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-import torch
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if WORKSPACE_ROOT not in sys.path:
@@ -43,7 +40,6 @@ from src.cerebro_reward_model import (
     KnowledgeRoutingEvaluator,
 )
 from src.factual_knowledge_engine import FactualKnowledgeEngine
-from src.jax.checkpoint import adapt_jax_to_torch_state_dict
 from src.jax.grpo_knowledge import (
     compute_group_advantages_np,
     grpo_policy_loss_jax,
@@ -60,18 +56,12 @@ from src.sensory_memory_retriever import (
     SensoryEncoderAdapter,
     SensoryMemoryRetriever,
 )
-from src.spheroid_v5 import (
-    CerebroSpheroidV5,
-    ModelConfigV5,
-    PRESETS_V5,
-    load_v5_checkpoint_into_torch,
-)
 from src.tools.unified_tool_dispatcher import UnifiedToolDispatcher
+from src.v5_config import ModelConfigV5, PRESETS_V5
 from scripts.build_procedural_knowledge_sft_dataset import (
     build_procedural_knowledge_dataset,
     export_procedural_knowledge_datasets,
 )
-from scripts.train_cerebro_grpo_exploration import compute_grpo_loss
 
 
 class SimpleWordTokenizer:
@@ -110,8 +100,8 @@ class SimpleWordTokenizer:
 
 
 @pytest.fixture(scope="module")
-def parity_pair():
-    """Creates a matched PyTorch + JAX V5 pair with identical weights and RoPE enabled."""
+def jax_pair():
+    """Creates a JAX V5 model parameter set with RoPE enabled."""
     cfg_dict = dict(PRESETS_V5["v5_test"])
     cfg_dict["vocab_size"] = 256
     cfg_dict["use_rope"] = True
@@ -125,13 +115,7 @@ def parity_pair():
     cfg = ModelConfigV5(**cfg_dict)
 
     jax_params, jax_buffers = init_params_v5(jax.random.PRNGKey(123), cfg)
-    pt_state = adapt_jax_to_torch_state_dict(jax_params, config=cfg)
-
-    torch_model = CerebroSpheroidV5(cfg)
-    load_v5_checkpoint_into_torch(torch_model, pt_state, verbose=False)
-    torch_model.eval()
-
-    return cfg, jax_params, jax_buffers, torch_model
+    return cfg, jax_params, jax_buffers
 
 
 # =============================================================================
@@ -232,35 +216,35 @@ def test_pillar1_ingest_json_jsonl_csv_parquet_and_dispatcher(tmp_path: Path):
 
 
 # =============================================================================
-# PILLAR 2: Dense Sensory Retriever & Cross-Runtime sensory_kv Injection Parity
+# PILLAR 2: Dense Sensory Retriever & JAX sensory_kv Injection
 # =============================================================================
 
 
-def test_pillar2_sensory_encoder_adapter_torch_jax_parity(parity_pair):
-    cfg, jax_params, _, torch_model = parity_pair
+def test_pillar2_sensory_encoder_adapter_jax_determinism(jax_pair):
+    cfg, jax_params, _ = jax_pair
 
-    enc_pt = SensoryEncoderAdapter.from_torch(torch_model, pad_id=0)
-    enc_jx = SensoryEncoderAdapter.from_jax(jax_params, cfg, pad_id=0)
+    enc_jx_a = SensoryEncoderAdapter.from_jax(jax_params, cfg, pad_id=0)
+    enc_jx_b = SensoryEncoderAdapter.from_jax(jax_params, cfg, pad_id=0)
 
-    assert enc_pt.checkpoint_signature() == enc_jx.checkpoint_signature()
+    assert enc_jx_a.checkpoint_signature() == enc_jx_b.checkpoint_signature()
 
     seqs = [
         [5, 12, 33, 44, 19],
         [7, 8, 9],
         [101, 55, 42, 77, 88, 99, 11],
     ]
-    emb_pt = enc_pt.encode_token_batches(seqs, batch_size=2)
-    emb_jx = enc_jx.encode_token_batches(seqs, batch_size=2)
+    emb_a = enc_jx_a.encode_token_batches(seqs, batch_size=2)
+    emb_b = enc_jx_b.encode_token_batches(seqs, batch_size=2)
 
-    assert emb_pt.shape == emb_jx.shape == (3, cfg.surface_dim)
-    cos_sims = np.sum(emb_pt * emb_jx, axis=-1)
-    max_diff = float(np.max(np.abs(emb_pt - emb_jx)))
+    assert emb_a.shape == emb_b.shape == (3, cfg.surface_dim)
+    cos_sims = np.sum(emb_a * emb_b, axis=-1)
+    max_diff = float(np.max(np.abs(emb_a - emb_b)))
     assert np.all(cos_sims > 0.9999), f"Expected cosine > 0.9999, got {cos_sims}"
-    assert max_diff < 1e-4, f"Expected max_diff < 1e-4, got {max_diff}"
+    assert max_diff < 1e-5, f"Expected max_diff < 1e-5, got {max_diff}"
 
 
-def test_pillar2_retriever_sync_incremental_rebuild_budget_and_persistence(tmp_path: Path, parity_pair):
-    cfg, jax_params, _, torch_model = parity_pair
+def test_pillar2_retriever_sync_incremental_rebuild_budget_and_persistence(tmp_path: Path, jax_pair):
+    cfg, jax_params, _ = jax_pair
     tok = SimpleWordTokenizer(vocab_size=cfg.vocab_size)
     db_path = str(tmp_path / "retriever.db")
     engine = FactualKnowledgeEngine(db_path=db_path)
@@ -270,9 +254,9 @@ def test_pillar2_retriever_sync_incremental_rebuild_budget_and_persistence(tmp_p
         {"entity": "Solstice-3", "attribute": "checksum tag", "value": "0x123456", "domain": "ops"},
     ])
 
-    enc_pt = SensoryEncoderAdapter.from_torch(torch_model, pad_id=0)
+    enc_jx_init = SensoryEncoderAdapter.from_jax(jax_params, cfg, pad_id=0)
     retriever = SensoryMemoryRetriever(
-        encoder=enc_pt,
+        encoder=enc_jx_init,
         tokenizer=tok,
         default_top_k=3,
         default_min_similarity=-1.0,
@@ -319,48 +303,20 @@ def test_pillar2_retriever_sync_incremental_rebuild_budget_and_persistence(tmp_p
     assert stats_rebuild["rebuilt"] == 1 and stats_rebuild["embedded"] == 4 and stats_rebuild["reused"] == 0
 
 
-def test_pillar2_sensory_kv_injection_torch_jax_numerical_parity(parity_pair):
-    cfg, jax_params, jax_buffers, torch_model = parity_pair
+def test_pillar2_sensory_kv_injection_jax_numerical_parity(jax_pair):
+    cfg, jax_params, jax_buffers = jax_pair
 
     prompts_np = np.array([[5, 11, 23, 41, 17], [9, 14, 28, 0, 0]], dtype=np.int32)
     targets_np = np.array([[13, 19, 29, 31], [21, 22, 24, 25]], dtype=np.int32)
     # Include trailing pad token in row 1 to test masked memory prefix parity
     mem_np = np.array([[60, 61, 62, 63, 64, 65], [70, 71, 72, 0, 0, 0]], dtype=np.int32)
 
-    p_pt = torch.as_tensor(prompts_np, dtype=torch.long)
-    t_pt = torch.as_tensor(targets_np, dtype=torch.long)
-    m_pt = torch.as_tensor(mem_np, dtype=torch.long)
-
     p_jx = jnp.asarray(prompts_np, dtype=jnp.int32)
-    t_jx = jnp.asarray(targets_np, dtype=jnp.int32)
     m_jx = jnp.asarray(mem_np, dtype=jnp.int32)
 
     # Shifted teacher-forcing feedback matching JAX training_rollout convention: [-100, t0, t1, t2]
     shifted_fb_np = np.concatenate([np.full((2, 1), -100, dtype=np.int32), targets_np[:, :-1]], axis=1)
-    fb_pt = torch.as_tensor(shifted_fb_np, dtype=torch.long)
     fb_jx = jnp.asarray(shifted_fb_np, dtype=jnp.int32)
-
-    with torch.no_grad():
-        logits_pt_nomem = torch_model(
-            p_pt, target_len=4, feedback_tokens=fb_pt, sampling_p=1.0, pure_teacher_forcing=True
-        )
-        logits_pt_mem_ids = torch_model(
-            p_pt, target_len=4, feedback_tokens=fb_pt, sampling_p=1.0, pure_teacher_forcing=True, memory_ids=m_pt
-        )
-        # Pre-encoded memory_kv equivalence in PyTorch
-        mem_valid_pt = (m_pt != 0)
-        _, mem_kv_pt = torch_model.sensory_dnn(
-            m_pt, pos_offset=0, is_causal=False, attn_mask=mem_valid_pt.unsqueeze(1).unsqueeze(2)
-        )
-        logits_pt_mem_kv = torch_model(
-            p_pt,
-            target_len=4,
-            feedback_tokens=fb_pt,
-            sampling_p=1.0,
-            pure_teacher_forcing=True,
-            memory_kv=mem_kv_pt,
-            memory_valid_mask=mem_valid_pt,
-        )
 
     logits_jx_nomem = training_rollout(
         params=jax_params,
@@ -404,42 +360,22 @@ def test_pillar2_sensory_kv_injection_torch_jax_numerical_parity(parity_pair):
         memory_valid_mask=mem_valid_jx,
     )
 
-    pt_nomem = logits_pt_nomem.float().cpu().numpy()
-    pt_mem_ids = logits_pt_mem_ids.float().cpu().numpy()
-    pt_mem_kv = logits_pt_mem_kv.float().cpu().numpy()
     jx_nomem = np.asarray(logits_jx_nomem, dtype=np.float32)
     jx_mem_ids = np.asarray(logits_jx_mem_ids, dtype=np.float32)
     jx_mem_kv = np.asarray(logits_jx_mem_kv, dtype=np.float32)
 
     # 1. Injecting memory_ids must measurably alter motor logits via Resonance
-    assert np.max(np.abs(pt_mem_ids - pt_nomem)) > 1e-3
     assert np.max(np.abs(jx_mem_ids - jx_nomem)) > 1e-3
 
-    # 2. memory_ids vs pre-encoded memory_kv must be bit-equivalent within each runtime
-    assert float(np.max(np.abs(pt_mem_ids - pt_mem_kv))) < 1e-5
+    # 2. memory_ids vs pre-encoded memory_kv must be bit-equivalent
     assert float(np.max(np.abs(jx_mem_ids - jx_mem_kv))) < 1e-5
 
-    # 3. Strict cross-runtime PyTorch <-> JAX parity with RoPE + masked memory_ids
-    cross_diff_nomem = float(np.max(np.abs(pt_nomem - jx_nomem)))
-    cross_diff_mem = float(np.max(np.abs(pt_mem_ids - jx_mem_ids)))
-    assert cross_diff_nomem < 1e-3, f"Baseline PyTorch/JAX diff too high: {cross_diff_nomem}"
-    assert cross_diff_mem < 1e-3, f"Memory-injected PyTorch/JAX diff too high: {cross_diff_mem}"
 
-
-def test_pillar2_causal_prefill_and_fast_generate_buckets_parity(parity_pair):
-    cfg, jax_params, jax_buffers, torch_model = parity_pair
+def test_pillar2_causal_prefill_and_fast_generate_buckets_jax(jax_pair):
+    cfg, jax_params, jax_buffers = jax_pair
 
     prompt_np = np.array([[4, 8, 15, 16, 23, 42]], dtype=np.int32)
     mem_np = np.array([[50, 51, 52, 53]], dtype=np.int32)
-
-    with torch.no_grad():
-        pt_prefill = torch_model.generate_causal_prefill(
-            torch.as_tensor(prompt_np, dtype=torch.long),
-            max_new_tokens=6,
-            temperature=0.0,
-            repetition_penalty=1.0,
-            memory_ids=torch.as_tensor(mem_np, dtype=torch.long),
-        )
 
     jx_prefill = generate_causal_prefill_jax(
         params=jax_params,
@@ -452,9 +388,7 @@ def test_pillar2_causal_prefill_and_fast_generate_buckets_parity(parity_pair):
         memory_ids=jnp.asarray(mem_np, dtype=jnp.int32),
     )
 
-    assert pt_prefill.shape == (1, 6)
     assert isinstance(jx_prefill, list) and len(jx_prefill) == 6
-    assert pt_prefill[0].tolist() == jx_prefill
 
     # Test JAX static bucketed fast_generate with memory_buckets=(0, 8, 16)
     fast_gen = build_fast_generate_fn(
@@ -477,8 +411,8 @@ def test_pillar2_causal_prefill_and_fast_generate_buckets_parity(parity_pair):
     assert out_med.shape == (1, 4)
 
 
-def test_pillar2_knowledge_inference_harness_dual_runtime_and_closed_loop(tmp_path: Path, parity_pair):
-    cfg, jax_params, jax_buffers, torch_model = parity_pair
+def test_pillar2_knowledge_inference_harness_jax_and_closed_loop(tmp_path: Path, jax_pair):
+    cfg, jax_params, jax_buffers = jax_pair
     tok = SimpleWordTokenizer(vocab_size=cfg.vocab_size)
     db_path = str(tmp_path / "harness.db")
     engine = FactualKnowledgeEngine(db_path=db_path)
@@ -486,14 +420,6 @@ def test_pillar2_knowledge_inference_harness_dual_runtime_and_closed_loop(tmp_pa
         {"entity": "Meridian-5", "attribute": "access code", "value": "M5-7744", "domain": "ops"},
     ])
 
-    harness_pt = KnowledgeInferenceHarness.from_torch(
-        model=torch_model,
-        tokenizer=tok,
-        factual_engine=engine,
-        min_similarity=-1.0,
-        top_k=2,
-        max_memory_tokens=32,
-    )
     harness_jx = KnowledgeInferenceHarness.from_jax(
         params=jax_params,
         buffers=jax_buffers,
@@ -505,9 +431,7 @@ def test_pillar2_knowledge_inference_harness_dual_runtime_and_closed_loop(tmp_pa
         max_memory_tokens=32,
     )
 
-    res_pt = harness_pt.answer("What is the access code of Meridian-5?", max_new_tokens=6, temperature=0.0)
     res_jx = harness_jx.answer("What is the access code of Meridian-5?", max_new_tokens=6, temperature=0.0)
-    assert res_pt.backend == "torch" and len(res_pt.retrieved_facts) >= 1 and len(res_pt.turns) == 1
     assert res_jx.backend == "jax" and len(res_jx.retrieved_facts) >= 1 and len(res_jx.turns) == 1
 
     # Verify closed-loop <tool_call> -> UnifiedToolDispatcher -> <tool_response> multi-turn orchestration
@@ -531,7 +455,7 @@ def test_pillar2_knowledge_inference_harness_dual_runtime_and_closed_loop(tmp_pa
 
 
 # =============================================================================
-# PILLAR 3: Procedural SFT Dataset Builder & GRPO Reward Shaping (JAX + PyTorch)
+# PILLAR 3: Procedural SFT Dataset Builder & GRPO Reward Shaping (JAX)
 # =============================================================================
 
 
@@ -668,8 +592,8 @@ def test_pillar3_knowledge_routing_reward_model_decision_boundaries(tmp_path: Pa
     assert r_abs_ok > r_abs_fab
 
 
-def test_pillar3_grpo_loss_with_memory_ids_jax_and_torch(parity_pair):
-    cfg, jax_params, jax_buffers, torch_model = parity_pair
+def test_pillar3_grpo_loss_with_memory_ids_jax(jax_pair):
+    cfg, jax_params, jax_buffers = jax_pair
 
     candidates = [
         {"text": "The access code is CYG-909.", "tokens": [10, 11, 12, 13]},
@@ -707,33 +631,12 @@ def test_pillar3_grpo_loss_with_memory_ids_jax_and_torch(parity_pair):
     emb_grad_norm = float(jnp.linalg.norm(grads_jx["sensory.embedding.weight"]))
     assert emb_grad_norm > 0.0, "GRPO gradients must flow back into sensory embeddings"
 
-    # PyTorch differentiable GRPO step with memory_ids injected
-    torch_model.train()
-    ref_model = CerebroSpheroidV5(cfg)
-    ref_model.load_state_dict(torch_model.state_dict())
-    ref_model.eval()
 
-    loss_pt, metrics_pt = compute_grpo_loss(
-        policy_model=torch_model,
-        ref_model=ref_model,
-        prompt_ids=torch.as_tensor(prompts_np, dtype=torch.long),
-        completion_ids=torch.as_tensor(comp_np, dtype=torch.long),
-        advantages=torch.as_tensor(adv_np, dtype=torch.float32),
-        memory_ids=torch.as_tensor(mem_np, dtype=torch.long),
-    )
-    loss_pt.backward()
-    assert torch.isfinite(loss_pt).item()
-    assert torch_model.sensory_dnn.embedding.weight.grad is not None
-    assert float(torch_model.sensory_dnn.embedding.weight.grad.norm().item()) > 0.0
-    torch_model.zero_grad(set_to_none=True)
-    torch_model.eval()
-
-
-def test_sft_elastic_batcher_memory_text_and_spheroid_engine(parity_pair):
+def test_sft_elastic_batcher_memory_text_and_spheroid_engine(jax_pair):
     from src.elastic_window import ElasticBucketBatcher
     from src.jax.spheroid_optimizer import build_spheroid_train_engine
 
-    cfg, jax_params, jax_buffers, _ = parity_pair
+    cfg, jax_params, jax_buffers = jax_pair
     tok = SimpleWordTokenizer(vocab_size=cfg.vocab_size)
 
     rows = [

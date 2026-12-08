@@ -557,100 +557,38 @@ def pull_checkpoint(
 
 
 def _ensure_bfloat16_checkpoint(file_path: str) -> bool:
-    """Ensures any PyTorch .pt checkpoint uploaded to cloud contains ONLY bare bfloat16 weights,
-    stripping optimizer state ('opt_state'), master weights, and non-essential fluff.
+    """Validates a JAX checkpoint bundle (`.safetensors.zip` or `.safetensors`) prior to cloud upload.
 
-    Returns True if the checkpoint is verified/converted and safe to upload, False otherwise.
+    Pure-Python validator (zero PyTorch dependency): confirms the file exists and passes
+    structural integrity checks (ZIP archive check for `.safetensors.zip`/`.zip`, or header
+    length validation for raw `.safetensors`).
     """
-    if not file_path.endswith(".pt") or not os.path.exists(file_path):
+    if not file_path or not os.path.exists(file_path):
         return False
-    try:
-        import torch
-    except ImportError:
-        return zipfile.is_zipfile(file_path)
-
-    try:
+    if file_path.endswith(".safetensors.zip") or file_path.endswith(".zip"):
         try:
-            ckpt = torch.load(file_path, map_location="cpu", weights_only=True)
+            if not zipfile.is_zipfile(file_path):
+                return False
+            with zipfile.ZipFile(file_path, "r") as zf:
+                return zf.testzip() is None
         except Exception as e:
-            print(f"⚠️ [cloud_sync] Rejected checkpoint with unsafe or unsupported serialization: {e}")
+            print(f"⚠️ [cloud_sync] Rejected corrupted zip checkpoint: {e}")
             return False
-        if not isinstance(ckpt, dict):
-            print(f"⚠️ [cloud_sync] Rejected non-dict checkpoint payload: {type(ckpt).__name__}")
+    if file_path.endswith(".safetensors"):
+        try:
+            size = os.path.getsize(file_path)
+            if size < 10:
+                return False
+            with open(file_path, "rb") as f:
+                hdr_len = int.from_bytes(f.read(8), "little")
+                if hdr_len <= 0 or 8 + hdr_len > size:
+                    return False
+                json.loads(f.read(hdr_len).decode("utf-8"))
+            return True
+        except Exception as e:
+            print(f"⚠️ [cloud_sync] Rejected invalid safetensors checkpoint: {e}")
             return False
-
-        needs_rewrite = False
-
-        # 1. Strip fluff: remove optimizer state if present
-        if "opt_state" in ckpt:
-            ckpt.pop("opt_state", None)
-            needs_rewrite = True
-
-        # 2. Strip any large non-essential objects in root
-        allowed_root_keys = {
-            "model_state", "state_dict", "params",
-            "action_head_state", "action_head_state_dict", "buffers", "meta",
-            "step", "loss", "eval_loss", "best_eval_loss",
-            "model", "sync_model", "preset", "timestamp"
-        }
-        for k in list(ckpt.keys()):
-            if k not in allowed_root_keys and not isinstance(ckpt[k], (int, float, str, bool)):
-                if isinstance(ckpt[k], (dict, list)) and len(str(ckpt[k])) > 500:
-                    ckpt.pop(k, None)
-                    needs_rewrite = True
-
-        # 3. Ensure all floating-point tensors are converted to bfloat16
-        def _convert_dict_to_bf16(d: dict) -> Tuple[int, bool]:
-            count = 0
-            has_changes = False
-            for k, v in list(d.items()):
-                if isinstance(v, torch.Tensor):
-                    if v.is_floating_point() and v.dtype != torch.bfloat16:
-                        d[k] = v.to(torch.bfloat16)
-                        count += 1
-                        has_changes = True
-                elif isinstance(v, dict):
-                    c, ch = _convert_dict_to_bf16(v)
-                    count += c
-                    if ch:
-                        has_changes = True
-            return count, has_changes
-
-        target_keys = ["model_state", "state_dict", "params", "action_head_state", "action_head_state_dict"]
-        is_nested = any(k in ckpt for k in target_keys)
-        converted_count = 0
-
-        if is_nested:
-            for tk in target_keys:
-                sub = ckpt.get(tk)
-                if isinstance(sub, dict):
-                    c, ch = _convert_dict_to_bf16(sub)
-                    converted_count += c
-                    if ch:
-                        needs_rewrite = True
-        else:
-            c, ch = _convert_dict_to_bf16(ckpt)
-            converted_count += c
-            if ch:
-                needs_rewrite = True
-
-        if not needs_rewrite:
-            return True
-
-        tmp_out = f"{file_path}.bare_bf16.{os.getpid()}"
-        torch.save(ckpt, tmp_out)
-        if zipfile.is_zipfile(tmp_out):
-            os.replace(tmp_out, file_path)
-            new_mb = os.path.getsize(file_path) / 1e6
-            print(f"✅ [cloud_sync] Pruned fluff & converted {converted_count} tensors to bare bfloat16 ({new_mb:.1f} MB) in {os.path.basename(file_path)}")
-            return True
-        if os.path.exists(tmp_out):
-            os.remove(tmp_out)
-        print(f"⚠️ [cloud_sync] Bare bfloat16 conversion produced invalid zip archive; aborting upload of {file_path}")
-        return False
-    except Exception as e:
-        print(f"⚠️ [cloud_sync] Error during bare bfloat16 check: {e}")
-        return False
+    return False
 
 
 _ensure_bare_bf16_checkpoint = _ensure_bfloat16_checkpoint

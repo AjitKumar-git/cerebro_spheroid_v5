@@ -1,27 +1,23 @@
 """
-CerebroSpheroid V5: Agentic Execution Harness & Persistent State Loop
-======================================================================
+CerebroSpheroid V5: Agentic Tool Execution Sandbox
+==================================================
 
-Key Architectural Capabilities:
-1. Discrete Action Classifier Head (ToolActionHead):
-   Directly projects from Cortical Mantle (Shell K-1) into discrete action classes:
+Pure-Python sandboxed tool execution harness used by the JAX inference engine
+and GRPO verifiers:
+1. Discrete Action Classes (`ActionType`, `ACTION_NAMES`):
    [0: CHAT, 1: BASH, 2: PYTHON, 3: FILE_READ, 4: FILE_WRITE, 5: CALCULATOR].
-   Eliminates fragile JSON string parsing and syntax hallucinations.
-
-2. Persistent Working Memory (Zero Context Wiping):
-   Between tool turns, the 32 concentric spherical shells stay live in VRAM.
-   The model does NOT need to re-read thousands of past conversation tokens.
-
-3. Closed-Loop Sensory Re-Afference:
-   Tool output (stdout, stderr, traceback) is injected directly into Shell K-1 as a
-   high-magnitude sensory impulse, which cascades through the core via inward wave
-   propagation for self-healing error correction.
+2. Hardened `SandboxedToolExecutor`:
+   - Allowlisted `shell=False` command runner with secret-stripped environment.
+   - AST-gated, resource-limited Python subprocess runner.
+   - Path-confined file read/write within `workspace_root`.
+   - Pure-AST arithmetic calculator (zero `eval()`).
+3. Unified `execute_agentic_tool` parser supporting `<tool_call>`, `<act>`,
+   and standard JSON function-call payloads.
 """
 
 from __future__ import annotations
 
 import ast
-import io
 import json
 import math
 import os
@@ -29,26 +25,8 @@ import re
 import shlex
 import subprocess
 import sys
-import time
 from enum import IntEnum
-from typing import Any, Dict, List, Optional, Tuple, Union
-
-try:
-    import torch
-    import torch.nn as nn
-    import torch.nn.functional as F
-    from src.spheroid_v5 import CerebroSpheroidV5, ModelConfigV5, RMSNorm
-    _TORCH_AVAILABLE = True
-except ImportError:
-    torch = None  # type: ignore[assignment]
-    nn = None  # type: ignore[assignment]
-    F = None  # type: ignore[assignment]
-    CerebroSpheroidV5 = Any  # type: ignore[assignment,misc]
-    ModelConfigV5 = Any  # type: ignore[assignment,misc]
-    RMSNorm = Any  # type: ignore[assignment,misc]
-    _TORCH_AVAILABLE = False
-
-_ModuleBase = nn.Module if _TORCH_AVAILABLE else object
+from typing import Any, Dict, Optional, Union
 
 
 class ActionType(IntEnum):
@@ -69,37 +47,6 @@ ACTION_NAMES = {
     ActionType.FILE_WRITE: "file_write",
     ActionType.CALCULATOR: "calculator",
 }
-
-
-class ToolActionHead(_ModuleBase):
-    """
-    Cortical Action Classifier Head.
-    Predicts discrete action dispatch directly from Cortical Mantle state (Shell K-1).
-    """
-
-    def __init__(self, surface_dim: int, num_actions: int = len(ActionType)):
-        if not _TORCH_AVAILABLE:
-            raise ImportError("PyTorch is required to instantiate ToolActionHead.")
-        super().__init__()
-        self.norm = RMSNorm(surface_dim)
-        self.fc = nn.Linear(surface_dim, num_actions, bias=True)
-        nn.init.normal_(self.fc.weight, mean=0.0, std=0.02)
-        # Bias Action 0 (CHAT) initially so untuned models default to conversation
-        nn.init.constant_(self.fc.bias, 0.0)
-        self.fc.bias.data[ActionType.CHAT] = 1.0
-
-    def forward(self, cortical_state: torch.Tensor, temperature: float = 1.0) -> Tuple[torch.Tensor, torch.Tensor]:
-        """
-        Args:
-            cortical_state: [B, surface_dim] (Shell K-1 representation)
-        Returns:
-            logits: [B, num_actions]
-            probs: [B, num_actions]
-        """
-        h = self.norm(cortical_state)
-        logits = self.fc(h) / max(temperature, 1e-4)
-        probs = F.softmax(logits, dim=-1)
-        return logits, probs
 
 
 class SandboxedToolExecutor:
@@ -572,149 +519,3 @@ def execute_agentic_tool(tool_str: str, workspace_root: Optional[str] = None) ->
         return executor.execute_python(raw)
 
     return None
-
-
-
-class AgenticSpheroidHarness(_ModuleBase):
-    """
-    Agentic Spheroid Execution Engine:
-    Wraps CerebroSpheroidV5 with:
-    - ToolActionHead (Discrete action selection)
-    - Persistent Working Memory (Active 32 concentric shells across multi-turn interactions)
-    - Sensory Re-afference (Closed-loop tool execution feedback)
-    """
-
-    def __init__(self, model: CerebroSpheroidV5, workspace_root: Optional[str] = None):
-        if not _TORCH_AVAILABLE:
-            raise ImportError("PyTorch is required to instantiate AgenticSpheroidHarness.")
-        super().__init__()
-        self.model = model
-        self.surface_dim = model.config.surface_dim
-        self.action_head = ToolActionHead(self.surface_dim, num_actions=len(ActionType))
-        self.executor = SandboxedToolExecutor(workspace_root)
-        self.persistent_state: Optional[torch.Tensor] = None
-
-    def reset_working_memory(self):
-        """Clears persistent concentric state."""
-        self.persistent_state = None
-
-    def inject_tool_feedback(self, tool_output: str, tokenizer, device: torch.device) -> torch.Tensor:
-        """
-        Closed-Loop Sensory Re-Afference:
-        Injects tool output (stdout, stderr, traceback) into Cortical Surface (Shell 31)
-        and steps deliberation to propagate feedback inwards through the 32 shells.
-        """
-        if self.persistent_state is None:
-            self.persistent_state = self.model.init_spheroid_state(1, device)
-
-        # Tokenize tool output
-        token_ids = tokenizer.encode(f"\n[Tool Output]: {tool_output[:256]}", add_special_tokens=False)
-        if not token_ids:
-            token_ids = [0]
-        token_ids = [t % self.model.config.vocab_size for t in token_ids]
-        t_tensor = torch.tensor([token_ids], dtype=torch.long, device=device)
-
-        # Sensory flux representation
-        with torch.no_grad():
-            flux, _ = self.model.sensory_dnn(t_tensor)
-            feedback_centroid = flux.mean(dim=1)  # [1, D]
-
-            # Inject into Cortical Mantle (Shell K-1) out-of-place
-            state = self.persistent_state
-            mantle = state[:, -1:, :] + 0.2 * feedback_centroid.unsqueeze(1)
-            state = torch.cat([state[:, :-1, :], mantle], dim=1)
-
-            # Subconscious deliberation: assimilate feedback across 32 concentric shells
-            for _ in range(2):
-                state = self.model.volumetric_core.deliberate_step(state)
-
-            self.persistent_state = state
-            return self.persistent_state
-
-    def step_agentic_turn(
-        self,
-        user_prompt: str,
-        tokenizer,
-        device: torch.device,
-        max_tokens: int = 48,
-        temperature: float = 0.7,
-        force_action: Optional[ActionType] = None,
-    ) -> Dict[str, Any]:
-        """
-        Executes a single end-to-end agentic turn:
-        1. Assimilates user prompt into persistent working memory.
-        2. Deliberates internally.
-        3. Predicts discrete action (ToolActionHead).
-        4. Generates argument / speech tokens.
-        5. If a tool action was chosen, executes in sandbox and injects feedback.
-        """
-        self.eval()
-        B = 1
-
-        # Tokenize prompt safely with vocabulary boundaries
-        bos = getattr(tokenizer, "bos_token_id", None)
-        raw_ids = tokenizer.encode(user_prompt, add_special_tokens=False) if hasattr(tokenizer, "encode") else [1]
-        p_ids = []
-        if bos is not None and isinstance(bos, int) and 0 <= bos < self.model.config.vocab_size:
-            p_ids.append(bos)
-        p_ids.extend([t % self.model.config.vocab_size for t in raw_ids])
-        if not p_ids:
-            p_ids = [0]
-        p_tensor = torch.tensor([p_ids], dtype=torch.long, device=device)
-
-        with torch.no_grad():
-            sensory_flux, sensory_kv = self.model.sensory_dnn(p_tensor)
-            prompt_centroid = sensory_flux.mean(dim=1)
-
-            # Ingest into persistent state (or initialize fresh)
-            if self.persistent_state is None:
-                subcortical = torch.zeros(B, self.model.config.num_shells - 1, self.surface_dim, device=device)
-                state = torch.cat([subcortical, prompt_centroid.unsqueeze(1)], dim=1)
-            else:
-                state = self.persistent_state
-                mantle = state[:, -1:, :] + 0.3 * prompt_centroid.unsqueeze(1)
-                state = torch.cat([state[:, :-1, :], mantle], dim=1)
-
-            # Subconscious deliberation cycles
-            cycles = self.model.config.thinking_cycles
-            for _ in range(cycles):
-                state = self.model.volumetric_core.deliberate_step(state)
-
-            self.persistent_state = state
-
-            # Predict Action via ToolActionHead
-            cortical_mantle = state[:, -1, :]  # Shell K-1
-            action_logits, action_probs = self.action_head(cortical_mantle)
-
-            if force_action is not None:
-                action_id = force_action
-            else:
-                action_id = ActionType(int(torch.argmax(action_probs, dim=-1).item()))
-
-            action_name = ACTION_NAMES.get(action_id, "unknown")
-            action_confidence = float(action_probs[0, action_id].item())
-
-            # Generate argument or conversational speech tokens
-            generated_text = self.model.generate_text(
-                user_prompt,
-                tokenizer=tokenizer,
-                max_new_tokens=max_tokens,
-                temperature=temperature,
-                device=device,
-            ).strip()
-
-            # Execute tool if action is non-conversational
-            tool_output = None
-            if action_id != ActionType.CHAT:
-                tool_output = self.executor.dispatch(action_id, generated_text)
-                # Sensory Re-afference: Inject tool output back into live working memory
-                self.inject_tool_feedback(tool_output, tokenizer, device)
-
-            return {
-                "action_id": int(action_id),
-                "action_name": action_name,
-                "confidence": action_confidence,
-                "generated_text": generated_text,
-                "tool_output": tool_output,
-                "persistent_memory_active": True,
-            }

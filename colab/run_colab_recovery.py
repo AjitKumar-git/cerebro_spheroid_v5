@@ -446,13 +446,20 @@ def run_recovery(
         print("\n⚠️ Colab training interrupted by user.")
 
     # Post-training graduation check
-    best_path = os.path.join(checkpoint_dir, f"{preset}_best.pt")
-    latest_path = os.path.join(checkpoint_dir, f"{preset}_latest.pt")
-    candidate_path = best_path if os.path.exists(best_path) else latest_path
+    candidate_path = ""
+    for cand in (
+        os.path.join(checkpoint_dir, f"{preset}_best.safetensors"),
+        os.path.join(checkpoint_dir, f"{preset}_best.safetensors.zip"),
+        os.path.join(checkpoint_dir, f"{preset}_latest.safetensors"),
+        os.path.join(checkpoint_dir, f"{preset}_latest.safetensors.zip"),
+    ):
+        if os.path.exists(cand):
+            candidate_path = cand
+            break
 
-    if os.path.exists(candidate_path):
-        import torch
-        ckpt = torch.load(candidate_path, map_location="cpu", weights_only=True)
+    if candidate_path and os.path.exists(candidate_path):
+        from src.jax.checkpoint import load_raw_checkpoint_dict
+        ckpt = load_raw_checkpoint_dict(candidate_path)
         achieved_loss = float(ckpt.get("eval_loss", ckpt.get("loss", float("inf"))))
         step = int(ckpt.get("step", 0))
 

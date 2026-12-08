@@ -62,12 +62,11 @@ class KnowledgeInferenceHarness:
 
     def __init__(
         self,
-        backend: str,
-        tokenizer: Any,
+        backend: str = "jax",
+        tokenizer: Any = None,
         factual_engine: Optional[Any] = None,
         dispatcher: Optional[UnifiedToolDispatcher] = None,
         retriever: Optional[SensoryMemoryRetriever] = None,
-        torch_model: Optional[Any] = None,
         jax_params: Optional[Dict[str, Any]] = None,
         jax_buffers: Optional[Tuple[Any, Any]] = None,
         config: Optional[Any] = None,
@@ -78,11 +77,10 @@ class KnowledgeInferenceHarness:
         bank_store: Optional[MasterKVBankStore] = None,
         default_bank_ids: Optional[Sequence[str]] = None,
     ):
-        if backend not in ("torch", "jax"):
-            raise ValueError(f"Unsupported backend: {backend!r}")
+        if backend != "jax":
+            raise ValueError(f"Unsupported backend: {backend!r}. Expected 'jax'.")
         self.backend = backend
         self.tokenizer = tokenizer
-        self.torch_model = torch_model
         self.jax_params = jax_params
         self.jax_buffers = jax_buffers
         self.config = config
@@ -97,11 +95,7 @@ class KnowledgeInferenceHarness:
         if retriever is not None:
             self.retriever = retriever
         else:
-            encoder = (
-                SensoryEncoderAdapter.from_torch(torch_model, pad_id=pad_id)
-                if backend == "torch"
-                else SensoryEncoderAdapter.from_jax(jax_params, config, pad_id=pad_id)
-            )
+            encoder = SensoryEncoderAdapter.from_jax(jax_params, config, pad_id=pad_id)
             self.retriever = SensoryMemoryRetriever(
                 encoder=encoder,
                 tokenizer=tokenizer,
@@ -111,27 +105,6 @@ class KnowledgeInferenceHarness:
             )
             if factual_engine is not None:
                 self.retriever.sync_from_engine(factual_engine)
-
-    @classmethod
-    def from_torch(
-        cls,
-        model: Any,
-        tokenizer: Any,
-        factual_engine: Optional[Any] = None,
-        dispatcher: Optional[UnifiedToolDispatcher] = None,
-        retriever: Optional[SensoryMemoryRetriever] = None,
-        **kwargs: Any,
-    ) -> "KnowledgeInferenceHarness":
-        return cls(
-            backend="torch",
-            tokenizer=tokenizer,
-            factual_engine=factual_engine,
-            dispatcher=dispatcher,
-            retriever=retriever,
-            torch_model=model,
-            config=getattr(model, "config", None),
-            **kwargs,
-        )
 
     @classmethod
     def from_jax(
@@ -176,79 +149,50 @@ class KnowledgeInferenceHarness:
         if not p_ids:
             p_ids = [1]
 
-        if self.backend == "torch":
-            import torch
+        import jax
+        import jax.numpy as jnp
+        from src.jax.v5_model import generate_causal_prefill_jax, training_rollout
 
-            dev = next(self.torch_model.parameters()).device
-            p_tensor = torch.tensor([p_ids], dtype=torch.long, device=dev)
-            m_tensor = (
-                torch.tensor([memory_token_ids], dtype=torch.long, device=dev)
-                if (memory_kv is None and memory_token_ids)
-                else None
+        p_arr = jnp.asarray([p_ids], dtype=jnp.int32)
+        m_arr = (
+            jnp.asarray([memory_token_ids], dtype=jnp.int32)
+            if (memory_kv is None and memory_token_ids)
+            else None
+        )
+        if use_causal_prefill:
+            sampled = generate_causal_prefill_jax(
+                params=self.jax_params,
+                prompt_ids=p_arr,
+                buffers=self.jax_buffers,
+                config=self.config,
+                max_new_tokens=max_new_tokens,
+                temperature=float(temperature),
+                repetition_penalty=repetition_penalty,
+                key=jax.random.PRNGKey(int(seed)),
+                memory_ids=m_arr,
+                memory_kv=memory_kv,
+                memory_valid_mask=memory_valid_mask,
+                memory_keys_pre_rotated=memory_keys_pre_rotated,
+                pad_id=self.pad_id,
             )
-            gen_fn = (
-                self.torch_model.generate_causal_prefill
-                if (use_causal_prefill and hasattr(self.torch_model, "generate_causal_prefill"))
-                else self.torch_model.generate
-            )
-            with torch.no_grad():
-                out_ids = gen_fn(
-                    p_tensor,
-                    max_new_tokens=max_new_tokens,
-                    temperature=max(float(temperature), 1e-4),
-                    repetition_penalty=repetition_penalty,
-                    memory_ids=m_tensor,
-                    memory_kv=memory_kv,
-                    memory_valid_mask=memory_valid_mask,
-                    memory_keys_pre_rotated=memory_keys_pre_rotated,
-                    pad_id=self.pad_id,
-                )
-            gen_ids = out_ids[0].tolist()
         else:
-            import jax
-            import jax.numpy as jnp
-            from src.jax.v5_model import generate_causal_prefill_jax, training_rollout
-
-            p_arr = jnp.asarray([p_ids], dtype=jnp.int32)
-            m_arr = (
-                jnp.asarray([memory_token_ids], dtype=jnp.int32)
-                if (memory_kv is None and memory_token_ids)
-                else None
+            _, sampled = training_rollout(
+                params=self.jax_params,
+                prompts=p_arr,
+                target_len=max_new_tokens,
+                buffers=self.jax_buffers,
+                config=self.config,
+                pad_id=self.pad_id,
+                repetition_penalty=repetition_penalty,
+                temperature=float(temperature),
+                key=jax.random.PRNGKey(int(seed)),
+                return_tokens=True,
+                memory_ids=m_arr,
+                memory_kv=memory_kv,
+                memory_valid_mask=memory_valid_mask,
+                memory_keys_pre_rotated=memory_keys_pre_rotated,
             )
-            if use_causal_prefill:
-                sampled = generate_causal_prefill_jax(
-                    params=self.jax_params,
-                    prompt_ids=p_arr,
-                    buffers=self.jax_buffers,
-                    config=self.config,
-                    max_new_tokens=max_new_tokens,
-                    temperature=float(temperature),
-                    repetition_penalty=repetition_penalty,
-                    key=jax.random.PRNGKey(int(seed)),
-                    memory_ids=m_arr,
-                    memory_kv=memory_kv,
-                    memory_valid_mask=memory_valid_mask,
-                    memory_keys_pre_rotated=memory_keys_pre_rotated,
-                    pad_id=self.pad_id,
-                )
-            else:
-                _, sampled = training_rollout(
-                    params=self.jax_params,
-                    prompts=p_arr,
-                    target_len=max_new_tokens,
-                    buffers=self.jax_buffers,
-                    config=self.config,
-                    pad_id=self.pad_id,
-                    repetition_penalty=repetition_penalty,
-                    temperature=float(temperature),
-                    key=jax.random.PRNGKey(int(seed)),
-                    return_tokens=True,
-                    memory_ids=m_arr,
-                    memory_kv=memory_kv,
-                    memory_valid_mask=memory_valid_mask,
-                    memory_keys_pre_rotated=memory_keys_pre_rotated,
-                )
-            gen_ids = [int(x) for x in sampled[0]]
+        gen_ids = [int(x) for x in sampled[0]]
 
         decoded = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
         for stop_str in ("<|im_end|>", "</s>"):
@@ -304,12 +248,10 @@ class KnowledgeInferenceHarness:
         if not ordered_ids:
             return [], None, None, False
 
-        dev = next(self.torch_model.parameters()).device if (self.backend == "torch" and self.torch_model is not None) else None
         mem_kv, mem_mask, pre_rot = self.bank_store.compose_banks(
             ordered_ids,
-            backend=self.backend,
+            backend="jax",
             memory_buckets=memory_buckets,
-            device=dev,
         )
         return ordered_ids, mem_kv, mem_mask, pre_rot
 

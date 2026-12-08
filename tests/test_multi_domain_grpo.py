@@ -6,7 +6,7 @@ Tests for CerebroSpheroid V5 Deep Multi-Domain RLVR GRPO Engine:
   2. Difficulty-aware `<think>...</think>` calibration & anti-reward-hacking penalties.
   3. `AdaptiveCurriculumSampler` Zone-of-Proximal-Development (ZPD) weighting.
   4. `build_multi_domain_grpo_dataset` & JSONL export across all 14 categories (10 deep + 4 Tri-Pillar).
-  5. Full PyTorch ↔ JAX GRPO reward, advantage, and multi-epoch clipped loss parity.
+  5. Full JAX + NumPy GRPO reward, advantage, and multi-epoch clipped loss parity.
 """
 
 from __future__ import annotations
@@ -286,10 +286,9 @@ def test_build_multi_domain_grpo_dataset_and_jsonl_export():
         assert loaded[0]["category"] == samples[0]["category"]
 
 
-def test_pytorch_and_jax_multi_domain_grpo_parity():
+def test_jax_multi_domain_grpo_parity():
     import pytest
 
-    torch = pytest.importorskip("torch")
     jax = pytest.importorskip("jax")
     jnp = pytest.importorskip("jax.numpy")
 
@@ -382,4 +381,3 @@ def test_pytorch_and_jax_multi_domain_grpo_parity():
     loss_val, grads = jax.value_and_grad(_loss_fn)(params)
     assert bool(jnp.isfinite(loss_val))
     assert any(bool(jnp.any(jnp.abs(g) > 0)) for g in jax.tree_util.tree_leaves(grads))
-    _ = torch.tensor([s["total_reward"] for s in pt_scored])

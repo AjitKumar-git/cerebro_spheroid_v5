@@ -672,7 +672,7 @@ def encode_sensory(
                         is_causal=is_causal,
                         query_pos_offset=0,
                         chunk_size=256 if use_remat else 512,
-                        use_remat=use_remat,
+                        use_remat=False,
                         mesh=mesh,
                     )
                     flx = flx + jnp.matmul(ctx_l, params[f"{_pfx}out_proj.weight"].T)
@@ -828,24 +828,7 @@ def deliberate_step(
         )
 
         h_rad = rms_norm(work, params["core.radial_norm.weight"])
-
-        # Auxiliary bi-directional radial wave propagation at lower strength than the inward cascade (0.25 * r_mix)
-        r_mix = jnp.clip(params.get("core.radial_mix_scale", jnp.array(0.1, dtype=jnp.float32)), 0.01, 1.0).astype(st_dtype) * 0.25
-        w_up_out = params.get("core.radial_up_out.weight", params["core.radial_up.weight"])
-        rad_in = jnp.matmul(h_rad[:, 1:, :], params["core.radial_in_proj.weight"].T)
-        in_flux = jnp.einsum("bkd,kde->bke", rad_in, params["core.w_radial_in"])
-        in_up = jnp.matmul(in_flux, params["core.radial_up.weight"].T)
-        rad_out = jnp.matmul(h_rad[:, :-1, :], params["core.radial_out_proj.weight"].T)
-        out_flux = jnp.einsum("bkd,kde->bke", rad_out, params["core.w_radial_out"])
-        out_up = jnp.matmul(out_flux, w_up_out.T)
-        if getattr(config, "use_laminar_transport", True) and "core.laminar_in_gate" in params:
-            tau_in = 2.0 * jax.nn.sigmoid(params["core.laminar_in_gate"])[None, :, None].astype(st_dtype) * r_mix
-            tau_out = 2.0 * jax.nn.sigmoid(params["core.laminar_out_gate"])[None, :, None].astype(st_dtype) * r_mix
-            state_radial = work.at[:, :-1, :].add(tau_in * in_up).at[:, 1:, :].add(tau_out * out_up)
-        else:
-            state_radial = work.at[:, :-1, :].add(r_mix * in_up).at[:, 1:, :].add(r_mix * out_up)
-
-        return _apply_shortcut_tracts(state_radial, h_rad, params, src_idx, dst_idx, s_mix, st_dtype, config)
+        return _apply_shortcut_tracts(work, h_rad, params, src_idx, dst_idx, s_mix, st_dtype, config)
 
     if getattr(config, "use_sequential_cascade", False):
         # Sequential K-1 -> 0 Transformer-like shell cascade: each shell feeds directly into the next inward shell
@@ -2220,7 +2203,7 @@ def training_rollout(
                 from .sharding import get_mesh_axis_sizes
                 fsdp_size, _ = get_mesh_axis_sizes(mesh)
             local_b = max(1, B // max(1, fsdp_size))
-            max_local_bt = 256 if num_shells >= 32 else (512 if num_shells >= 16 else 2048)
+            max_local_bt = 512 if num_shells >= 32 else (1024 if num_shells >= 16 else 2048)
             max_t_chunk = max(1, max_local_bt // local_b)
             if T <= max_t_chunk:
                 t_chunk = T
@@ -2263,7 +2246,7 @@ def training_rollout(
                         query_pos_offset=total_prompt_L,
                         top_k_res=top_k_res,
                         chunk_size=512,
-                        use_remat=use_remat,
+                        use_remat=False,
                         mesh=mesh,
                     )
                     return rms_norm(p_heads, params["core.deliberation_probe_norm.weight"])
@@ -2295,7 +2278,9 @@ def training_rollout(
                     else:
                         c_mantle = coupled[:, -1:, :] + 0.1 * pr_flat_c[:, None, :]
                         coupled = jnp.concatenate([coupled[:, :-1, :], c_mantle], axis=1)
-                st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh, use_remat=use_remat)
+                # Outer _couple_step is already checkpointed via couple_fn when use_remat=True;
+                # pass use_remat=False here to avoid nested double-rematerialization during backprop.
+                st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh, use_remat=False)
                 c0 = transform_spectral_core_jax(st_out[:, 0, :], params, config) if use_cent_readout else st_out[:, 0, :]
                 sf = _extract_surface_readout_jax(
                     st_out, config=config, encephalization_alpha=encephalization_alpha, shell_score=params.get("motor.shell_score")
@@ -2379,7 +2364,7 @@ def training_rollout(
                 query_pos_offset=total_prompt_L,
                 top_k_res=top_k_res,
                 chunk_size=512,
-                use_remat=use_remat,
+                use_remat=False,
                 mesh=mesh,
             )
             return rms_norm(

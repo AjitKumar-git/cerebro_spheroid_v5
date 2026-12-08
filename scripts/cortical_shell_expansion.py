@@ -34,7 +34,6 @@ import os
 import sys
 import math
 import numpy as np
-import torch
 from typing import Dict, Tuple, Any
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -43,6 +42,7 @@ if REPO_ROOT not in sys.path:
 
 import jax
 import jax.numpy as jnp
+from src.jax.checkpoint import load_raw_checkpoint_dict
 from src.jax.v5_model import ModelConfigV5, init_params_v5, training_rollout
 
 
@@ -94,7 +94,7 @@ def transfer_and_freeze_cortical_expansion(
 
         if k in src_pt_state:
             s_tensor = src_pt_state[k]
-            s_np = s_tensor.float().cpu().numpy()
+            s_np = np.asarray(s_tensor, dtype=np.float32)
 
             if v.shape == s_np.shape:
                 # 1:1 Direct match (Sensory embedding, motor decoder, core projections)
@@ -133,7 +133,7 @@ def transfer_and_freeze_cortical_expansion(
     return transferred, frozen_masks, stats
 
 
-def verify_cortical_expansion(ckpt_path: str = "checkpoints/v5_small_best.pt") -> bool:
+def verify_cortical_expansion(ckpt_path: str = "checkpoints/v5_small_best.safetensors") -> bool:
     """Verifies that weights transfer cleanly, gradients are zeroed for frozen parts, and outer shells train."""
     print("=" * 70)
     print("🧠 CEREBROSPHEROID V5: PROGRESSIVE CORTICAL EXPANSION VERIFICATION")
@@ -148,10 +148,10 @@ def verify_cortical_expansion(ckpt_path: str = "checkpoints/v5_small_best.pt") -
     if not os.path.isabs(ckpt_path):
         ckpt_path = os.path.join(REPO_ROOT, ckpt_path)
     assert os.path.exists(ckpt_path), f"Checkpoint not found: {ckpt_path}"
-    
-    torch_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-    src_state = torch_ckpt.get("model_state", torch_ckpt)
-    step = torch_ckpt.get("step", "unknown")
+
+    raw_ckpt = load_raw_checkpoint_dict(ckpt_path)
+    src_state = raw_ckpt.get("model_state", raw_ckpt)
+    step = raw_ckpt.get("step", "unknown")
     print(f"📦 Loaded pre-trained weights from {os.path.basename(ckpt_path)} (Step: {step})")
 
     # 3. Transfer and freeze
@@ -213,7 +213,7 @@ def verify_cortical_expansion(ckpt_path: str = "checkpoints/v5_small_best.pt") -
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Test and run Progressive Cortical Expansion")
-    parser.add_argument("--checkpoint", type=str, default="checkpoints/v5_small_best.pt", help="Source 100M checkpoint")
+    parser.add_argument("--checkpoint", type=str, default="checkpoints/v5_small_best.safetensors", help="Source 100M checkpoint")
     args = parser.parse_args()
 
     verify_cortical_expansion(args.checkpoint)

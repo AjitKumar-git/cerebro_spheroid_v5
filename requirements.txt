@@ -3,5 +3,3 @@ datasets>=2.18.0
 pyarrow>=14.0.0
 optax>=0.2.0
 safetensors>=0.4.3
-# Optional (compatibility / legacy .pt export & PyTorch inference only):
-# torch>=2.0.0

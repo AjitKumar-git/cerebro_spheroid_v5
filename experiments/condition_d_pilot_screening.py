@@ -13,8 +13,8 @@ from typing import Dict, Any, Tuple, List
 os.environ["JAX_PLATFORMS"] = "cpu"
 import jax
 import jax.numpy as jnp
+from src.jax.checkpoint import load_raw_checkpoint_dict
 import numpy as np
-import torch
 
 from src.jax.v5_model import (
     ModelConfigV5,
@@ -41,7 +41,7 @@ TARGET_RADIAL_KEYS = [
 ]
 
 def load_foundation():
-    ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=True)
+    ckpt = load_raw_checkpoint_dict(CHECKPOINT_PATH)
     ms = ckpt["model_state"]
     cfg = ModelConfigV5(
         surface_dim=640,
@@ -56,8 +56,8 @@ def load_foundation():
     rad_params = {}
     frozen_params = {}
     for k, v in ms.items():
-        if hasattr(v, "numpy"):
-            arr = jnp.array(v.float().numpy())
+        if hasattr(v, "shape"):
+            arr = jnp.asarray(v, dtype=jnp.float32)
             if k in TARGET_RADIAL_KEYS:
                 rad_params[k] = arr
             else:

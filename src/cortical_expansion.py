@@ -31,10 +31,10 @@ def build_cortical_expansion_masks(
     In compliance with Directive #7, defaults to 1.0 (100% unlocked shells across all layers).
     
     Args:
-        params: Dictionary of model parameters (JAX arrays, PyTorch tensors, or NumPy arrays).
+        params: Dictionary of model parameters (JAX arrays or NumPy arrays).
         num_frozen_shells: Number of innermost concentric shells to freeze (default: 0 for 100% unlocked).
         num_frozen_tracts: Number of primary shortcut tracts to freeze (default: 0 for 100% unlocked).
-        framework: 'jax', 'torch', or 'numpy' for the output mask arrays.
+        framework: 'jax' or 'numpy' for the output mask arrays.
         anneal_factor: Gradient multiplier for core [default: 1.0 for unlocked default, 0.0 if shells explicitly frozen].
     
     Returns:
@@ -91,9 +91,6 @@ def build_cortical_expansion_masks(
         if framework == "jax":
             import jax.numpy as jnp
             masks[k] = jnp.asarray(mask_np, dtype=jnp.float32)
-        elif framework == "torch":
-            import torch
-            masks[k] = torch.from_numpy(mask_np)
         else:
             masks[k] = mask_np
 
@@ -219,9 +216,6 @@ def generate_expanded_tract_wiring(
     if framework == "jax":
         import jax.numpy as jnp
         return jnp.array(srcs, dtype=jnp.int32), jnp.array(dsts, dtype=jnp.int32)
-    elif framework == "torch":
-        import torch
-        return torch.tensor(srcs, dtype=torch.int32), torch.tensor(dsts, dtype=torch.int32)
     return np.array(srcs, dtype=np.int32), np.array(dsts, dtype=np.int32)
 
 
@@ -247,7 +241,6 @@ def apply_net2net_cortical_init(
          coupling so signals traverse smoothly across the core-mantle interface.
     """
     is_jax = any("jax" in str(type(v)) for v in params.values())
-    is_torch = any("torch" in str(type(v)) for v in params.values())
 
     rng = np.random.RandomState(seed)
 
@@ -294,9 +287,6 @@ def apply_net2net_cortical_init(
             if is_jax:
                 import jax.numpy as jnp
                 params[k] = jnp.asarray(arr, dtype=v.dtype)
-            elif is_torch:
-                import torch
-                params[k] = torch.from_numpy(arr).to(v.device, v.dtype)
             else:
                 params[k] = arr
 

@@ -88,67 +88,7 @@ class TestSFTTruncationResolution(unittest.TestCase):
             self.assertGreater(len(non_pad), 0)
             self.assertEqual(non_pad[-1], self.tok.eos_token_id, "Target response must terminate with eos_id!")
 
-    def test_v5_dataset_loader_eos_and_prefix_suffix(self):
-        """Verify CerebroV5Dataset ensures terminating eos_id and preserves prompt question."""
-        from src.v5_dataset_loader import CerebroV5Dataset
-
-        class MockDataset(CerebroV5Dataset):
-            def _load_data(self):
-                self.samples = [
-                    {
-                        "formatted_input": "context " * 300 + "What is 2+2?",
-                        "formatted_output": "<think> 2+2=4 </think> 4",
-                        "thinking_level": 2,
-                    }
-                ]
-
-        ds = MockDataset(
-            file_path="mock.parquet",
-            tokenizer=self.tok,
-            max_prompt_len=64,
-            max_target_len=32,
-        )
-        item = ds[0]
-        p_ids = item["prompt_ids"]
-        t_ids = item["target_ids"]
-
-        self.assertLessEqual(len(p_ids), 64)
-        self.assertLessEqual(len(t_ids), 32)
-        self.assertEqual(t_ids[-1], self.tok.eos_token_id, "Target must end with eos_id!")
-
-    def test_load_harmonized_dataset_terminating_eos(self):
-        """Verify that load_harmonized_dataset ensures 100% of targets end with eos_token_id."""
-        from scripts.run_harmonized_sft import load_harmonized_dataset
-        entries = load_harmonized_dataset(
-            tokenizer=self.tok,
-            vocab_size=32000,
-            slot_oversample=1,
-            max_cot_samples=10,
-            max_prompt_len=2048,
-            max_target_len=1024,
-        )
-        self.assertGreater(len(entries), 0)
-        for e in entries:
-            t_ids = e["target_ids"]
-            self.assertEqual(t_ids[-1], self.tok.eos_token_id, "Every target in harmonized SFT must end with eos_token_id!")
-
-    def test_load_tri_modal_dataset_retrieval_integrity(self):
-        """Verify that retrieval curriculum samples are only included when they fit without amputating the needle."""
-        from scripts.run_refined_sft_pytorch import load_tri_modal_dataset
-        # With max_prompt_len=256, samples with 512, 1024, 2048, 4096 tokens should NOT be ingested
-        # because slicing them would amputate the needle. Only <= 256 should be ingested.
-        entries = load_tri_modal_dataset(
-            tokenizer=self.tok,
-            vocab_size=32000,
-            max_cot_samples=10,
-            max_prompt_len=256,
-            max_target_len=512,
-        )
-        retrieval_entries = [e for e in entries if "retrieval" in e.get("type", "")]
-        for re in retrieval_entries:
-            self.assertLessEqual(len(re["prompt_ids"]), 256)
-            self.assertEqual(re["target_ids"][-1], self.tok.eos_token_id)
-
 
 if __name__ == "__main__":
     unittest.main()
+

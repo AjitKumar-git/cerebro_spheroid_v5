@@ -1551,7 +1551,7 @@ class ElasticBucketBatcher:
         batch_size: int = 16,
         total_window: int = 1024,
         buckets: Optional[List[Tuple[str, int, int]]] = None,
-        framework: str = "jax",  # 'jax' or 'torch'
+        framework: str = "jax",  # 'jax' or 'numpy'
         target_pad_id: Optional[int] = None,
         return_feedback: bool = False,
         rng: Optional[random.Random] = None,
@@ -1621,16 +1621,6 @@ class ElasticBucketBatcher:
                         feedback_np[i, 0] = c
         memory_np = np.asarray(m_list, dtype=np.int32) if (self.memory_len > 0 and m_list is not None) else None
 
-        if self.framework == "torch":
-            import torch
-            prompts = torch.from_numpy(prompts_np).long()
-            targets = torch.from_numpy(targets_np).long()
-            out = [b_idx, name, prompts, targets]
-            if feedback_np is not None:
-                out.append(torch.from_numpy(feedback_np).long())
-            if memory_np is not None:
-                out.append(torch.from_numpy(memory_np).long())
-            return tuple(out)
         if self.framework == "jax":
             import jax.numpy as jnp
             prompts = jnp.asarray(prompts_np)

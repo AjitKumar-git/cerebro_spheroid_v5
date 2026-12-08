@@ -1,44 +1,11 @@
-import pytest
 import math
 import numpy as np
-import torch
-import torch.nn.functional as F
-
-from src.spheroid_v5 import (
-    CerebroSpheroidV5,
-    ModelConfigV5,
-    PRESETS_V5,
-    load_v5_checkpoint_into_torch,
-)
-from src.jax.v5_model import ModelConfigV5 as JAXConfigV5, init_params_v5, training_rollout
-from autotune.auto_tuner import get_hardware_info
 import jax
 import jax.numpy as jnp
 
-
-def test_pytorch_deliberation_sequential_rollout_backward():
-    """Verifies that PyTorch forward with sampling_p < 1.0 triggers sequential deliberation and backward pass."""
-    cfg = dict(PRESETS_V5["v5_small"])
-    cfg["vocab_size"] = 500
-    cfg["num_shells"] = 4
-    config = ModelConfigV5(**cfg)
-    model = CerebroSpheroidV5(config).cpu()
-
-    B, L_p, L_t = 2, 8, 16
-    prompts = torch.randint(1, 500, (B, L_p))
-    targets = torch.randint(1, 500, (B, L_t))
-    feedback = torch.randint(1, 500, (B, L_t))
-
-    # Fast TF should NOT be used when sampling_p < 1.0
-    out = model(prompts, targets=targets, feedback_tokens=feedback, sampling_p=0.5, pitfall_prob=0.2)
-    loss = out[0] if isinstance(out, tuple) else out
-    assert loss is not None
-    assert math.isfinite(loss.item())
-    assert loss.item() > 0.0
-
-    loss.backward()
-    assert model.sensory_dnn.embedding.weight.grad is not None
-    assert model.sensory_dnn.embedding.weight.grad.norm().item() > 0.0
+from src.v5_config import PRESETS_V5
+from src.jax.v5_model import ModelConfigV5 as JAXConfigV5, init_params_v5, training_rollout
+from autotune.auto_tuner import get_hardware_info
 
 
 def test_jax_deliberation_rollout_and_pitfall():
@@ -72,27 +39,6 @@ def test_jax_deliberation_rollout_and_pitfall():
     loss_val = float(loss)
     assert math.isfinite(loss_val)
     assert loss_val > 0.0
-
-
-def test_sequence_length_transition_preserves_position_embeddings():
-    """Verifies that transitioning sequence length from 256 to 512 cleanly loads and adapts weights without failure."""
-    cfg256 = dict(PRESETS_V5["v5_small"])
-    cfg256["vocab_size"] = 1000
-    cfg256["num_shells"] = 4
-    cfg256["max_seq_len"] = 288
-    model256 = CerebroSpheroidV5(ModelConfigV5(**cfg256))
-    sd256 = model256.state_dict()
-
-    cfg512 = dict(PRESETS_V5["v5_small"])
-    cfg512["vocab_size"] = 1000
-    cfg512["num_shells"] = 4
-    cfg512["max_seq_len"] = 544
-    model512 = CerebroSpheroidV5(ModelConfigV5(**cfg512))
-
-    loaded, total = load_v5_checkpoint_into_torch(model512, {"model_state": sd256}, verbose=False)
-    assert loaded > 0
-    # Positional embeddings table (capacity 1024) easily handles seq_len transition up to 1024
-    assert model512.sensory_dnn.pos_embed.weight.shape[0] >= 544
 
 
 def test_autotuner_cache_sig_incorporates_sequence_length():
@@ -151,29 +97,10 @@ def test_loss_window_governor_curbs_loss_climb_and_restores_teacher_forcing():
         assert eff_pitfall_high == 0.0, f"Expected zero pitfall perturbation at loss {high_loss}"
 
 
-def test_workload_hyperparameters_cli_and_model_parity(monkeypatch):
+def test_workload_hyperparameters_cli_and_model_parity():
     """Verifies MTP, Persona Steering, and Adaptive Thinking CLI flags and model config wiring."""
-    import sys
-    from scripts.train_v5_graded_curriculum import parse_args as parse_gpu_args
     from training.train_v5_tpu_jax import parse_args as parse_tpu_args
 
-    # 1. Test GPU CLI parsing
-    monkeypatch.setattr(sys, "argv", [
-        "train_v5_graded_curriculum.py",
-        "--num-mtp-heads", "3",
-        "--persona-id", "1",
-        "--no-adaptive-thinking",
-        "--thinking-cycles", "6",
-        "--max-thinking-cycles", "20",
-    ])
-    gpu_args = parse_gpu_args()
-    assert gpu_args.num_mtp_heads == 3
-    assert gpu_args.persona_id == 1
-    assert gpu_args.use_adaptive_thinking is False
-    assert gpu_args.thinking_cycles == 6
-    assert gpu_args.max_thinking_cycles == 20
-
-    # 2. Test TPU CLI parsing
     tpu_args = parse_tpu_args([
         "--num_mtp_heads", "2",
         "--persona_id", "2",
@@ -186,38 +113,6 @@ def test_workload_hyperparameters_cli_and_model_parity(monkeypatch):
     assert tpu_args.use_adaptive_thinking is True
     assert tpu_args.thinking_cycles == 8
     assert tpu_args.max_thinking_cycles == 12
-
-
-def test_pytorch_alternating_deliberation_modes():
-    """Verifies that PyTorch supports interleaved, dual_pass, and predictive_coding deliberation modes with backward pass."""
-    cfg = dict(PRESETS_V5["v5_small"])
-    cfg["vocab_size"] = 500
-    cfg["num_shells"] = 4
-    config = ModelConfigV5(**cfg)
-    model = CerebroSpheroidV5(config).cpu()
-
-    B, L_p, L_t = 2, 8, 16
-    prompts = torch.randint(1, 500, (B, L_p))
-    targets = torch.randint(1, 500, (B, L_t))
-    feedback = torch.randint(1, 500, (B, L_t))
-
-    for mode in ["interleaved", "dual_pass", "predictive_coding"]:
-        model.zero_grad(set_to_none=True)
-        out = model(
-            prompts,
-            targets=targets,
-            feedback_tokens=feedback,
-            sampling_p=0.5,
-            deliberation_mode=mode,
-        )
-        loss = out[0] if isinstance(out, tuple) else out
-        assert loss is not None, f"Loss is None for mode {mode}"
-        assert math.isfinite(loss.item()), f"Loss non-finite for mode {mode}"
-        assert loss.item() > 0.0, f"Loss non-positive for mode {mode}"
-
-        loss.backward()
-        assert model.sensory_dnn.embedding.weight.grad is not None, f"Embedding grad None for mode {mode}"
-        assert model.sensory_dnn.embedding.weight.grad.norm().item() > 0.0, f"Embedding grad zero for mode {mode}"
 
 
 def test_jax_alternating_deliberation_modes():
@@ -259,14 +154,10 @@ def test_jax_alternating_deliberation_modes():
 
 
 def test_deliberation_mode_cli_parsing():
-    """Verifies that all deliberation modes are accepted by both GPU and TPU argument parsers."""
-    from scripts.train_v5_graded_curriculum import parse_args as parse_gpu_args
+    """Verifies that all deliberation modes are accepted by the JAX TPU argument parser."""
     from training.train_v5_tpu_jax import parse_args as parse_tpu_args
 
     for mode in ["teacher_forcing", "scheduled", "interleaved", "dual_pass", "predictive_coding"]:
-        gpu_args = parse_gpu_args(["--deliberation-mode", mode])
-        assert gpu_args.deliberation_mode == mode
-
         tpu_args = parse_tpu_args(["--deliberation_mode", mode])
         assert tpu_args.deliberation_mode == mode
 
@@ -312,41 +203,6 @@ def test_strict_act_token_and_payload_extraction():
     # Pure tool payload fallback
     text_pure_tool = "<act> calc(15 + 27) </act>"
     assert clean_motor_response(text_pure_tool, strict=True) == "calc(15 + 27)"
-
-
-def test_jax_to_torch_state_dict_bidirectional_adaptation():
-    """Verifies that adapt_jax_to_torch_state_dict faithfully converts JAX weights to PyTorch CerebroSpheroidV5."""
-    from src.jax.checkpoint import adapt_jax_to_torch_state_dict
-    cfg = dict(PRESETS_V5["v5_small"])
-    cfg["vocab_size"] = 500
-    cfg["num_shells"] = 4
-    config = ModelConfigV5(**cfg)
-
-    # Mock JAX parameters with 3D intra_swiglu tensors
-    s_dim = config.surface_dim
-    K = config.num_shells
-    jax_params = {
-        "core.intra_swiglu.w_gate": np.random.randn(K, s_dim * 2, s_dim).astype(np.float32),
-        "core.intra_swiglu.w_val": np.random.randn(K, s_dim * 2, s_dim).astype(np.float32),
-        "core.intra_swiglu.w_down": np.random.randn(K, s_dim, s_dim * 2).astype(np.float32),
-        "core.intra_norms.weight": np.random.randn(K, s_dim).astype(np.float32),
-        "sensory.embedding.weight": np.random.randn(config.vocab_size, s_dim).astype(np.float32),
-        "motor.swiglu.fc_gate.weight": np.random.randn(s_dim * 2, s_dim).astype(np.float32),
-        "motor.swiglu.fc_val.weight": np.random.randn(s_dim * 2, s_dim).astype(np.float32),
-        "motor.swiglu.fc_down.weight": np.random.randn(s_dim, s_dim * 2).astype(np.float32),
-    }
-
-    pt_state = adapt_jax_to_torch_state_dict(jax_params, config)
-
-    # Check that intra-shell swiglu unpacked into K modules
-    for k in range(K):
-        assert f"volumetric_core.intra_shell_swiglu.{k}.fc_gate.weight" in pt_state
-        assert f"volumetric_core.intra_shell_swiglu.{k}.fc_val.weight" in pt_state
-        assert f"volumetric_core.intra_shell_swiglu.{k}.fc_down.weight" in pt_state
-        assert f"volumetric_core.intra_norms.{k}.weight" in pt_state
-
-    assert "sensory_dnn.embedding.weight" in pt_state
-    assert "motor_decoder.motor_swiglu.fc_gate.weight" in pt_state
 
 
 def test_context_curriculum_stages_and_step_progression():

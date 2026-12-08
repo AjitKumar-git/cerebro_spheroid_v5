@@ -13,7 +13,7 @@ Verifies:
 
 import os
 import tempfile
-import torch
+import numpy as np
 import pytest
 
 from src.cerebro_reward_model import (
@@ -33,34 +33,34 @@ from src.cerebro_reward_model import (
 
 def test_running_mean_std():
     rms = RunningMeanStd(shape=())
-    x1 = torch.tensor([10.0, 20.0, 30.0])
+    x1 = np.array([10.0, 20.0, 30.0], dtype=np.float32)
     rms.update(x1)
     assert rms.count > 3.0
-    assert torch.isclose(rms.mean, torch.tensor(20.0), atol=1e-2)
+    assert np.isclose(rms.mean, 20.0, atol=1e-2)
 
     # Normalize a batch
-    x_test = torch.tensor([20.0, 50.0])
+    x_test = np.array([20.0, 50.0], dtype=np.float32)
     normed = rms.normalize(x_test, clamp_min=-3.0, clamp_max=3.0)
     assert normed.shape == (2,)
-    assert torch.isclose(normed[0], torch.tensor(0.0), atol=0.2)
+    assert np.isclose(normed[0], 0.0, atol=0.2)
     assert normed[1] > 0.0
     assert normed[1] <= 3.0
 
 
 def test_curiosity_rnd_novelty_and_decay():
-    torch.manual_seed(42)
+    rng = np.random.default_rng(42)
     in_dim = 128
     out_dim = 64
-    rnd = CerebroCuriosityRND(in_dim=in_dim, out_dim=out_dim, lr=1e-3)
+    rnd = CerebroCuriosityRND(in_dim=in_dim, out_dim=out_dim, lr=1e-3, seed=42)
 
     # Generate familiar vs novel representations
-    familiar_proto = torch.randn(1, in_dim)
-    familiar_states = familiar_proto + 0.05 * torch.randn(32, in_dim)
-    novel_states = torch.randn(8, in_dim) + 5.0  # distinct region
+    familiar_proto = rng.standard_normal((1, in_dim)).astype(np.float32)
+    familiar_states = familiar_proto + 0.05 * rng.standard_normal((32, in_dim)).astype(np.float32)
+    novel_states = rng.standard_normal((8, in_dim)).astype(np.float32) + 5.0  # distinct region
 
     # Initial novelty
-    initial_familiar_novelty = rnd.compute_novelty(familiar_states).mean().item()
-    initial_novel_novelty = rnd.compute_novelty(novel_states).mean().item()
+    initial_familiar_novelty = float(np.mean(rnd.compute_novelty(familiar_states)))
+    initial_novel_novelty = float(np.mean(rnd.compute_novelty(novel_states)))
     assert initial_familiar_novelty > 0.0
     assert initial_novel_novelty > 0.0
 
@@ -69,28 +69,28 @@ def test_curiosity_rnd_novelty_and_decay():
         rnd.update_predictor(familiar_states)
 
     # After training, familiar states should have lower novelty error than novel states
-    post_familiar_novelty = rnd.compute_novelty(familiar_states).mean().item()
-    post_novel_novelty = rnd.compute_novelty(novel_states).mean().item()
+    post_familiar_novelty = float(np.mean(rnd.compute_novelty(familiar_states)))
+    post_novel_novelty = float(np.mean(rnd.compute_novelty(novel_states)))
 
     assert post_familiar_novelty < post_novel_novelty
 
 
 def test_concentric_manifold_explorer_collapse_vs_rich():
+    rng = np.random.default_rng(7)
     K = 16
     D = 64
     explorer = ConcentricManifoldExplorer()
 
     # Case 1: Degenerate collapsed state (rank 1 across all shells, no radial flow)
-    base_vec = torch.randn(1, D)
-    collapsed_state = base_vec.repeat(K, 1)  # [K, D] all shells identical
+    base_vec = rng.standard_normal((1, D)).astype(np.float32)
+    collapsed_state = np.repeat(base_vec, K, axis=0)  # [K, D] all shells identical
 
     metrics_collapsed = explorer.evaluate_manifold_exploration(collapsed_state)
     assert metrics_collapsed["radial_flow"] == pytest.approx(0.0, abs=1e-5)
     assert metrics_collapsed["effective_rank"] == pytest.approx(1.0, abs=0.2)
 
     # Case 2: Rich orthogonal multi-shell state with active radial flow
-    rich_state = torch.randn(K, D)
-    # Add radial wave propagation gradient
+    rich_state = rng.standard_normal((K, D)).astype(np.float32)
     for k in range(K):
         rich_state[k] = rich_state[k] * (1.0 + 0.1 * k)
 
@@ -189,6 +189,7 @@ def test_anti_degeneration_guardrails():
 
 
 def test_cerebro_exploration_reward_model_end_to_end():
+    rng = np.random.default_rng(123)
     surface_dim = 128
     K = 16
     reward_model = CerebroExplorationRewardModel(
@@ -201,8 +202,8 @@ def test_cerebro_exploration_reward_model_end_to_end():
     prompt = "What is the square root of 144?"
     response = "Let's verify: 12 * 12 = 144. This confirms the answer is 12."
     token_ids = list(range(1, 35))
-    hidden_repr = torch.randn(surface_dim)
-    concentric_state = torch.randn(K, surface_dim)
+    hidden_repr = rng.standard_normal(surface_dim).astype(np.float32)
+    concentric_state = rng.standard_normal((K, surface_dim)).astype(np.float32)
 
     score_dict = reward_model.score_single_trajectory(
         prompt=prompt,
@@ -225,26 +226,26 @@ def test_cerebro_exploration_reward_model_end_to_end():
         {
             "text": "The answer is 12.",
             "tokens": [1, 2, 3, 4],  # too short
-            "hidden": torch.randn(surface_dim),
-            "state": torch.randn(K, surface_dim),
+            "hidden": rng.standard_normal(surface_dim).astype(np.float32),
+            "state": rng.standard_normal((K, surface_dim)).astype(np.float32),
         },
         {
             "text": "Alternatively, suppose 12 * 12 = 144. Checking if true. The answer is 12.",
             "tokens": list(range(10, 45)),
-            "hidden": torch.randn(surface_dim),
-            "state": torch.randn(K, surface_dim),
+            "hidden": rng.standard_normal(surface_dim).astype(np.float32),
+            "state": rng.standard_normal((K, surface_dim)).astype(np.float32),
         },
         {
             "text": "Suppose x = 11, 11*11=121. Wait, that contradicts 144. Let's recompute: 12*12=144. The answer is 12.",
             "tokens": list(range(100, 150)),
-            "hidden": torch.randn(surface_dim),
-            "state": torch.randn(K, surface_dim),
+            "hidden": rng.standard_normal(surface_dim).astype(np.float32),
+            "state": rng.standard_normal((K, surface_dim)).astype(np.float32),
         },
         {
             "text": "Gibberish repeating word word word word word word word word word.",
             "tokens": [42, 99, 105] * 15,
-            "hidden": torch.randn(surface_dim),
-            "state": torch.randn(K, surface_dim),
+            "hidden": rng.standard_normal(surface_dim).astype(np.float32),
+            "state": rng.standard_normal((K, surface_dim)).astype(np.float32),
         },
     ]
 
@@ -264,12 +265,12 @@ def test_cerebro_exploration_reward_model_end_to_end():
     assert scored_group[2]["total_reward"] > scored_group[3]["total_reward"]
 
     # 3. Curiosity Predictor State Updates
-    loss = reward_model.update_curiosity_with_visited_states(torch.randn(16, surface_dim))
+    loss = reward_model.update_curiosity_with_visited_states(rng.standard_normal((16, surface_dim)).astype(np.float32))
     assert isinstance(loss, float)
     assert loss >= 0.0
 
-    # 4. Checkpoint Save and Load
-    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as tmp:
+    # 4. Checkpoint Save and Load (NumPy .npz)
+    with tempfile.NamedTemporaryFile(suffix=".npz", delete=False) as tmp:
         ckpt_path = tmp.name
 
     try:
@@ -280,60 +281,13 @@ def test_cerebro_exploration_reward_model_end_to_end():
         new_model.load_checkpoint(ckpt_path)
 
         # Check parameter equality
-        for p1, p2 in zip(reward_model.curiosity_rnd.predictor.parameters(), new_model.curiosity_rnd.predictor.parameters()):
-            assert torch.allclose(p1, p2)
-        assert torch.allclose(reward_model.curiosity_rnd.running_stats.mean, new_model.curiosity_rnd.running_stats.mean)
+        for k, p1 in reward_model.curiosity_rnd.predictor.state_dict().items():
+            p2 = new_model.curiosity_rnd.predictor.state_dict()[k]
+            assert np.allclose(p1, p2)
+        assert np.allclose(reward_model.curiosity_rnd.running_stats.mean, new_model.curiosity_rnd.running_stats.mean)
     finally:
         if os.path.exists(ckpt_path):
             os.remove(ckpt_path)
-
-
-def test_grpo_loss_computation_and_policy_gradient():
-    from scripts.train_cerebro_grpo_exploration import compute_grpo_loss
-    from src.spheroid_v5 import CerebroSpheroidV5, ModelConfigV5, PRESETS_V5
-
-    cfg = ModelConfigV5(**PRESETS_V5['v5_small'])
-    cfg.use_rope = False
-    cfg.top_k_resonance = 0
-
-    policy = CerebroSpheroidV5(cfg)
-    ref = CerebroSpheroidV5(cfg)
-    ref.eval()
-
-    G = 4
-    L_p = 8
-    L_c = 12
-
-    prompt_ids = torch.randint(1, 1000, (G, L_p))
-    completion_ids = torch.randint(1, 1000, (G, L_c))
-    advantages = torch.tensor([1.5, -0.5, 0.2, -1.2])
-
-    loss, metrics = compute_grpo_loss(
-        policy_model=policy,
-        ref_model=ref,
-        prompt_ids=prompt_ids,
-        completion_ids=completion_ids,
-        advantages=advantages,
-        clip_ratio=0.20,
-        kl_coef=0.04,
-        pad_id=0,
-    )
-
-    assert torch.is_tensor(loss)
-    assert not torch.isnan(loss)
-    assert not torch.isinf(loss)
-    assert "policy_loss" in metrics
-    assert "kl_div" in metrics
-    assert "mean_ratio" in metrics
-
-    # Verify backward pass computes valid finite gradients
-    loss.backward()
-    has_grad = False
-    for p in policy.parameters():
-        if p.grad is not None:
-            assert torch.all(torch.isfinite(p.grad))
-            has_grad = True
-    assert has_grad
 
 
 def test_tool_execution_evaluator():
@@ -494,32 +448,6 @@ def test_task_specific_grpo_reward_routing():
         task_category="factual_conceptual",
     )
     assert res_concept["outcome_reward"] > 0.5
-
-
-def test_load_exploration_dataset_task_filtering():
-    from scripts.train_cerebro_grpo_exploration import load_exploration_dataset
-
-    ds_path = os.path.join(
-        os.path.dirname(__file__),
-        "..",
-        "data",
-        "consolidated",
-        "02_agentic_tools",
-        "agentic_tools_sensory_grounded.jsonl",
-    )
-    if not os.path.exists(ds_path):
-        pytest.skip("Consolidated dataset not present")
-
-    tc_recs = load_exploration_dataset(ds_path, max_samples=50, categories=["tool_calling"])
-    assert len(tc_recs) > 0
-    assert all(r["category"] == "tool_calling" for r in tc_recs)
-    assert all(not r["ground_truth"].startswith("[Unknown Tool:") for r in tc_recs)
-    assert any(r["expected_tool_call"] for r in tc_recs)
-
-    wait_recs = load_exploration_dataset(ds_path, max_samples=50, categories=["pulsating_waiting_loop"])
-    assert len(wait_recs) > 0
-    assert all(r["category"] == "pulsating_waiting_loop" for r in wait_recs)
-    assert all(r["ground_truth"] == "" for r in wait_recs)
 
 
 def test_unsloth_inspired_reward_shaping_and_tag_guards():

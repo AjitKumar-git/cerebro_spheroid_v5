@@ -22,37 +22,52 @@ Core Pillars:
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
 
 from src.grpo_verifiers import MultiDomainTaskVerifier
 
 
-class RunningMeanStd(nn.Module):
+def _gelu_np(x: np.ndarray) -> np.ndarray:
+    return 0.5 * x * (1.0 + np.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * (x ** 3))))
+
+
+def _gelu_grad_np(x: np.ndarray) -> np.ndarray:
+    c = math.sqrt(2.0 / math.pi)
+    u = c * (x + 0.044715 * (x ** 3))
+    t = np.tanh(u)
+    du = c * (1.0 + 3.0 * 0.044715 * (x ** 2))
+    return 0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * du
+
+
+def _orthogonal_init(rng: np.random.Generator, rows: int, cols: int) -> np.ndarray:
+    a = rng.standard_normal((rows, cols)).astype(np.float32)
+    u, _, vt = np.linalg.svd(a, full_matrices=False)
+    q = u if u.shape == (rows, cols) else vt
+    return q.astype(np.float32)
+
+
+class RunningMeanStd:
     """Tracks running mean and standard deviation for reward normalization (Welford's algorithm)."""
 
     def __init__(self, epsilon: float = 1e-4, shape: Tuple[int, ...] = ()):
-        super().__init__()
-        self.register_buffer("mean", torch.zeros(shape, dtype=torch.float32))
-        self.register_buffer("var", torch.ones(shape, dtype=torch.float32))
+        self.mean = np.zeros(shape, dtype=np.float32)
+        self.var = np.ones(shape, dtype=np.float32)
         self.count = float(epsilon)
 
-    def update(self, x: torch.Tensor) -> None:
-        if x.numel() == 0 or x.shape[0] == 0:
+    def update(self, x: Any) -> None:
+        x_f = np.asarray(x, dtype=np.float32)
+        if x_f.size == 0 or (x_f.ndim > 0 and x_f.shape[0] == 0):
             return
-        x_f = x.detach().float()
-        if self.mean.device != x_f.device:
-            self.mean = self.mean.to(x_f.device)
-            self.var = self.var.to(x_f.device)
-        batch_mean = torch.mean(x_f, dim=0)
-        batch_var = torch.var(x_f, dim=0, unbiased=False)
-        batch_count = x_f.shape[0]
+        if x_f.ndim == 0:
+            x_f = x_f.reshape(1)
+        batch_mean = np.mean(x_f, axis=0)
+        batch_var = np.var(x_f, axis=0)
+        batch_count = int(x_f.shape[0])
 
         delta = batch_mean - self.mean
         total_count = self.count + batch_count
@@ -60,106 +75,140 @@ class RunningMeanStd(nn.Module):
         self.mean = self.mean + delta * batch_count / total_count
         m_a = self.var * self.count
         m_b = batch_var * batch_count
-        m2 = m_a + m_b + delta.pow(2) * self.count * batch_count / total_count
-        self.var = m2 / total_count
+        m2 = m_a + m_b + (delta ** 2) * self.count * batch_count / total_count
+        self.var = (m2 / total_count).astype(np.float32)
         self.count = total_count
 
-    def normalize(self, x: torch.Tensor, clamp_min: float = -5.0, clamp_max: float = 5.0) -> torch.Tensor:
-        mean = self.mean.to(x.device)
-        var = self.var.to(x.device)
-        std = torch.sqrt(var + 1e-8)
-        normed = (x - mean) / std
-        return torch.clamp(normed, min=clamp_min, max=clamp_max)
+    def normalize(self, x: Any, clamp_min: float = -5.0, clamp_max: float = 5.0) -> np.ndarray:
+        x_f = np.asarray(x, dtype=np.float32)
+        std = np.sqrt(self.var + 1e-8)
+        normed = (x_f - self.mean) / std
+        return np.clip(normed, clamp_min, clamp_max).astype(np.float32)
 
 
-class RNDTargetNetwork(nn.Module):
-    """Frozen random target network mapping representations into an arbitrary embedding space."""
+class RNDTargetNetwork:
+    """Frozen random target network mapping representations into an arbitrary embedding space (pure NumPy)."""
 
-    def __init__(self, in_dim: int = 768, out_dim: int = 256, hidden_dim: int = 512):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(in_dim, hidden_dim, bias=False),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, out_dim, bias=False),
+    def __init__(self, in_dim: int = 768, out_dim: int = 256, hidden_dim: int = 512, seed: int = 42):
+        rng = np.random.default_rng(seed)
+        self.w1 = _orthogonal_init(rng, in_dim, hidden_dim)
+        self.w2 = _orthogonal_init(rng, hidden_dim, out_dim)
+
+    def forward(self, x: Any) -> np.ndarray:
+        arr = np.asarray(x, dtype=np.float32)
+        h = arr @ self.w1
+        h = (h - np.mean(h, axis=-1, keepdims=True)) / np.sqrt(np.var(h, axis=-1, keepdims=True) + 1e-5)
+        h = _gelu_np(h)
+        return (h @ self.w2).astype(np.float32)
+
+    def __call__(self, x: Any) -> np.ndarray:
+        return self.forward(x)
+
+    def state_dict(self) -> Dict[str, np.ndarray]:
+        return {"w1": self.w1.copy(), "w2": self.w2.copy()}
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        self.w1 = np.asarray(state["w1"], dtype=np.float32).copy()
+        self.w2 = np.asarray(state["w2"], dtype=np.float32).copy()
+
+
+class RNDPredictorNetwork:
+    """Trainable NumPy predictor MLP learning to match the frozen target network on visited states."""
+
+    def __init__(self, in_dim: int = 768, out_dim: int = 256, hidden_dim: int = 512, seed: int = 137):
+        rng = np.random.default_rng(seed)
+        self.w1 = (rng.standard_normal((in_dim, hidden_dim)) * math.sqrt(2.0 / max(in_dim, 1))).astype(np.float32)
+        self.b1 = np.zeros((hidden_dim,), dtype=np.float32)
+        self.w2 = (rng.standard_normal((hidden_dim, out_dim)) * math.sqrt(2.0 / max(hidden_dim, 1))).astype(np.float32)
+        self.b2 = np.zeros((out_dim,), dtype=np.float32)
+
+    def forward(self, x: Any) -> np.ndarray:
+        arr = np.asarray(x, dtype=np.float32)
+        z1 = arr @ self.w1 + self.b1
+        a1 = _gelu_np(z1)
+        return (a1 @ self.w2 + self.b2).astype(np.float32)
+
+    def __call__(self, x: Any) -> np.ndarray:
+        return self.forward(x)
+
+    def step_mse(self, x: np.ndarray, target: np.ndarray, lr: float = 1e-4, weight_decay: float = 1e-4) -> float:
+        z1 = x @ self.w1 + self.b1
+        a1 = _gelu_np(z1)
+        pred = a1 @ self.w2 + self.b2
+        diff = pred - target
+        loss = float(np.mean(diff ** 2))
+        n = max(diff.size, 1)
+        dpred = (2.0 / n) * diff
+        dw2 = a1.T @ dpred
+        db2 = np.sum(dpred, axis=0)
+        da1 = dpred @ self.w2.T
+        dz1 = da1 * _gelu_grad_np(z1)
+        dw1 = x.T @ dz1
+        db1 = np.sum(dz1, axis=0)
+        grad_norm = math.sqrt(
+            float(np.sum(dw1 ** 2) + np.sum(db1 ** 2) + np.sum(dw2 ** 2) + np.sum(db2 ** 2))
         )
-        # Orthogonal initialization with fixed parameters
-        for m in self.modules():
-            if isinstance(m, nn.Linear):
-                nn.init.orthogonal_(m.weight)
-        for p in self.parameters():
-            p.requires_grad = False
+        clip = min(1.0, 1.0 / max(grad_norm, 1e-8))
+        self.w1 = self.w1 * (1.0 - lr * weight_decay) - lr * clip * dw1
+        self.b1 = self.b1 - lr * clip * db1
+        self.w2 = self.w2 * (1.0 - lr * weight_decay) - lr * clip * dw2
+        self.b2 = self.b2 - lr * clip * db2
+        return loss
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+    def state_dict(self) -> Dict[str, np.ndarray]:
+        return {
+            "w1": self.w1.copy(),
+            "b1": self.b1.copy(),
+            "w2": self.w2.copy(),
+            "b2": self.b2.copy(),
+        }
 
-
-class RNDPredictorNetwork(nn.Module):
-    """Trainable predictor network learning to match the frozen target network on visited states."""
-
-    def __init__(self, in_dim: int = 768, out_dim: int = 256, hidden_dim: int = 512):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(in_dim, hidden_dim, bias=True),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, hidden_dim, bias=True),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, out_dim, bias=True),
-        )
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        self.w1 = np.asarray(state["w1"], dtype=np.float32).copy()
+        self.b1 = np.asarray(state["b1"], dtype=np.float32).copy()
+        self.w2 = np.asarray(state["w2"], dtype=np.float32).copy()
+        self.b2 = np.asarray(state["b2"], dtype=np.float32).copy()
 
 
-class CerebroCuriosityRND(nn.Module):
+class CerebroCuriosityRND:
     """
-    Random Network Distillation (RND) Curiosity Engine.
+    Random Network Distillation (RND) Curiosity Engine (pure NumPy).
     Computes intrinsic exploration rewards based on state / trajectory novelty:
     R_curiosity = || f_pred(s) - f_target(s) ||^2
     """
 
     def __init__(self, in_dim: int = 768, out_dim: int = 256, lr: float = 1e-4):
-        super().__init__()
+        self.lr = float(lr)
         self.target = RNDTargetNetwork(in_dim=in_dim, out_dim=out_dim)
         self.predictor = RNDPredictorNetwork(in_dim=in_dim, out_dim=out_dim)
-        self.optimizer = torch.optim.AdamW(self.predictor.parameters(), lr=lr, weight_decay=1e-4)
         self.running_stats = RunningMeanStd()
 
-    def compute_novelty(self, states: torch.Tensor) -> torch.Tensor:
+    def compute_novelty(self, states: Any) -> np.ndarray:
         """
         Computes novelty error per representation vector.
         Args:
             states: [B, in_dim]
         Returns:
-            novelty: [B] normalized positive curiosity score
+            novelty: [B] normalized positive curiosity score in [0, 2]
         """
-        dev = next(self.predictor.parameters()).device
-        x = states.to(dev).float()
-        with torch.no_grad():
-            target_feat = self.target(x)
-            pred_feat = self.predictor(x)
-            raw_err = (pred_feat - target_feat).pow(2).mean(dim=-1)  # [B]
-            self.running_stats.update(raw_err)
-            normed_err = self.running_stats.normalize(raw_err)
-            # Re-scale into smooth positive reward [0, 2]
-            return torch.sigmoid(normed_err) * 2.0
-
-    def update_predictor(self, states: torch.Tensor) -> float:
-        """Trains predictor network on newly visited state representations to decay familiarity."""
-        dev = next(self.predictor.parameters()).device
-        x = states.to(dev).float()
-        with torch.no_grad():
-            target_feat = self.target(x)
+        x = np.asarray(states, dtype=np.float32)
+        if x.ndim == 1:
+            x = x[None, :]
+        target_feat = self.target(x)
         pred_feat = self.predictor(x)
-        loss = F.mse_loss(pred_feat, target_feat)
+        raw_err = np.mean((pred_feat - target_feat) ** 2, axis=-1)  # [B]
+        self.running_stats.update(raw_err)
+        normed_err = self.running_stats.normalize(raw_err)
+        # Re-scale into smooth positive reward [0, 2]
+        return (2.0 / (1.0 + np.exp(-np.clip(normed_err, -20.0, 20.0)))).astype(np.float32)
 
-        self.optimizer.zero_grad()
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(self.predictor.parameters(), max_norm=1.0)
-        self.optimizer.step()
-        return float(loss.item())
+    def update_predictor(self, states: Any) -> float:
+        """Trains predictor network on newly visited state representations to decay familiarity."""
+        x = np.asarray(states, dtype=np.float32)
+        if x.ndim == 1:
+            x = x[None, :]
+        target_feat = self.target(x)
+        return self.predictor.step_mse(x, target_feat, lr=self.lr, weight_decay=1e-4)
 
 
 class ConcentricManifoldExplorer:
@@ -172,14 +221,14 @@ class ConcentricManifoldExplorer:
     """
 
     @staticmethod
-    def evaluate_manifold_exploration(state: torch.Tensor) -> Dict[str, float]:
+    def evaluate_manifold_exploration(state: Any) -> Dict[str, float]:
         """
-        Computes manifold exploration metrics on concentric state tensor: [B, K, D] or [K, D].
+        Computes manifold exploration metrics on concentric state array: [B, K, D] or [K, D].
         """
-        if state.ndim == 2:
-            state = state.unsqueeze(0)  # [1, K, D]
-        B, K, D = state.shape
-        state_f = state.detach().float()
+        state_f = np.asarray(state, dtype=np.float32)
+        if state_f.ndim == 2:
+            state_f = state_f[None, :, :]  # [1, K, D]
+        B, K, D = state_f.shape
 
         # 1. Effective Rank per shell via SVD
         ranks = []
@@ -187,23 +236,23 @@ class ConcentricManifoldExplorer:
         single_batch_rank = None
         if B == 1:
             try:
-                s_vals = torch.linalg.svdvals(state_f[0])
-                s2 = s_vals.pow(2)
-                single_batch_rank = (s2.sum().pow(2) / (s2.pow(2).sum() + 1e-9)).item()
+                s_vals = np.linalg.svd(state_f[0], compute_uv=False)
+                s2 = s_vals ** 2
+                single_batch_rank = float((s2.sum() ** 2) / (float(np.sum(s2 ** 2)) + 1e-9))
             except Exception:
                 single_batch_rank = 1.0
 
         for k in range(K):
             s_k = state_f[:, k, :]
-            rms = s_k.pow(2).mean().sqrt().item()
+            rms = float(np.sqrt(np.mean(s_k ** 2)))
             rms_per_shell.append(rms)
 
             if B > 1:
-                centered = s_k - s_k.mean(dim=0, keepdim=True)
+                centered = s_k - np.mean(s_k, axis=0, keepdims=True)
                 try:
-                    s_vals = torch.linalg.svdvals(centered)
-                    s2 = s_vals.pow(2)
-                    eff_rank = (s2.sum().pow(2) / (s2.pow(2).sum() + 1e-9)).item()
+                    s_vals = np.linalg.svd(centered, compute_uv=False)
+                    s2 = s_vals ** 2
+                    eff_rank = float((s2.sum() ** 2) / (float(np.sum(s2 ** 2)) + 1e-9))
                 except Exception:
                     eff_rank = 1.0
             else:
@@ -215,20 +264,19 @@ class ConcentricManifoldExplorer:
         # 2. Radial Wave Convection Velocity (Inter-shell variance & propagation)
         inter_shell_diffs = []
         for k in range(K - 1):
-            diff = (state_f[:, k + 1, :] - state_f[:, k, :]).norm(dim=-1).mean().item()
+            diff = float(np.mean(np.linalg.norm(state_f[:, k + 1, :] - state_f[:, k, :], axis=-1)))
             inter_shell_diffs.append(diff)
         radial_flow = float(sum(inter_shell_diffs) / max(len(inter_shell_diffs), 1))
 
         # 3. Shell Energy Distribution Entropy
-        energies = torch.tensor(rms_per_shell, dtype=torch.float32)
-        total_e = energies.sum() + 1e-8
+        energies = np.asarray(rms_per_shell, dtype=np.float32)
+        total_e = float(np.sum(energies)) + 1e-8
         probs = energies / total_e
-        entropy = -torch.sum(probs * torch.log(probs + 1e-8)).item()
+        entropy = float(-np.sum(probs * np.log(probs + 1e-8)))
         max_entropy = math.log(max(K, 1))
         norm_entropy = float(entropy / max(max_entropy, 1e-8))
 
         # Composite Manifold Exploration Bonus: [0, 1.5]
-        # Rewarding dimensional rank, active radial flow, and distributed shell engagement
         rank_bonus = min(1.0, mean_rank / max(min(B, D), 8))
         flow_bonus = min(1.0, radial_flow / 5.0)
         composite_manifold = 0.40 * rank_bonus + 0.35 * flow_bonus + 0.25 * norm_entropy
@@ -267,7 +315,7 @@ class TrajectoryDiversityEvaluator:
     def evaluate_group_diversity(
         cls,
         candidate_token_lists: List[List[int]],
-        candidate_embeddings: Optional[torch.Tensor] = None,
+        candidate_embeddings: Optional[Any] = None,
     ) -> List[float]:
         """
         Evaluates leave-one-out trajectory distinctiveness for each candidate in a group.
@@ -288,11 +336,14 @@ class TrajectoryDiversityEvaluator:
                 pairwise_distances[j, i] = dist
 
         # 2. Semantic Embedding Cosine Distance (if provided)
-        if candidate_embeddings is not None and candidate_embeddings.shape[0] == G:
-            embs = F.normalize(candidate_embeddings.float(), p=2, dim=-1)
-            sim_matrix = torch.matmul(embs, embs.T).cpu().numpy()
-            sem_dist = 1.0 - np.clip(sim_matrix, -1.0, 1.0)
-            pairwise_distances = 0.5 * pairwise_distances + 0.5 * sem_dist
+        if candidate_embeddings is not None:
+            embs_raw = np.asarray(candidate_embeddings, dtype=np.float32)
+            if embs_raw.ndim == 2 and embs_raw.shape[0] == G:
+                norms = np.linalg.norm(embs_raw, axis=-1, keepdims=True)
+                embs = embs_raw / np.maximum(norms, 1e-8)
+                sim_matrix = embs @ embs.T
+                sem_dist = 1.0 - np.clip(sim_matrix, -1.0, 1.0)
+                pairwise_distances = 0.5 * pairwise_distances + 0.5 * sem_dist
 
         # Leave-one-out average distance
         group_diversity_rewards = []
@@ -1079,9 +1130,9 @@ class AntiDegenerationGuardrails:
         return float(penalty)
 
 
-class CerebroExplorationRewardModel(nn.Module):
+class CerebroExplorationRewardModel:
     """
-    Comprehensive CerebroSpheroid Exploration Reward Model.
+    Comprehensive CerebroSpheroid Exploration Reward Model (pure NumPy / JAX compatible).
     Combines:
       - RND Intrinsic Curiosity (Representation Novelty)
       - Concentric Manifold Volumetric Exploration (Multi-shell active rank & radial flow)
@@ -1108,7 +1159,6 @@ class CerebroExplorationRewardModel(nn.Module):
         w_penalty: float = 0.50,
         dispatcher: Optional[Any] = None,
     ):
-        super().__init__()
         self.surface_dim = surface_dim
         self.curiosity_rnd = CerebroCuriosityRND(in_dim=surface_dim, out_dim=rnd_out_dim, lr=rnd_lr)
         self.manifold_evaluator = ConcentricManifoldExplorer()
@@ -1138,8 +1188,8 @@ class CerebroExplorationRewardModel(nn.Module):
         prompt: str,
         response_text: str,
         token_ids: List[int],
-        hidden_representation: Optional[torch.Tensor] = None,
-        concentric_state: Optional[torch.Tensor] = None,
+        hidden_representation: Optional[Any] = None,
+        concentric_state: Optional[Any] = None,
         ground_truth: Optional[str] = None,
         task_category: Optional[str] = None,
         expected_tool_call: Optional[str] = None,
@@ -1227,9 +1277,10 @@ class CerebroExplorationRewardModel(nn.Module):
         # 4. RND Curiosity Novelty Bonus
         curiosity_score = 0.0
         if hidden_representation is not None:
-            if hidden_representation.ndim == 1:
-                hidden_representation = hidden_representation.unsqueeze(0)
-            curiosity_score = float(self.curiosity_rnd.compute_novelty(hidden_representation)[0].item())
+            h_arr = np.asarray(hidden_representation, dtype=np.float32)
+            if h_arr.ndim == 1:
+                h_arr = h_arr[None, :]
+            curiosity_score = float(self.curiosity_rnd.compute_novelty(h_arr)[0])
 
         # 5. Concentric Manifold Exploration Bonus
         manifold_metrics = {"manifold_reward": 0.0, "effective_rank": 1.0, "radial_flow": 0.0, "shell_entropy": 0.0}
@@ -1311,19 +1362,19 @@ class CerebroExplorationRewardModel(nn.Module):
         Each candidate dict must contain:
           - 'text': str
           - 'tokens': List[int]
-          - (optional) 'hidden': torch.Tensor [D]
-          - (optional) 'state': torch.Tensor [K, D]
+          - (optional) 'hidden': np.ndarray [D]
+          - (optional) 'state': np.ndarray [K, D]
         """
         G = len(candidates)
         token_lists = [c["tokens"] for c in candidates]
 
         # Extract embeddings if available
-        emb_list = [c.get("hidden") for c in candidates if c.get("hidden") is not None]
-        emb_tensor = torch.stack(emb_list, dim=0) if len(emb_list) == G else None
+        emb_list = [np.asarray(c.get("hidden"), dtype=np.float32) for c in candidates if c.get("hidden") is not None]
+        emb_array = np.stack(emb_list, axis=0) if len(emb_list) == G else None
 
         # Compute intra-group diversity bonuses
         diversity_bonuses = self.diversity_evaluator.evaluate_group_diversity(
-            token_lists, candidate_embeddings=emb_tensor
+            token_lists, candidate_embeddings=emb_array
         )
 
         scored_candidates = []
@@ -1348,47 +1399,64 @@ class CerebroExplorationRewardModel(nn.Module):
 
         return scored_candidates
 
-    def update_curiosity_with_visited_states(self, state_representations: torch.Tensor) -> float:
+    def update_curiosity_with_visited_states(self, state_representations: Any) -> float:
         """Updates the RND curiosity predictor on newly visited policy representations."""
         return self.curiosity_rnd.update_predictor(state_representations)
 
     def save_checkpoint(self, path: str) -> None:
-        """Saves trainable exploration components (RND predictor & running stats)."""
-        torch.save({
-            "predictor_state": self.curiosity_rnd.predictor.state_dict(),
-            "target_state": self.curiosity_rnd.target.state_dict(),
-            "running_mean": self.curiosity_rnd.running_stats.mean,
-            "running_var": self.curiosity_rnd.running_stats.var,
-            "running_count": self.curiosity_rnd.running_stats.count,
-            "config": {
-                "surface_dim": self.surface_dim,
-                "w_outcome": self.w_outcome,
-                "w_tool_exec": self.w_tool_exec,
-                "w_format": self.w_format,
-                "w_curiosity": self.w_curiosity,
-                "w_manifold": self.w_manifold,
-                "w_diversity": self.w_diversity,
-                "w_process": self.w_process,
-                "w_penalty": self.w_penalty,
-            },
-        }, path)
+        """Saves trainable exploration components (RND predictor & running stats) as NumPy .npz."""
+        pred = self.curiosity_rnd.predictor.state_dict()
+        tgt = self.curiosity_rnd.target.state_dict()
+        cfg = {
+            "surface_dim": self.surface_dim,
+            "w_outcome": self.w_outcome,
+            "w_tool_exec": self.w_tool_exec,
+            "w_format": self.w_format,
+            "w_curiosity": self.w_curiosity,
+            "w_manifold": self.w_manifold,
+            "w_diversity": self.w_diversity,
+            "w_process": self.w_process,
+            "w_penalty": self.w_penalty,
+        }
+        with open(path, "wb") as f:
+            np.savez(
+                f,
+                pred_w1=pred["w1"],
+                pred_b1=pred["b1"],
+                pred_w2=pred["w2"],
+                pred_b2=pred["b2"],
+                tgt_w1=tgt["w1"],
+                tgt_w2=tgt["w2"],
+                running_mean=np.asarray(self.curiosity_rnd.running_stats.mean, dtype=np.float32),
+                running_var=np.asarray(self.curiosity_rnd.running_stats.var, dtype=np.float32),
+                running_count=np.asarray([self.curiosity_rnd.running_stats.count], dtype=np.float64),
+                config_json=np.frombuffer(json.dumps(cfg).encode("utf-8"), dtype=np.uint8),
+            )
 
     def load_checkpoint(self, path: str) -> None:
-        """Restores exploration components."""
-        data = torch.load(path, map_location="cpu", weights_only=True)
-        self.curiosity_rnd.predictor.load_state_dict(data["predictor_state"])
-        if "target_state" in data:
-            self.curiosity_rnd.target.load_state_dict(data["target_state"])
-        self.curiosity_rnd.running_stats.mean = data["running_mean"]
-        self.curiosity_rnd.running_stats.var = data["running_var"]
-        self.curiosity_rnd.running_stats.count = data["running_count"]
-        if "config" in data:
-            cfg = data["config"]
-            self.w_outcome = cfg.get("w_outcome", self.w_outcome)
-            self.w_tool_exec = cfg.get("w_tool_exec", self.w_tool_exec)
-            self.w_format = cfg.get("w_format", self.w_format)
-            self.w_curiosity = cfg.get("w_curiosity", self.w_curiosity)
-            self.w_manifold = cfg.get("w_manifold", self.w_manifold)
-            self.w_diversity = cfg.get("w_diversity", self.w_diversity)
-            self.w_process = cfg.get("w_process", self.w_process)
-            self.w_penalty = cfg.get("w_penalty", self.w_penalty)
+        """Restores exploration components from NumPy .npz checkpoint."""
+        with np.load(path, allow_pickle=False) as data:
+            self.curiosity_rnd.predictor.load_state_dict({
+                "w1": data["pred_w1"],
+                "b1": data["pred_b1"],
+                "w2": data["pred_w2"],
+                "b2": data["pred_b2"],
+            })
+            if "tgt_w1" in data and "tgt_w2" in data:
+                self.curiosity_rnd.target.load_state_dict({
+                    "w1": data["tgt_w1"],
+                    "w2": data["tgt_w2"],
+                })
+            self.curiosity_rnd.running_stats.mean = np.asarray(data["running_mean"], dtype=np.float32)
+            self.curiosity_rnd.running_stats.var = np.asarray(data["running_var"], dtype=np.float32)
+            self.curiosity_rnd.running_stats.count = float(data["running_count"][0])
+            if "config_json" in data:
+                cfg = json.loads(bytes(data["config_json"].tolist()).decode("utf-8"))
+                self.w_outcome = cfg.get("w_outcome", self.w_outcome)
+                self.w_tool_exec = cfg.get("w_tool_exec", self.w_tool_exec)
+                self.w_format = cfg.get("w_format", self.w_format)
+                self.w_curiosity = cfg.get("w_curiosity", self.w_curiosity)
+                self.w_manifold = cfg.get("w_manifold", self.w_manifold)
+                self.w_diversity = cfg.get("w_diversity", self.w_diversity)
+                self.w_process = cfg.get("w_process", self.w_process)
+                self.w_penalty = cfg.get("w_penalty", self.w_penalty)

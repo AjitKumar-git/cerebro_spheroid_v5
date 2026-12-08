@@ -433,12 +433,12 @@ class TestVRAMTunerAndSync(unittest.TestCase):
     def test_tpu_v6e_presets_and_aliases(self):
         """Verifies tpu_v6e_1 and tpu_v6e presets and cloud sync alias normalization."""
         from src.jax.v5_model import PRESETS_V5 as JAX_PRESETS
-        from src.spheroid_v5 import PRESETS_V5 as PT_PRESETS, infer_v5_config_from_state_dict
+        from src.v5_config import PRESETS_V5, infer_v5_config_from_state_dict
 
         self.assertIn("tpu_v6e_1", JAX_PRESETS)
         self.assertIn("tpu_v6e", JAX_PRESETS)
-        self.assertIn("tpu_v6e_1", PT_PRESETS)
-        self.assertIn("tpu_v6e", PT_PRESETS)
+        self.assertIn("tpu_v6e_1", PRESETS_V5)
+        self.assertIn("tpu_v6e", PRESETS_V5)
         self.assertEqual(JAX_PRESETS["tpu_v6e_1"]["surface_dim"], 640)
         self.assertEqual(JAX_PRESETS["tpu_v6e_1"]["num_shells"], 16)
 

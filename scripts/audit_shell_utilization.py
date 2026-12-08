@@ -30,7 +30,6 @@ import math
 import argparse
 from typing import Dict, Tuple, List, Optional, Any
 import numpy as np
-import torch
 from transformers import AutoTokenizer
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -40,7 +39,7 @@ if WORKSPACE_ROOT not in sys.path:
 import jax
 import jax.numpy as jnp
 
-from src.pytorch.spheroid_v5 import infer_v5_config_from_state_dict
+from src.v5_config import infer_v5_config_from_state_dict
 from src.jax.v5_model import (
     ModelConfigV5,
     training_rollout,
@@ -49,7 +48,7 @@ from src.jax.v5_model import (
     encode_sensory,
     emit_step,
 )
-from src.jax.checkpoint import load_torch_pt_to_jax
+from src.jax.checkpoint import load_jax_checkpoint, load_raw_checkpoint_dict
 from src.jax.spheroid_optimizer import zeropower_via_newtonschulz5_jax
 
 
@@ -133,7 +132,7 @@ def _extract_state_and_meta(ckpt: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[
 
 def reconstruct_checkpoint_config(checkpoint_path: str, preset: str = "v5_small") -> Tuple[ModelConfigV5, Dict[str, Any], Dict[str, Any]]:
     """Reconstructs the exact trained ModelConfigV5 from checkpoint metadata and tensor shapes."""
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    ckpt = load_raw_checkpoint_dict(checkpoint_path)
     sd, meta = _extract_state_and_meta(ckpt)
 
     cfg = infer_v5_config_from_state_dict(ckpt, default_preset=preset)
@@ -149,7 +148,7 @@ def reconstruct_checkpoint_config(checkpoint_path: str, preset: str = "v5_small"
     cfg.use_bidirectional_tracts = "core.radial_up_out.weight" in sd or "volumetric_core.radial_up_out.weight" in sd
     cfg.use_deliberation_probe = "core.deliberation_probe.weight" in sd or "deliberation_probe.weight" in sd
     hg_w = sd.get("core.halting_gate.weight", sd.get("halting_gate.weight"))
-    cfg.use_adaptive_thinking = bool(hg_w is not None and float(hg_w.float().abs().max()) > 0.0)
+    cfg.use_adaptive_thinking = bool(hg_w is not None and float(np.max(np.abs(np.asarray(hg_w, dtype=np.float32)))) > 0.0)
 
     if "use_centralized_readout" in meta:
         cfg.use_centralized_readout = bool(meta["use_centralized_readout"])
@@ -158,8 +157,8 @@ def reconstruct_checkpoint_config(checkpoint_path: str, preset: str = "v5_small"
         sc = sd.get("motor.shell_score")
         if ig is not None and sc is not None:
             # In centralized readout, ig[0], ig[3], and motor.shell_score receive zero gradients and stay at init (1.0, 0.0)
-            ig_vals = ig.float().tolist()
-            sc_std = float(sc.float().std())
+            ig_vals = np.asarray(ig, dtype=np.float32).tolist()
+            sc_std = float(np.std(np.asarray(sc, dtype=np.float32)))
             cfg.use_centralized_readout = (abs(ig_vals[0] - 1.0) < 1e-6 and abs(ig_vals[3] - 1.0) < 1e-6 and sc_std < 1e-6)
 
     cfg.use_rope = bool(meta.get("use_rope", True))
@@ -208,7 +207,7 @@ def run_audit(checkpoint_path: str, preset: str = "v5_small", seq_len: int = 96)
     print(f"Checkpoint Metadata: train_loss={ckpt_loss} | eval_loss={ckpt_eval}")
     print("=" * 92)
 
-    params, buffers, _ = load_torch_pt_to_jax(checkpoint_path, cfg, target_dtype=jnp.float32)
+    params, buffers, _, _ = load_jax_checkpoint(checkpoint_path, cfg, target_dtype=jnp.float32)
     eval_batches = build_fixed_eval_batches(tokenizer, seq_len=seq_len)
 
     # --------------------------------------------------------------------------
@@ -494,12 +493,12 @@ def main():
     parser.add_argument("--seq_len", type=int, default=60, help="Evaluation sequence length (capped to min unpadded sequence length)")
     args = parser.parse_args()
 
-    paths = args.checkpoints if args.checkpoints else [args.checkpoint or "checkpoints/v5_small_bioflo_latest.pt"]
+    paths = args.checkpoints if args.checkpoints else [args.checkpoint or "checkpoints/v5_small_bioflo_latest.safetensors"]
 
     # Sort chronologically by actual step from metadata
     indexed = []
     for p in paths:
-        ck = torch.load(p, map_location="cpu", weights_only=True)
+        ck = load_raw_checkpoint_dict(p)
         indexed.append((int(ck.get("step", 0)), p))
     indexed.sort(key=lambda x: x[0])
 

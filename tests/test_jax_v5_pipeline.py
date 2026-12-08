@@ -192,7 +192,6 @@ def test_causal_kv_no_leakage_and_monotonic_descent():
 def test_legacy_checkpoint_weight_transfer_and_continuity():
     """Verifies legacy checkpoints missing newly added parameters transfer seamlessly."""
     import numpy as np
-    import torch
     import jax
     import jax.numpy as jnp
     from src.jax.v5_model import ModelConfigV5, init_params_v5, training_rollout
@@ -221,7 +220,7 @@ def test_legacy_checkpoint_weight_transfer_and_continuity():
     for k, v in src_params.items():
         if k in new_only_keys:
             continue
-        legacy_state[k] = torch.from_numpy(np.asarray(v, dtype=np.float32).copy()).to(torch.bfloat16)
+        legacy_state[k] = np.asarray(v, dtype=np.float32).copy()
 
     legacy_ckpt = {"step": 1000, "loss": 6.0, "model_state": legacy_state}
     target_params, _ = init_params_v5(jax.random.PRNGKey(99), cfg)
@@ -285,12 +284,10 @@ def test_radial_shell_magnitude_hierarchy_preserved():
 
 
 def test_recency_weighted_prompt_order_sensitivity():
-    """Verifies P3 recency-weighted pooling distinguishes reordered prompts in JAX and PyTorch."""
-    import torch
+    """Verifies P3 recency-weighted pooling distinguishes reordered prompts in JAX."""
     import jax
     import jax.numpy as jnp
     from src.jax.v5_model import ModelConfigV5, init_params_v5, training_rollout
-    from src.spheroid_v5 import ModelConfigV5 as TorchCfg, CerebroSpheroidV5
 
     cfg = ModelConfigV5(
         vocab_size=64,
@@ -308,24 +305,6 @@ def test_recency_weighted_prompt_order_sensitivity():
     logits_a = training_rollout(params, pa, target_len=3, buffers=buffers, config=cfg)
     logits_b = training_rollout(params, pb, target_len=3, buffers=buffers, config=cfg)
     assert float(jnp.max(jnp.abs(logits_a - logits_b))) > 1e-3
-
-    # PyTorch order sensitivity parity
-    t_cfg = TorchCfg(
-        vocab_size=64,
-        num_shells=4,
-        surface_dim=32,
-        radial_dim=16,
-        num_heads=4,
-        max_phase_steps=32,
-        thinking_cycles=1,
-    )
-    t_model = CerebroSpheroidV5(t_cfg).eval()
-    t_pa = torch.tensor([[10, 20, 30, 40]], dtype=torch.long)
-    t_pb = torch.tensor([[40, 30, 20, 10]], dtype=torch.long)
-    with torch.no_grad():
-        t_la = t_model(t_pa, target_len=3)
-        t_lb = t_model(t_pb, target_len=3)
-    assert float((t_la - t_lb).abs().max()) > 1e-3
 
 
 def test_bfloat16_norms_and_scalars_update_under_spheroid_optimizer():
@@ -382,15 +361,12 @@ def test_bfloat16_norms_and_scalars_update_under_spheroid_optimizer():
     assert float(jnp.linalg.norm(cur_opt["master_p"]["motor.input_gate"] - init_gate)) > 1e-5
 
 
-def test_preshifted_feedback_no_double_shift_and_pytorch_causality(monkeypatch):
+def test_preshifted_feedback_no_double_shift_and_jax_causality(monkeypatch):
     """Verifies pre-shifted feedback_tokens Step-0 conditioning, zero leakage, and -100 padding."""
-    import numpy as np
-    import torch
     import jax
     import jax.numpy as jnp
     from src.jax.v5_model import ModelConfigV5, init_params_v5, training_rollout
     from src.jax.data_streamer import LinguisticDataStreamer
-    from src.spheroid_v5 import ModelConfigV5 as TorchCfg, CerebroSpheroidV5
 
     cfg = ModelConfigV5(
         vocab_size=64,
@@ -424,37 +400,6 @@ def test_preshifted_feedback_no_double_shift_and_pytorch_causality(monkeypatch):
     assert float(jnp.max(jnp.abs(logits_a[:, 0, :] - logits_b[:, 0, :]))) > 1e-3
     assert float(jnp.max(jnp.abs(logits_a[:, :2, :] - logits_c[:, :2, :]))) < 1e-5
     assert float(jnp.max(jnp.abs(logits_a[:, 2, :] - logits_c[:, 2, :]))) > 1e-3
-
-    # PyTorch causality and Step-0 feedback conditioning
-    t_cfg = TorchCfg(
-        vocab_size=64,
-        num_shells=4,
-        surface_dim=32,
-        radial_dim=16,
-        num_heads=4,
-        max_phase_steps=32,
-        thinking_cycles=1,
-    )
-    t_model = CerebroSpheroidV5(t_cfg).eval()
-    tp = torch.tensor([[2, 3, 4, 5]], dtype=torch.long)
-    tt = torch.tensor([[10, 11, 12, 13, 14]], dtype=torch.long)
-    tfb_1 = torch.tensor([[17, 10, 11, 12, 13]], dtype=torch.long)
-    tfb_2 = torch.tensor([[17, 10, 44, 12, 13]], dtype=torch.long)
-    with torch.no_grad():
-        _, tl_1 = t_model(tp, targets=tt, feedback_tokens=tfb_1, feedback_is_shifted=True)
-        _, tl_2 = t_model(tp, targets=tt, feedback_tokens=tfb_2, feedback_is_shifted=True)
-    # Steps 0 and 1 must be strictly unaffected by step-2 feedback mutation
-    assert float((tl_1[:, :2, :] - tl_2[:, :2, :]).abs().max()) < 1e-5
-    # Step 2 must directly respond to step-2 feedback mutation (no double shift / no mask blockage)
-    assert float((tl_1[:, 2, :] - tl_2[:, 2, :]).abs().max()) > 1e-3
-
-    # Verify PyTorch sequential rollout also obeys causality without double shift
-    t_model.force_sequential = True
-    with torch.no_grad():
-        _, tls_1 = t_model(tp, targets=tt, feedback_tokens=tfb_1, feedback_is_shifted=True)
-        _, tls_2 = t_model(tp, targets=tt, feedback_tokens=tfb_2, feedback_is_shifted=True)
-    assert float((tls_1[:, :2, :] - tls_2[:, :2, :]).abs().max()) < 1e-5
-    assert float((tls_1[:, 2, :] - tls_2[:, 2, :]).abs().max()) > 1e-3
 
     # LinguisticDataStreamer default target_pad_id == -100
     monkeypatch.setattr(
@@ -778,8 +723,8 @@ def test_train_v5_tpu_jax_multi_tpu_local_sgd_cli_smoke(tmp_path):
     proc = subprocess.run(cmd, cwd=repo_root, env=env, capture_output=True, text=True, timeout=180)
     assert proc.returncode == 0, f"CLI smoke failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "Multi-TPU Engine : Local-SGD (2 TPUs x 2 local steps = +4 steps/round)" in proc.stdout
-    saved_ckpts = list(ckpt_dir.glob("*.pt"))
-    assert len(saved_ckpts) >= 1, f"Expected saved .pt checkpoint in {ckpt_dir}, got {saved_ckpts}"
+    saved_ckpts = list(ckpt_dir.glob("*.safetensors"))
+    assert len(saved_ckpts) >= 1, f"Expected saved .safetensors checkpoint in {ckpt_dir}, got {saved_ckpts}"
 
 
 def test_jax_spectral_core_readout_orthonormality_and_forward():
@@ -857,6 +802,7 @@ def test_jax_laminar_transport_dynamics():
     """Verifies that Phase 5 laminar transport in JAX yields zero-init parity and finite gradients."""
     from src.jax.v5_model import deliberate_step, training_rollout
     cfg = ModelConfigV5(**PRESETS_V5["v5_test"])
+    cfg.use_sync_inward_cascade = False
     cfg.use_laminar_transport = True
 
     params, buffers = init_params_v5(jax.random.PRNGKey(105), cfg)
@@ -1045,10 +991,7 @@ def test_training_rollout_vs_generate_tri_stream_tensor_parity():
 
 
 def test_pure_tf_vs_recurrent_tf_and_generation_all_efference_modes():
-    """Verifies Pure TF == Recurrent TF across (eff x cent) in JAX & PyTorch, plus generation parity under eff+cent."""
-    import torch
-    from src.spheroid_v5 import CerebroSpheroidV5, ModelConfigV5 as TorchCfg
-
+    """Verifies Pure TF == Recurrent TF across (eff x cent) in JAX, plus generation parity under eff+cent."""
     prompts = jnp.array([[2, 6, 10, 14]], dtype=jnp.int32)
     targets = jnp.array([[8, 12, 16, 20, 24]], dtype=jnp.int32)
 
@@ -1078,25 +1021,6 @@ def test_pure_tf_vs_recurrent_tf_and_generation_all_efference_modes():
             assert loss_diff < 1e-4, f"JAX Pure-TF vs Recurrent-TF loss mismatch for eff={eff}, cent={cent}: {loss_diff}"
             max_g_diff = max(float(jnp.max(jnp.abs(g_pure[k] - g_rec[k]))) for k in params)
             assert max_g_diff < 1e-3, f"JAX Pure-TF vs Recurrent-TF grad mismatch for eff={eff}, cent={cent}: {max_g_diff}"
-
-            # Verify PyTorch fast vs sequential parity as well
-            t_cfg = TorchCfg(**PRESETS_V5["v5_test"])
-            t_cfg.use_adaptive_thinking = False
-            t_cfg.use_per_token_efference = eff
-            t_cfg.use_centralized_readout = cent
-            t_cfg.use_energy_regularization = False
-            t_cfg.router_loss_weight = 0.0
-            torch.manual_seed(5)
-            t_model = CerebroSpheroidV5(t_cfg).eval()
-            tp = torch.tensor([[2, 6, 10, 14]], dtype=torch.long)
-            tt = torch.tensor([[8, 12, 16, 20, 24]], dtype=torch.long)
-            with torch.no_grad():
-                t_model.force_sequential = False
-                _, pt_fast_logits = t_model(tp, targets=tt, sampling_p=1.0, deliberation_mode="teacher_forcing")
-                t_model.force_sequential = True
-                _, pt_seq_logits = t_model(tp, targets=tt, sampling_p=1.0, deliberation_mode="teacher_forcing")
-            pt_logit_diff = float((pt_fast_logits - pt_seq_logits).abs().max())
-            assert pt_logit_diff < 1e-4, f"PyTorch fast vs sequential mismatch for eff={eff}, cent={cent}: {pt_logit_diff}"
 
     # Verify token-by-token generation parity even with eff=True & cent=True
     cfg_ec = ModelConfigV5(**PRESETS_V5["v5_test"])

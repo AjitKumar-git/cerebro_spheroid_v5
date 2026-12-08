@@ -262,33 +262,3 @@ def test_replica_merge_preserves_scmer_scan_carry_structure():
     _, merged_opt = merge(params, opt_state)
 
     assert set(merged_opt["diag"]) == set(diag_keys)
-
-
-def test_pytorch_scmer_optimizer():
-    """Verify PyTorch SCMEROptimizer initializes and executes step with SCM regularization."""
-    import torch
-    import torch.nn as nn
-    from src.spheroid_optimizer import SCMEROptimizer, build_scmer_optimizer
-
-    torch.manual_seed(42)
-    model = nn.Sequential(
-        nn.Embedding(128, 32),
-        nn.Linear(32, 32),
-    )
-    # Name embedding layer to match is_vocab heuristic
-    model[0].weight.is_vocab = True
-
-    opt = build_scmer_optimizer(
-        model,
-        lr=0.001,
-        scmer_lambda=0.01,
-        scmer_subsample=16,
-        scmer_interval=1,
-    )
-
-    x = torch.randint(0, 128, (4, 8))
-    out = model[1](model[0](x)).sum()
-    out.backward()
-    opt.step()
-    opt.zero_grad()
-

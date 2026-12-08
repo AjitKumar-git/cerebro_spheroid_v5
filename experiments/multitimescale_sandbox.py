@@ -21,7 +21,6 @@ import math
 import argparse
 from typing import Dict, Tuple, List, Optional
 import numpy as np
-import torch
 from transformers import AutoTokenizer
 
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -32,7 +31,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from src.spheroid_v5 import infer_v5_config_from_state_dict
+from src.v5_config import infer_v5_config_from_state_dict
 from src.jax.v5_model import (
     ModelConfigV5,
     deliberate_step,
@@ -41,7 +40,7 @@ from src.jax.v5_model import (
     emit_step,
     training_rollout,
 )
-from src.jax.checkpoint import load_torch_pt_to_jax
+from src.jax.checkpoint import load_jax_checkpoint, load_raw_checkpoint_dict
 
 
 def compute_verified_causal_nll(
@@ -233,7 +232,7 @@ def run_comprehensive_validation_audit(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
+    ckpt = load_raw_checkpoint_dict(checkpoint_path)
     state = ckpt.get("model", ckpt.get("model_state", ckpt))
     cfg = infer_v5_config_from_state_dict(state, default_preset=preset)
     cfg.use_sensory_self_attn = True
@@ -241,7 +240,7 @@ def run_comprehensive_validation_audit(
         cfg.use_rope = False
         cfg.top_k_resonance = 0
 
-    params, buffers, meta = load_torch_pt_to_jax(checkpoint_path, cfg, target_dtype=jnp.float32)
+    params, buffers, _, meta = load_jax_checkpoint(checkpoint_path, cfg, target_dtype=jnp.float32)
     step = meta.get("step", ckpt.get("step", "unknown"))
     train_loss = meta.get("loss", "unknown")
     eval_loss = meta.get("eval_loss", "unknown")

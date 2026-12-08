@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Regression test suite for CerebroSpheroid V5 Persistent Master KV Bank Store,
-Composable RoPE Stacking, Internet Manifest Sync, and PyTorch/Harness Wiring.
+Composable RoPE Stacking, Internet Manifest Sync, and JAX/Harness Wiring.
 
 Runs cleanly in both pure-Python stdlib environments and full ML environments.
 """
@@ -301,19 +301,11 @@ class TestMasterKVBankStore(unittest.TestCase):
                     server.shutdown()
                     server.server_close()
 
-    def test_pytorch_generate_supports_memory_keys_pre_rotated(self):
-        pt_src = (REPO_ROOT / "src" / "pytorch" / "spheroid_v5.py").read_text(encoding="utf-8")
-        tree = ast.parse(pt_src)
-        cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "CerebroSpheroidV5")
-        gen_fn = next(n for n in cls_node.body if isinstance(n, ast.FunctionDef) and n.name == "generate")
-        fn_src = ast.get_source_segment(pt_src, gen_fn) or ""
-
-        self.assertIn("memory_keys_pre_rotated: bool = False", fn_src)
-        self.assertIn("delib_keys_pre_rotated = True", fn_src)
-        self.assertIn("keys_pre_rotated=delib_keys_pre_rotated", fn_src)
-        self.assertIn("offset=L_mem", fn_src)
-        self.assertIn("offset=L_prompt", fn_src)
-        self.assertIn("offset=L_prompt + 1 + t", fn_src)
+    def test_jax_generate_supports_memory_keys_pre_rotated(self):
+        jax_src = (REPO_ROOT / "src" / "jax" / "v5_model.py").read_text(encoding="utf-8")
+        self.assertIn("memory_keys_pre_rotated: bool = False", jax_src)
+        self.assertIn("delib_keys_pre_rotated", jax_src)
+        self.assertIn("keys_pre_rotated=delib_keys_pre_rotated", jax_src)
 
     def test_knowledge_inference_harness_reuses_composed_banks_across_turns(self):
         harness_src = (REPO_ROOT / "src" / "knowledge_inference_harness.py").read_text(encoding="utf-8")

@@ -10,7 +10,6 @@ Verifies (pure JAX, zero PyTorch required):
 5. Contractive Recurrent Stability (spectral bounds across radial shells).
 6. Multimodal Perceptual Projection Rollout.
 7. Omni-Modal Raw Image + Audio + Text Ingestion.
-8. Optional PyTorch Inference Compatibility & Safetensors Export Bridge (skipped if PyTorch absent).
 """
 
 import math
@@ -33,13 +32,6 @@ except ImportError:
     jax = None
     jnp = None
     HAS_JAX = False
-
-try:
-    import torch
-    HAS_TORCH = True
-except ImportError:
-    torch = None
-    HAS_TORCH = False
 
 from src.v5_config import ModelConfigV5, PRESETS_V5
 
@@ -228,27 +220,6 @@ class TestCerebroSpheroidV5JAX(unittest.TestCase):
         self.assertFalse(math.isnan(loss_val), "Omni-modal JAX loss must not be NaN")
         self.assertGreater(loss_val, 0.0, "Omni-modal JAX loss must be positive")
         print(f"\n[Test 7] Raw Images + Audio + Text Omni-Modal Loss (Pure JAX): {loss_val:.4f}")
-
-    @unittest.skipUnless(HAS_TORCH, "PyTorch is optional (compatibility/inference export only).")
-    def test_08_optional_pytorch_compatibility_and_export(self):
-        """Optional compatibility check: loads a JAX .safetensors checkpoint directly into PyTorch for inference."""
-        from src.jax.checkpoint import save_jax_safetensors
-        from src.spheroid_v5 import CerebroSpheroidV5, load_v5_checkpoint_into_torch
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            st_path = os.path.join(tmpdir, "jax_export_test.safetensors")
-            save_jax_safetensors(self.params, self.buffers, st_path, meta={"config": self.cfg_test, "step": 1, "loss": 1.0})
-
-            model_pt = CerebroSpheroidV5(self.cfg_test).eval()
-            loaded, total = load_v5_checkpoint_into_torch(model_pt, st_path, verbose=False)
-            self.assertGreater(loaded, 0)
-            self.assertEqual(loaded, total)
-
-            prompts = torch.randint(1, self.cfg_test.vocab_size, (1, 8))
-            with torch.no_grad():
-                out = model_pt.generate(prompts, max_new_tokens=6, temperature=0.7, thinking_cycles=2)
-            self.assertEqual(out.shape[0], 1)
-            print(f"\n[Test 8] Optional PyTorch Compatibility Bridge Verified ({loaded}/{total} tensors loaded from .safetensors)")
 
 
 if __name__ == "__main__":

@@ -100,33 +100,25 @@ def _pool_and_normalize_np(flux_np: np.ndarray, valid_mask_np: np.ndarray, pool_
 
 class SensoryEncoderAdapter:
     """
-    Unified dual-runtime wrapper around CerebroSpheroid V5's sensory encoder.
-    Supports either:
-      - PyTorch: `SensoryEncoderAdapter.from_torch(model, pad_id=0)`
-      - JAX:     `SensoryEncoderAdapter.from_jax(params, config, pad_id=0)`
+    JAX-native wrapper around CerebroSpheroid V5's sensory encoder:
+      `SensoryEncoderAdapter.from_jax(params, config, pad_id=0)`
     """
 
     def __init__(
         self,
-        backend: str,
-        torch_model: Optional[Any] = None,
+        backend: str = "jax",
         jax_params: Optional[Dict[str, Any]] = None,
         config: Optional[Any] = None,
         pad_id: int = 0,
         pool_mode: str = "mean",
     ):
-        if backend not in ("torch", "jax"):
-            raise ValueError(f"Unsupported backend: {backend!r}. Expected 'torch' or 'jax'.")
+        if backend != "jax":
+            raise ValueError(f"Unsupported backend: {backend!r}. Expected 'jax'.")
         self.backend = backend
-        self.torch_model = torch_model
         self.jax_params = jax_params
         self.config = config
         self.pad_id = int(pad_id)
         self.pool_mode = pool_mode
-
-    @classmethod
-    def from_torch(cls, model: Any, pad_id: int = 0, pool_mode: str = "mean") -> "SensoryEncoderAdapter":
-        return cls(backend="torch", torch_model=model, config=getattr(model, "config", None), pad_id=pad_id, pool_mode=pool_mode)
 
     @classmethod
     def from_jax(
@@ -142,23 +134,14 @@ class SensoryEncoderAdapter:
     def surface_dim(self) -> int:
         if self.config is not None and hasattr(self.config, "surface_dim"):
             return int(self.config.surface_dim)
-        if self.backend == "torch" and self.torch_model is not None:
-            return int(self.torch_model.sensory_dnn.embedding.embedding_dim)
-        if self.backend == "jax" and self.jax_params is not None:
+        if self.jax_params is not None:
             return int(self.jax_params["sensory.embedding.weight"].shape[1])
         raise ValueError("Cannot determine surface_dim from sensory encoder.")
 
     def checkpoint_signature(self) -> str:
-        """
-        Computes a deterministic cross-runtime fingerprint of the sensory encoder weights.
-        Identical PyTorch and JAX checkpoints yield the exact same signature.
-        """
-        if self.backend == "torch":
-            w_emb = self.torch_model.sensory_dnn.embedding.weight.detach().float().cpu().numpy()
-            w_norm = self.torch_model.sensory_dnn.norm_out.weight.detach().float().cpu().numpy()
-        else:
-            w_emb = np.asarray(self.jax_params["sensory.embedding.weight"], dtype=np.float32)
-            w_norm = np.asarray(self.jax_params["sensory.norm_out.weight"], dtype=np.float32)
+        """Computes a deterministic fingerprint of the sensory encoder weights."""
+        w_emb = np.asarray(self.jax_params["sensory.embedding.weight"], dtype=np.float32)
+        w_norm = np.asarray(self.jax_params["sensory.norm_out.weight"], dtype=np.float32)
 
         sample_emb = np.round(w_emb.ravel()[:256], 4).astype(np.float32).tobytes()
         sample_norm = np.round(w_norm.ravel()[:128], 4).astype(np.float32).tobytes()
@@ -173,38 +156,26 @@ class SensoryEncoderAdapter:
         if not sequences:
             return np.zeros((0, self.surface_dim), dtype=np.float32)
 
+        import jax.numpy as jnp
+        from src.jax.v5_model import encode_sensory
+
         outputs: List[np.ndarray] = []
         bs = max(1, int(batch_size))
         for start in range(0, len(sequences), bs):
             chunk = sequences[start : start + bs]
             arr_np, mask_np = _pad_batch(chunk, pad_id=self.pad_id)
 
-            if self.backend == "torch":
-                import torch
-                dev = next(self.torch_model.parameters()).device
-                inp = torch.as_tensor(arr_np, dtype=torch.long, device=dev)
-                attn_mask = torch.as_tensor(mask_np, dtype=torch.bool, device=dev).unsqueeze(1).unsqueeze(2)
-                was_training = self.torch_model.training
-                self.torch_model.eval()
-                with torch.no_grad():
-                    flux, _ = self.torch_model.sensory_dnn(inp, pos_offset=0, is_causal=False, attn_mask=attn_mask)
-                if was_training:
-                    self.torch_model.train()
-                flux_np = flux.detach().float().cpu().numpy()
-            else:
-                import jax.numpy as jnp
-                from src.jax.v5_model import encode_sensory
-                inp = jnp.asarray(arr_np, dtype=jnp.int32)
-                attn_mask = jnp.asarray(mask_np, dtype=jnp.bool_)[:, None, None, :]
-                flux, _ = encode_sensory(
-                    self.jax_params,
-                    inp,
-                    config=self.config,
-                    pos_offset=0,
-                    is_causal=False,
-                    attn_mask=attn_mask,
-                )
-                flux_np = np.asarray(flux, dtype=np.float32)
+            inp = jnp.asarray(arr_np, dtype=jnp.int32)
+            attn_mask = jnp.asarray(mask_np, dtype=jnp.bool_)[:, None, None, :]
+            flux, _ = encode_sensory(
+                self.jax_params,
+                inp,
+                config=self.config,
+                pos_offset=0,
+                is_causal=False,
+                attn_mask=attn_mask,
+            )
+            flux_np = np.asarray(flux, dtype=np.float32)
 
             outputs.append(_pool_and_normalize_np(flux_np, mask_np, pool_mode=self.pool_mode))
 
@@ -217,36 +188,26 @@ class SensoryEncoderAdapter:
     ) -> Tuple[Any, Any, Any]:
         """
         Encodes a memory prefix token sequence into pre-RoPE (K_mem, V_mem) tensors of shape
-        [B, H, L_mem, head_dim] and memory_valid_mask [B, L_mem] (PyTorch) or [B, 1, 1, L_mem] (JAX).
+        [B, H, L_mem, head_dim] and memory_valid_mask [B, 1, 1, L_mem] (JAX).
         """
         ids = [int(t) for t in memory_token_ids]
         if not ids:
             raise ValueError("memory_token_ids must be non-empty.")
 
-        if self.backend == "torch":
-            import torch
-            dev = next(self.torch_model.parameters()).device
-            tok_t = torch.tensor([ids], dtype=torch.long, device=dev).expand(batch_size, -1).contiguous()
-            valid_mask = (tok_t != self.pad_id)
-            safe_mask = torch.where(valid_mask.any(dim=1, keepdim=True), valid_mask, torch.ones_like(valid_mask))
-            attn_mask = safe_mask.unsqueeze(1).unsqueeze(2)
-            with torch.no_grad():
-                _, (k_mem, v_mem) = self.torch_model.sensory_dnn(tok_t, pos_offset=0, is_causal=False, attn_mask=attn_mask)
-            return k_mem, v_mem, valid_mask
-        else:
-            import jax.numpy as jnp
-            from src.jax.v5_model import encode_sensory
-            tok_j = jnp.broadcast_to(jnp.asarray([ids], dtype=jnp.int32), (batch_size, len(ids)))
-            valid_mask = (tok_j != self.pad_id)[:, None, None, :]
-            _, (k_mem, v_mem) = encode_sensory(
-                self.jax_params,
-                tok_j,
-                config=self.config,
-                pos_offset=0,
-                is_causal=False,
-                attn_mask=valid_mask,
-            )
-            return k_mem, v_mem, valid_mask
+        import jax.numpy as jnp
+        from src.jax.v5_model import encode_sensory
+
+        tok_j = jnp.broadcast_to(jnp.asarray([ids], dtype=jnp.int32), (batch_size, len(ids)))
+        valid_mask = (tok_j != self.pad_id)[:, None, None, :]
+        _, (k_mem, v_mem) = encode_sensory(
+            self.jax_params,
+            tok_j,
+            config=self.config,
+            pos_offset=0,
+            is_causal=False,
+            attn_mask=valid_mask,
+        )
+        return k_mem, v_mem, valid_mask
 
 
 class SensoryMemoryRetriever:

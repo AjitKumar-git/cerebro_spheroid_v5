@@ -152,14 +152,6 @@ class MicroBatchSlicer:
                 return new_data
             if new_data is None:
                 return existing
-            # PyTorch tensor concatenation (handles CUDA tensors without losing stashed data)
-            if hasattr(existing, "device") and hasattr(existing, "dim") and hasattr(new_data, "dim"):
-                try:
-                    import torch
-                    if isinstance(existing, torch.Tensor) and isinstance(new_data, torch.Tensor):
-                        return torch.cat([existing, new_data.to(existing.device)], dim=0)
-                except Exception:
-                    pass
             # JAX array concatenation
             if type(existing).__module__.startswith("jax") or type(new_data).__module__.startswith("jax"):
                 try:
@@ -326,12 +318,6 @@ class TrainingOOMHandler:
             import jax
             if hasattr(jax, "clear_caches"):
                 jax.clear_caches()
-        except Exception:
-            pass
-        try:
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
         except Exception:
             pass
         try:

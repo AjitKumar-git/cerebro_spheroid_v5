@@ -38,7 +38,7 @@ __all__ = list(_EXPORTS.keys())
 
 
 def __getattr__(name: str) -> Any:
-    """PEP 562 lazy loader to avoid pulling heavy JAX/PyTorch backends on lightweight training tools."""
+    """PEP 562 lazy loader to avoid pulling heavy JAX backends on lightweight training tools."""
     if name in _EXPORTS:
         mod_name, attr_name = _EXPORTS[name]
         mod = importlib.import_module(f".{mod_name}", __name__)

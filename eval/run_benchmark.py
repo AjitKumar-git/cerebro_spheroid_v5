@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Cerebro-1000 Benchmark Evaluation Runner
-========================================
+Cerebro-1000 Benchmark Evaluation Runner (Pure JAX)
+===================================================
 Runs standardized evaluation of CerebroSpheroid V5 models against the 1,000-prompt
 benchmark suite across 5 cognitive pillars:
 
@@ -25,26 +25,27 @@ import time
 from collections import defaultdict
 from typing import Any, Dict, List, Optional
 
-import torch
-import torch.nn.functional as F
+import numpy as np
+import jax
 
 # Ensure workspace root is in sys.path
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if WORKSPACE_ROOT not in sys.path:
     sys.path.insert(0, WORKSPACE_ROOT)
 
-from src.spheroid_v5 import CerebroSpheroidV5, ModelConfigV5, PRESETS_V5
-from src.agentic_harness import AgenticSpheroidHarness, ActionType, ACTION_NAMES
-from src.corpus import format_stimulus_prompt, format_motor_response, encode_no_special
-
-try:
-    from transformers import AutoTokenizer
-except ImportError:
-    AutoTokenizer = None
+from src.agentic_harness import ACTION_NAMES, ActionType
+from src.corpus import (
+    encode_no_special,
+    format_motor_response,
+    format_stimulus_prompt,
+    parse_model_output,
+)
+from src.jax.eval_runtime import JAXCerebroEngine
 
 
 class FallbackTokenizer:
     """Byte-Fallback ASCII Tokenizer if transformers is absent."""
+
     def __init__(self, vocab_size: int = 32000):
         self.vocab_size = vocab_size
         self.bos_token_id = 1
@@ -70,21 +71,39 @@ def get_tokenizer():
         return FallbackTokenizer(vocab_size=32000)
 
 
+def _infer_predicted_action(raw_generated: str) -> str:
+    """Infers the predicted agentic action name from generated `<act>` markup."""
+    parsed = parse_model_output(raw_generated)
+    act_str = (parsed.get("act") or "").strip().lower()
+    if not act_str:
+        return ACTION_NAMES[ActionType.CHAT]
+    if "python(" in act_str or "code" in act_str:
+        return ACTION_NAMES[ActionType.CODE_EXEC]
+    if "calc(" in act_str or "math" in act_str:
+        return ACTION_NAMES[ActionType.CALCULATOR]
+    if "search(" in act_str or "web" in act_str:
+        return ACTION_NAMES[ActionType.WEB_SEARCH]
+    if "file" in act_str or "read(" in act_str or "write(" in act_str:
+        return ACTION_NAMES[ActionType.FILE_IO]
+    return ACTION_NAMES[ActionType.CHAT]
+
+
 def evaluate_benchmark(
     checkpoint_path: str,
     benchmark_path: str,
     num_samples: Optional[int] = None,
     category_filter: Optional[str] = None,
-    device_str: str = "cuda" if torch.cuda.is_available() else "cpu",
+    dtype: str = "auto",
+    preset: str = "v5_small",
     output_dir: str = "eval/results",
     max_gen_tokens: int = 32,
     verbose: bool = False,
 ) -> Dict[str, Any]:
-    device = torch.device(device_str)
+    backend = jax.default_backend().upper()
     print("=" * 75)
-    print("🧠 CEREBRO-1000 BENCHMARK EVALUATION ENGINE")
+    print("🧠 CEREBRO-1000 BENCHMARK EVALUATION ENGINE (PURE JAX)")
     print("=" * 75)
-    print(f"Device: {device}")
+    print(f"JAX Backend: {backend} ({len(jax.devices())} device(s))")
     print(f"Checkpoint: {checkpoint_path}")
     print(f"Benchmark Suite: {benchmark_path}")
 
@@ -94,7 +113,9 @@ def evaluate_benchmark(
 
     # Load prompts
     if not os.path.exists(benchmark_path):
-        raise FileNotFoundError(f"Benchmark file not found: {benchmark_path}. Run build_benchmark_1000.py first!")
+        raise FileNotFoundError(
+            f"Benchmark file not found: {benchmark_path}. Run build_benchmark_1000.py first!"
+        )
 
     prompts_data = []
     with open(benchmark_path, "r", encoding="utf-8") as f:
@@ -110,39 +131,28 @@ def evaluate_benchmark(
 
     print(f"Loaded {len(prompts_data)} benchmark evaluation prompts.")
 
-    # Load Model (auto-detect preset & architecture from checkpoint if available)
-    from src.spheroid_v5 import infer_v5_config_from_state_dict, load_v5_checkpoint_into_torch
-
-    ckpt = None
-    if os.path.exists(checkpoint_path):
-        print(f"Loading checkpoint weights from {checkpoint_path}...")
-        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=True)
-        config = infer_v5_config_from_state_dict(ckpt, default_preset="v5_small", vocab_size_override=vocab_size)
-    else:
-        preset = PRESETS_V5["v5_small"].copy()
-        config = ModelConfigV5(**preset)
-        config.vocab_size = vocab_size
-
-    model = CerebroSpheroidV5(config).to(device)
-    harness = AgenticSpheroidHarness(model).to(device)
-
-    if ckpt is not None:
-        load_v5_checkpoint_into_torch(model, ckpt, verbose=True)
-        act_state = ckpt.get("action_head_state_dict", ckpt.get("action_head_state"))
-        if isinstance(act_state, dict):
-            harness.action_head.load_state_dict(act_state, strict=False)
+    # Load JAX Model Engine (auto-detects architecture from checkpoint if available)
+    if checkpoint_path and os.path.exists(checkpoint_path):
+        print(f"Loading JAX checkpoint weights from {checkpoint_path}...")
+        engine = JAXCerebroEngine.from_checkpoint(
+            checkpoint_path, default_preset=preset, dtype=dtype
+        )
         print("✓ Model weights loaded successfully.")
     else:
-        print(f"⚠️ Checkpoint not found at {checkpoint_path}. Evaluating base initialized weights.")
+        print(
+            f"⚠️ Checkpoint not found at {checkpoint_path}. Evaluating base initialized '{preset}' weights."
+        )
+        engine = JAXCerebroEngine.from_preset(preset=preset, dtype=dtype)
 
-    model.eval()
-    harness.eval()
+    model_vocab_size = int(engine.config.vocab_size)
+    pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
 
     # Metrics containers
-    category_stats = defaultdict(lambda: {"total": 0, "regex_matches": 0, "exact_matches": 0, "action_matches": 0, "losses": []})
+    category_stats = defaultdict(
+        lambda: {"total": 0, "regex_matches": 0, "exact_matches": 0, "action_matches": 0, "losses": []}
+    )
     total_start_time = time.time()
     total_generated_tokens = 0
-
     results_log = []
 
     print("-" * 75)
@@ -160,53 +170,43 @@ def evaluate_benchmark(
         stats = category_stats[cat]
         stats["total"] += 1
 
-        # 1. Target Cross-Entropy Loss computation (Strategy A delimited format matching training)
+        # 1. Target Cross-Entropy Loss computation
         formatted_p = format_stimulus_prompt(prompt_text)
         formatted_a = format_motor_response(ref_ans)
         ans_tokens = encode_no_special(tokenizer, formatted_a) if hasattr(tokenizer, "encode") else [1]
         p_tokens = encode_no_special(tokenizer, formatted_p) if hasattr(tokenizer, "encode") else [1]
-        
+
         loss_val = None
         if ans_tokens and p_tokens:
-            p_tensor = torch.tensor([[t % vocab_size for t in p_tokens]], dtype=torch.long, device=device)
-            t_tensor = torch.tensor([[t % vocab_size for t in ans_tokens]], dtype=torch.long, device=device)
-            with torch.no_grad():
-                try:
-                    loss_out, _ = model(prompts=p_tensor, targets=t_tensor)
-                    loss_val = float(loss_out.item())
+            p_arr = np.array([[t % model_vocab_size for t in p_tokens]], dtype=np.int32)
+            t_arr = np.array([[t % model_vocab_size for t in ans_tokens]], dtype=np.int32)
+            try:
+                loss_val = engine.compute_loss(prompts=p_arr, targets=t_arr, pad_id=pad_id)
+                if math.isfinite(loss_val):
                     stats["losses"].append(loss_val)
-                except Exception:
-                    pass
+            except Exception:
+                pass
 
-        # 2. Text Generation
-        gen_start = time.time()
-        with torch.no_grad():
-            gen_text = model.generate_text(
+        # 2. Pure-JAX Autoregressive Text Generation
+        gen_text = str(
+            engine.generate_text(
                 prompt=prompt_text,
                 tokenizer=tokenizer,
                 max_new_tokens=max_gen_tokens,
                 temperature=0.3,
-                top_k=20,
-                device=device,
+                strict_act=False,
             )
-        gen_duration = time.time() - gen_start
+        )
         gen_tok_count = len(gen_text.split())
         total_generated_tokens += gen_tok_count
 
-        # 3. Action Classification via ToolActionHead
-        with torch.no_grad():
-            # State mantle representation after prompt ingestion
-            state = model.init_spheroid_state(1, device)
-            sensory_flux, _ = model.sensory_dnn(p_tensor)
-            mantle = sensory_flux.mean(dim=1)
-            action_logits, action_probs = harness.action_head(mantle)
-            pred_action_id = ActionType(int(torch.argmax(action_probs, dim=-1).item()))
-            pred_action_name = ACTION_NAMES.get(pred_action_id, "chat")
+        # 3. Action Classification from generated <act> boundary tags
+        pred_action_name = _infer_predicted_action(gen_text)
 
         # 4. Evaluation Matches
         is_exact = ref_ans.strip().lower() in gen_text.strip().lower()
         is_regex = bool(re.search(v_regex, gen_text, re.IGNORECASE)) if v_regex else is_exact
-        is_action_match = (pred_action_name == exp_action.lower())
+        is_action_match = pred_action_name == exp_action.lower()
 
         if is_exact:
             stats["exact_matches"] += 1
@@ -233,7 +233,10 @@ def evaluate_benchmark(
             loss_str = f"Loss: {loss_val:.3f}" if loss_val is not None else "Loss: N/A"
             reg_sym = "✓" if is_regex else "✗"
             act_sym = "✓" if is_action_match else "✗"
-            print(f"[{idx:4d}/{len(prompts_data):4d}] [{cat[:16]:16s}] {loss_str} | Ans: {reg_sym} | Act: {act_sym} | {gen_text[:40]}")
+            print(
+                f"[{idx:4d}/{len(prompts_data):4d}] [{cat[:16]:16s}] "
+                f"{loss_str} | Ans: {reg_sym} | Act: {act_sym} | {gen_text[:40]}"
+            )
 
     total_time = time.time() - total_start_time
     tok_per_sec = total_generated_tokens / max(total_time, 1e-4)
@@ -242,16 +245,18 @@ def evaluate_benchmark(
     print("\n" + "=" * 75)
     print("📊 CEREBRO-1000 BENCHMARK FINAL REPORT")
     print("=" * 75)
-    print(f"{'Pillar Category':<30s} | {'Count':<5s} | {'Regex Acc':<10s} | {'Exact Acc':<10s} | {'Act Acc':<8s} | {'Avg Loss':<8s} | {'Perplexity':<8s}")
+    print(
+        f"{'Pillar Category':<30s} | {'Count':<5s} | {'Regex Acc':<10s} | "
+        f"{'Exact Acc':<10s} | {'Act Acc':<8s} | {'Avg Loss':<8s} | {'Perplexity':<8s}"
+    )
     print("-" * 92)
 
     total_prompts = 0
     total_regex = 0
     total_exact = 0
     total_action = 0
-    all_losses = []
-
-    summary_by_category = {}
+    all_losses: List[float] = []
+    summary_by_category: Dict[str, Any] = {}
 
     for cat, s in category_stats.items():
         n = s["total"]
@@ -275,7 +280,10 @@ def evaluate_benchmark(
             "avg_loss": round(avg_l, 4),
             "perplexity": round(ppl, 2),
         }
-        print(f"{cat:<30s} | {n:<5d} | {r_acc:>8.1f}% | {e_acc:>8.1f}% | {a_acc:>6.1f}% | {avg_l:>8.3f} | {ppl:>8.2f}")
+        print(
+            f"{cat:<30s} | {n:<5d} | {r_acc:>8.1f}% | {e_acc:>8.1f}% | "
+            f"{a_acc:>6.1f}% | {avg_l:>8.3f} | {ppl:>8.2f}"
+        )
 
     print("-" * 92)
     overall_r_acc = (total_regex / total_prompts) * 100 if total_prompts else 0
@@ -284,7 +292,10 @@ def evaluate_benchmark(
     overall_loss = sum(all_losses) / len(all_losses) if all_losses else 0
     overall_ppl = math.exp(min(overall_loss, 20.0)) if overall_loss > 0 else 0
 
-    print(f"{'OVERALL BENCHMARK':<30s} | {total_prompts:<5d} | {overall_r_acc:>8.1f}% | {overall_e_acc:>8.1f}% | {overall_a_acc:>6.1f}% | {overall_loss:>8.3f} | {overall_ppl:>8.2f}")
+    print(
+        f"{'OVERALL BENCHMARK':<30s} | {total_prompts:<5d} | {overall_r_acc:>8.1f}% | "
+        f"{overall_e_acc:>8.1f}% | {overall_a_acc:>6.1f}% | {overall_loss:>8.3f} | {overall_ppl:>8.2f}"
+    )
     print(f"\nThroughput: {tok_per_sec:.2f} words/sec | Total Elapsed: {total_time:.1f}s")
     print("=" * 75)
 
@@ -309,7 +320,6 @@ def evaluate_benchmark(
     with open(report_json_path, "w", encoding="utf-8") as f:
         json.dump(report_data, f, indent=2)
 
-    # Save Markdown summary
     report_md_path = os.path.join(output_dir, "BENCHMARK_REPORT.md")
     with open(report_md_path, "w", encoding="utf-8") as f:
         f.write("# Cerebro-1000 Benchmark Evaluation Report\n\n")
@@ -323,8 +333,15 @@ def evaluate_benchmark(
         f.write("| Pillar Category | Evaluated | Regex Acc | Exact Acc | Action Acc | Loss | Perplexity |\n")
         f.write("| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n")
         for cat, s in summary_by_category.items():
-            f.write(f"| **{cat}** | {s['count']} | {s['regex_accuracy_percent']}% | {s['exact_accuracy_percent']}% | {s['action_accuracy_percent']}% | {s['avg_loss']} | {s['perplexity']} |\n")
-        f.write(f"| **TOTAL** | {total_prompts} | **{overall_r_acc:.2f}%** | **{overall_e_acc:.2f}%** | **{overall_a_acc:.2f}%** | **{overall_loss:.4f}** | **{overall_ppl:.2f}** |\n\n")
+            f.write(
+                f"| **{cat}** | {s['count']} | {s['regex_accuracy_percent']}% | "
+                f"{s['exact_accuracy_percent']}% | {s['action_accuracy_percent']}% | "
+                f"{s['avg_loss']} | {s['perplexity']} |\n"
+            )
+        f.write(
+            f"| **TOTAL** | {total_prompts} | **{overall_r_acc:.2f}%** | **{overall_e_acc:.2f}%** | "
+            f"**{overall_a_acc:.2f}%** | **{overall_loss:.4f}** | **{overall_ppl:.2f}** |\n\n"
+        )
 
     print(f"✓ Detailed JSON Report saved to: {report_json_path}")
     print(f"✓ Markdown Summary saved to: {report_md_path}")
@@ -332,12 +349,18 @@ def evaluate_benchmark(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run Cerebro-1000 Benchmark")
-    parser.add_argument("--checkpoint", type=str, default="checkpoints/v5_all_parts_multimodal_tested.pt")
+    parser = argparse.ArgumentParser(description="Run Cerebro-1000 Benchmark (Pure JAX)")
+    parser.add_argument("--checkpoint", type=str, default="checkpoints/v5_small_latest.safetensors")
     parser.add_argument("--benchmark", type=str, default="eval/benchmark_1000.jsonl")
-    parser.add_argument("--samples", type=int, default=50, help="Number of prompts to evaluate (default: 50, use 1000 for full suite)")
+    parser.add_argument(
+        "--samples",
+        type=int,
+        default=50,
+        help="Number of prompts to evaluate (default: 50, use 1000 for full suite)",
+    )
     parser.add_argument("--category", type=str, default=None, help="Filter to specific pillar category")
-    parser.add_argument("--device", type=str, default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--preset", type=str, default="v5_small", help="Default preset if checkpoint not found")
+    parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"])
     parser.add_argument("--output-dir", type=str, default="eval/results")
     parser.add_argument("--verbose", action="store_true", help="Print details for every prompt")
     args = parser.parse_args()
@@ -347,7 +370,8 @@ def main():
         benchmark_path=args.benchmark,
         num_samples=args.samples,
         category_filter=args.category,
-        device_str=args.device,
+        dtype=args.dtype,
+        preset=args.preset,
         output_dir=args.output_dir,
         verbose=args.verbose,
     )

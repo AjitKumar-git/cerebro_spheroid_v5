@@ -22,9 +22,9 @@ from typing import Dict, Any, Tuple, List
 os.environ["JAX_PLATFORMS"] = "cpu"
 import jax
 import jax.numpy as jnp
+from src.jax.checkpoint import load_raw_checkpoint_dict
 from jax import lax
 import numpy as np
-import torch
 from transformers import AutoTokenizer
 
 from src.jax.v5_model import (
@@ -62,14 +62,14 @@ def compute_sha256(filepath: str) -> str:
 def load_baseline():
     print(f"Loading checkpoint {CHECKPOINT_PATH}...")
     sha256_hash = compute_sha256(CHECKPOINT_PATH)
-    ckpt = torch.load(CHECKPOINT_PATH, map_location="cpu", weights_only=True)
+    ckpt = load_raw_checkpoint_dict(CHECKPOINT_PATH)
     step = ckpt.get("step", -1)
     loss = float(ckpt.get("loss", -1.0))
     eval_loss = float(ckpt.get("eval_loss", -1.0))
     preset = ckpt.get("preset", "v5_small")
 
     ms = ckpt["model_state"]
-    params = {k: jnp.array(v.float().numpy()) for k, v in ms.items() if hasattr(v, "numpy")}
+    params = {k: jnp.asarray(v, dtype=jnp.float32) for k, v in ms.items() if hasattr(v, "shape")}
 
     cfg = ModelConfigV5(
         surface_dim=640,
