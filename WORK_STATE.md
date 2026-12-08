@@ -1,15 +1,15 @@
 # Agent Work State & Activity Tracker
 
-> **Status**: 🟡 `IN_PROGRESS` | **Last Updated**: `2026-12-08T11:04:18.550881+05:30` | **Session**: `32ebcb70-828f-4222-af16-b9aa934144f5`
+> **Status**: 🟡 `IN_PROGRESS` | **Last Updated**: `2026-12-08T22:44:43.107148+05:30` | **Session**: `932a6bba-24a1-454f-8905-8c6e6842e678`
 
 ## Current / Active Objective
-**Goal**: why arc easy still at 27.7 while even pythia got 40-45%
+**Goal**: pull the updated code
 
 - **Phase**: `executing`
-- **Current Task**: Executed run_command: Rebase onto origin/main and push
+- **Current Task**: Executed run_command: View git diff of modified files
 
 ## Summary of Completed Work
-Fixed [`score_continuation`](file:///home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/src/jax/eval_runtime.py#L301-L349) and ran the 6-task benchmark (`N=200`, `102.3s`) on `v5_micro` (`step=143,137`, `10.0B` tokens):
+Pulled the latest updates on `main` from `origin/main` (`fe58c8f..9b20e6e`, fast-forward).
 
 ## Modified Files
 - [`AGENTS.md`](AGENTS.md)
@@ -348,20 +348,27 @@ Fixed [`score_continuation`](file:///home/ajit/Documents/Startup/Active_Developm
 - [`src/jax/quantize.py`](src/jax/quantize.py)
 - [`scripts/quantize_v5.py`](scripts/quantize_v5.py)
 - [`src/jax/eval_runtime.py`](src/jax/eval_runtime.py)
+- [`../SuperBrain_RAG/rag_indexer.py`](../SuperBrain_RAG/rag_indexer.py)
+- [`../SuperBrain_RAG/rag_query.py`](../SuperBrain_RAG/rag_query.py)
+- [`../SuperBrain_RAG/cli.py`](../SuperBrain_RAG/cli.py)
+- [`scripts/build_hf_math_grpo_dataset.py`](scripts/build_hf_math_grpo_dataset.py)
+- [`scripts/train_v5_micro_local_sft.py`](scripts/train_v5_micro_local_sft.py)
+- [`scripts/train_v5_micro_sft_jax.py`](scripts/train_v5_micro_sft_jax.py)
+- [`scripts/train_v5_grpo_jax.py`](scripts/train_v5_grpo_jax.py)
 
 ## Recent Actions (Last 10)
 | Time | Tool | Details |
 | :--- | :--- | :--- |
-| `11:04:18` | `run_command` | Rebase onto origin/main and push |
-| `11:04:10` | `run_command` | Commit and push changes to GitHub |
-| `11:04:06` | `update_focus` | update_focus |
-| `11:03:57` | `run_command` | Check git status before commit and push |
-| `11:03:56` | `update_focus` | update_focus |
-| `11:02:25` | `run_command` | Run 6-task benchmark (N=200) with fixed score_continuation |
-| `11:00:31` | `update_focus` | update_focus |
-| `11:00:20` | `edit_file` | edit_file |
-| `11:00:20` | `update_focus` | update_focus |
-| `11:00:03` | `read_file` | read_file |
+| `22:44:43` | `run_command` | View git diff of modified files |
+| `22:44:39` | `run_command` | Inspect logs, diff stat, and recent commits |
+| `22:44:35` | `run_command` | Check git status |
+| `22:40:09` | `run_command` | Git pull from origin |
+| `22:40:01` | `run_command` | Git status check |
+| `22:35:24` | `run_command` | Run 300-step multi-domain tool RLVR GRPO |
+| `22:22:52` | `update_focus` | update_focus |
+| `22:22:44` | `edit_file` | edit_file |
+| `22:22:44` | `edit_file` | edit_file |
+| `22:22:43` | `edit_file` | edit_file |
 
 ---
 *This file is automatically maintained by `auto-work-tracker`. Other agents can parse `.agents/work_state.json` or inspect this file directly to resume or review progress.*

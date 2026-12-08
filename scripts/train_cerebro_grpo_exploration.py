@@ -274,11 +274,12 @@ def setup_model_and_tokenizer(
     state = None
     if model_path and os.path.exists(model_path):
         print(f"⏳ Loading policy checkpoint from: {model_path}")
-        ckpt = torch.load(model_path, map_location="cpu", weights_only=True)
+        from src.jax.checkpoint import load_raw_checkpoint_dict
+        ckpt = load_raw_checkpoint_dict(model_path)
         cfg = ckpt.get("config")
         state = ckpt.get("model_state", ckpt.get("model", ckpt))
         if cfg is None or not hasattr(cfg, "surface_dim"):
-            cfg = infer_v5_config_from_state_dict(state, preset_name=preset)
+            cfg = infer_v5_config_from_state_dict(ckpt, preset_name=preset)
     else:
         print(f"⚡ Initializing {preset} from scratch (no base checkpoint specified or found).")
         cfg = ModelConfigV5(**PRESETS_V5[preset])

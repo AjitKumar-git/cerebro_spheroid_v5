@@ -4395,7 +4395,14 @@ def _adapt_jax_state_to_torch(raw_state: Dict[str, Any], target_sd: Dict[str, to
         try:
             return torch.as_tensor(val)
         except Exception:
-            return None
+            try:
+                import numpy as np
+                if "bfloat16" in str(getattr(val, "dtype", "")):
+                    u16 = np.ascontiguousarray(np.asarray(val).view(np.uint16))
+                    return torch.from_numpy(u16).view(torch.bfloat16)
+                return torch.as_tensor(np.asarray(val, dtype=np.float32))
+            except Exception:
+                return None
 
     for k, v in raw_state.items():
         t = _to_tensor(v)
@@ -4511,6 +4518,8 @@ def load_v5_checkpoint_into_torch(
             continue
         src_val = adapted[k]
         src_tensor = src_val if isinstance(src_val, torch.Tensor) else torch.as_tensor(src_val)
+        if src_tensor.shape != dst_tensor.shape and dst_tensor.ndim == 0 and src_tensor.numel() == 1:
+            src_tensor = src_tensor.reshape(())
         if src_tensor.shape == dst_tensor.shape:
             filtered[k] = src_tensor.to(device=dst_tensor.device, dtype=dst_tensor.dtype)
         elif k in ("sensory_dnn.pos_embed.weight", "motor_decoder.phase_embed.weight") and src_tensor.ndim == 2 and src_tensor.shape[1] == dst_tensor.shape[1]:
