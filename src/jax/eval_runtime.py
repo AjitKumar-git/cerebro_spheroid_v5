@@ -305,45 +305,43 @@ class JAXCerebroEngine:
         pad_id: int = 0,
     ) -> Tuple[float, float]:
         """Computes (sum_logprob, avg_logprob) of `continuation_ids` given `prompt_ids` in pure JAX.
-        Uses power-of-2 bucketed prompt and target lengths with `pad_id` / `-100` masking so XLA
-        compiles only a tiny fixed number of shapes across thousands of benchmark items.
+        Uses 1-token BOS seed in `prompts` and passes `prompt_ids[1:] + continuation_ids` as
+        shifted `feedback_tokens` (with `-100` target masking on prompt tokens) for 1:1 parity
+        with `training_rollout`.
         """
         cont = list(continuation_ids)
         if not cont:
             return -1e9, -1e9
         p_ids = list(prompt_ids) or [1]
 
-        # Bucket continuation length
+        max_tot = max(32, int(self.config.max_phase_steps) - 2)
+        if len(cont) >= max_tot:
+            cont = cont[: max_tot - 1]
         n_cont = len(cont)
-        tgt_bucket = 8
-        while tgt_bucket < n_cont and tgt_bucket < 512:
-            tgt_bucket <<= 1
-        if n_cont > tgt_bucket:
-            cont = cont[:tgt_bucket]
-            n_cont = tgt_bucket
 
-        # Left-keep prompt tail up to max context window and right-pad to power-of-2 bucket
-        max_p = max(16, int(self.config.max_phase_steps) - tgt_bucket - 2)
-        if len(p_ids) > max_p:
-            p_ids = p_ids[-max_p:]
-        p_bucket = 32
-        while p_bucket < len(p_ids) and p_bucket < max_p:
-            p_bucket <<= 1
-        p_bucket = min(p_bucket, max_p) if len(p_ids) <= max_p else max_p
-        if p_bucket < len(p_ids):
-            p_bucket = len(p_ids)
+        p_tail = p_ids[1:]
+        max_tail = max(0, max_tot - n_cont)
+        if len(p_tail) > max_tail:
+            p_tail = p_tail[-max_tail:] if max_tail > 0 else []
 
-        q_arr = np.full((1, p_bucket), int(pad_id), dtype=np.int32)
-        q_arr[0, : len(p_ids)] = p_ids
+        all_toks = p_tail + cont
+        tot = len(all_toks)
+        tot_bucket = 32
+        while tot_bucket < tot and tot_bucket < max_tot:
+            tot_bucket <<= 1
+        if tot_bucket < tot:
+            tot_bucket = tot
 
-        tgt_arr = np.full((1, tgt_bucket), -100, dtype=np.int32)
-        tgt_arr[0, :n_cont] = cont
-        # Shifted feedback: [-100 (silence at t=0), cont[0], cont[1], ..., cont[n_cont-2]]
-        fb_arr = np.full((1, tgt_bucket), -100, dtype=np.int32)
-        if n_cont > 1:
-            fb_arr[0, 1:n_cont] = cont[:-1]
+        q_arr = np.array([[p_ids[0]]], dtype=np.int32)
+        tgt_arr = np.full((1, tot_bucket), -100, dtype=np.int32)
+        tgt_arr[0, len(p_tail) : len(p_tail) + n_cont] = cont
 
-        score_fn = self._get_scorer(p_bucket, tgt_bucket)
+        # Shifted feedback: [-100 (silence at t=0), all_toks[0], ..., all_toks[tot-2]]
+        fb_arr = np.full((1, tot_bucket), -100, dtype=np.int32)
+        if tot > 1:
+            fb_arr[0, 1:tot] = all_toks[:-1]
+
+        score_fn = self._get_scorer(1, tot_bucket)
         mean_nll = float(jax.device_get(score_fn(self.params, q_arr, tgt_arr, fb_arr, int(pad_id))))
         if not math.isfinite(mean_nll):
             return -1e9, -1e9

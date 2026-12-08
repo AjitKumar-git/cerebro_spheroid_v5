@@ -37,6 +37,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -879,6 +880,323 @@ def _gen_multi_hop_tool_chain(rng: random.Random, idx: int, engine: FactualKnowl
         }
 
 
+_CURATED_DICTIONARY_BANK = [
+    ("abstruse", "adjective", "difficult to understand; obscure and esoteric", ["difficult", "understand", "obscure"], "clear", "recondite"),
+    ("acumen", "noun", "the ability to make good judgments and quick decisions", ["good", "judgments", "decisions", "insight"], "obtuseness", "shrewdness"),
+    ("ameliorate", "verb", "to make something bad or unsatisfactory better", ["make", "better", "improve"], "worsen", "improve"),
+    ("anachronism", "noun", "a thing belonging to a period other than that in which it exists", ["period", "time", "belonging", "era"], "modernity", "archaism"),
+    ("anisotropy", "noun", "the property of being directionally dependent, differing along different axes", ["directionally", "dependent", "axes"], "isotropy", "directionality"),
+    ("anomaly", "noun", "something that deviates from what is standard, normal, or expected", ["deviates", "standard", "normal", "expected"], "norm", "aberration"),
+    ("antithesis", "noun", "a person or thing that is the direct opposite of someone or something else", ["direct", "opposite", "contrast"], "synthesis", "converse"),
+    ("apocryphal", "adjective", "of doubtful authenticity, although widely circulated as being true", ["doubtful", "authenticity", "circulated"], "authentic", "spurious"),
+    ("arcane", "adjective", "understood by few; mysterious or secret", ["understood", "few", "mysterious", "secret"], "commonplace", "esoteric"),
+    ("arduous", "adjective", "involving or requiring strenuous effort; difficult and tiring", ["strenuous", "effort", "difficult", "tiring"], "effortless", "grueling"),
+    ("assiduous", "adjective", "showing great care, attention, and perseverance", ["great", "care", "perseverance", "diligent"], "negligent", "diligent"),
+    ("auspicious", "adjective", "conducive to success; favorable and promising", ["success", "favorable", "promising"], "ominous", "propitious"),
+    ("axiomatic", "adjective", "self-evident or unquestionable without needing proof", ["self-evident", "unquestionable", "proof"], "dubious", "self-evident"),
+    ("bellicose", "adjective", "demonstrating aggression and willingness to fight", ["aggression", "willingness", "fight", "warlike"], "pacific", "belligerent"),
+    ("bifurcate", "verb", "to divide into two branches or forks", ["divide", "two", "branches", "forks"], "merge", "split"),
+    ("cacophony", "noun", "a harsh, discordant mixture of sounds", ["harsh", "discordant", "mixture", "sounds"], "harmony", "discord"),
+    ("capricious", "adjective", "given to sudden and unaccountable changes of mood or behavior", ["sudden", "changes", "mood", "unpredictable"], "steadfast", "mercurial"),
+    ("catalyst", "noun", "a substance or person that precipitates an event or speeds up a reaction", ["reaction", "event", "speeds", "precipitates"], "inhibitor", "accelerator"),
+    ("caustic", "adjective", "able to burn or corrode organic tissue, or sarcastically bitter", ["burn", "corrode", "bitter", "sarcastic"], "soothing", "scathing"),
+    ("circumspect", "adjective", "wary and unwilling to take risks; cautious", ["wary", "risks", "cautious"], "reckless", "prudent"),
+    ("coalesce", "verb", "to come together to form one mass or whole", ["come", "together", "form", "whole"], "disperse", "unite"),
+    ("cogent", "adjective", "clear, logical, and convincing in argument", ["clear", "logical", "convincing", "argument"], "unconvincing", "compelling"),
+    ("coherent", "adjective", "logical and consistent; unified as a whole", ["logical", "consistent", "unified"], "incoherent", "consistent"),
+    ("commensurate", "adjective", "corresponding in size or degree; in proportion", ["corresponding", "size", "degree", "proportion"], "disproportionate", "proportionate"),
+    ("compendium", "noun", "a concise yet comprehensive collection of detailed information", ["concise", "collection", "information"], "fragment", "digest"),
+    ("concomitant", "adjective", "naturally accompanying or associated with something", ["naturally", "accompanying", "associated"], "unrelated", "attendant"),
+    ("conundrum", "noun", "a confusing and difficult problem or question", ["confusing", "difficult", "problem", "question"], "solution", "enigma"),
+    ("corroborate", "verb", "to confirm or give support to a statement, theory, or finding", ["confirm", "support", "statement", "finding"], "contradict", "substantiate"),
+    ("cryptic", "adjective", "having a meaning that is mysterious or obscure", ["meaning", "mysterious", "obscure"], "explicit", "enigmatic"),
+    ("cursory", "adjective", "hasty and therefore not thorough or detailed", ["hasty", "thorough", "detailed", "superficial"], "thorough", "superficial"),
+    ("dearth", "noun", "a scarcity or lack of something", ["scarcity", "lack", "shortage"], "abundance", "scarcity"),
+    ("debilitate", "verb", "to make someone or something weak and infirm", ["make", "weak", "infirm", "enfeeble"], "strengthen", "enfeeble"),
+    ("deleterious", "adjective", "causing harm or damage", ["causing", "harm", "damage"], "beneficial", "harmful"),
+    ("delineate", "verb", "to describe or portray something precisely", ["describe", "portray", "precisely"], "blur", "outline"),
+    ("demagogue", "noun", "a political leader who seeks support by appealing to popular desires and prejudices", ["leader", "appealing", "prejudices", "popular"], "statesman", "agitator"),
+    ("deprecate", "verb", "to express disapproval of something", ["express", "disapproval", "criticize"], "endorse", "condemn"),
+    ("desiccate", "verb", "to remove the moisture from something; to dry out completely", ["remove", "moisture", "dry"], "hydrate", "dehydrate"),
+    ("desultory", "adjective", "lacking a plan, purpose, or enthusiasm; occurring randomly", ["lacking", "plan", "purpose", "random"], "methodical", "aimless"),
+    ("diatribe", "noun", "a forceful and bitter verbal attack against someone or something", ["forceful", "bitter", "verbal", "attack"], "encomium", "tirade"),
+    ("dichotomy", "noun", "a division or contrast between two things that are entirely different", ["division", "contrast", "two", "different"], "unity", "division"),
+    ("didactic", "adjective", "intended to teach, particularly in having moral instruction as an ulterior motive", ["intended", "teach", "moral", "instruction"], "uninstructive", "instructive"),
+    ("diffident", "adjective", "modest or shy because of a lack of self-confidence", ["modest", "shy", "confidence"], "confident", "timid"),
+    ("dilatory", "adjective", "slow to act; intended to cause delay", ["slow", "act", "delay"], "prompt", "tardy"),
+    ("disparate", "adjective", "essentially different in kind; not allowing comparison", ["different", "kind", "comparison"], "similar", "divergent"),
+    ("disseminate", "verb", "to spread information, ideas, or seeds widely", ["spread", "information", "widely"], "suppress", "broadcast"),
+    ("dogmatic", "adjective", "inclined to lay down principles as incontrovertibly true", ["principles", "incontrovertibly", "true", "rigid"], "open-minded", "doctrinaire"),
+    ("ebullient", "adjective", "cheerful and full of energy", ["cheerful", "full", "energy"], "lethargic", "exuberant"),
+    ("eclectic", "adjective", "deriving ideas, style, or taste from a broad and diverse range of sources", ["ideas", "broad", "diverse", "sources"], "narrow", "diverse"),
+    ("efficacious", "adjective", "successful in producing a desired or intended result; effective", ["successful", "desired", "result", "effective"], "ineffective", "effective"),
+    ("effrontery", "noun", "insolent or impertinent behavior; audacity", ["insolent", "impertinent", "behavior", "audacity"], "modesty", "audacity"),
+    ("egregious", "adjective", "outstandingly bad; shocking", ["outstandingly", "bad", "shocking"], "minor", "flagrant"),
+    ("elucidate", "verb", "to make something clear; to explain", ["make", "clear", "explain"], "obfuscate", "clarify"),
+    ("emulate", "verb", "to match or surpass a person or achievement, typically by imitation", ["match", "surpass", "imitation"], "neglect", "imitate"),
+    ("enervate", "verb", "to cause someone to feel drained of energy or vitality; to weaken", ["drained", "energy", "weaken"], "energize", "exhaust"),
+    ("engender", "verb", "to cause or give rise to a feeling, situation, or condition", ["cause", "give", "rise", "condition"], "quell", "generate"),
+    ("ephemeral", "adjective", "lasting for a very short time; transitory", ["short", "time", "transitory", "brief"], "permanent", "fleeting"),
+    ("equanimity", "noun", "mental calmness, composure, and evenness of temper in difficult situations", ["calmness", "composure", "temper", "difficult"], "agitation", "serenity"),
+    ("equivocal", "adjective", "open to more than one interpretation; ambiguous or uncertain", ["interpretation", "ambiguous", "uncertain"], "unambiguous", "ambiguous"),
+    ("erudite", "adjective", "having or showing great knowledge or learning", ["great", "knowledge", "learning"], "ignorant", "scholarly"),
+    ("esoteric", "adjective", "intended for or likely to be understood by only a small number of people with specialized knowledge", ["understood", "small", "specialized", "knowledge"], "mainstream", "arcane"),
+    ("euphemism", "noun", "a mild or indirect word substituted for one considered too harsh or blunt", ["mild", "indirect", "substituted", "harsh"], "dysphemism", "understatement"),
+    ("exacerbate", "verb", "to make a problem, bad situation, or negative feeling worse", ["problem", "situation", "worse"], "alleviate", "aggravate"),
+    ("exculpate", "verb", "to show or declare that someone is not guilty of wrongdoing", ["not", "guilty", "wrongdoing", "clear"], "incriminate", "exonerate"),
+    ("exigency", "noun", "an urgent need or demand", ["urgent", "need", "demand"], "triviality", "urgency"),
+    ("extrapolate", "verb", "to extend the application of known information to an unknown situation", ["extend", "known", "unknown", "infer"], "conjecture", "infer"),
+    ("facetious", "adjective", "treating serious issues with deliberately inappropriate humor", ["serious", "issues", "humor", "flippant"], "earnest", "flippant"),
+    ("fastidious", "adjective", "very attentive to and concerned about accuracy and detail", ["attentive", "accuracy", "detail"], "careless", "meticulous"),
+    ("foment", "verb", "to instigate or stir up an undesirable or violent sentiment or course of action", ["instigate", "stir", "action"], "quell", "incite"),
+    ("fortuitous", "adjective", "happening by a lucky chance or accident rather than design", ["lucky", "chance", "accident"], "deliberate", "serendipitous"),
+    ("garrulous", "adjective", "excessively talkative, especially on trivial matters", ["excessively", "talkative", "trivial"], "taciturn", "loquacious"),
+    ("germane", "adjective", "relevant to a subject under consideration", ["relevant", "subject", "consideration"], "irrelevant", "pertinent"),
+    ("gregarious", "adjective", "fond of company; sociable", ["fond", "company", "sociable"], "reclusive", "sociable"),
+    ("harbinger", "noun", "a person or thing that announces or signals the approach of another", ["announces", "signals", "approach"], "aftermath", "forerunner"),
+    ("hegemony", "noun", "leadership or dominance, especially by one country or social group over others", ["leadership", "dominance", "group"], "subordination", "dominance"),
+    ("heuristic", "adjective", "enabling a person to discover or learn something for themselves through practical rules", ["discover", "learn", "practical"], "algorithmic", "exploratory"),
+    ("iconoclast", "noun", "a person who attacks or criticizes cherished beliefs or institutions", ["attacks", "criticizes", "beliefs", "institutions"], "conformist", "dissident"),
+    ("idiosyncratic", "adjective", "peculiar or individual to a specific person or thing", ["peculiar", "individual", "specific"], "conventional", "quirky"),
+    ("immutable", "adjective", "unchanging over time or unable to be changed", ["unchanging", "time", "changed"], "mutable", "permanent"),
+    ("implacable", "adjective", "unable to be appeased or placated; relentless", ["unable", "appeased", "relentless"], "appeasable", "relentless"),
+    ("inchoate", "adjective", "just begun and so not fully formed or developed; rudimentary", ["begun", "formed", "developed", "rudimentary"], "mature", "nascent"),
+    ("incorrigible", "adjective", "not able to be corrected, improved, or reformed", ["corrected", "improved", "reformed"], "corrigible", "incurable"),
+    ("indefatigable", "adjective", "persisting tirelessly without yielding to fatigue", ["persisting", "tirelessly", "fatigue"], "weary", "tireless"),
+    ("ineffable", "adjective", "too great or extreme to be expressed or described in words", ["great", "expressed", "words"], "expressible", "indescribable"),
+    ("ingenuous", "adjective", "innocent and unsuspecting; candid", ["innocent", "unsuspecting", "candid"], "cunning", "naive"),
+    ("innocuous", "adjective", "not harmful or offensive", ["not", "harmful", "offensive"], "harmful", "harmless"),
+    ("inscrutable", "adjective", "impossible to understand or interpret", ["impossible", "understand", "interpret"], "transparent", "enigmatic"),
+    ("insidious", "adjective", "proceeding in a gradual, subtle way, but with harmful effects", ["gradual", "subtle", "harmful"], "benign", "treacherous"),
+    ("intransigent", "adjective", "unwilling or refusing to change one's views or agree about something", ["unwilling", "refusing", "change", "views"], "flexible", "unyielding"),
+    ("laconic", "adjective", "using very few words; concise to the point of seeming terse", ["few", "words", "concise", "terse"], "verbose", "terse"),
+    ("magnanimous", "adjective", "generous or forgiving, especially toward a rival or less powerful person", ["generous", "forgiving", "rival"], "petty", "benevolent"),
+    ("mendacious", "adjective", "not telling the truth; lying", ["not", "truth", "lying"], "truthful", "deceitful"),
+    ("meticulous", "adjective", "showing great attention to detail; very careful and precise", ["attention", "detail", "careful", "precise"], "sloppy", "scrupulous"),
+    ("mitigate", "verb", "to make less severe, serious, or painful", ["less", "severe", "reduce", "painful"], "aggravate", "alleviate"),
+    ("obfuscate", "verb", "to render obscure, unclear, or unintelligible", ["obscure", "unclear", "unintelligible"], "clarify", "muddy"),
+    ("obsequious", "adjective", "obedient or attentive to an excessive or servile degree", ["obedient", "excessive", "servile"], "assertive", "sycophantic"),
+    ("ostentatious", "adjective", "characterized by vulgar or pretentious display; designed to impress", ["vulgar", "pretentious", "display", "impress"], "modest", "showy"),
+    ("panacea", "noun", "a solution or remedy for all difficulties or diseases", ["solution", "remedy", "difficulties"], "bane", "cure-all"),
+    ("parsimonious", "adjective", "unwilling to spend money or use resources; stingy", ["unwilling", "spend", "resources", "stingy"], "generous", "frugal"),
+    ("pedantic", "adjective", "excessively concerned with minor details, rules, or displaying academic learning", ["minor", "details", "rules", "academic"], "casual", "nitpicking"),
+    ("pernicious", "adjective", "having a harmful effect, especially in a gradual or subtle way", ["harmful", "effect", "gradual", "subtle"], "benign", "destructive"),
+    ("perspicacious", "adjective", "having a ready insight into and understanding of things", ["ready", "insight", "understanding"], "obtuse", "astute"),
+    ("phlegmatic", "adjective", "having an unemotional and stolidly calm disposition", ["unemotional", "calm", "disposition"], "excitable", "stoic"),
+    ("pragmatic", "adjective", "dealing with things sensibly and realistically in a practical way", ["practical", "sensibly", "realistically"], "idealistic", "practical"),
+    ("precarious", "adjective", "not securely held or in position; dangerously likely to fall or collapse", ["not", "securely", "collapse", "uncertain"], "stable", "unstable"),
+    ("prevaricate", "verb", "to speak or act in an evasive way", ["speak", "evasive", "avoid"], "confront", "equivocate"),
+    ("proliferate", "verb", "to increase rapidly in numbers; to multiply", ["increase", "rapidly", "numbers", "multiply"], "dwindle", "multiply"),
+    ("propensity", "noun", "an inclination or natural tendency to behave in a particular way", ["inclination", "natural", "tendency"], "aversion", "inclination"),
+    ("quixotic", "adjective", "exceedingly idealistic; unrealistic and impractical", ["idealistic", "unrealistic", "impractical"], "pragmatic", "idealistic"),
+    ("recalcitrant", "adjective", "having an obstinately uncooperative attitude toward authority or discipline", ["obstinately", "uncooperative", "authority"], "compliant", "defiant"),
+    ("recondite", "adjective", "little known; abstruse and obscure", ["little", "known", "abstruse", "obscure"], "familiar", "esoteric"),
+    ("resilient", "adjective", "able to withstand or recover quickly from difficult conditions", ["recover", "withstand", "difficult"], "fragile", "hardy"),
+    ("reticent", "adjective", "not revealing one's thoughts or feelings readily; reserved", ["not", "revealing", "thoughts", "reserved"], "forthcoming", "reserved"),
+    ("sagacious", "adjective", "having or showing keen mental discernment and good judgment; wise", ["keen", "discernment", "judgment", "wise"], "foolish", "wise"),
+    ("sanguine", "adjective", "optimistic or positive, especially in an apparently bad or difficult situation", ["optimistic", "positive", "difficult"], "pessimistic", "optimistic"),
+    ("serendipity", "noun", "the occurrence and development of events by chance in a happy or beneficial way", ["events", "chance", "happy", "beneficial"], "misfortune", "fortuity"),
+    ("spurious", "adjective", "not being what it purports to be; false or fake", ["not", "purports", "false", "fake"], "genuine", "bogus"),
+    ("stochastic", "adjective", "randomly determined; having a random probability distribution", ["random", "probability", "determined"], "deterministic", "probabilistic"),
+    ("surreptitious", "adjective", "kept secret, especially because it would not be approved of", ["kept", "secret", "approved"], "overt", "clandestine"),
+    ("sycophant", "noun", "a person who acts obsequiously toward someone important in order to gain advantage", ["obsequiously", "important", "advantage"], "critic", "flatterer"),
+    ("synthesize", "verb", "to combine elements or ideas into a coherent whole", ["combine", "whole", "elements"], "separate", "integrate"),
+    ("taciturn", "adjective", "reserved or uncommunicative in speech; saying little", ["reserved", "uncommunicative", "speech", "little"], "garrulous", "reticent"),
+    ("tenacious", "adjective", "tending to keep a firm hold of something; persistent", ["firm", "hold", "persistent"], "yielding", "persistent"),
+    ("trenchant", "adjective", "vigorous or incisive in expression or style", ["vigorous", "incisive", "expression"], "vague", "incisive"),
+    ("ubiquitous", "adjective", "present, appearing, or found everywhere", ["everywhere", "present", "omnipresent"], "rare", "omnipresent"),
+    ("vacillate", "verb", "to alternate or waver between different opinions or actions; to be indecisive", ["alternate", "waver", "opinions", "indecisive"], "decide", "waver"),
+    ("veracity", "noun", "conformity to facts; accuracy and truthfulness", ["conformity", "facts", "accuracy", "truthfulness"], "falsity", "truthfulness"),
+    ("verbose", "adjective", "using or expressed in more words than are needed", ["more", "words", "needed"], "concise", "wordy"),
+    ("vitiate", "verb", "to spoil or impair the quality or efficiency of something", ["spoil", "impair", "quality", "efficiency"], "enhance", "corrupt"),
+    ("vociferous", "adjective", "vehement or clamorous; expressing feelings loudly", ["vehement", "clamorous", "loudly"], "quiet", "clamorous"),
+    ("zealot", "noun", "a person who is fanatical and uncompromising in pursuit of their ideals", ["fanatical", "uncompromising", "ideals"], "moderate", "fanatic"),
+]
+
+_DICT_CACHE: Dict[str, Any] = {}
+
+
+def _load_lexical_csv_rows() -> List[Dict[str, str]]:
+    if "lexical_csv" in _DICT_CACHE:
+        return _DICT_CACHE["lexical_csv"]
+    csv_path = os.path.join(WORKSPACE_ROOT, "data", "factual_tables", "csv", "lexical_antonyms_synonyms.csv")
+    rows: List[Dict[str, str]] = []
+    if os.path.exists(csv_path):
+        import csv
+        with open(csv_path, "r", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                w = (row.get("word") or "").strip()
+                ant = (row.get("antonym") or "").strip()
+                syn = (row.get("synonym") or "").strip()
+                pos = (row.get("part_of_speech") or "").strip()
+                if w and ant and syn and pos:
+                    rows.append({"word": w, "antonym": ant, "synonym": syn, "pos": pos})
+    _DICT_CACHE["lexical_csv"] = rows
+    return rows
+
+
+def _load_irregular_verbs_rows() -> List[Dict[str, str]]:
+    if "irregular_verbs" in _DICT_CACHE:
+        return _DICT_CACHE["irregular_verbs"]
+    csv_path = os.path.join(WORKSPACE_ROOT, "data", "factual_tables", "csv", "irregular_verbs.csv")
+    rows: List[Dict[str, str]] = []
+    if os.path.exists(csv_path):
+        import csv
+        with open(csv_path, "r", encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                base = (row.get("base_form") or "").strip()
+                past = (row.get("past_simple") or "").strip()
+                part = (row.get("past_participle") or "").strip()
+                if base and past and part:
+                    rows.append({"base": base, "past": past, "participle": part})
+    _DICT_CACHE["irregular_verbs"] = rows
+    return rows
+
+
+def _load_external_dictionary_entries(max_entries: int = 20000) -> List[Tuple[str, str, List[str]]]:
+    """Loads rare-word definitions from generated Webster/WordNet JSONL if present on disk."""
+    if "external_dict" in _DICT_CACHE:
+        return _DICT_CACHE["external_dict"]
+    candidates = [
+        os.path.join(WORKSPACE_ROOT, "data", "consolidated", "06_lexical_dictionary", "lexical_dictionary_spheroid.jsonl"),
+        os.path.join(WORKSPACE_ROOT, "data", "dictionary", "dictionary_spheroid_format.jsonl"),
+    ]
+    entries: List[Tuple[str, str, List[str]]] = []
+    stopwords = {"the", "and", "that", "for", "with", "from", "this", "which", "one", "who", "having", "being"}
+    for p in candidates:
+        if not os.path.exists(p):
+            continue
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                for line in f:
+                    if len(entries) >= max_entries:
+                        break
+                    d = json.loads(line)
+                    prompt_s = str(d.get("prompt", "") or d.get("input", ""))
+                    out_s = str(d.get("output", ""))
+                    m_w = re.search(r"['\"]([a-zA-Z\-]{4,})['\"]", prompt_s)
+                    if not m_w or not out_s:
+                        continue
+                    word = m_w.group(1).lower()
+                    clean_out = re.sub(r"<think>.*?</think>", "", out_s, flags=re.DOTALL).strip()
+                    if len(clean_out) < 15:
+                        continue
+                    kws = [t for t in re.findall(r"[a-z]{4,}", clean_out.lower()) if t not in stopwords and t != word]
+                    if len(kws) >= 2:
+                        entries.append((word, clean_out[:240], kws[:4]))
+        except Exception:
+            pass
+        if entries:
+            break
+    _DICT_CACHE["external_dict"] = entries
+    return entries
+
+
+def _load_affix_lexicon() -> List[Tuple[str, str, str, str]]:
+    if "affix" in _DICT_CACHE:
+        return _DICT_CACHE["affix"]
+    try:
+        from scripts.build_dictionary_dataset import AFFIX_LEXICON
+        if AFFIX_LEXICON:
+            _DICT_CACHE["affix"] = list(AFFIX_LEXICON)
+            return _DICT_CACHE["affix"]
+    except Exception:
+        pass
+    _DICT_CACHE["affix"] = [
+        ("un-", "prefix", "Not; contrary to; opposite of.", "unhappy, unbroken"),
+        ("re-", "prefix", "Again; backward; once more.", "rebuild, reconsider"),
+        ("chron / chrono", "root", "Time.", "chronological, synchronous"),
+        ("-logy / -ology", "suffix", "The study, science, or discourse of.", "biology, geology"),
+    ]
+    return _DICT_CACHE["affix"]
+
+
+def _gen_lexical_dictionary(rng: random.Random, idx: int, difficulty: int) -> Dict[str, Any]:
+    csv_rows = _load_lexical_csv_rows()
+    verb_rows = _load_irregular_verbs_rows()
+    affixes = _load_affix_lexicon()
+    ext_entries = _load_external_dictionary_entries()
+
+    if difficulty == 1:
+        if verb_rows and rng.random() < 0.25:
+            vr = rng.choice(verb_rows)
+            subtask = rng.choice(("past_simple", "past_participle"))
+            if subtask == "past_simple":
+                prompt = f"What is the simple past tense of the irregular verb '{vr['base']}'?"
+                gt = vr["past"]
+            else:
+                prompt = f"What is the past participle of the irregular verb '{vr['base']}'?"
+                gt = vr["participle"]
+            spec = {"subtask": subtask, "word": vr["base"], "acceptable_answers": [gt], "excluded_words": []}
+        else:
+            if csv_rows and rng.random() < 0.35:
+                row = rng.choice(csv_rows)
+                word, ant, syn, pos = row["word"], row["antonym"], row["synonym"], row["pos"]
+            else:
+                word, pos, _, _, ant, syn = rng.choice(_CURATED_DICTIONARY_BANK)
+            subtask = rng.choice(("synonym", "antonym", "part_of_speech"))
+            if subtask == "synonym":
+                prompt = f"What is a synonym for the word '{word}'? Give the final word clearly."
+                gt = syn
+                spec = {"subtask": "synonym", "word": word, "acceptable_answers": [syn], "excluded_words": [ant]}
+            elif subtask == "antonym":
+                prompt = f"What is an antonym (opposite) of the word '{word}'? Give the final word clearly."
+                gt = ant
+                spec = {"subtask": "antonym", "word": word, "acceptable_answers": [ant], "excluded_words": [syn]}
+            else:
+                prompt = f"What part of speech is the word '{word}' (e.g., noun, verb, adjective, adverb)?"
+                gt = pos
+                spec = {"subtask": "part_of_speech", "word": word, "acceptable_answers": [pos], "excluded_words": []}
+    elif difficulty == 2:
+        roll = rng.random()
+        if ext_entries and roll < 0.35:
+            word, defn, kws = rng.choice(ext_entries)
+            prompt = f"Define the word '{word}' accurately and concisely."
+            gt = defn
+            spec = {"subtask": "definition", "word": word, "required_keywords": kws}
+        elif affixes and roll < 0.65:
+            morpheme, kind, meaning, examples = rng.choice(affixes)
+            kw_list = [w.lower() for w in re.findall(r"[a-zA-Z]{3,}", meaning)]
+            prompt = (
+                f"In English morphology, what does the {kind} '{morpheme}' (as in {examples}) mean? "
+                f"Explain briefly inside <think>...</think> and state its meaning clearly."
+            )
+            gt = meaning
+            spec = {"subtask": "affix_meaning", "word": morpheme, "required_keywords": kw_list[:4]}
+        else:
+            word, pos, defn, kws, _, _ = rng.choice(_CURATED_DICTIONARY_BANK)
+            prompt = f"Define the {pos} '{word}' accurately and concisely."
+            gt = defn
+            spec = {"subtask": "definition", "word": word, "required_keywords": kws}
+    else:
+        if ext_entries and rng.random() < 0.30:
+            word, defn, kws = rng.choice(ext_entries)
+            prompt = (
+                f"Define the word '{word}' and write one clear example sentence using '{word}' in context. "
+                f"Use <think>...</think> for brief lexical analysis before your final response."
+            )
+        else:
+            word, pos, defn, kws, _, _ = rng.choice(_CURATED_DICTIONARY_BANK)
+            prompt = (
+                f"Define the {pos} '{word}' and write one clear example sentence using '{word}' in context. "
+                f"Use <think>...</think> for brief lexical analysis before your final response."
+            )
+        gt = defn
+        spec = {"subtask": "define_and_use", "word": word, "required_keywords": kws}
+
+    return {
+        "id": f"md_dict_{idx:05d}",
+        "category": "lexical_dictionary",
+        "difficulty": difficulty,
+        "prompt": prompt,
+        "input": _wrap_chatml(prompt),
+        "memory_text": "",
+        "ground_truth": gt,
+        "expected_tool_call": "",
+        "verifier_spec": spec,
+    }
+
+
 ALL_MULTI_DOMAIN_CATEGORIES = (
     "multi_step_math",
     "code_synthesis",
@@ -890,6 +1208,7 @@ ALL_MULTI_DOMAIN_CATEGORIES = (
     "self_correction",
     "anti_sycophancy",
     "multi_hop_tool_chain",
+    "lexical_dictionary",
 )
 
 
@@ -939,6 +1258,8 @@ def build_multi_domain_grpo_dataset(
             samples.append(_gen_anti_sycophancy(rng, i, diff))
         elif dom == "multi_hop_tool_chain":
             samples.append(_gen_multi_hop_tool_chain(rng, i, engine))
+        elif dom == "lexical_dictionary":
+            samples.append(_gen_lexical_dictionary(rng, i, diff))
 
     if n_know > 0:
         know_samples = build_procedural_knowledge_dataset(

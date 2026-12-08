@@ -555,5 +555,92 @@ def test_unsloth_inspired_reward_shaping_and_tag_guards():
     assert r_clean["format_reward"] > r_chatter["format_reward"]
 
 
+def test_lexical_dictionary_grpo_verifier_and_dataset():
+    from src.grpo_verifiers import MultiDomainTaskVerifier
+    from scripts.build_multi_domain_grpo_dataset import build_multi_domain_grpo_dataset
+
+    reward_model = CerebroExplorationRewardModel(surface_dim=64, rnd_out_dim=32)
+
+    # D1: Antonym with trap word
+    good_ant = reward_model.score_single_trajectory(
+        prompt="What is an antonym of 'hot'?",
+        response_text="The antonym is cold.",
+        token_ids=list(range(10, 30)),
+        ground_truth="cold",
+        task_category="lexical_dictionary",
+        verifier_spec={"subtask": "antonym", "word": "hot", "acceptable_answers": ["cold"], "excluded_words": ["scorching"]},
+        difficulty=1,
+    )
+    trap_ant = reward_model.score_single_trajectory(
+        prompt="What is an antonym of 'hot'?",
+        response_text="The antonym is scorching.",
+        token_ids=list(range(10, 30)),
+        ground_truth="cold",
+        task_category="lexical_dictionary",
+        verifier_spec={"subtask": "antonym", "word": "hot", "acceptable_answers": ["cold"], "excluded_words": ["scorching"]},
+        difficulty=1,
+    )
+    assert good_ant["outcome_reward"] == 1.0
+    assert trap_ant["outcome_reward"] == 0.0
+    assert good_ant["total_reward"] > trap_ant["total_reward"]
+
+    # D2: Definition / affix meaning
+    res_def = MultiDomainTaskVerifier.evaluate(
+        text="<think>Analyze morpheme meaning.</think> The prefix 'un-' means not or the opposite of.",
+        task_category="lexical_dictionary",
+        ground_truth="Not; contrary to; opposite of.",
+        verifier_spec={"subtask": "affix_meaning", "word": "un-", "required_keywords": ["not", "contrary", "opposite"]},
+        difficulty=2,
+    )
+    assert res_def["is_multi_domain"] is True
+    assert res_def["outcome_reward"] == 1.0
+
+    # D3: Define and use in an illustrative sentence
+    res_d3_good = MultiDomainTaskVerifier.evaluate(
+        text=(
+            "<think>Ephemeral is an adjective meaning brief.</think>\n"
+            "Ephemeral means lasting for a very short time or transitory. "
+            "For example, desert wildflowers are ephemeral after a brief spring rain."
+        ),
+        task_category="lexical_dictionary",
+        ground_truth="lasting for a very short time; transitory",
+        verifier_spec={"subtask": "define_and_use", "word": "ephemeral", "required_keywords": ["short", "time", "transitory"]},
+        difficulty=3,
+    )
+    res_d3_no_ex = MultiDomainTaskVerifier.evaluate(
+        text="It means lasting for a very short time or transitory.",
+        task_category="lexical_dictionary",
+        ground_truth="lasting for a very short time; transitory",
+        verifier_spec={"subtask": "define_and_use", "word": "ephemeral", "required_keywords": ["short", "time", "transitory"]},
+        difficulty=3,
+    )
+    assert res_d3_good["outcome_reward"] == 1.0
+    assert res_d3_good["outcome_reward"] > res_d3_no_ex["outcome_reward"]
+
+    # Dataset builder generates D1, D2, D3 lexical_dictionary records from expanded bank
+    from scripts.build_multi_domain_grpo_dataset import _CURATED_DICTIONARY_BANK
+    assert len(_CURATED_DICTIONARY_BANK) >= 100
+
+    res_verb = MultiDomainTaskVerifier.evaluate(
+        text="The past tense is drank.",
+        task_category="lexical_dictionary",
+        ground_truth="drank",
+        verifier_spec={"subtask": "past_simple", "word": "drink", "acceptable_answers": ["drank"], "excluded_words": []},
+        difficulty=1,
+    )
+    assert res_verb["outcome_reward"] == 1.0
+
+    samples = build_multi_domain_grpo_dataset(
+        num_samples=30,
+        include_knowledge_routing=False,
+        domains=["lexical_dictionary"],
+        seed=7,
+    )
+    assert len(samples) == 30
+    assert all(s["category"] == "lexical_dictionary" for s in samples)
+    assert {s["difficulty"] for s in samples} == {1, 2, 3}
+
+
+
 
 

@@ -849,6 +849,7 @@ class ProtocolAndFormattingEvaluator:
             "instruction_constraints",
             "self_correction",
             "anti_sycophancy",
+            "lexical_dictionary",
         ):
             # Pure reasoning / coding / constraint tasks: reward balanced tags without requiring waiting/tool cues
             if "<tool_response>" in text_lower:

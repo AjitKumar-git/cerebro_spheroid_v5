@@ -2257,11 +2257,13 @@ def main(args=None):
                     weights_req = dict(local_streamer.shares)
                 else:
                     cur_tok = float(cumulative_tokens_holder[0]) if "cumulative_tokens_holder" in locals() and cumulative_tokens_holder else 0.0
-                    if cur_tok < 15_700_000_000:
+                    tgt_tok_budget = float(getattr(args, "target_tokens", 41_400_000_000) or 41_400_000_000)
+                    prog = cur_tok / max(1.0, tgt_tok_budget)
+                    if prog < 0.55:
                         weights_req = {"edu_academic": 0.90, "code": 0.10}
-                    elif cur_tok < 31_400_000_000:
+                    elif prog < 0.73:
                         weights_req = {"edu_academic": 0.75, "code": 0.20, "math": 0.05}
-                    elif cur_tok < 36_400_000_000:
+                    elif prog < 0.91:
                         weights_req = {"edu_academic": 0.70, "code": 0.20, "math": 0.10}
                     else:
                         weights_req = {"edu_academic": 0.58, "code": 0.24, "math": 0.14, "cosmopedia": 0.04}

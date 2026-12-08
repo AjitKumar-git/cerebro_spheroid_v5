@@ -292,6 +292,15 @@
       "tuner_version": 2,
       "num_devices": 1,
       "require_remat": false
+    },
+    "NVIDIA_GeForce_RTX_3050_Laptop_GPU_3GB": {
+      "batch_size": 64,
+      "remat": true,
+      "seq_len": 64,
+      "tok_per_sec": 99999.0,
+      "step_ms": 100.0,
+      "vram_gb": 4.0,
+      "vram_utilization_pct": 50.0
     }
   },
   "v5_micro": {

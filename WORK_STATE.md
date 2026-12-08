@@ -1,15 +1,15 @@
 # Agent Work State & Activity Tracker
 
-> **Status**: 🟡 `IN_PROGRESS` | **Last Updated**: `2026-12-07T14:27:28.534857+05:30` | **Session**: `32ebcb70-828f-4222-af16-b9aa934144f5`
+> **Status**: 🟡 `IN_PROGRESS` | **Last Updated**: `2026-12-08T11:04:18.550881+05:30` | **Session**: `32ebcb70-828f-4222-af16-b9aa934144f5`
 
 ## Current / Active Objective
-**Goal**: do i need to restart training?
+**Goal**: why arc easy still at 27.7 while even pythia got 40-45%
 
 - **Phase**: `executing`
-- **Current Task**: Executed update_focus: update_focus
+- **Current Task**: Executed run_command: Rebase onto origin/main and push
 
 ## Summary of Completed Work
-**No — you do not need to restart training.**
+Fixed [`score_continuation`](file:///home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/src/jax/eval_runtime.py#L301-L349) and ran the 6-task benchmark (`N=200`, `102.3s`) on `v5_micro` (`step=143,137`, `10.0B` tokens):
 
 ## Modified Files
 - [`AGENTS.md`](AGENTS.md)
@@ -334,20 +334,34 @@
 - [`tests/test_trl_tool_sft_format.py`](tests/test_trl_tool_sft_format.py)
 - [`tests/test_tri_pillar_world_knowledge.py`](tests/test_tri_pillar_world_knowledge.py)
 - [`tests/test_kv_cache_v5_micro.py`](tests/test_kv_cache_v5_micro.py)
+- [`deploy/kaggle/deepsft_builder/deepsft_builder.py`](deploy/kaggle/deepsft_builder/deepsft_builder.py)
+- [`deploy/kaggle/deepsft_builder/kernel-metadata.json`](deploy/kaggle/deepsft_builder/kernel-metadata.json)
+- [`autotune/memory.py`](autotune/memory.py)
+- [`autotune/architecture.py`](autotune/architecture.py)
+- [`autotune/adapters/v5.py`](autotune/adapters/v5.py)
+- [`autotune/__init__.py`](autotune/__init__.py)
+- [`autotune/auto_tuner.py`](autotune/auto_tuner.py)
+- [`tests/test_autotune_library.py`](tests/test_autotune_library.py)
+- [`src/grpo_verifiers.py`](src/grpo_verifiers.py)
+- [`scripts/build_multi_domain_grpo_dataset.py`](scripts/build_multi_domain_grpo_dataset.py)
+- [`../../../../.gemini/antigravity/brain/32ebcb70-828f-4222-af16-b9aa934144f5/v5_micro_loss_curve.html`](../../../../.gemini/antigravity/brain/32ebcb70-828f-4222-af16-b9aa934144f5/v5_micro_loss_curve.html)
+- [`src/jax/quantize.py`](src/jax/quantize.py)
+- [`scripts/quantize_v5.py`](scripts/quantize_v5.py)
+- [`src/jax/eval_runtime.py`](src/jax/eval_runtime.py)
 
 ## Recent Actions (Last 10)
 | Time | Tool | Details |
 | :--- | :--- | :--- |
-| `14:27:28` | `update_focus` | update_focus |
-| `14:27:21` | `run_command` | Check diff stat and current branch |
-| `14:27:16` | `run_command` | Check git status before commit and push |
-| `14:27:15` | `update_focus` | update_focus |
-| `14:21:40` | `run_command` | Run test_stage_transitions_and_chunking.py |
-| `14:20:35` | `run_command` | Run KV-cache and AGENTS.md test suites |
-| `14:14:09` | `manage_task` | manage_task |
-| `14:11:55` | `update_focus` | update_focus |
-| `14:11:50` | `run_command` | Test chat_cerebro_v5.py after prefill fix |
-| `14:11:29` | `update_focus` | update_focus |
+| `11:04:18` | `run_command` | Rebase onto origin/main and push |
+| `11:04:10` | `run_command` | Commit and push changes to GitHub |
+| `11:04:06` | `update_focus` | update_focus |
+| `11:03:57` | `run_command` | Check git status before commit and push |
+| `11:03:56` | `update_focus` | update_focus |
+| `11:02:25` | `run_command` | Run 6-task benchmark (N=200) with fixed score_continuation |
+| `11:00:31` | `update_focus` | update_focus |
+| `11:00:20` | `edit_file` | edit_file |
+| `11:00:20` | `update_focus` | update_focus |
+| `11:00:03` | `read_file` | read_file |
 
 ---
 *This file is automatically maintained by `auto-work-tracker`. Other agents can parse `.agents/work_state.json` or inspect this file directly to resume or review progress.*

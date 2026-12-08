@@ -359,6 +359,7 @@ class MultiDomainTaskVerifier:
         "self_correction",
         "anti_sycophancy",
         "multi_hop_tool_chain",
+        "lexical_dictionary",
     })
 
     @classmethod
@@ -1100,6 +1101,100 @@ class MultiDomainTaskVerifier:
         }
 
     @classmethod
+    def verify_lexical_dictionary(
+        cls,
+        text: str,
+        ground_truth: Optional[str],
+        verifier_spec: Optional[Dict[str, Any]] = None,
+        difficulty: int = 1,
+    ) -> Dict[str, Any]:
+        spec = verifier_spec or {}
+        visible = _strip_think_blocks(text)
+        visible_l = visible.lower()
+        reasoning_q = cls._evaluate_reasoning_depth(text, "lexical_dictionary", difficulty=difficulty)
+
+        subtask = str(spec.get("subtask", "definition")).lower()
+        target_word = str(spec.get("word", "")).strip().lower()
+        acceptable = [str(a).strip().lower() for a in (spec.get("acceptable_answers") or []) if str(a).strip()]
+        if ground_truth and str(ground_truth).strip():
+            gt_s = str(ground_truth).strip().lower()
+            if gt_s not in acceptable:
+                acceptable.append(gt_s)
+        excluded = [str(e).strip().lower() for e in (spec.get("excluded_words") or []) if str(e).strip()]
+        req_keywords = [str(k).strip().lower() for k in (spec.get("required_keywords") or []) if str(k).strip()]
+
+        # Extract final answer span if present
+        ans_matches = re.findall(r"(?:the answer is|synonym is|antonym is|part of speech is|past tense is|past participle is|means|definition:?|####)\s*([^\n\.]+)", visible_l)
+        ans_span = ans_matches[-1].strip() if ans_matches else visible_l
+
+        if subtask in ("synonym", "antonym", "part_of_speech", "past_simple", "past_participle"):
+            hit = any(re.search(rf"\b{re.escape(a)}\b", ans_span) for a in acceptable) or any(
+                re.search(rf"\b{re.escape(a)}\b", visible_l) for a in acceptable
+            )
+            trap_hit = any(re.search(rf"\b{re.escape(ex)}\b", ans_span) for ex in excluded)
+            if hit and not trap_hit:
+                outcome, domain_r = 1.0, 1.0
+            elif hit and trap_hit:
+                outcome, domain_r = 0.0, -0.50
+            elif trap_hit:
+                outcome, domain_r = 0.0, -0.75
+            else:
+                outcome, domain_r = 0.0, -0.50
+            return {
+                "is_multi_domain": True,
+                "outcome_reward": float(outcome),
+                "domain_reward": float(domain_r),
+                "reasoning_quality": reasoning_q,
+                "passed_checks": 1 if outcome >= 0.99 else 0,
+                "total_checks": 1,
+                "verifier_notes": f"subtask={subtask} hit={hit} trap={trap_hit}",
+            }
+
+        # Definition / Affix / Define-and-Use
+        kw_hits = sum(1 for kw in req_keywords if re.search(rf"\b{re.escape(kw)}\b", visible_l))
+        kw_ratio = (kw_hits / len(req_keywords)) if req_keywords else 0.0
+
+        # Stopword-filtered token F1 against ground_truth
+        stopwords = {"a", "an", "the", "is", "are", "of", "in", "to", "for", "with", "on", "by", "and", "or", "that", "as"}
+        gt_toks = {t for t in re.findall(r"[a-z0-9_]+", str(ground_truth or "").lower()) if t not in stopwords and len(t) > 2}
+        cand_toks = {t for t in re.findall(r"[a-z0-9_]+", visible_l) if t not in stopwords and len(t) > 2}
+        f1 = 0.0
+        if gt_toks and cand_toks:
+            ov = len(gt_toks & cand_toks)
+            if ov > 0:
+                p = ov / len(cand_toks)
+                r = ov / len(gt_toks)
+                f1 = 2.0 * p * r / (p + r)
+
+        def_score = max(kw_ratio, f1)
+
+        if subtask == "define_and_use" and target_word:
+            # Verify target word is used in an illustrative sentence (>= 5 words)
+            sentences = [s.strip() for s in re.split(r"[.!?\n]+", visible_l) if s.strip()]
+            has_example_sent = any(
+                re.search(rf"\b{re.escape(target_word)}\b", s) and len(s.split()) >= 5
+                for s in sentences
+            )
+            combined = 0.65 * def_score + 0.35 * (1.0 if has_example_sent else 0.0)
+            outcome = 1.0 if (def_score >= 0.50 and has_example_sent) else round(combined, 3)
+            domain_r = 2.0 * combined - 1.0
+            notes = f"subtask=define_and_use def={def_score:.2f} example={has_example_sent}"
+        else:
+            outcome = 1.0 if def_score >= 0.60 else round(def_score, 3)
+            domain_r = 2.0 * def_score - 1.0
+            notes = f"subtask={subtask} def={def_score:.2f} kw={kw_hits}/{len(req_keywords)}"
+
+        return {
+            "is_multi_domain": True,
+            "outcome_reward": float(max(0.0, min(1.0, outcome))),
+            "domain_reward": float(max(-1.0, min(1.0, domain_r))),
+            "reasoning_quality": reasoning_q,
+            "passed_checks": 1 if outcome >= 0.99 else 0,
+            "total_checks": 1,
+            "verifier_notes": notes,
+        }
+
+    @classmethod
     def evaluate(
         cls,
         text: str,
@@ -1137,6 +1232,8 @@ class MultiDomainTaskVerifier:
             return cls.verify_self_correction_or_anti_sycophancy(text, cat, ground_truth, verifier_spec, difficulty)
         if cat == "multi_hop_tool_chain":
             return cls.verify_multi_hop_tool_chain(text, ground_truth, tool_metrics, verifier_spec, difficulty)
+        if cat == "lexical_dictionary":
+            return cls.verify_lexical_dictionary(text, ground_truth, verifier_spec, difficulty)
 
         return {
             "is_multi_domain": False,

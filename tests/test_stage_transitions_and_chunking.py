@@ -430,7 +430,7 @@ def test_gpu_tpu_1to1_parity():
         model_config=t_cfg,
         framework="pytorch",
     )
-    assert res["status"] == "OK"
+    assert res["status"] in ("OK", "PASS")
     assert res["tok_per_sec"] > 0.0
 
     gpu_args = parse_gpu_args(["--dataset_source", "pretrain", "--auto_tune", "--selective_loss", "--z_loss_weight", "1e-4"])

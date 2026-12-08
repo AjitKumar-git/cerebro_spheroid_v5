@@ -644,6 +644,8 @@ def load_raw_checkpoint_dict(ckpt_path: str) -> Dict[str, Any]:
         with open(ckpt_path, "rb") as f:
             raw_bytes = f.read()
         tensors, st_meta = decode_safetensors_bytes(raw_bytes, as_jax=False)
+        from src.jax.quantize import dequantize_state_int8
+        tensors = dequantize_state_int8(tensors)
         ckpt: Dict[str, Any] = _deserialize_meta_dict(st_meta)
         ckpt["model_state"] = tensors
         ckpt["_checkpoint_format"] = "safetensors"
@@ -666,6 +668,8 @@ def load_raw_checkpoint_dict(ckpt_path: str) -> Dict[str, Any]:
             entry = "model.safetensors.bshuf" if "model.safetensors.bshuf" in names else "model.safetensors"
             payload = zf.read(entry)
             tensors, st_meta = decode_safetensors_bytes(payload, as_jax=False)
+            from src.jax.quantize import dequantize_state_int8
+            tensors = dequantize_state_int8(tensors)
             ckpt = _deserialize_meta_dict(st_meta)
             if "manifest.json" in names:
                 try:

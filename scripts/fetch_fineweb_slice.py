@@ -17,17 +17,21 @@ from src.hf_utils import get_hf_token
 
 def stream_fineweb_slice(
     target_mb: float = 10.0,
-    output_path: str = "data/fineweb_slice_10mb.csv",
-    dataset_name: str = "HuggingFaceFW/fineweb-edu",
-    dataset_config: str = "sample-10BT",
+    output_path: str = "data/deepweb_slice_10mb.csv",
+    dataset_name: str = "AjitKumar-Bio/DeepWeb",
+    dataset_config: str = "",
     include_full_text: bool = True,
 ):
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     target_bytes = int(target_mb * 1024 * 1024)
     token = get_hf_token()
 
-    print(f"🌐 Connecting to {dataset_name} ({dataset_config})...")
-    ds = load_dataset(dataset_name, name=dataset_config, split="train", streaming=True, token=token)
+    cfg_label = dataset_config or "default"
+    print(f"🌐 Connecting to {dataset_name} ({cfg_label})...")
+    load_kw = {"split": "train", "streaming": True, "token": token}
+    if dataset_config:
+        load_kw["name"] = dataset_config
+    ds = load_dataset(dataset_name, **load_kw)
     it = iter(ds)
 
     print(f"📥 Streaming to {output_path} (target size: {target_mb:.1f} MB)...")
@@ -88,11 +92,11 @@ def stream_fineweb_slice(
     print(f"✅ Finished! Wrote {row_count:,} rows ({final_mb:.2f} MB) in {elapsed:.2f}s to {output_path}")
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Fetch FineWeb slice for DEE testing")
-    parser.add_argument("--dataset", type=str, default="HuggingFaceFW/fineweb-edu", help="HuggingFace dataset name")
-    parser.add_argument("--config", type=str, default="sample-10BT", help="Dataset configuration")
+    parser = argparse.ArgumentParser(description="Fetch DeepWeb slice for DEE testing")
+    parser.add_argument("--dataset", type=str, default="AjitKumar-Bio/DeepWeb", help="HuggingFace dataset name")
+    parser.add_argument("--config", type=str, default="", help="Dataset configuration")
     parser.add_argument("--size-mb", type=float, default=10.0, help="Target file size in MB")
-    parser.add_argument("--output", type=str, default="data/fineweb_slice_10mb.csv", help="Output CSV path")
+    parser.add_argument("--output", type=str, default="data/deepweb_slice_10mb.csv", help="Output CSV path")
     parser.add_argument("--no-full-text", action="store_true", help="Exclude full text column")
     args = parser.parse_args()
 

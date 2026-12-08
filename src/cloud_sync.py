@@ -14,6 +14,7 @@ Key Features:
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import queue
@@ -65,7 +66,14 @@ def configure_ssl_resilience() -> None:
 configure_ssl_resilience()
 
 def _get_resilient_ssl_context() -> ssl.SSLContext:
-    """Creates a verified TLS SSLContext backed by certifi or system trust store."""
+    """Creates a verified TLS SSLContext respecting SSL_CERT_FILE / REQUESTS_CA_BUNDLE or certifi."""
+    for env_key in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        env_ca = os.environ.get(env_key, "").strip()
+        if env_ca and os.path.exists(env_ca):
+            try:
+                return ssl.create_default_context(cafile=env_ca)
+            except Exception:
+                pass
     try:
         import certifi
         return ssl.create_default_context(cafile=certifi.where())
@@ -73,15 +81,35 @@ def _get_resilient_ssl_context() -> ssl.SSLContext:
         return ssl.create_default_context()
 
 _RESILIENT_SSL_CTX = _get_resilient_ssl_context()
+_ORIG_URLOPEN = urllib.request.urlopen
+_RESILIENT_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler(),
+    urllib.request.HTTPSHandler(context=_RESILIENT_SSL_CTX),
+)
 
 def _safe_urlopen(req: urllib.request.Request, timeout: int = 30):
-    """Executes urllib.request.urlopen with verified TLS context and automatic transient retry."""
+    """Executes HTTP(S) requests with verified TLS context, proxy tunneling support, and transient retry."""
+    use_patched_urlopen = urllib.request.urlopen is not _ORIG_URLOPEN
     for attempt in range(4):
         try:
-            return urllib.request.urlopen(req, timeout=timeout, context=_RESILIENT_SSL_CTX)
-        except (urllib.error.URLError, ssl.SSLError, ConnectionResetError, ssl.SSLEOFError, OSError) as e:
+            if use_patched_urlopen:
+                return urllib.request.urlopen(req, timeout=timeout)
+            return _RESILIENT_OPENER.open(req, timeout=timeout)
+        except urllib.error.HTTPError:
+            raise
+        except (
+            urllib.error.URLError,
+            ssl.SSLError,
+            ConnectionResetError,
+            ssl.SSLEOFError,
+            http.client.IncompleteRead,
+            OSError,
+        ) as e:
             err_msg = str(e).lower()
-            if attempt == 3 or not any(k in err_msg for k in ("ssl", "handshake", "cert", "eof", "reset", "closed", "connection")):
+            if attempt == 3 or not any(
+                k in err_msg
+                for k in ("ssl", "handshake", "cert", "eof", "reset", "closed", "connection", "timed out", "timeout", "broken pipe", "incomplete")
+            ):
                 raise
             time.sleep(0.5 * (1.5 ** attempt))
 
@@ -265,15 +293,18 @@ TPU_PRESET_ALIASES = ("tpu_v5e_1", "tpu_v6e_1", "tpu_v6e", "tpu", "v5_tpu")
 
 
 def normalize_model_name(model: Optional[str]) -> Optional[str]:
-    """Normalizes model preset names into canonical bioflo.in tiers (v5_small, v5_compact, v5_base)."""
+    """Normalizes base model preset names into canonical bioflo.in tiers while preserving suffixed namespaces (e.g. _sft)."""
     if not model:
         return model
     m = str(model).strip()
-    if m in TPU_PRESET_ALIASES:
+    low = m.lower()
+    if m in TPU_PRESET_ALIASES or low in ("small", "v5_small"):
         return "v5_small"
-    if "compact" in m:
+    if low in ("micro", "v5_micro"):
+        return "v5_micro"
+    if low in ("compact", "v5_compact"):
         return "v5_compact"
-    if "base" in m:
+    if low in ("base", "v5_base"):
         return "v5_base"
     return m
 

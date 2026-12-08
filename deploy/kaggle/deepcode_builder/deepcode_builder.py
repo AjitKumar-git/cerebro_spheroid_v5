@@ -24,6 +24,7 @@ import pandas as pd
 
 DEFAULT_ENRICHED_SOURCES = [
     ("codeparrot/codeparrot-clean", "default", "train"),
+    ("nvidia/OpenCodeInstruct", "default", "train"),
     ("ise-uiuc/Magicoder-OSS-Instruct-75K", "default", "train"),
     ("ise-uiuc/Magicoder-Evol-Instruct-110K", "default", "train"),
     ("m-a-p/CodeFeedback-Filtered-Instruction", "default", "train"),
@@ -120,6 +121,8 @@ def extract_code_text(item: dict) -> str:
         return f"# Query:\n# {item['query']}\n\n{item['answer']}"
     if "instruction" in item and "output" in item:
         return f"# Instruction:\n# {item['instruction']}\n\n{item['output']}"
+    if "input" in item and "output" in item:
+        return f"# Problem:\n# {item['input']}\n\n{item['output']}"
     return ""
 
 
@@ -145,7 +148,7 @@ def main():
     parser.add_argument("--dataset", type=str, default="enriched", help="Single source HF dataset override (default: 'enriched' multi-source)")
     parser.add_argument("--subset", type=str, default="default", help="Dataset subset or language config")
     parser.add_argument("--sources", type=str, default="enriched", help="Comma-separated repo|config|split list or 'enriched'")
-    parser.add_argument("--languages", type=str, default="python,javascript,typescript,c,cpp,rust,go,java", help="Comma-separated code languages for the-stack")
+    parser.add_argument("--languages", type=str, default="rust,typescript,go,cpp,c,java,javascript,python", help="Comma-separated code languages for the-stack")
     parser.add_argument("--data-dir", type=str, default="", help="Optional specific data_dir in dataset")
     parser.add_argument("--split", type=str, default="train", help="Dataset split")
     parser.add_argument("--max-documents", type=int, default=0, help="Maximum documents to ingest (0 = stream until disk threshold or end)")

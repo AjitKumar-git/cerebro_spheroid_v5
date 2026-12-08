@@ -65,6 +65,13 @@ DEEP_DATASETS: Dict[str, str] = {
     "cosmopedia": "AjitKumar-Bio/DeepSynth",
 }
 
+DEEP_PHASE_CONFIGS: Tuple[str, str, str, str] = (
+    "stage1_fundamental",
+    "stage2_intermediate",
+    "stage3_advanced",
+    "stage4_research",
+)
+
 
 class TokenQuotaManager:
     """Tracks token consumption across domains and determines which domain needs tokens next."""
@@ -280,6 +287,53 @@ class RectifiedContiguousPretrainStreamer:
             active = f"Phase 3 ({p2_end/1e9:.1f}B-{tgt/1e9:.1f}B: 58% DeepWeb / 24% DeepCode / 14% DeepMath / 4% DeepSynth)"
         return summary, active
 
+    def _get_active_phase_config(self) -> Optional[str]:
+        """Returns the explicit config_name if pinned, else maps progress to stage1..stage4 HF phase configs."""
+        if self.config_name is not None:
+            return self.config_name
+        if not self.dynamic_curriculum or getattr(self, "stage", "pretrain") in (
+            "deep_reasoning", "reasoning", "midtrain", "midtraining"
+        ):
+            return None
+        cur_tokens: Optional[float] = None
+        if getattr(self, "tokens_getter", None) is not None:
+            try:
+                cur_tokens = max(0.0, float(self.tokens_getter()))
+            except Exception:
+                cur_tokens = 0.0
+        elif self.progress_getter is not None:
+            try:
+                val = float(self.progress_getter())
+                if val > 10_000_000:
+                    cur_tokens = max(0.0, val)
+            except Exception:
+                cur_tokens = 0.0
+
+        if cur_tokens is not None:
+            p0_end, p1_end, p2_end = self.compute_pretrain_phase_boundaries(self.target_tokens)
+            if cur_tokens < p0_end:
+                return DEEP_PHASE_CONFIGS[0]
+            if cur_tokens < p1_end:
+                return DEEP_PHASE_CONFIGS[1]
+            if cur_tokens < p2_end:
+                return DEEP_PHASE_CONFIGS[2]
+            return DEEP_PHASE_CONFIGS[3]
+
+        progress = 0.0
+        if self.progress_getter is not None:
+            try:
+                progress = float(self.progress_getter()) / float(self.total_steps)
+            except Exception:
+                progress = 0.0
+        progress = min(1.0, max(0.0, progress))
+        if progress < 0.55:
+            return DEEP_PHASE_CONFIGS[0]
+        if progress < 0.73:
+            return DEEP_PHASE_CONFIGS[1]
+        if progress < 0.91:
+            return DEEP_PHASE_CONFIGS[2]
+        return DEEP_PHASE_CONFIGS[3]
+
     def _smollm2_shares(self) -> Dict[str, float]:
         """Return the SmolLM2 developmental mixture scaled proportionally to self.target_tokens."""
         if getattr(self, "stage", "pretrain") in ("deep_reasoning", "reasoning", "midtrain", "midtraining"):
@@ -405,12 +459,13 @@ class RectifiedContiguousPretrainStreamer:
                 kw: Dict[str, Any] = {"split": "train", "streaming": True}
                 if hf_tok:
                     kw["token"] = hf_tok
+                active_cfg = self._get_active_phase_config()
                 if epoch == 0 and consecutive_failures == 0:
-                    cfg_suffix = f"/{self.config_name}" if self.config_name else ""
+                    cfg_suffix = f"/{active_cfg}" if active_cfg else ""
                     print(f"{emoji} [Streamer] Connecting to {repo_id}{cfg_suffix}...", flush=True)
                 else:
                     print(f"🔄 [Streamer] Reconnecting to {repo_id} (epoch={epoch}, retry={consecutive_failures})...", flush=True)
-                ds = load_dataset(repo_id, self.config_name, **kw) if self.config_name else load_dataset(repo_id, **kw)
+                ds = load_dataset(repo_id, active_cfg, **kw) if active_cfg else load_dataset(repo_id, **kw)
                 if self.shuffle_buffer > 0 and hasattr(ds, "shuffle"):
                     seed_val = (self.shuffle_seed + domain_offset + epoch * 7919 + consecutive_failures * 313) & 0x7FFFFFFF
                     try:
@@ -512,8 +567,14 @@ class RectifiedContiguousPretrainStreamer:
                 else:
                     raise RuntimeError(f"❌ [Streamer Fatal] Domain '{d}' has no configured stream opener.")
 
+            active_phase_cfg = self._get_active_phase_config()
             while self.running:
                 self._refresh_curriculum_shares()
+                new_phase_cfg = self._get_active_phase_config()
+                if new_phase_cfg != active_phase_cfg:
+                    print(f"\n📚 [Dataset Phase Transition] Switching Deep phase config: {active_phase_cfg} -> {new_phase_cfg}", flush=True)
+                    active_phase_cfg = new_phase_cfg
+                    streams.clear()
                 with self._config_lock:
                     cur_block_size = int(self.block_size)
                     cur_batch_size = int(self.batch_size)

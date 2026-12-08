@@ -40,12 +40,13 @@ SOURCES = (
     "cognitive",
     "gsm8k",
     "cosmopedia",
+    "deepweb",
     "fineweb_edu",
     "finemath",
     "stack_edu",
 )
 
-STREAMING_SOURCES = ("cosmopedia", "fineweb_edu", "finemath", "stack_edu")
+STREAMING_SOURCES = ("cosmopedia", "deepweb", "fineweb_edu", "finemath", "stack_edu")
 
 
 # --------------------------------------------------------------------------------------------
@@ -215,8 +216,8 @@ def cosmopedia_stream(seed: int = 0) -> Iterator[Pair]:
             time.sleep(wait_s)
 
 
-def fineweb_edu_stream(seed: int = 0, min_score: float = 3.0) -> Iterator[Pair]:
-    """Pure online streaming iterator for FineWeb-Edu (AI-scored educational web text >= 3.0)."""
+def deepweb_stream(seed: int = 0, min_score: float = 3.0) -> Iterator[Pair]:
+    """Pure online streaming iterator for AjitKumar-Bio/DeepWeb (educational/curated web text)."""
     import time
     from datasets import load_dataset
     hf_tok = _get_hf_token()
@@ -225,10 +226,9 @@ def fineweb_edu_stream(seed: int = 0, min_score: float = 3.0) -> Iterator[Pair]:
         kw["token"] = hf_tok
     while True:
         try:
-            try:
-                ds = load_dataset("HuggingFaceTB/smollm-corpus", "fineweb-edu-dedup", **kw)
-            except Exception:
-                ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", **kw)
+            ds = load_dataset("AjitKumar-Bio/DeepWeb", **kw)
+            if seed:
+                ds = ds.shuffle(seed=seed, buffer_size=1000)
             for item in ds:
                 score = float(item.get("score", 3.5) or item.get("educational_score", 3.5) or 3.5)
                 if score < min_score:
@@ -249,8 +249,11 @@ def fineweb_edu_stream(seed: int = 0, min_score: float = 3.0) -> Iterator[Pair]:
         except Exception as e:
             err_msg = str(e).lower()
             wait_s = 10 if ("429" in err_msg or "rate limit" in err_msg or "too many requests" in err_msg) else 2
-            print(f"[corpus stream] FineWeb-Edu transient stream reconnect: {e} (backing off {wait_s}s)")
+            print(f"[corpus stream] DeepWeb transient stream reconnect: {e} (backing off {wait_s}s)")
             time.sleep(wait_s)
+
+
+fineweb_edu_stream = deepweb_stream
 
 
 def finemath_stream(seed: int = 0) -> Iterator[Pair]:
@@ -392,7 +395,8 @@ def default_paths() -> Dict[str, str]:
         "cognitive": os.path.join(DATA_DIR, "cerebro_cognitive", "cerebro_cognitive_train.parquet"),
         "gsm8k": os.path.join(DATA_DIR, "gsm8k", "gsm8k_train.parquet"),
         "cosmopedia": os.path.join(DATA_DIR, "cosmopedia", "cosmopedia_v2_train.parquet"),
-        "fineweb_edu": os.path.join(DATA_DIR, "fineweb_edu", "fineweb_edu_sample.parquet"),
+        "deepweb": os.path.join(DATA_DIR, "deepweb", "deepweb_sample.parquet"),
+        "fineweb_edu": os.path.join(DATA_DIR, "deepweb", "deepweb_sample.parquet"),
         "finemath": os.path.join(DATA_DIR, "finemath", "finemath_sample.parquet"),
         "stack_edu": os.path.join(DATA_DIR, "stack_edu", "stack_edu_sample.parquet"),
     }
@@ -472,8 +476,8 @@ class Mixture:
         if name in STREAMING_SOURCES:
             if name == "cosmopedia":
                 return lambda s=self.seed: cosmopedia_stream(s)
-            elif name == "fineweb_edu":
-                return lambda s=self.seed: fineweb_edu_stream(s)
+            elif name in ("fineweb_edu", "deepweb"):
+                return lambda s=self.seed: deepweb_stream(s)
             elif name == "finemath":
                 return lambda s=self.seed: finemath_stream(s)
             elif name == "stack_edu":

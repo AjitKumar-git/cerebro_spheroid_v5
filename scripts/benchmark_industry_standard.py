@@ -93,11 +93,12 @@ RANDOM_BASELINE = {
 # 1. DATASET LOADERS WITH LOCAL JSON CACHING
 # ==============================================================================
 
-def load_arc_dataset(split_name: str = "ARC-Challenge", limit: Optional[int] = 50) -> List[Dict[str, Any]]:
-    """Loads ARC from allenai/ai2_arc test split."""
+def load_arc_dataset(split_name: str = "ARC-Challenge", limit: Optional[int] = 50, split: str = "test") -> List[Dict[str, Any]]:
+    """Loads ARC from allenai/ai2_arc."""
     cache_tag = f"all" if limit is None or limit <= 0 else str(limit)
-    cache_file = os.path.join(LOCAL_CACHE_DIR, f"{split_name.lower()}_{cache_tag}.json")
-    all_cache_file = os.path.join(LOCAL_CACHE_DIR, f"{split_name.lower()}_all.json")
+    split_prefix = "" if split == "test" else f"{split}_"
+    cache_file = os.path.join(LOCAL_CACHE_DIR, f"{split_name.lower()}_{split_prefix}{cache_tag}.json")
+    all_cache_file = os.path.join(LOCAL_CACHE_DIR, f"{split_name.lower()}_{split_prefix}all.json")
     if os.path.exists(cache_file):
         try:
             with open(cache_file, "r") as f:
@@ -112,8 +113,8 @@ def load_arc_dataset(split_name: str = "ARC-Challenge", limit: Optional[int] = 5
         except Exception:
             pass
 
-    print(f"  📥 Loading {cache_tag} items from allenai/ai2_arc ({split_name}, test split)...")
-    split_str = f"test[:{limit}]" if limit and limit > 0 else "test"
+    print(f"  📥 Loading {cache_tag} items from allenai/ai2_arc ({split_name}, {split} split)...")
+    split_str = f"{split}[:{limit}]" if limit and limit > 0 else split
     ds = load_dataset("allenai/ai2_arc", split_name, split=split_str)
     items = []
     label_map = {"1": "A", "2": "B", "3": "C", "4": "D"}
@@ -368,6 +369,17 @@ def load_gsm8k_dataset(limit: Optional[int] = 25) -> List[Dict[str, Any]]:
 # 2. STANDARDIZED EVALUATION KERNEL (acc & acc_norm)
 # ==============================================================================
 
+def _encode_prompt_with_bos(tokenizer: Any, prompt_str: str, max_ctx: int) -> List[int]:
+    """Encodes prompt and ensures BOS prefix + left-truncation to fit max_ctx."""
+    toks = tokenizer.encode(prompt_str, add_special_tokens=False)
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+    if bos_id is not None and (not toks or toks[0] != bos_id):
+        toks = [int(bos_id)] + toks
+    if len(toks) > max_ctx:
+        toks = ([int(bos_id)] + toks[-(max_ctx - 1):]) if bos_id is not None else toks[-max_ctx:]
+    return toks
+
+
 def score_multiple_choice(
     engine: JAXCerebroEngine,
     tokenizer: Any,
@@ -375,20 +387,22 @@ def score_multiple_choice(
     choices: List[str],
     device: Optional[Any] = None,
     protocol: str = "stim_act",
+    include_labels: bool = False,
 ) -> Tuple[int, int, List[float], List[float]]:
     """
-    Standard EleutherAI / Lighteval zero-shot log-likelihood multiple choice scoring in pure JAX.
+    Standard EleutherAI / Lighteval log-likelihood multiple choice scoring in pure JAX.
     Computes both unnormalized cross-entropy (-sum_logprob) and per-token length-normalized
     cross-entropy (-avg_logprob) using power-of-2 bucketed XLA-JIT scoring.
     Returns (pred_unnorm, pred_norm, losses_unnorm, losses_norm).
     """
     del device
     if protocol == "stim_act":
-        prompt_str = format_stimulus_prompt(prompt) + " <act> "
+        prompt_str = format_stimulus_prompt(prompt) + " <act>"
     else:
-        prompt_str = prompt.strip() + " "
+        prompt_str = prompt.rstrip()
 
-    p_toks = tokenizer.encode(prompt_str, add_special_tokens=False)
+    max_ctx = max(128, int(getattr(engine.config, "max_seq_len", 2048)) - 64)
+    p_toks = _encode_prompt_with_bos(tokenizer, prompt_str, max_ctx)
     pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
     letters = ["A", "B", "C", "D"][:len(choices)]
 
@@ -396,7 +410,7 @@ def score_multiple_choice(
     losses_norm: List[float] = []
     for idx, ch in enumerate(choices):
         lbl = letters[idx] if idx < len(letters) else str(idx + 1)
-        comp_str = f" {lbl}) {ch.strip()}"
+        comp_str = f" {lbl}) {ch.strip()}" if include_labels else f" {ch.strip()}"
         ct = tokenizer.encode(comp_str, add_special_tokens=False)
         if not ct:
             ct = tokenizer.encode(f" {lbl}", add_special_tokens=False)
@@ -404,6 +418,44 @@ def score_multiple_choice(
             losses_unnorm.append(999.0)
             losses_norm.append(999.0)
             continue
+        sum_lp, avg_lp = engine.score_continuation(p_toks, ct, pad_id=pad_id)
+        losses_unnorm.append(-float(sum_lp))
+        losses_norm.append(-float(avg_lp))
+
+    pred_unnorm = int(np.argmin(np.asarray(losses_unnorm, dtype=np.float64)))
+    pred_norm = int(np.argmin(np.asarray(losses_norm, dtype=np.float64)))
+    return pred_unnorm, pred_norm, losses_unnorm, losses_norm
+
+
+def score_winogrande_cloze(
+    engine: JAXCerebroEngine,
+    tokenizer: Any,
+    sentence: str,
+    choices: List[str],
+    protocol: str = "raw",
+) -> Tuple[int, int, List[float], List[float]]:
+    """Standard EleutherAI Winogrande partial-evaluation: score suffix given prefix + option."""
+    if "_" not in sentence:
+        return score_multiple_choice(engine, tokenizer, sentence, choices, protocol=protocol, include_labels=False)
+
+    prefix, suffix = sentence.split("_", 1)
+    prefix = prefix.rstrip()
+    suffix = suffix.lstrip()
+    max_ctx = max(128, int(getattr(engine.config, "max_seq_len", 2048)) - 64)
+    pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
+
+    cont_str = f" {suffix}" if suffix else "."
+    ct = tokenizer.encode(cont_str, add_special_tokens=False)
+    if not ct:
+        return score_multiple_choice(engine, tokenizer, sentence, choices, protocol=protocol, include_labels=False)
+
+    losses_unnorm: List[float] = []
+    losses_norm: List[float] = []
+    for ch in choices:
+        ctx_str = f"{prefix} {ch.strip()}".strip()
+        if protocol == "stim_act":
+            ctx_str = format_stimulus_prompt(ctx_str) + " <act>"
+        p_toks = _encode_prompt_with_bos(tokenizer, ctx_str, max_ctx)
         sum_lp, avg_lp = engine.score_continuation(p_toks, ct, pad_id=pad_id)
         losses_unnorm.append(-float(sum_lp))
         losses_norm.append(-float(avg_lp))
@@ -440,6 +492,18 @@ def calculate_stderr(accuracy_pct: float, n: int) -> float:
 # 3. MAIN BENCHMARK ENGINE
 # ==============================================================================
 
+def _format_arc_fewshot_prefix(fewshot_items: List[Dict[str, Any]]) -> str:
+    """Builds a few-shot prefix of solved ARC examples matching cloze `score_multiple_choice`."""
+    if not fewshot_items:
+        return ""
+    blocks = []
+    for ex in fewshot_items:
+        ans_idx = int(ex["answer_idx"])
+        ans_text = ex["choices"][ans_idx].strip()
+        blocks.append(f"Question: {ex['question']}\nAnswer: {ans_text}")
+    return "\n\n".join(blocks) + "\n\n"
+
+
 def run_academic_benchmark_suite(
     checkpoint_path: str,
     tasks: List[str],
@@ -449,6 +513,7 @@ def run_academic_benchmark_suite(
     export_json: Optional[str] = None,
     dtype: str = "auto",
     mp_size: int = 1,
+    num_fewshot: int = 0,
 ):
     del device_str
     print("\n" + "=" * 98)
@@ -493,14 +558,15 @@ def run_academic_benchmark_suite(
     # 1. ARC-Challenge
     # --------------------------------------------------------------------------
     if "all" in tasks or "arc_challenge" in tasks:
-        print(f"🔬 [Task] Evaluating ARC-Challenge (allenai/ai2_arc test split)...")
+        print(f"🔬 [Task] Evaluating ARC-Challenge (allenai/ai2_arc test split, {num_fewshot}-shot)...")
         items = load_arc_dataset("ARC-Challenge", limit=samples_per_task)
+        fs_prefix = _format_arc_fewshot_prefix(load_arc_dataset("ARC-Challenge", limit=num_fewshot, split="train")) if num_fewshot > 0 else ""
         corr_u, corr_n = 0, 0
         details = []
 
         t0 = time.time()
         for idx, item in enumerate(items, 1):
-            prompt = f"Question: {item['question']}\nAnswer:"
+            prompt = f"{fs_prefix}Question: {item['question']}\nAnswer:"
             pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, item["choices"], device, protocol=active_protocol)
             ok_u = (pu == item["answer_idx"])
             ok_n = (pn == item["answer_idx"])
@@ -521,14 +587,15 @@ def run_academic_benchmark_suite(
     # 2. ARC-Easy
     # --------------------------------------------------------------------------
     if "all" in tasks or "arc_easy" in tasks:
-        print(f"🔬 [Task] Evaluating ARC-Easy (allenai/ai2_arc test split)...")
+        print(f"🔬 [Task] Evaluating ARC-Easy (allenai/ai2_arc test split, {num_fewshot}-shot)...")
         items = load_arc_dataset("ARC-Easy", limit=samples_per_task)
+        fs_prefix = _format_arc_fewshot_prefix(load_arc_dataset("ARC-Easy", limit=num_fewshot, split="train")) if num_fewshot > 0 else ""
         corr_u, corr_n = 0, 0
         details = []
 
         t0 = time.time()
         for idx, item in enumerate(items, 1):
-            prompt = f"Question: {item['question']}\nAnswer:"
+            prompt = f"{fs_prefix}Question: {item['question']}\nAnswer:"
             pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, item["choices"], device, protocol=active_protocol)
             ok_u = (pu == item["answer_idx"])
             ok_n = (pn == item["answer_idx"])
@@ -584,8 +651,10 @@ def run_academic_benchmark_suite(
 
         t0 = time.time()
         for idx, item in enumerate(items, 1):
-            prompt = f"Question: {item['question']}\nAnswer:"
-            pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, item["choices"], device, protocol=active_protocol)
+            letters = ["A", "B", "C", "D"][:len(item["choices"])]
+            opts_str = "\n".join(f"{lbl}. {ch.strip()}" for lbl, ch in zip(letters, item["choices"]))
+            prompt = f"{item['question'].strip()}\n{opts_str}\nAnswer:"
+            pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, letters, device, protocol=active_protocol, include_labels=False)
             ok_u = (pu == item["answer_idx"])
             ok_n = (pn == item["answer_idx"])
             if ok_u: corr_u += 1
@@ -612,8 +681,7 @@ def run_academic_benchmark_suite(
 
         t0 = time.time()
         for idx, item in enumerate(items, 1):
-            prompt = item["sentence"].replace("_", "").strip()
-            pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, item["choices"], device, protocol=active_protocol)
+            pu, pn, _, _ = score_winogrande_cloze(model, tokenizer, item["sentence"], item["choices"], protocol=active_protocol)
             ok_u = (pu == item["answer_idx"])
             ok_n = (pn == item["answer_idx"])
             if ok_u: corr_u += 1
@@ -641,7 +709,7 @@ def run_academic_benchmark_suite(
         t0 = time.time()
         for idx, item in enumerate(items, 1):
             prompt = f"Question: {item['question']}\nAnswer:"
-            pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, item["choices"], device, protocol=active_protocol)
+            pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, item["choices"], device, protocol=active_protocol, include_labels=False)
             ok_u = (pu == item["answer_idx"])
             ok_n = (pn == item["answer_idx"])
             if ok_u: corr_u += 1
@@ -761,6 +829,7 @@ def main():
     parser.add_argument("--protocol", type=str, choices=["auto", "stim_act", "raw"], default="auto", help="Prompt formatting protocol")
     parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="JAX compute dtype")
     parser.add_argument("--mp-size", type=int, default=1, help="Tensor parallel shards across multiple TPUs/GPUs")
+    parser.add_argument("--num-fewshot", type=int, default=0, help="Number of few-shot examples prepended for ARC tasks (e.g. 25)")
     parser.add_argument("--export-json", type=str, default="eval/results/academic_benchmark_results.json", help="Path to export full JSON results")
 
     args = parser.parse_args()
@@ -777,6 +846,7 @@ def main():
         export_json=args.export_json,
         dtype=args.dtype,
         mp_size=args.mp_size,
+        num_fewshot=args.num_fewshot,
     )
 
 
