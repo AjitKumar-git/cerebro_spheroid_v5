@@ -19,10 +19,14 @@ Architecture Parity with PyTorch / GPU SpheroidOptimizer:
 from functools import partial
 from typing import Dict, Tuple, Set, Optional, Callable, Any
 import math
+import zlib
 
 import jax
 import jax.numpy as jnp
 from jax import lax
+
+OPT_MEMORY_MODES: Tuple[str, ...] = ("compact", "exact", "fp32")
+DEFAULT_OPT_MEMORY_MODE: str = "compact"
 
 try:
     from .v5_model import ModelConfigV5, training_rollout
@@ -140,24 +144,80 @@ def clamp_spectral_norm_jax(
     return W_clamped, v_final.astype(v.dtype)
 
 
-def init_spheroid_opt_state(params: Dict[str, jnp.ndarray], key: Optional[jax.Array] = None) -> Dict[str, Any]:
-    """Initializes single-moment buffers for matrices, AdamW buffers for vocab/1D, and power vectors."""
+def _normalize_opt_memory_mode(memory_mode: Optional[str]) -> str:
+    mode = str(memory_mode or DEFAULT_OPT_MEMORY_MODE).strip().lower()
+    if mode not in OPT_MEMORY_MODES:
+        raise ValueError(f"Unsupported opt_memory_mode={memory_mode!r}. Choose from {OPT_MEMORY_MODES}.")
+    return mode
+
+
+def _split_fp32_to_bf16_and_low16(x_f32: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """Losslessly splits IEEE-754 float32 into upper 16-bit bfloat16 + lower 16-bit uint16 residual."""
+    bits = lax.bitcast_convert_type(x_f32.astype(jnp.float32), jnp.uint32)
+    hi_u16 = (bits >> jnp.uint32(16)).astype(jnp.uint16)
+    lo_u16 = (bits & jnp.uint32(0xFFFF)).astype(jnp.uint16)
+    return lax.bitcast_convert_type(hi_u16, jnp.bfloat16), lo_u16
+
+
+def _merge_bf16_and_low16_to_fp32(hi_bf16: jnp.ndarray, lo_u16: jnp.ndarray) -> jnp.ndarray:
+    """Bit-exact IEEE-754 float32 reconstruction from bfloat16 upper bits + uint16 lower mantissa bits."""
+    hi_u32 = lax.bitcast_convert_type(hi_bf16, jnp.uint16).astype(jnp.uint32)
+    lo_u32 = lo_u16.astype(jnp.uint32)
+    return lax.bitcast_convert_type((hi_u32 << jnp.uint32(16)) | lo_u32, jnp.float32)
+
+
+def _stochastic_round_bf16(x_f32: jnp.ndarray, rng_key: jax.Array) -> jnp.ndarray:
+    """Unbiased IEEE-754 float32 -> bfloat16 stochastic rounding (zero bias down to tiny LRs)."""
+    x32 = x_f32.astype(jnp.float32)
+    bits = lax.bitcast_convert_type(x32, jnp.uint32)
+    rand_u16 = jax.random.bits(rng_key, shape=x32.shape, dtype=jnp.uint32) & jnp.uint32(0xFFFF)
+    # Guard against inf/NaN and max-finite overflow (0x7F7F0000 is max finite BF16 magnitude)
+    safe_round = (bits & jnp.uint32(0x7FFFFFFF)) < jnp.uint32(0x7F7F0000)
+    rounded_bits = (bits + rand_u16) & jnp.uint32(0xFFFF0000)
+    sr_bf16 = lax.bitcast_convert_type((rounded_bits >> jnp.uint32(16)).astype(jnp.uint16), jnp.bfloat16)
+    return jnp.where(safe_round, sr_bf16, x32.astype(jnp.bfloat16))
+
+
+def init_spheroid_opt_state(
+    params: Dict[str, jnp.ndarray],
+    key: Optional[jax.Array] = None,
+    memory_mode: str = DEFAULT_OPT_MEMORY_MODE,
+) -> Dict[str, Any]:
+    """Initializes single-moment buffers for matrices, AdamW buffers for vocab/1D, and power vectors.
+
+    memory_mode (applies to bfloat16 manifold operators; vocab/norms/1D & FP32 params always keep FP32 states):
+      - "compact" (default): bfloat16 momentum `m` + unbiased BF16 stochastic rounding (no manifold master_p; ~70% smaller).
+      - "exact" (backup):    bfloat16 momentum `m` + uint16 lower-16-bit `master_low16` (bit-exact FP32; ~47% smaller).
+      - "fp32" (legacy):     full float32 `master_p` + float32 `m` for all parameters.
+    """
     if key is None:
         key = jax.random.PRNGKey(42)
+    mode = _normalize_opt_memory_mode(memory_mode)
 
     opt_m: Dict[str, jnp.ndarray] = {}
     opt_v: Dict[str, jnp.ndarray] = {}
     master_p: Dict[str, jnp.ndarray] = {}
+    master_low16: Dict[str, jnp.ndarray] = {}
     power_v: Dict[str, jnp.ndarray] = {}
 
     for k, p in params.items():
         if not jnp.issubdtype(p.dtype, jnp.inexact):
             continue
-        # Store float32 master weights only as an independent buffer copy (never alias float32 `p`,
-        # which would fail XLA `donate_argnums=(0, 1)` with duplicate buffer donation).
-        master_p[k] = jnp.copy(p.astype(jnp.float32))
-        opt_m[k] = jnp.zeros(p.shape, dtype=jnp.float32)
-        if not is_manifold_operator(k, p):
+        is_man = is_manifold_operator(k, p)
+        is_bf16 = (p.dtype == jnp.bfloat16)
+        if is_man and is_bf16 and mode == "compact":
+            # Option 2 (default): BF16 momentum + stochastic rounding on BF16 manifold weights (0B master_p)
+            opt_m[k] = jnp.zeros(p.shape, dtype=jnp.bfloat16)
+        elif is_man and is_bf16 and mode == "exact":
+            # Option 1 (backup): BF16 momentum + uint16 lower-mantissa residual (bit-exact FP32 master weights)
+            opt_m[k] = jnp.zeros(p.shape, dtype=jnp.bfloat16)
+            master_low16[k] = jnp.zeros(p.shape, dtype=jnp.uint16)
+        else:
+            # Store float32 master weights only as an independent buffer copy (never alias float32 `p`,
+            # which would fail XLA `donate_argnums=(0, 1)` with duplicate buffer donation).
+            master_p[k] = jnp.copy(p.astype(jnp.float32))
+            opt_m[k] = jnp.zeros(p.shape, dtype=jnp.float32)
+        if not is_man:
             opt_v[k] = jnp.zeros(p.shape, dtype=jnp.float32)
         if k in RECURRENT_KEYS:
             key, subkey = jax.random.split(key)
@@ -168,7 +228,7 @@ def init_spheroid_opt_state(params: Dict[str, jnp.ndarray], key: Optional[jax.Ar
             v_init = v_init / jnp.sqrt(jnp.sum(jnp.square(v_init), axis=1, keepdims=True) + 1e-6)
             power_v[k] = v_init
 
-    return {
+    opt_state: Dict[str, Any] = {
         "step": jnp.array(0, dtype=jnp.int32),
         "m": opt_m,
         "v": opt_v,
@@ -186,6 +246,9 @@ def init_spheroid_opt_state(params: Dict[str, jnp.ndarray], key: Optional[jax.Ar
             "neg_cov_loss": jnp.array(0.0, dtype=jnp.float32),
         },
     }
+    if master_low16:
+        opt_state["master_low16"] = master_low16
+    return opt_state
 
 
 def _compute_loss_and_grads(
@@ -369,10 +432,14 @@ def _apply_spheroid_grads(
         cur_step = opt_s["step"] + 1
         opt_master_dict = opt_s.get("master_p")
         has_master = isinstance(opt_master_dict, dict) and len(opt_master_dict) > 0
+        opt_low16_dict = opt_s.get("master_low16")
+        has_low16 = isinstance(opt_low16_dict, dict) and len(opt_low16_dict) > 0
+        sr_base_key = jax.random.fold_in(jax.random.PRNGKey(42), cur_step)
         new_params = {}
         new_m = {}
         new_v = {}
         new_master_p = {}
+        new_master_low16 = {}
         new_power_v = dict(opt_s["power_v"])
 
         lr_1d = lr_1d_scale * base_lr
@@ -394,7 +461,13 @@ def _apply_spheroid_grads(
             g = clipped_grads[k].astype(jnp.float32)
             m_prev = opt_s["m"][k].astype(jnp.float32)
             has_k_master = has_master and (k in opt_master_dict)
-            p_f32 = opt_master_dict[k] if has_k_master else param.astype(jnp.float32)
+            has_k_low16 = has_low16 and (k in opt_low16_dict) and (param.dtype == jnp.bfloat16)
+            if has_k_master:
+                p_f32 = opt_master_dict[k]
+            elif has_k_low16:
+                p_f32 = _merge_bf16_and_low16_to_fp32(param, opt_low16_dict[k])
+            else:
+                p_f32 = param.astype(jnp.float32)
 
             if is_manifold_operator(k, param):
                 m_new = 0.95 * m_prev + 0.05 * g
@@ -419,7 +492,16 @@ def _apply_spheroid_grads(
 
                 if has_k_master:
                     new_master_p[k] = p_updated.astype(jnp.float32)
-                new_params[k] = p_updated.astype(param.dtype)
+                    new_params[k] = p_updated.astype(param.dtype)
+                elif has_k_low16:
+                    p_bf16, p_lo16 = _split_fp32_to_bf16_and_low16(p_updated)
+                    new_params[k] = p_bf16
+                    new_master_low16[k] = p_lo16
+                elif param.dtype == jnp.bfloat16:
+                    k_rng = jax.random.fold_in(sr_base_key, zlib.crc32(k.encode("utf-8")) & 0xFFFFFFFF)
+                    new_params[k] = _stochastic_round_bf16(p_updated, k_rng)
+                else:
+                    new_params[k] = p_updated.astype(param.dtype)
 
             elif k in VOCAB_KEYS:
                 v_prev = opt_s["v"][k].astype(jnp.float32)
@@ -487,7 +569,13 @@ def _apply_spheroid_grads(
                     new_v[k] = v_new.astype(opt_s["v"][k].dtype)
                 if has_k_master:
                     new_master_p[k] = p_updated.astype(jnp.float32)
-                new_params[k] = p_updated.astype(param.dtype)
+                    new_params[k] = p_updated.astype(param.dtype)
+                elif has_k_low16:
+                    p_bf16_m, p_lo16_m = _split_fp32_to_bf16_and_low16(p_updated)
+                    new_params[k] = p_bf16_m
+                    new_master_low16[k] = p_lo16_m
+                else:
+                    new_params[k] = jnp.where(mask > 0.0, new_params[k], param)
 
         params_finite = jnp.all(jnp.array([jnp.all(jnp.isfinite(np_)) for np_ in new_params.values()]))
         safe_params = jax.tree_util.tree_map(lambda np_, op: jnp.where(params_finite, np_, op), new_params, p)
@@ -525,6 +613,10 @@ def _apply_spheroid_grads(
         if has_master and new_master_p:
             new_opt_state["master_p"] = jax.tree_util.tree_map(
                 lambda nmp, omp: jnp.where(params_finite, nmp, omp), new_master_p, opt_master_dict
+            )
+        if has_low16 and new_master_low16:
+            new_opt_state["master_low16"] = jax.tree_util.tree_map(
+                lambda nl, ol: jnp.where(params_finite, nl, ol), new_master_low16, opt_low16_dict
             )
         return safe_params, new_opt_state
 

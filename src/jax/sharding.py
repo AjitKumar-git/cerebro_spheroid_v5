@@ -288,7 +288,7 @@ def build_opt_state_sharding_tree(opt_state: Dict[str, Any], mesh: Any) -> Dict[
     replicated = NamedSharding(mesh, PartitionSpec())
     out: Dict[str, Any] = {}
     for k, val in opt_state.items():
-        if k in ("m", "v", "master_p") and isinstance(val, dict):
+        if k in ("m", "v", "master_p", "master_low16") and isinstance(val, dict):
             out[k] = {
                 pk: NamedSharding(mesh, get_param_partition_spec(pk, tuple(pv.shape), mesh))
                 for pk, pv in val.items()
@@ -424,13 +424,15 @@ def estimate_sharded_memory_summary(
     params: Dict[str, Any],
     mesh: Optional[Any] = None,
     include_optimizer: bool = True,
+    opt_memory_mode: str = "compact",
 ) -> Dict[str, float]:
     """
-    Estimates total vs per-TPU HBM footprint (MB) of weights and float32 SCMER/Spheroid optimizer state
-    under the active 2D (fsdp, mp) mesh sharding.
+    Estimates total vs per-TPU HBM footprint (MB) of weights and SCMER/Spheroid optimizer state
+    under the active 2D (fsdp, mp) mesh sharding and `opt_memory_mode` ('compact' | 'exact' | 'fp32').
     """
     fsdp_size, mp_size = get_mesh_axis_sizes(mesh)
     axis_sizes = {"fsdp": fsdp_size, "mp": mp_size}
+    eff_mode = str(opt_memory_mode or "compact").strip().lower()
 
     total_param_bytes = 0
     per_device_param_bytes = 0
@@ -447,8 +449,29 @@ def estimate_sharded_memory_summary(
             itemsize = int(getattr(dtype_obj, "itemsize", 4)) if dtype_obj is not None else 4
         numel = int(math.prod(shape))
         p_bytes = numel * itemsize
-        # float32 master_p (4B) + m (2B/4B) + v (4B for vocab/1D, 0 for manifold)
-        opt_bytes = numel * (10 if len(shape) <= 1 or k in ("sensory.embedding.weight", "motor.head.weight") else 8)
+        is_non_manifold = (
+            len(shape) <= 1
+            or "norm" in k.lower()
+            or k in (
+                "sensory.embedding.weight",
+                "motor.head.weight",
+                "sensory.pos_embed.weight",
+                "motor.phase_embed.weight",
+                "motor.persona_embeddings",
+            )
+        )
+        if is_non_manifold:
+            # FP32 master_p (4B) + m (4B) + v (4B) = 12B (or 8B if param already FP32)
+            opt_bytes = numel * (12 if itemsize <= 2 else 8)
+        elif itemsize <= 2 and eff_mode == "compact":
+            # Option 2 (default): BF16 m (2B) + stochastic rounding (0B master_p)
+            opt_bytes = numel * 2
+        elif itemsize <= 2 and eff_mode == "exact":
+            # Option 1 (backup): BF16 m (2B) + uint16 master_low16 (2B)
+            opt_bytes = numel * 4
+        else:
+            # Legacy FP32: FP32 master_p (4B) + FP32 m (4B)
+            opt_bytes = numel * 8
 
         tup = get_param_partition_tuple(k, shape, fsdp_size=fsdp_size, mp_size=mp_size)
         shard_div = 1

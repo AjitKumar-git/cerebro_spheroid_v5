@@ -251,6 +251,7 @@ def benchmark_v5_model(
     num_devices: int = 1,
     split_by: str = "auto",
     mp_size: int = 1,
+    opt_memory_mode: str = "compact",
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """
@@ -322,7 +323,8 @@ def benchmark_v5_model(
             if hasattr(config, "__dict__")
             else str(config)
         )
-        cache_key = (preset, dtype_str, cfg_sig, eff_split_by, num_devices if use_shell_spmd else 1, mp_size if use_shell_spmd else 1)
+        eff_opt_mode = str(opt_memory_mode or "compact").strip().lower()
+        cache_key = (preset, dtype_str, cfg_sig, eff_split_by, num_devices if use_shell_spmd else 1, mp_size if use_shell_spmd else 1, eff_opt_mode)
         if cache_key in _V5_PARAM_TEMPLATE_CACHE:
             params, buffers, opt_state = _V5_PARAM_TEMPLATE_CACHE[cache_key]
             if use_shell_spmd:
@@ -342,7 +344,7 @@ def benchmark_v5_model(
                 fsdp_size, _ = get_mesh_axis_sizes(mesh)
                 params, buffers, opt_state = init_sharded_params_and_opt_state(
                     lambda k: init_params_v5(k, config),
-                    init_spheroid_opt_state,
+                    lambda p: init_spheroid_opt_state(p, memory_mode=eff_opt_mode),
                     init_key,
                     mesh,
                     target_dtype=target_dtype,
@@ -354,10 +356,10 @@ def benchmark_v5_model(
                         k: v.astype(target_dtype) if jnp.issubdtype(v.dtype, jnp.floating) else v
                         for k, v in params.items()
                     }
-                opt_state = init_spheroid_opt_state(params)
+                opt_state = init_spheroid_opt_state(params, memory_mode=eff_opt_mode)
             _V5_PARAM_TEMPLATE_CACHE[cache_key] = (params, buffers, opt_state)
 
-        step_fn_key = (preset, remat, dtype_str, cfg_sig, eff_split_by, num_devices if use_shell_spmd else 1, mp_size if use_shell_spmd else 1)
+        step_fn_key = (preset, remat, dtype_str, cfg_sig, eff_split_by, num_devices if use_shell_spmd else 1, mp_size if use_shell_spmd else 1, eff_opt_mode)
         if step_fn_key in _V5_TRAIN_STEP_CACHE:
             train_step_fn = _V5_TRAIN_STEP_CACHE[step_fn_key]
         else:
@@ -399,6 +401,7 @@ def benchmark_v5_model(
             worst_case_seq_len=worst_case_seq_len,
             split_by=eff_split_by,
             shell_splits=shell_splits,
+            opt_memory_mode=eff_opt_mode,
         )
 
         mem_label = "HBM" if is_tpu else ("VRAM" if is_gpu else "RAM")

@@ -395,7 +395,16 @@ def parse_args(args_list=None):
         dest="save_optimizer_state",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Save Spheroid optimizer moments (m, v, master_p) in local checkpoints (default: True)",
+        help="Save Spheroid optimizer moments (m, v, master_p, master_low16) in local checkpoints (default: True)",
+    )
+    parser.add_argument(
+        "--opt_memory_mode",
+        "--opt-memory-mode",
+        dest="opt_memory_mode",
+        type=str,
+        default="compact",
+        choices=["compact", "exact", "fp32"],
+        help="Spheroid/SCMER BF16 optimizer state layout: 'compact' (default, BF16 m + stochastic rounding, ~70%% smaller), 'exact' (backup, BF16 m + uint16 low-bit master residual, bit-exact FP32, ~47%% smaller), or 'fp32' (legacy full FP32 states)",
     )
     parser.add_argument("--sync_model", "--sync-model", dest="sync_model", type=str, default=None, help="Explicit bioflo.in model namespace for cloud telemetry and checkpoints (overrides preset, e.g. v5_small_recovery)")
     parser.add_argument("--cloud_url", type=str, default="https://bioflo.in/api/cerebro/sync.php", help="bioflo.in sync endpoint")
@@ -873,7 +882,11 @@ def main(args=None):
     print(f"\nModel Config    : {args.preset} | Shells: {config.num_shells} | Surface Dim: {config.surface_dim} | Radial Dim: {config.radial_dim} | Thinking Cycles: {config.thinking_cycles}")
     print(f"Total Parameters: {total_params:,} (~{total_params/1e6:.1f}M)")
     print(f"Active Compute  : {active_compute:,} (~{active_compute/1e6:.1f}M) ({active_compute/total_params*100:.2f}%)")
-    print(f"Optimizer       : {args.optimizer.upper()} ({'SCMER (Polar NS-5 + Spectral Clamp + Selective Cosine Margin)' if args.optimizer in ('spheroid', 'scmer') else 'Optax AdamW'})")
+    opt_mem_mode = getattr(args, "opt_memory_mode", "compact")
+    print(
+        f"Optimizer       : {args.optimizer.upper()} ("
+        f"{f'SCMER (Polar NS-5 + Spectral Clamp + Selective Cosine Margin) | MemMode={opt_mem_mode}' if args.optimizer in ('spheroid', 'scmer') else 'Optax AdamW'})"
+    )
 
     # 3. Tokenizer (validate vocabulary compatibility upfront across all data paths)
     from src.jax.data_streamer import validate_tokenizer_vocab
@@ -1329,6 +1342,7 @@ def main(args=None):
             require_remat=require_tuned_remat,
             split_by=_pre_split_by,
             mp_size=_pre_mp_size,
+            opt_memory_mode=getattr(args, "opt_memory_mode", "compact"),
         )
         if not getattr(args, "batch_size_explicit", False):
             args.batch_size = best_cfg["batch_size"]
@@ -1579,6 +1593,7 @@ def main(args=None):
     eff_scmer_pairs = args.scmer_pair_samples
 
     if args.optimizer in ("spheroid", "scmer"):
+        opt_mem_mode = getattr(args, "opt_memory_mode", "compact")
         _is_resuming_opt = (
             start_step > 0
             and "discovered_ckpt" in locals()
@@ -1593,24 +1608,28 @@ def main(args=None):
                     pass
             if _is_resuming_opt:
                 from src.jax.checkpoint import restore_spheroid_opt_state
-                opt_state = restore_spheroid_opt_state(discovered_ckpt, params)
+                opt_state = restore_spheroid_opt_state(discovered_ckpt, params, memory_mode=opt_mem_mode)
             else:
-                opt_state = init_spheroid_opt_state(params)
+                opt_state = init_spheroid_opt_state(params, memory_mode=opt_mem_mode)
         if use_multi_tpu_spmd:
-            mem_info = estimate_sharded_memory_summary(params, spmd_mesh)
+            mem_info = estimate_sharded_memory_summary(params, spmd_mesh, opt_memory_mode=opt_mem_mode)
             print(
                 f"🧩 [Multi-{backend} 2D SPMD] Active Mesh: (fsdp={spmd_fsdp_size}, mp={spmd_mp_size}) across {num_devices} devices | "
-                f"Per-Device Weights+Opt: {mem_info['per_device_mb']:.1f} MB (vs {mem_info['total_mb']:.1f} MB replicated) | "
+                f"OptMode={opt_mem_mode} | Per-Device Weights+Opt: {mem_info['per_device_mb']:.1f} MB (vs {mem_info['total_mb']:.1f} MB replicated) | "
                 f"Global Micro-Batch: {args.batch_size * spmd_fsdp_size} ({args.batch_size}/FSDP-shard) x GradAccum: {grad_accum}"
             )
             if _is_resuming_opt:
                 from src.jax.checkpoint import restore_spheroid_opt_state
-                opt_state = restore_spheroid_opt_state(discovered_ckpt, params)
+                opt_state = restore_spheroid_opt_state(discovered_ckpt, params, memory_mode=opt_mem_mode)
                 params = shard_params(params, spmd_mesh)
                 opt_state = shard_opt_state(opt_state, spmd_mesh)
             else:
                 params = shard_params(params, spmd_mesh)
-                opt_state = init_sharded_opt_state(init_spheroid_opt_state, params, spmd_mesh)
+                opt_state = init_sharded_opt_state(
+                    lambda p: init_spheroid_opt_state(p, memory_mode=opt_mem_mode),
+                    params,
+                    spmd_mesh,
+                )
             spmd_train_step_anneal = build_spmd_train_step_spheroid(
                 config,
                 buffers,

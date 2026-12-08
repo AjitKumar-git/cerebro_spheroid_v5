@@ -509,7 +509,7 @@ def save_jax_safetensors(
                 if HAS_JAX and hasattr(step_val, "addressable_shards"):
                     step_val = jax.device_get(step_val)
                 opt_meta["step"] = str(int(np.asarray(step_val).item()) if hasattr(step_val, "item") else int(step_val))
-            for sub_name in ("m", "v", "master_p", "power_v"):
+            for sub_name in ("m", "v", "master_p", "master_low16", "power_v"):
                 if sub_name in opt_state and isinstance(opt_state[sub_name], dict):
                     for pk, pv in opt_state[sub_name].items():
                         opt_tensors[f"{sub_name}.{pk}"] = pv
@@ -1040,7 +1040,7 @@ def save_jax_to_torch_pt(
                 if HAS_JAX and hasattr(step_val, "addressable_shards"):
                     step_val = jax.device_get(step_val)
                 torch_opt["step"] = int(np.asarray(step_val).item()) if hasattr(step_val, "item") else int(step_val)
-            for sub_name in ["m", "v", "master_p", "power_v"]:
+            for sub_name in ["m", "v", "master_p", "master_low16", "power_v"]:
                 if sub_name in opt_state and isinstance(opt_state[sub_name], dict):
                     torch_opt[sub_name] = {k: _safe_torch_tensor(v) for k, v in opt_state[sub_name].items()}
             checkpoint["opt_state"] = torch_opt
@@ -1069,12 +1069,19 @@ def restore_spheroid_opt_state(
     ckpt_or_path: Union[Dict[str, Any], str],
     params: Dict[str, Any],
     key: Optional[Any] = None,
+    memory_mode: str = "compact",
 ) -> Dict[str, Any]:
-    """Restores full Spheroid optimizer moments (`m`, `v`, `master_p`, `power_v`) from:
+    """Restores Spheroid optimizer moments (`m`, `v`, `master_p`, `master_low16`, `power_v`) from:
     1. Companion `.opt.safetensors` (JAX-native, zero PyTorch), or
     2. Embedded `opt_state` dictionary (legacy `.pt` fallback).
+    Supports cross-mode upgrades/downgrades (e.g., loading legacy FP32 `m`/`master_p` into
+    `compact` or `exact` mode seamlessly).
     """
     from src.jax.spheroid_optimizer import init_spheroid_opt_state
+
+    def _extract_low16_np(arr_f32: np.ndarray) -> np.ndarray:
+        bits = np.asarray(arr_f32, dtype=np.float32).view(np.uint32)
+        return (bits & np.uint32(0xFFFF)).astype(np.uint16)
 
     # Priority 1: Companion .opt.safetensors file
     if isinstance(ckpt_or_path, str):
@@ -1083,10 +1090,11 @@ def restore_spheroid_opt_state(
             try:
                 with open(opt_st_path, "rb") as f:
                     opt_tensors, opt_meta = decode_safetensors_bytes(f.read(), as_jax=False)
-                opt_state = init_spheroid_opt_state(params, key=key)
+                opt_state = init_spheroid_opt_state(params, key=key, memory_mode=memory_mode)
                 if "step" in opt_meta:
                     opt_state["step"] = jnp.array(int(float(opt_meta["step"])), dtype=jnp.int32)
                 restored_components = 0
+                restored_low16 = set()
                 for full_k, val in opt_tensors.items():
                     if "." not in full_k:
                         continue
@@ -1095,42 +1103,64 @@ def restore_spheroid_opt_state(
                         np_arr = _to_numpy(val)
                         opt_state[sub_dict][pk] = jnp.asarray(np_arr, dtype=opt_state[sub_dict][pk].dtype)
                         restored_components += 1
+                        if sub_dict == "master_low16":
+                            restored_low16.add(pk)
+                # Cross-mode migration: extract exact low-16 bits from legacy FP32 master_p if resuming into exact mode
+                if "master_low16" in opt_state and isinstance(opt_state["master_low16"], dict):
+                    for full_k, val in opt_tensors.items():
+                        if full_k.startswith("master_p."):
+                            pk = full_k.split(".", 1)[1]
+                            if pk in opt_state["master_low16"] and pk not in restored_low16:
+                                opt_state["master_low16"][pk] = jnp.asarray(_extract_low16_np(_to_numpy(val)), dtype=jnp.uint16)
+                                restored_components += 1
                 print(
                     f"✓ Restored Spheroid optimizer state ({restored_components} moment/master tensors, "
-                    f"step {opt_state['step']}) from {os.path.basename(opt_st_path)}"
+                    f"mode={memory_mode}, step {opt_state['step']}) from {os.path.basename(opt_st_path)}"
                 )
                 return opt_state
             except Exception as e_opt:
                 print(f"⚠️ [restore_spheroid_opt_state] Could not read {opt_st_path}: {e_opt}")
 
         if not os.path.exists(ckpt_or_path):
-            return init_spheroid_opt_state(params, key=key)
+            return init_spheroid_opt_state(params, key=key, memory_mode=memory_mode)
         try:
             ckpt = load_raw_checkpoint_dict(ckpt_or_path)
         except Exception:
-            return init_spheroid_opt_state(params, key=key)
+            return init_spheroid_opt_state(params, key=key, memory_mode=memory_mode)
     else:
         ckpt = ckpt_or_path
 
     raw_opt = ckpt.get("opt_state") if isinstance(ckpt, dict) else None
     if not raw_opt or not isinstance(raw_opt, dict):
-        return init_spheroid_opt_state(params, key=key)
+        return init_spheroid_opt_state(params, key=key, memory_mode=memory_mode)
 
-    opt_state = init_spheroid_opt_state(params, key=key)
+    opt_state = init_spheroid_opt_state(params, key=key, memory_mode=memory_mode)
     if "step" in raw_opt:
         raw_s = raw_opt["step"]
         opt_state["step"] = jnp.array(int(raw_s.item()) if hasattr(raw_s, "item") else int(raw_s), dtype=jnp.int32)
 
     restored_components = 0
-    for sub_dict in ["m", "v", "master_p", "power_v"]:
-        if sub_dict in raw_opt and isinstance(raw_opt[sub_dict], dict):
+    restored_low16 = set()
+    for sub_dict in ["m", "v", "master_p", "master_low16", "power_v"]:
+        if sub_dict in raw_opt and isinstance(raw_opt[sub_dict], dict) and sub_dict in opt_state:
             for k, val in raw_opt[sub_dict].items():
                 if k in opt_state[sub_dict]:
                     np_arr = _to_numpy(val)
                     opt_state[sub_dict][k] = jnp.asarray(np_arr, dtype=opt_state[sub_dict][k].dtype)
                     restored_components += 1
+                    if sub_dict == "master_low16":
+                        restored_low16.add(k)
 
-    print(f"✓ Restored Spheroid optimizer state ({restored_components} moment/master tensors, step {opt_state['step']}) from checkpoint")
+    if "master_low16" in opt_state and isinstance(raw_opt.get("master_p"), dict):
+        for k, val in raw_opt["master_p"].items():
+            if k in opt_state["master_low16"] and k not in restored_low16:
+                opt_state["master_low16"][k] = jnp.asarray(_extract_low16_np(_to_numpy(val)), dtype=jnp.uint16)
+                restored_components += 1
+
+    print(
+        f"✓ Restored Spheroid optimizer state ({restored_components} moment/master tensors, "
+        f"mode={memory_mode}, step {opt_state['step']}) from checkpoint"
+    )
     return opt_state
 
 

@@ -95,13 +95,14 @@ def estimate_peak_hbm(
     surface_dim: int = 768,
     remat: bool = False,
     bytes_per_tok: int = 2,
-    opt_multiplier: float = 4.5,
+    opt_multiplier: Optional[float] = None,
     total_memory_bytes: Optional[int] = None,
     safety_margin: float = 0.90,
     vocab_size: int = 0,
     num_devices: int = 1,
     split_by: str = "auto",
     shell_splits: Optional[int] = None,
+    opt_memory_mode: str = "compact",
 ) -> MemoryBreakdown:
     """
     Computes exact theoretical peak accelerator memory based on tensor shapes:
@@ -110,14 +111,14 @@ def estimate_peak_hbm(
        W_bytes = sum(size * itemsize) (divided across shell_splits when split_by="shells")
 
     2. Optimizer State:
-       O_bytes = W_bytes * opt_multiplier (typically 4.5x for Spheroid in BF16:
-       stores FP32 master weights (2x), FP32 first moments (2x), plus second moments (0.5x))
+       O_bytes = W_bytes * opt_multiplier (calibrated for Spheroid in BF16):
+       - opt_memory_mode='compact' (default): ~1.3x (BF16 m + stochastic rounding, FP32 vocab/1D)
+       - opt_memory_mode='exact' (backup):    ~2.3x (BF16 m + uint16 low-bit residual, FP32 vocab/1D)
+       - opt_memory_mode='fp32' (legacy):     ~4.5x (FP32 master_p + FP32 m + FP32 v)
 
     3. Activation Footprint:
-       - remat=False: local shell intermediate activations held simultaneously:
-         A_bytes = Batch × (PromptLen + SeqLen) × SurfaceDim × BytesPerTok × (LocalShells × 2)
-       - remat=True: only shell boundary checkpoints stored; intermediate shells recomputed:
-         A_bytes = Batch × (PromptLen + SeqLen) × SurfaceDim × BytesPerTok × 4
+       - remat=False: all num_shells intermediate activations held simultaneously
+       - remat=True: only chunked boundary & residual checkpoints stored
 
     4. Distributed Collective & Replica Buffers:
        - num_devices > 1: reserves cross-device pmean / all-reduce / all-gather buffer capacity
@@ -132,7 +133,7 @@ def estimate_peak_hbm(
         else resolve_shell_splits(num_shells=num_shells, num_devices=num_devices, split_by=eff_split_mode)
     )
 
-    # 1. Static weights and optimizer state (calibrated for FP32 master weights + moments in Spheroid)
+    # 1. Static weights and optimizer state (calibrated for Spheroid memory modes)
     total_static_bytes = int(param_bytes)
     if eff_shell_splits > 1:
         # In 2D FSDP/shell sharding, 1D norms/biases (~5%) remain replicated while multi-D weights shard.
@@ -141,12 +142,14 @@ def estimate_peak_hbm(
         static_bytes = max(1, replicated_floor + (sharded_part // eff_shell_splits))
     else:
         static_bytes = total_static_bytes
-    effective_opt_multiplier = float(opt_multiplier)
-    if bytes_per_tok <= 2 and effective_opt_multiplier < 4.0:
-        effective_opt_multiplier = 4.5
-    elif bytes_per_tok >= 4 and effective_opt_multiplier < 2.5:
+
+    eff_opt_mode = str(opt_memory_mode or "compact").strip().lower()
+    if bytes_per_tok <= 2:
+        mode_floor = {"compact": 1.3, "exact": 2.3, "fp32": 4.5}.get(eff_opt_mode, 1.3)
+        effective_opt_multiplier = mode_floor if opt_multiplier is None else max(float(opt_multiplier), mode_floor)
+    else:
         # FP32 Spheroid still stores master_p (1x) + first moment m (1x) + partial second moment v (~0.5x).
-        effective_opt_multiplier = 2.5
+        effective_opt_multiplier = 2.5 if opt_multiplier is None else max(float(opt_multiplier), 2.5)
     opt_bytes = int(static_bytes * effective_opt_multiplier)
 
     # 2. Total sequence tokens per batch element
@@ -224,6 +227,7 @@ def estimate_v5_peak_hbm(
     worst_case_seq_len: Optional[int] = None,
     split_by: str = "auto",
     shell_splits: Optional[int] = None,
+    opt_memory_mode: str = "compact",
 ) -> MemoryBreakdown:
     """Convenience wrapper tailored for CerebroSpheroid V5 configurations."""
     # Determine bytes per token / element
@@ -255,10 +259,11 @@ def estimate_v5_peak_hbm(
         surface_dim=surface_dim,
         remat=remat,
         bytes_per_tok=bytes_per_tok,
-        opt_multiplier=2.0,
+        opt_multiplier=None,
         total_memory_bytes=total_memory_bytes,
         vocab_size=vocab,
         num_devices=num_devices,
         split_by=split_by,
         shell_splits=shell_splits,
+        opt_memory_mode=opt_memory_mode,
     )

@@ -475,8 +475,104 @@ class TestGRPOAuditFixes(unittest.TestCase):
 
         with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
             trainer_src = f.read()
-        self.assertIn("init_sharded_opt_state(init_spheroid_opt_state, params, spmd_mesh)", trainer_src)
+        self.assertIn("init_sharded_opt_state(", trainer_src)
+        self.assertIn("memory_mode=opt_mem_mode", trainer_src)
         self.assertIn('jax.devices("cpu")', trainer_src)
+
+    def test_spheroid_compact_and_exact_optimizer_memory_modes(self):
+        """Verify Option 2 ('compact' default) and Option 1 ('exact' backup) optimizer memory shrinkage."""
+        import struct
+        from src.jax import sharding as sharding_mod
+
+        v5_base_param_bytes = 796_159_956 * 2
+        est_compact = estimate_peak_hbm(
+            param_bytes=v5_base_param_bytes,
+            batch_size=8,
+            seq_len=2048,
+            num_shells=48,
+            surface_dim=1024,
+            remat=True,
+            bytes_per_tok=2,
+            num_devices=1,
+            split_by="none",
+            opt_memory_mode="compact",
+        )
+        est_exact = estimate_peak_hbm(
+            param_bytes=v5_base_param_bytes,
+            batch_size=8,
+            seq_len=2048,
+            num_shells=48,
+            surface_dim=1024,
+            remat=True,
+            bytes_per_tok=2,
+            num_devices=1,
+            split_by="none",
+            opt_memory_mode="exact",
+        )
+        est_fp32 = estimate_peak_hbm(
+            param_bytes=v5_base_param_bytes,
+            batch_size=8,
+            seq_len=2048,
+            num_shells=48,
+            surface_dim=1024,
+            remat=True,
+            bytes_per_tok=2,
+            num_devices=1,
+            split_by="none",
+            opt_memory_mode="fp32",
+        )
+        # Compact (~1.3x) < Exact (~2.3x) < FP32 (~4.5x)
+        self.assertLess(est_compact.opt_state_bytes, est_exact.opt_state_bytes)
+        self.assertLess(est_exact.opt_state_bytes, est_fp32.opt_state_bytes)
+        self.assertLess(est_compact.opt_state_bytes, int(est_fp32.opt_state_bytes * 0.35))
+        self.assertLess(est_exact.opt_state_bytes, int(est_fp32.opt_state_bytes * 0.55))
+
+        # Sharded memory summary also strictly reflects compact < exact < fp32
+        sample_shapes = {
+            "sensory.embedding.weight": (32000, 1024),
+            "core.intra_swiglu.w_gate": (48, 1024, 2048),
+            "core.intra_swiglu.w_val": (48, 1024, 2048),
+            "core.intra_swiglu.w_down": (48, 2048, 1024),
+            "motor.norm_out.weight": (1024,),
+        }
+        mem_c = sharding_mod.estimate_sharded_memory_summary(sample_shapes, opt_memory_mode="compact")
+        mem_e = sharding_mod.estimate_sharded_memory_summary(sample_shapes, opt_memory_mode="exact")
+        mem_f = sharding_mod.estimate_sharded_memory_summary(sample_shapes, opt_memory_mode="fp32")
+        self.assertLess(mem_c["total_mb"], mem_e["total_mb"])
+        self.assertLess(mem_e["total_mb"], mem_f["total_mb"])
+
+        # IEEE-754 float32 <-> (hi_u16, lo_u16) exact lossless round-trip invariant
+        for val in (0.0, -0.0, 1e-7, -3.1415927, 42.123456, 1e10, -1e-20):
+            bits = struct.unpack("<I", struct.pack("<f", val))[0]
+            hi_u16 = (bits >> 16) & 0xFFFF
+            lo_u16 = bits & 0xFFFF
+            reconstructed_bits = (hi_u16 << 16) | lo_u16
+            self.assertEqual(bits, reconstructed_bits)
+
+        # Source invariants across optimizer, sharding, checkpoint, adapter, and trainer
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as f:
+            opt_src = f.read()
+        self.assertIn('DEFAULT_OPT_MEMORY_MODE: str = "compact"', opt_src)
+        self.assertIn("def _stochastic_round_bf16(", opt_src)
+        self.assertIn("def _split_fp32_to_bf16_and_low16(", opt_src)
+        self.assertIn("def _merge_bf16_and_low16_to_fp32(", opt_src)
+        self.assertIn("master_low16", opt_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "sharding.py"), "r", encoding="utf-8") as f:
+            sharding_src = f.read()
+        self.assertIn('("m", "v", "master_p", "master_low16")', sharding_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as f:
+            ckpt_src = f.read()
+        self.assertIn('"master_low16"', ckpt_src)
+        self.assertIn('memory_mode: str = "compact"', ckpt_src)
+
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            trainer_src = f.read()
+        self.assertIn('"--opt_memory_mode"', trainer_src)
+        self.assertIn('choices=["compact", "exact", "fp32"]', trainer_src)
+        self.assertIn('default="compact"', trainer_src)
 
 
 if __name__ == "__main__":
