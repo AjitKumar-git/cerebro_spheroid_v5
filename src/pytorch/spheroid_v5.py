@@ -2882,6 +2882,7 @@ class CerebroSpheroidV5(nn.Module):
         memory_ids: Optional[torch.Tensor] = None,
         memory_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         memory_valid_mask: Optional[torch.Tensor] = None,
+        memory_keys_pre_rotated: bool = False,
         pad_id: int = 0,
     ) -> torch.Tensor:
         """Closed-loop autoregressive generation with discrete token auditory feedback and optional sensory_kv injection."""
@@ -2939,11 +2940,27 @@ class CerebroSpheroidV5(nn.Module):
             sensory_flux, sensory_kv = self.sensory_dnn(prompt_ids, pos_offset=L_mem, attn_mask=prompt_attn_mask)
             prompt_centroid = self._recency_weighted_pool(sensory_flux, safe_mask)
 
+        use_rope_gen = bool(self.motor_decoder.use_rope)
+        delib_keys_pre_rotated = False
         if mem_kv is not None and L_mem > 0:
-            sensory_kv = (
-                torch.cat([mem_kv[0].to(sensory_kv[0].dtype), sensory_kv[0]], dim=2),
-                torch.cat([mem_kv[1].to(sensory_kv[1].dtype), sensory_kv[1]], dim=2),
-            )
+            if memory_keys_pre_rotated and use_rope_gen:
+                prompt_k_rot = apply_rope(
+                    sensory_kv[0],
+                    self.motor_decoder.rope_cos,
+                    self.motor_decoder.rope_sin,
+                    offset=L_mem,
+                    theta=self.motor_decoder.rope_theta,
+                )
+                sensory_kv = (
+                    torch.cat([mem_kv[0].to(prompt_k_rot.dtype), prompt_k_rot], dim=2),
+                    torch.cat([mem_kv[1].to(sensory_kv[1].dtype), sensory_kv[1]], dim=2),
+                )
+                delib_keys_pre_rotated = True
+            else:
+                sensory_kv = (
+                    torch.cat([mem_kv[0].to(sensory_kv[0].dtype), sensory_kv[0]], dim=2),
+                    torch.cat([mem_kv[1].to(sensory_kv[1].dtype), sensory_kv[1]], dim=2),
+                )
             if prompt_valid_mask is None:
                 prompt_valid_mask = torch.ones((B, sensory_kv[0].shape[2] - L_mem), dtype=torch.bool, device=dev)
             prompt_valid_mask = torch.cat([mem_valid_mask, prompt_valid_mask], dim=1)
@@ -2959,7 +2976,7 @@ class CerebroSpheroidV5(nn.Module):
 
         prev_delta = None
         for cycle in range(cycles):
-            state = self._apply_deliberation_probe(state, sensory_kv, cycle)
+            state = self._apply_deliberation_probe(state, sensory_kv, cycle, keys_pre_rotated=delib_keys_pre_rotated)
 
             raw_next = self.volumetric_core.deliberate_step(state)
             if use_contract:
@@ -3006,6 +3023,14 @@ class CerebroSpheroidV5(nn.Module):
         # Prepend silence/BOS slot 0 to match teacher-forcing layout (masked out from attention)
         dummy_pad = torch.zeros((B, 1), dtype=torch.long, device=dev)
         _, (sil_k, sil_v) = self.sensory_dnn(dummy_pad, pos_offset=prompt_pos_offset, is_causal=True)
+        if delib_keys_pre_rotated:
+            sil_k = apply_rope(
+                sil_k,
+                self.motor_decoder.rope_cos,
+                self.motor_decoder.rope_sin,
+                offset=L_prompt,
+                theta=self.motor_decoder.rope_theta,
+            )
         causal_keys_list.append(sil_k)
         causal_values_list.append(sil_v)
         causal_mask_list.append(torch.zeros((B, 1), dtype=torch.bool, device=dev))
@@ -3077,6 +3102,7 @@ class CerebroSpheroidV5(nn.Module):
                 causal_kv_mask=causal_kv_mask,
                 prompt_valid_mask=prompt_valid_mask,
                 affine_scale_override=step_aff,
+                keys_pre_rotated=delib_keys_pre_rotated,
             )
 
             if t == 0 and seed_token_id is not None:
@@ -3111,7 +3137,16 @@ class CerebroSpheroidV5(nn.Module):
                 fb_history, pos_offset=prompt_pos_offset + 1, is_causal=True
             )
             prev_thought = prev_thought_seq[:, -1, :]
-            causal_keys_list.append(tok_k_all[:, :, -1:, :])
+            step_k = tok_k_all[:, :, -1:, :]
+            if delib_keys_pre_rotated:
+                step_k = apply_rope(
+                    step_k,
+                    self.motor_decoder.rope_cos,
+                    self.motor_decoder.rope_sin,
+                    offset=L_prompt + 1 + t,
+                    theta=self.motor_decoder.rope_theta,
+                )
+            causal_keys_list.append(step_k)
             causal_values_list.append(tok_v_all[:, :, -1:, :])
             causal_mask_list.append(torch.ones((B, 1), dtype=torch.bool, device=dev))
 

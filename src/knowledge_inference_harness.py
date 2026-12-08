@@ -18,13 +18,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from src.kv_bank_store import MasterKVBankStore
 from src.sensory_memory_retriever import (
     RetrievedFact,
     RetrievedMemoryBatch,
     SensoryEncoderAdapter,
     SensoryMemoryRetriever,
+    _encode_text_ids,
 )
 from src.tools.unified_tool_dispatcher import UnifiedToolDispatcher
 
@@ -49,6 +51,7 @@ class KnowledgeInferenceResult:
     retrieved_facts: List[RetrievedFact] = field(default_factory=list)
     memory_text: str = ""
     turns: List[KnowledgeTurnTrace] = field(default_factory=list)
+    used_bank_ids: List[str] = field(default_factory=list)
 
 
 class KnowledgeInferenceHarness:
@@ -72,6 +75,8 @@ class KnowledgeInferenceHarness:
         top_k: int = 6,
         min_similarity: float = 0.35,
         max_memory_tokens: int = 192,
+        bank_store: Optional[MasterKVBankStore] = None,
+        default_bank_ids: Optional[Sequence[str]] = None,
     ):
         if backend not in ("torch", "jax"):
             raise ValueError(f"Unsupported backend: {backend!r}")
@@ -85,6 +90,8 @@ class KnowledgeInferenceHarness:
         self.top_k = int(top_k)
         self.min_similarity = float(min_similarity)
         self.max_memory_tokens = int(max_memory_tokens)
+        self.bank_store = bank_store
+        self.default_bank_ids: List[str] = [str(b) for b in (default_bank_ids or [])]
 
         self.dispatcher = dispatcher or UnifiedToolDispatcher(factual_engine=factual_engine)
         if retriever is not None:
@@ -158,6 +165,10 @@ class KnowledgeInferenceHarness:
         temperature: float = 0.2,
         repetition_penalty: float = 1.15,
         seed: int = 42,
+        memory_kv: Optional[Tuple[Any, Any]] = None,
+        memory_valid_mask: Optional[Any] = None,
+        memory_keys_pre_rotated: bool = False,
+        use_causal_prefill: bool = False,
     ) -> str:
         from src.corpus import encode_no_special
 
@@ -172,39 +183,71 @@ class KnowledgeInferenceHarness:
             p_tensor = torch.tensor([p_ids], dtype=torch.long, device=dev)
             m_tensor = (
                 torch.tensor([memory_token_ids], dtype=torch.long, device=dev)
-                if memory_token_ids
+                if (memory_kv is None and memory_token_ids)
                 else None
             )
+            gen_fn = (
+                self.torch_model.generate_causal_prefill
+                if (use_causal_prefill and hasattr(self.torch_model, "generate_causal_prefill"))
+                else self.torch_model.generate
+            )
             with torch.no_grad():
-                out_ids = self.torch_model.generate(
+                out_ids = gen_fn(
                     p_tensor,
                     max_new_tokens=max_new_tokens,
                     temperature=max(float(temperature), 1e-4),
                     repetition_penalty=repetition_penalty,
                     memory_ids=m_tensor,
+                    memory_kv=memory_kv,
+                    memory_valid_mask=memory_valid_mask,
+                    memory_keys_pre_rotated=memory_keys_pre_rotated,
                     pad_id=self.pad_id,
                 )
             gen_ids = out_ids[0].tolist()
         else:
             import jax
             import jax.numpy as jnp
-            from src.jax.v5_model import training_rollout
+            from src.jax.v5_model import generate_causal_prefill_jax, training_rollout
 
             p_arr = jnp.asarray([p_ids], dtype=jnp.int32)
-            m_arr = jnp.asarray([memory_token_ids], dtype=jnp.int32) if memory_token_ids else None
-            _, sampled = training_rollout(
-                params=self.jax_params,
-                prompts=p_arr,
-                target_len=max_new_tokens,
-                buffers=self.jax_buffers,
-                config=self.config,
-                pad_id=self.pad_id,
-                repetition_penalty=repetition_penalty,
-                temperature=float(temperature),
-                key=jax.random.PRNGKey(int(seed)),
-                return_tokens=True,
-                memory_ids=m_arr,
+            m_arr = (
+                jnp.asarray([memory_token_ids], dtype=jnp.int32)
+                if (memory_kv is None and memory_token_ids)
+                else None
             )
+            if use_causal_prefill:
+                sampled = generate_causal_prefill_jax(
+                    params=self.jax_params,
+                    prompt_ids=p_arr,
+                    buffers=self.jax_buffers,
+                    config=self.config,
+                    max_new_tokens=max_new_tokens,
+                    temperature=float(temperature),
+                    repetition_penalty=repetition_penalty,
+                    key=jax.random.PRNGKey(int(seed)),
+                    memory_ids=m_arr,
+                    memory_kv=memory_kv,
+                    memory_valid_mask=memory_valid_mask,
+                    memory_keys_pre_rotated=memory_keys_pre_rotated,
+                    pad_id=self.pad_id,
+                )
+            else:
+                _, sampled = training_rollout(
+                    params=self.jax_params,
+                    prompts=p_arr,
+                    target_len=max_new_tokens,
+                    buffers=self.jax_buffers,
+                    config=self.config,
+                    pad_id=self.pad_id,
+                    repetition_penalty=repetition_penalty,
+                    temperature=float(temperature),
+                    key=jax.random.PRNGKey(int(seed)),
+                    return_tokens=True,
+                    memory_ids=m_arr,
+                    memory_kv=memory_kv,
+                    memory_valid_mask=memory_valid_mask,
+                    memory_keys_pre_rotated=memory_keys_pre_rotated,
+                )
             gen_ids = [int(x) for x in sampled[0]]
 
         decoded = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
@@ -223,6 +266,53 @@ class KnowledgeInferenceHarness:
             return ans.strip()
         return clean_motor_response(raw_text).strip()
 
+    def _resolve_composed_banks(
+        self,
+        prompt: str,
+        bank_ids: Optional[Sequence[str]] = None,
+        auto_select_banks: bool = False,
+        bank_kinds: Optional[Sequence[str]] = ("skill", "domain_kb", "context"),
+        bank_top_k: int = 2,
+        bank_min_similarity: float = 0.25,
+        memory_buckets: Optional[Sequence[int]] = None,
+    ) -> Tuple[List[str], Optional[Tuple[Any, Any]], Optional[Any], bool]:
+        """Resolves and composes persistent KV banks once per request (`[system | skill | domain]`)."""
+        if self.bank_store is None:
+            return [], None, None, False
+
+        ordered_ids: List[str] = []
+        for bid in list(self.default_bank_ids) + list(bank_ids or []):
+            if bid and bid not in ordered_ids:
+                ordered_ids.append(bid)
+
+        if auto_select_banks and self.retriever is not None and str(prompt or "").strip():
+            q_ids = _encode_text_ids(self.tokenizer, str(prompt).strip())
+            if q_ids:
+                q_vec = self.retriever.encoder.encode_token_batches([q_ids], batch_size=1)[0]
+                ckpt_sig = self.retriever.encoder.checkpoint_signature()
+                matches = self.bank_store.search_banks(
+                    q_vec,
+                    top_k=bank_top_k,
+                    kinds=bank_kinds,
+                    checkpoint_id=ckpt_sig,
+                    min_similarity=bank_min_similarity,
+                )
+                for rec in matches:
+                    if rec.bank_id not in ordered_ids:
+                        ordered_ids.append(rec.bank_id)
+
+        if not ordered_ids:
+            return [], None, None, False
+
+        dev = next(self.torch_model.parameters()).device if (self.backend == "torch" and self.torch_model is not None) else None
+        mem_kv, mem_mask, pre_rot = self.bank_store.compose_banks(
+            ordered_ids,
+            backend=self.backend,
+            memory_buckets=memory_buckets,
+            device=dev,
+        )
+        return ordered_ids, mem_kv, mem_mask, pre_rot
+
     def answer(
         self,
         prompt: str,
@@ -236,13 +326,38 @@ class KnowledgeInferenceHarness:
         min_similarity: Optional[float] = None,
         max_memory_tokens: Optional[int] = None,
         seed: int = 42,
+        bank_ids: Optional[Sequence[str]] = None,
+        auto_select_banks: bool = False,
+        bank_kinds: Optional[Sequence[str]] = ("skill", "domain_kb", "context"),
+        bank_top_k: int = 2,
+        bank_min_similarity: float = 0.25,
+        memory_buckets: Optional[Sequence[int]] = None,
+        use_causal_prefill: bool = False,
     ) -> KnowledgeInferenceResult:
         """
         Executes unified tri-pillar inference:
-          - Retrieves top-k sensory facts (when enabled) and injects into `sensory_kv`.
+          - Loads and composes persistent KV banks (`[system_kv | skill_kv | domain_kv]`)
+            when `bank_store` is configured, or retrieves top-k sensory facts into `memory_ids`.
           - Decodes response; if `<tool_call>` is emitted and `enable_tool_loop=True`,
-            runs `UnifiedToolDispatcher` and feeds `<tool_response>` back into context.
+            runs `UnifiedToolDispatcher` and feeds `<tool_response>` back into context,
+            reusing the composed `memory_kv` prefix across all turns with zero re-encoding.
         """
+        used_bank_ids: List[str] = []
+        composed_kv: Optional[Tuple[Any, Any]] = None
+        composed_mask: Optional[Any] = None
+        composed_pre_rot = False
+
+        if enable_sensory_kv and self.bank_store is not None:
+            used_bank_ids, composed_kv, composed_mask, composed_pre_rot = self._resolve_composed_banks(
+                prompt=prompt,
+                bank_ids=bank_ids,
+                auto_select_banks=auto_select_banks,
+                bank_kinds=bank_kinds,
+                bank_top_k=bank_top_k,
+                bank_min_similarity=bank_min_similarity,
+                memory_buckets=memory_buckets,
+            )
+
         mem_batch = (
             self.retriever.retrieve(
                 prompt,
@@ -250,7 +365,7 @@ class KnowledgeInferenceHarness:
                 min_similarity=min_similarity if min_similarity is not None else self.min_similarity,
                 max_memory_tokens=max_memory_tokens if max_memory_tokens is not None else self.max_memory_tokens,
             )
-            if (enable_sensory_kv and self.retriever.num_indexed > 0)
+            if (enable_sensory_kv and composed_kv is None and self.retriever.num_indexed > 0)
             else RetrievedMemoryBatch(query=prompt)
         )
 
@@ -268,6 +383,10 @@ class KnowledgeInferenceHarness:
                 temperature=temperature,
                 repetition_penalty=repetition_penalty,
                 seed=seed + turn_idx,
+                memory_kv=composed_kv,
+                memory_valid_mask=composed_mask,
+                memory_keys_pre_rotated=composed_pre_rot,
+                use_causal_prefill=use_causal_prefill,
             )
             last_raw = raw_out
             m_tc = _TOOL_CALL_RE.search(raw_out)
@@ -301,4 +420,5 @@ class KnowledgeInferenceHarness:
             retrieved_facts=mem_batch.facts,
             memory_text=mem_batch.memory_text,
             turns=turns,
+            used_bank_ids=used_bank_ids,
         )
