@@ -1082,3 +1082,47 @@ def test_anchor_loss_weighting_mixed_batch_analytical_parity():
         assert abs(actual_loss - explicit_w_loss) < 1e-5
 
 
+def test_shell_outer_core_coupling_matches_emit_step_and_grads():
+    """Verifies shell-outer per-token core coupling matches step-by-step emit_step in loss and gradients."""
+    for use_sparse in (True, False):
+        cfg = ModelConfigV5(**PRESETS_V5["v5_test"])
+        cfg.use_sync_inward_cascade = True
+        cfg.use_sensory_core_coupling = True
+        cfg.use_parallel_plan_scan = True
+        cfg.use_sparse_mot = use_sparse
+        cfg.top_k_tracts = 4
+        cfg.use_adaptive_thinking = False
+        cfg.use_energy_regularization = False
+        cfg.router_loss_weight = 0.0
+        cfg.num_mtp_heads = 1
+
+        params, buffers = init_params_v5(jax.random.PRNGKey(91 + int(use_sparse)), cfg)
+        prompts = jnp.array([[2, 4, 6, 8], [3, 5, 7, 9]], dtype=jnp.int32)
+        targets = jnp.array([[10, 12, 14, 16, 18, 20], [11, 13, 15, 17, 19, 21]], dtype=jnp.int32)
+
+        def _loss_shell_outer(p, remat_flag):
+            return training_rollout(
+                p, prompts, target_len=6, buffers=buffers, config=cfg,
+                targets=targets, sampling_p=1.0, pure_teacher_forcing=True,
+                deliberation_mode="teacher_forcing", remat=remat_flag,
+            )
+
+        def _loss_emit_ref(p):
+            return training_rollout(
+                p, prompts, target_len=6, buffers=buffers, config=cfg,
+                targets=targets, sampling_p=1.0, pure_teacher_forcing=False,
+                deliberation_mode="scheduled", remat=False,
+            )
+
+        loss_ref, grads_ref = jax.value_and_grad(_loss_emit_ref)(params)
+        for remat_flag in (False, True):
+            loss_so, grads_so = jax.value_and_grad(lambda p: _loss_shell_outer(p, remat_flag))(params)
+            assert abs(float(loss_so) - float(loss_ref)) < 1e-4, (
+                f"Shell-outer loss mismatch (sparse={use_sparse}, remat={remat_flag}): {loss_so} vs {loss_ref}"
+            )
+            for k in ("core.intra_swiglu.w_gate", "core.sync_inward_phi.w_gate", "core.shortcut_weight", "motor.shell_proj.weight"):
+                g_diff = float(jnp.max(jnp.abs(grads_so[k] - grads_ref[k])))
+                assert g_diff < 2e-4, f"Shell-outer grad mismatch on {k} (sparse={use_sparse}, remat={remat_flag}): {g_diff}"
+
+
+

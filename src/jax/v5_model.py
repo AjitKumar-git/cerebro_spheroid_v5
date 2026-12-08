@@ -2256,73 +2256,275 @@ def training_rollout(
             else:
                 probe_seq = None
 
-            def _couple_step(tf_c, pr_c):
-                # tf_c: [B, tc, D] sharded ("fsdp", None, None)
-                tc = tf_c.shape[1]
-                coupled_4d = state[:, None, :, :] + (0.1 * tf_c[:, :, None, :] * rad_prof[None, :, :, :])
-                coupled = constrain_sharding(
-                    coupled_4d.reshape(B * tc, num_shells, surface_dim),
-                    ("fsdp", None, None),
-                    mesh,
+            use_shell_outer = (
+                use_sync_inward_cfg
+                and ("core.sync_inward_alpha" in params)
+                and (num_shells >= 2)
+                and (
+                    (not use_remat)
+                    or ((num_shells * local_b * T * surface_dim * (2 if target_dtype in (jnp.bfloat16, jnp.float16) else 4)) <= (1536 * 1024 * 1024))
                 )
-                if use_delib_probe_cpl and pr_c is not None:
-                    pr_flat_c = constrain_sharding(pr_c.reshape(B * tc, surface_dim), ("fsdp", None), mesh)
-                    if use_dual_ground:
-                        c_core = coupled[:, :1, :] + beta_core_val * ev_scale_val * pr_flat_c[:, None, :]
-                        c_mantle = coupled[:, -1:, :] + ev_scale_val * pr_flat_c[:, None, :]
-                        coupled = (
-                            jnp.concatenate([c_core, coupled[:, 1:-1, :], c_mantle], axis=1)
-                            if num_shells > 2
-                            else jnp.concatenate([c_core, c_mantle], axis=1)
+            )
+
+            if use_shell_outer:
+                # Shell-outer per-token core coupling (Transformer layer-major execution):
+                # Processes up to 4096..16384 local tokens per block through Shell K-1 -> 0 so each
+                # shell's weights load from HBM once per block at full MXU saturation, with per-shell
+                # jax.checkpoint (zero nested remat) and linear shortcut-tract / shell-tap folding
+                # (zero [K, B, T, D] st_out copy and 1 shell_tap matmul instead of K).
+                K_so = num_shells
+                src_idx_so, dst_idx_so = buffers
+                alphas_so = jax.nn.sigmoid(params["core.sync_inward_alpha"]).astype(target_dtype)
+                betas_so = jax.nn.sigmoid(params["core.sync_inward_beta"]).astype(target_dtype)
+                s_mix_so = jnp.clip(params.get("core.shortcut_mix_scale", jnp.array(0.05, dtype=jnp.float32)), 0.005, 1.0).astype(target_dtype)
+                use_swiglu_so = bool(getattr(config, "use_swiglu", True))
+                sync_norm_w_so = params["core.sync_inward_norm.weight"]
+                phi_g_so = params["core.sync_inward_phi.w_gate"]
+                phi_v_so = params["core.sync_inward_phi.w_val"]
+                phi_d_so = params["core.sync_inward_phi.w_down"]
+                intra_n_so = params["core.intra_norms.weight"]
+                intra_g_so = params["core.intra_swiglu.w_gate"]
+                intra_v_so = params["core.intra_swiglu.w_val"]
+                intra_d_so = params["core.intra_swiglu.w_down"]
+                gains_so = params["core.shell_gains"].astype(target_dtype)
+                rad_norm_w_so = params["core.radial_norm.weight"]
+
+                cond_so = jax.nn.sigmoid(params["core.shortcut_gate"]).astype(target_dtype)
+                if config is not None and getattr(config, "use_sparse_mot", False):
+                    k_tr_so = min(int(getattr(config, "top_k_tracts", 8)), cond_so.shape[0])
+                    if k_tr_so < cond_so.shape[0]:
+                        tr_cond_so, tr_idx_so = lax.top_k(cond_so, k_tr_so)
+                        tr_src_so = src_idx_so[tr_idx_so]
+                        tr_dst_so = dst_idx_so[tr_idx_so]
+                        tr_w_so = params["core.shortcut_weight"][tr_idx_so]
+                    else:
+                        tr_cond_so, tr_src_so, tr_dst_so, tr_w_so = cond_so, src_idx_so, dst_idx_so, params["core.shortcut_weight"]
+                else:
+                    tr_cond_so, tr_src_so, tr_dst_so, tr_w_so = cond_so, src_idx_so, dst_idx_so, params["core.shortcut_weight"]
+
+                inner_end_so = max(2, K_so // 2)
+                raw_score_so = params.get("motor.shell_score")
+                if raw_score_so is not None and raw_score_so.shape[0] >= inner_end_so:
+                    inner_w_so = jax.nn.softmax(raw_score_so[1:inner_end_so].astype(jnp.float32), axis=0)
+                else:
+                    inner_w_so = jnp.full((inner_end_so - 1,), 1.0 / float(inner_end_so - 1), dtype=jnp.float32)
+                sf_shell_w_so = jnp.zeros((K_so,), dtype=jnp.float32).at[1:inner_end_so].set(inner_w_so)
+                sp_shell_w_so = shell_weights.astype(jnp.float32) if use_shell_tap else jnp.zeros((K_so,), dtype=jnp.float32)
+                c0_shell_w_so = jnp.zeros((K_so,), dtype=jnp.float32).at[0].set(1.0)
+                tr_scale_so = (s_mix_so * tr_cond_so).astype(target_dtype)
+                tr_w_c0_so = c0_shell_w_so[tr_dst_so]
+                tr_w_sf_so = sf_shell_w_so[tr_dst_so]
+                tr_w_sp_so = sp_shell_w_so[tr_dst_so]
+
+                state_rev_so = jnp.swapaxes(state[:, :-1, :], 0, 1)[::-1]  # [K-1, B, D]
+                rad_rev_so = rad_prof[0, :-1, 0][::-1]  # [K-1]
+                k_indices_so = jnp.arange(K_so - 2, -1, -1, dtype=jnp.int32)
+
+                def _run_shell_outer_block(tf_b, pr_b):
+                    def _top_shell_step(tf_in, pr_in):
+                        s_top = state[:, None, K_so - 1, :] + (0.1 * rad_prof[0, K_so - 1, 0]) * tf_in
+                        if use_delib_probe_cpl and pr_in is not None:
+                            m_scale = ev_scale_val if use_dual_ground else 0.1
+                            s_top = s_top + m_scale * pr_in
+                        s_top = constrain_sharding(s_top, ("fsdp", None, None), mesh)
+                        s_top_f32 = s_top.astype(jnp.float32)
+                        v_top = jnp.mean(jnp.square(s_top_f32), axis=-1, keepdims=True)
+                        h_top = (s_top_f32 * jax.lax.rsqrt(v_top + 1e-6) * intra_n_so[K_so - 1][None, None, :].astype(jnp.float32)).astype(target_dtype)
+                        g_top = jax.nn.silu(jnp.matmul(h_top, intra_g_so[K_so - 1]))
+                        if use_swiglu_so:
+                            val_top = jnp.matmul(h_top, intra_v_so[K_so - 1])
+                            down_top = jnp.matmul(g_top * val_top, intra_d_so[K_so - 1])
+                        else:
+                            down_top = jnp.matmul(g_top, intra_d_so[K_so - 1])
+                        return constrain_sharding(s_top + down_top * gains_so[K_so - 1], ("fsdp", None, None), mesh)
+
+                    top_fn = jax.checkpoint(_top_shell_step) if use_remat else _top_shell_step
+                    s_top_out = top_fn(tf_b, pr_b)
+
+                    def _shell_outer_step(x_kp1, xs):
+                        k_idx, st_k, rad_k = xs
+                        x_kp1 = constrain_sharding(x_kp1, ("fsdp", None, None), mesh)
+                        s_k_in = st_k[:, None, :] + (0.1 * rad_k) * tf_b
+                        if use_delib_probe_cpl and pr_b is not None and use_dual_ground:
+                            c_scale = jnp.where(k_idx == 0, beta_core_val * ev_scale_val, 0.0).astype(target_dtype)
+                            s_k_in = s_k_in + c_scale * pr_b
+                        s_k_in = constrain_sharding(s_k_in, ("fsdp", None, None), mesh)
+
+                        normed_kp1 = rms_norm(x_kp1, sync_norm_w_so)
+                        phi_g = jax.nn.silu(jnp.matmul(normed_kp1, phi_g_so[k_idx]))
+                        phi_v = jnp.matmul(normed_kp1, phi_v_so[k_idx])
+                        phi_k = jnp.matmul(phi_g * phi_v, phi_d_so[k_idx])
+                        a_k = alphas_so[k_idx]
+                        b_k = betas_so[k_idx]
+                        msg_k = a_k * (b_k * x_kp1 + (1.0 - b_k) * phi_k)
+                        s_k = s_k_in + msg_k
+
+                        s_f32 = s_k.astype(jnp.float32)
+                        v_k = jnp.mean(jnp.square(s_f32), axis=-1, keepdims=True)
+                        h_k = (s_f32 * jax.lax.rsqrt(v_k + 1e-6) * intra_n_so[k_idx][None, None, :].astype(jnp.float32)).astype(target_dtype)
+                        g_k = jax.nn.silu(jnp.matmul(h_k, intra_g_so[k_idx]))
+                        if use_swiglu_so:
+                            val_k = jnp.matmul(h_k, intra_v_so[k_idx])
+                            down_k = jnp.matmul(g_k * val_k, intra_d_so[k_idx])
+                        else:
+                            down_k = jnp.matmul(g_k, intra_d_so[k_idx])
+                        s_k_out = constrain_sharding(s_k + down_k * gains_so[k_idx], ("fsdp", None, None), mesh)
+                        return s_k_out, s_k_out
+
+                    shell_body = jax.checkpoint(_shell_outer_step) if use_remat else _shell_outer_step
+                    _, updated_rev = lax.scan(shell_body, s_top_out, (k_indices_so, state_rev_so, rad_rev_so))
+                    work_k = jnp.concatenate([updated_rev[::-1], s_top_out[None, :, :, :]], axis=0)  # [K, B, tb, D]
+
+                    def _tracts_and_readout(wk):
+                        wk_f32 = wk.astype(jnp.float32)
+                        c0_base = wk_f32[0]
+                        sf_base = jnp.einsum("k,kbtd->btd", sf_shell_w_so, wk_f32)
+                        sp_base = (
+                            jnp.einsum("k,kbtd->btd", sp_shell_w_so, wk_f32)
+                            if use_shell_tap
+                            else jnp.zeros_like(c0_base)
+                        )
+
+                        def _tract_accum(acc, xs):
+                            c0_a, sf_a, sp_a = acc
+                            src_m, w_m, sc_m, wc0, wsf, wsp = xs
+                            s_act = rms_norm(wk[src_m], rad_norm_w_so)
+                            flux_m = (jnp.matmul(s_act, w_m) * sc_m).astype(jnp.float32)
+                            c0_a = c0_a + wc0 * flux_m
+                            sf_a = sf_a + wsf * flux_m
+                            if use_shell_tap:
+                                sp_a = sp_a + wsp * flux_m
+                            return (c0_a, sf_a, sp_a), None
+
+                        (c0_f32, sf_f32, sp_pre_f32), _ = lax.scan(
+                            _tract_accum,
+                            (c0_base, sf_base, sp_base),
+                            (tr_src_so, tr_w_so, tr_scale_so, tr_w_c0_so, tr_w_sf_so, tr_w_sp_so),
+                        )
+
+                        c0_dt = c0_f32.astype(target_dtype)
+                        c0_out = transform_spectral_core_jax(c0_dt, params, config) if use_cent_readout else c0_dt
+                        sf_out = sf_f32.astype(target_dtype)
+                        sp_out = (
+                            jnp.matmul(sp_pre_f32.astype(target_dtype), w_shell_scaled)
+                            if use_shell_tap
+                            else jnp.zeros_like(c0_dt)
+                        )
+                        return (
+                            constrain_sharding(c0_out, ("fsdp", None, None), mesh),
+                            constrain_sharding(sf_out, ("fsdp", None, None), mesh),
+                            constrain_sharding(sp_out, ("fsdp", None, None), mesh),
+                        )
+
+                    readout_fn = jax.checkpoint(_tracts_and_readout) if use_remat else _tracts_and_readout
+                    return readout_fn(work_k)
+
+                shell_outer_max_bt = 4096 if num_shells >= 32 else (8192 if num_shells >= 16 else 16384)
+                max_t_blk = max(1, shell_outer_max_bt // local_b)
+                if T <= max_t_blk:
+                    t_blk = T
+                else:
+                    t_blk = next(
+                        (c for c in (2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1) if c <= max_t_blk and T % c == 0),
+                        1,
+                    )
+
+                if t_blk == T:
+                    eff_core_all, surface_all, shell_pool_all = _run_shell_outer_block(tf_seq_dt, probe_seq)
+                else:
+                    n_blk = T // t_blk
+                    tf_blocks = jnp.swapaxes(tf_seq_dt.reshape(B, n_blk, t_blk, surface_dim), 0, 1)
+                    if probe_seq is not None:
+                        pr_blocks = jnp.swapaxes(probe_seq.reshape(B, n_blk, t_blk, surface_dim), 0, 1)
+                        _, (ec_chunks, sf_chunks, sp_chunks) = lax.scan(
+                            lambda _, inp: (None, _run_shell_outer_block(inp[0], inp[1])),
+                            None,
+                            (tf_blocks, pr_blocks),
                         )
                     else:
-                        c_mantle = coupled[:, -1:, :] + 0.1 * pr_flat_c[:, None, :]
-                        coupled = jnp.concatenate([coupled[:, :-1, :], c_mantle], axis=1)
-                # Outer _couple_step is already checkpointed via couple_fn when use_remat=True;
-                # pass use_remat=False here to avoid nested double-rematerialization during backprop.
-                st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh, use_remat=False)
-                c0 = transform_spectral_core_jax(st_out[:, 0, :], params, config) if use_cent_readout else st_out[:, 0, :]
-                sf = _extract_surface_readout_jax(
-                    st_out, config=config, encephalization_alpha=encephalization_alpha, shell_score=params.get("motor.shell_score")
-                )
-                if use_shell_tap:
-                    sp = jnp.sum(shell_weights[None, :, None] * jnp.matmul(st_out, w_shell_scaled), axis=1)
-                else:
-                    sp = jnp.zeros((st_out.shape[0], surface_dim), dtype=target_dtype)
-                return (
-                    constrain_sharding(c0.reshape(B, tc, surface_dim), ("fsdp", None, None), mesh),
-                    constrain_sharding(sf.reshape(B, tc, surface_dim), ("fsdp", None, None), mesh),
-                    constrain_sharding(sp.reshape(B, tc, surface_dim), ("fsdp", None, None), mesh),
-                )
-
-            couple_fn = jax.checkpoint(_couple_step) if use_remat else _couple_step
-            if t_chunk == T:
-                eff_core_all, surface_all, shell_pool_all = couple_fn(tf_seq_dt, probe_seq)
+                        _, (ec_chunks, sf_chunks, sp_chunks) = lax.scan(
+                            lambda _, tf_b: (None, _run_shell_outer_block(tf_b, None)),
+                            None,
+                            tf_blocks,
+                        )
+                    eff_core_all = constrain_sharding(
+                        jnp.swapaxes(ec_chunks, 0, 1).reshape(B, T, surface_dim), ("fsdp", None, None), mesh
+                    )
+                    surface_all = constrain_sharding(
+                        jnp.swapaxes(sf_chunks, 0, 1).reshape(B, T, surface_dim), ("fsdp", None, None), mesh
+                    )
+                    shell_pool_all = constrain_sharding(
+                        jnp.swapaxes(sp_chunks, 0, 1).reshape(B, T, surface_dim), ("fsdp", None, None), mesh
+                    )
             else:
-                n_c = T // t_chunk
-                tf_chunks = jnp.swapaxes(tf_seq_dt.reshape(B, n_c, t_chunk, surface_dim), 0, 1)  # [n_c, B, t_chunk, D]
-                if probe_seq is not None:
-                    pr_chunks = jnp.swapaxes(probe_seq.reshape(B, n_c, t_chunk, surface_dim), 0, 1)
-                    _, (ec_chunks, sf_chunks, sp_chunks) = lax.scan(
-                        lambda _, inp: (None, couple_fn(inp[0], inp[1])),
-                        None,
-                        (tf_chunks, pr_chunks),
+                def _couple_step(tf_c, pr_c):
+                    # tf_c: [B, tc, D] sharded ("fsdp", None, None)
+                    tc = tf_c.shape[1]
+                    coupled_4d = state[:, None, :, :] + (0.1 * tf_c[:, :, None, :] * rad_prof[None, :, :, :])
+                    coupled = constrain_sharding(
+                        coupled_4d.reshape(B * tc, num_shells, surface_dim),
+                        ("fsdp", None, None),
+                        mesh,
                     )
+                    if use_delib_probe_cpl and pr_c is not None:
+                        pr_flat_c = constrain_sharding(pr_c.reshape(B * tc, surface_dim), ("fsdp", None), mesh)
+                        if use_dual_ground:
+                            c_core = coupled[:, :1, :] + beta_core_val * ev_scale_val * pr_flat_c[:, None, :]
+                            c_mantle = coupled[:, -1:, :] + ev_scale_val * pr_flat_c[:, None, :]
+                            coupled = (
+                                jnp.concatenate([c_core, coupled[:, 1:-1, :], c_mantle], axis=1)
+                                if num_shells > 2
+                                else jnp.concatenate([c_core, c_mantle], axis=1)
+                            )
+                        else:
+                            c_mantle = coupled[:, -1:, :] + 0.1 * pr_flat_c[:, None, :]
+                            coupled = jnp.concatenate([coupled[:, :-1, :], c_mantle], axis=1)
+                    # Outer _couple_step is already checkpointed via couple_fn when use_remat=True;
+                    # pass use_remat=False here to avoid nested double-rematerialization during backprop.
+                    st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh, use_remat=False)
+                    c0 = transform_spectral_core_jax(st_out[:, 0, :], params, config) if use_cent_readout else st_out[:, 0, :]
+                    sf = _extract_surface_readout_jax(
+                        st_out, config=config, encephalization_alpha=encephalization_alpha, shell_score=params.get("motor.shell_score")
+                    )
+                    if use_shell_tap:
+                        sp_pre = jnp.sum(shell_weights[None, :, None] * st_out, axis=1)
+                        sp = jnp.matmul(sp_pre, w_shell_scaled)
+                    else:
+                        sp = jnp.zeros((st_out.shape[0], surface_dim), dtype=target_dtype)
+                    return (
+                        constrain_sharding(c0.reshape(B, tc, surface_dim), ("fsdp", None, None), mesh),
+                        constrain_sharding(sf.reshape(B, tc, surface_dim), ("fsdp", None, None), mesh),
+                        constrain_sharding(sp.reshape(B, tc, surface_dim), ("fsdp", None, None), mesh),
+                    )
+
+                couple_fn = jax.checkpoint(_couple_step) if use_remat else _couple_step
+                if t_chunk == T:
+                    eff_core_all, surface_all, shell_pool_all = couple_fn(tf_seq_dt, probe_seq)
                 else:
-                    _, (ec_chunks, sf_chunks, sp_chunks) = lax.scan(
-                        lambda _, tf_c: (None, couple_fn(tf_c, None)),
-                        None,
-                        tf_chunks,
+                    n_c = T // t_chunk
+                    tf_chunks = jnp.swapaxes(tf_seq_dt.reshape(B, n_c, t_chunk, surface_dim), 0, 1)  # [n_c, B, t_chunk, D]
+                    if probe_seq is not None:
+                        pr_chunks = jnp.swapaxes(probe_seq.reshape(B, n_c, t_chunk, surface_dim), 0, 1)
+                        _, (ec_chunks, sf_chunks, sp_chunks) = lax.scan(
+                            lambda _, inp: (None, couple_fn(inp[0], inp[1])),
+                            None,
+                            (tf_chunks, pr_chunks),
+                        )
+                    else:
+                        _, (ec_chunks, sf_chunks, sp_chunks) = lax.scan(
+                            lambda _, tf_c: (None, couple_fn(tf_c, None)),
+                            None,
+                            tf_chunks,
+                        )
+                    eff_core_all = constrain_sharding(
+                        jnp.swapaxes(ec_chunks, 0, 1).reshape(B, T, surface_dim), ("fsdp", None, None), mesh
                     )
-                eff_core_all = constrain_sharding(
-                    jnp.swapaxes(ec_chunks, 0, 1).reshape(B, T, surface_dim), ("fsdp", None, None), mesh
-                )
-                surface_all = constrain_sharding(
-                    jnp.swapaxes(sf_chunks, 0, 1).reshape(B, T, surface_dim), ("fsdp", None, None), mesh
-                )
-                shell_pool_all = constrain_sharding(
-                    jnp.swapaxes(sp_chunks, 0, 1).reshape(B, T, surface_dim), ("fsdp", None, None), mesh
-                )
+                    surface_all = constrain_sharding(
+                        jnp.swapaxes(sf_chunks, 0, 1).reshape(B, T, surface_dim), ("fsdp", None, None), mesh
+                    )
+                    shell_pool_all = constrain_sharding(
+                        jnp.swapaxes(sp_chunks, 0, 1).reshape(B, T, surface_dim), ("fsdp", None, None), mesh
+                    )
 
             init_core = eff_core_all[:, 0, :]
             eff_core = init_core

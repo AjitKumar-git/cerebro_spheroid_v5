@@ -509,6 +509,82 @@ class TestGRPOAuditFixes(unittest.TestCase):
             v5_src,
         )
 
+        # 3. Shell-outer per-token core coupling fast path & linear shell_tap folding
+        self.assertIn("def _run_shell_outer_block(", v5_src)
+        self.assertIn("def _shell_outer_step(", v5_src)
+        self.assertIn("shell_body = jax.checkpoint(_shell_outer_step) if use_remat else _shell_outer_step", v5_src)
+        self.assertIn("def _tracts_and_readout(", v5_src)
+        self.assertIn("def _tract_accum(", v5_src)
+        self.assertIn("sp_pre = jnp.sum(shell_weights[None, :, None] * st_out, axis=1)", v5_src)
+
+        # 4. Exact numerical parity proof: linear shortcut-tract folding + single shell_tap matmul
+        #    must equal dense st_out = work.at[dst].add(flux) followed by K-matmul shell_tap.
+        import math as _m
+        import random as _r
+
+        rng = _r.Random(1337)
+        K, D, M_tr = 6, 8, 4
+        work = [[rng.gauss(0.0, 1.0) for _ in range(D)] for _ in range(K)]
+        rad_w = [0.8 + 0.4 * rng.random() for _ in range(D)]
+        w_shell = [[rng.gauss(0.0, 0.5) for _ in range(D)] for _ in range(D)]
+        shell_w = [rng.random() + 0.1 for _ in range(K)]
+        sw_sum = sum(shell_w)
+        shell_w = [x / sw_sum for x in shell_w]
+        sf_w = [0.0] * K
+        inner_end = max(2, K // 2)
+        for k in range(1, inner_end):
+            sf_w[k] = 1.0 / (inner_end - 1)
+
+        tr_src = [5, 3, 2, 4]
+        tr_dst = [0, 1, 0, 2]
+        tr_scale = [0.03, 0.04, 0.02, 0.05]
+        tr_w = [[[rng.gauss(0.0, 0.4) for _ in range(D)] for _ in range(D)] for _ in range(M_tr)]
+
+        def _rms(v):
+            ms = sum(x * x for x in v) / D
+            inv = 1.0 / _m.sqrt(ms + 1e-6)
+            return [v[j] * inv * rad_w[j] for j in range(D)]
+
+        def _mv(v, mat):
+            return [sum(v[i] * mat[i][j] for i in range(D)) for j in range(D)]
+
+        # Reference dense path: build full h_rad, scatter into full st_out, K matmuls for shell_tap
+        h_rad_ref = [_rms(work[k]) for k in range(K)]
+        st_out_ref = [list(work[k]) for k in range(K)]
+        for m in range(M_tr):
+            flux_m = [x * tr_scale[m] for x in _mv(h_rad_ref[tr_src[m]], tr_w[m])]
+            for j in range(D):
+                st_out_ref[tr_dst[m]][j] += flux_m[j]
+        c0_ref = st_out_ref[0]
+        sf_ref = [sum(sf_w[k] * st_out_ref[k][j] for k in range(K)) for j in range(D)]
+        sp_ref = [
+            sum(shell_w[k] * _mv(st_out_ref[k], w_shell)[j] for k in range(K))
+            for j in range(D)
+        ]
+
+        # Shell-outer linear-folded path: no st_out copy, rms_norm only on tr_src, 1 matmul for shell_tap
+        c0_fast = list(work[0])
+        sf_fast = [sum(sf_w[k] * work[k][j] for k in range(K)) for j in range(D)]
+        sp_pre_fast = [sum(shell_w[k] * work[k][j] for k in range(K)) for j in range(D)]
+        for m in range(M_tr):
+            s_act = _rms(work[tr_src[m]])
+            flux_m = [x * tr_scale[m] for x in _mv(s_act, tr_w[m])]
+            wc0 = 1.0 if tr_dst[m] == 0 else 0.0
+            wsf = sf_w[tr_dst[m]]
+            wsp = shell_w[tr_dst[m]]
+            for j in range(D):
+                c0_fast[j] += wc0 * flux_m[j]
+                sf_fast[j] += wsf * flux_m[j]
+                sp_pre_fast[j] += wsp * flux_m[j]
+        sp_fast = _mv(sp_pre_fast, w_shell)
+
+        for a, b in zip(c0_ref, c0_fast):
+            self.assertAlmostEqual(a, b, places=12)
+        for a, b in zip(sf_ref, sf_fast):
+            self.assertAlmostEqual(a, b, places=12)
+        for a, b in zip(sp_ref, sp_fast):
+            self.assertAlmostEqual(a, b, places=12)
+
     def test_spheroid_compact_and_exact_optimizer_memory_modes(self):
         """Verify Option 2 ('compact' default) and Option 1 ('exact' backup) optimizer memory shrinkage."""
         import struct
