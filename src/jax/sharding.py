@@ -326,6 +326,63 @@ def shard_buffers(buffers: Tuple[Any, ...], mesh: Any) -> Tuple[Any, ...]:
     return tuple(jax.device_put(b, replicated) for b in buffers)
 
 
+def init_sharded_opt_state(
+    init_opt_fn: Any,
+    sharded_params: Dict[str, Any],
+    mesh: Any,
+) -> Dict[str, Any]:
+    """
+    Initializes optimizer state directly in its 2D FSDP x MP sharded layout on `mesh`
+    via `jax.eval_shape` + `jax.jit(..., out_shardings=...)` so TPU 0 never allocates
+    an unsharded full-model copy of float32 master weights and moments.
+    """
+    if not HAS_JAX or mesh is None:
+        return init_opt_fn(sharded_params)
+    param_shardings = build_param_sharding_tree(sharded_params, mesh)
+    opt_shapes = jax.eval_shape(init_opt_fn, sharded_params)
+    opt_shardings = build_opt_state_sharding_tree(opt_shapes, mesh)
+    return jax.jit(
+        init_opt_fn,
+        in_shardings=(param_shardings,),
+        out_shardings=opt_shardings,
+    )(sharded_params)
+
+
+def init_sharded_params_and_opt_state(
+    init_params_fn: Any,
+    init_opt_fn: Any,
+    key: Any,
+    mesh: Any,
+    target_dtype: Optional[Any] = None,
+) -> Tuple[Dict[str, Any], Tuple[Any, ...], Dict[str, Any]]:
+    """
+    Initializes `(params, buffers, opt_state)` directly sharded across `mesh` without
+    ever materializing unsharded parameters or float32 optimizer states on device 0.
+    """
+    def _init_both(rng_key):
+        p, bufs = init_params_fn(rng_key)
+        if target_dtype is not None and target_dtype != jnp.float32:
+            p = {
+                pk: pv.astype(target_dtype) if jnp.issubdtype(pv.dtype, jnp.floating) else pv
+                for pk, pv in p.items()
+            }
+        opt = init_opt_fn(p)
+        return p, bufs, opt
+
+    if not HAS_JAX or mesh is None:
+        return _init_both(key)
+
+    p_shapes, b_shapes, o_shapes = jax.eval_shape(_init_both, key)
+    p_shardings = build_param_sharding_tree(p_shapes, mesh)
+    replicated = NamedSharding(mesh, PartitionSpec())
+    b_shardings = jax.tree_util.tree_map(lambda _: replicated, b_shapes)
+    o_shardings = build_opt_state_sharding_tree(o_shapes, mesh)
+    return jax.jit(
+        _init_both,
+        out_shardings=(p_shardings, b_shardings, o_shardings),
+    )(key)
+
+
 def get_batch_sharding(mesh: Optional[Any], ndim: int = 2) -> Optional[Any]:
     """Returns NamedSharding sharding leading batch dim 0 across 'fsdp' (or replicated if fsdp==1)."""
     if mesh is None:

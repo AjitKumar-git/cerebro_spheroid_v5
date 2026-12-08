@@ -130,6 +130,7 @@ from src.jax.sharding import (
     get_mesh_axis_sizes,
     shard_params,
     shard_opt_state,
+    init_sharded_opt_state,
     unshard_to_host,
     estimate_sharded_memory_summary,
     should_auto_use_spmd,
@@ -1297,6 +1298,18 @@ def main(args=None):
             if (not _pre_use_spmd or _pre_multi_mode == "fsdp")
             else (int(args.mp_size) if int(getattr(args, "mp_size", 0)) > 0 else (_pre_auto_mp if _pre_multi_mode == "auto" else 1))
         )
+        # Offload unsharded outer `params` from TPU 0 to host CPU while the autotuner probes
+        # HBM (saves 1.6-3.2 GB on TPU 0 for 800M+ models); params will be sharded directly
+        # from host CPU onto `spmd_mesh` right after autotuning.
+        if _pre_use_spmd:
+            try:
+                _cpu_devs = jax.devices("cpu")
+                if _cpu_devs:
+                    params = jax.device_put(params, _cpu_devs[0])
+                    import gc as _gc_pre
+                    _gc_pre.collect()
+            except Exception:
+                pass
         best_cfg = run_auto_tuner(
             preset=args.preset,
             seq_len=args.seq_len,
@@ -1566,11 +1579,23 @@ def main(args=None):
     eff_scmer_pairs = args.scmer_pair_samples
 
     if args.optimizer in ("spheroid", "scmer"):
-        if start_step > 0 and "discovered_ckpt" in locals() and discovered_ckpt and os.path.exists(discovered_ckpt):
-            from src.jax.checkpoint import restore_spheroid_opt_state
-            opt_state = restore_spheroid_opt_state(discovered_ckpt, params)
-        else:
-            opt_state = init_spheroid_opt_state(params)
+        _is_resuming_opt = (
+            start_step > 0
+            and "discovered_ckpt" in locals()
+            and discovered_ckpt
+            and os.path.exists(discovered_ckpt)
+        )
+        if not use_multi_tpu_spmd:
+            if devices:
+                try:
+                    params = jax.device_put(params, devices[0])
+                except Exception:
+                    pass
+            if _is_resuming_opt:
+                from src.jax.checkpoint import restore_spheroid_opt_state
+                opt_state = restore_spheroid_opt_state(discovered_ckpt, params)
+            else:
+                opt_state = init_spheroid_opt_state(params)
         if use_multi_tpu_spmd:
             mem_info = estimate_sharded_memory_summary(params, spmd_mesh)
             print(
@@ -1578,8 +1603,14 @@ def main(args=None):
                 f"Per-Device Weights+Opt: {mem_info['per_device_mb']:.1f} MB (vs {mem_info['total_mb']:.1f} MB replicated) | "
                 f"Global Micro-Batch: {args.batch_size * spmd_fsdp_size} ({args.batch_size}/FSDP-shard) x GradAccum: {grad_accum}"
             )
-            params = shard_params(params, spmd_mesh)
-            opt_state = shard_opt_state(opt_state, spmd_mesh)
+            if _is_resuming_opt:
+                from src.jax.checkpoint import restore_spheroid_opt_state
+                opt_state = restore_spheroid_opt_state(discovered_ckpt, params)
+                params = shard_params(params, spmd_mesh)
+                opt_state = shard_opt_state(opt_state, spmd_mesh)
+            else:
+                params = shard_params(params, spmd_mesh)
+                opt_state = init_sharded_opt_state(init_spheroid_opt_state, params, spmd_mesh)
             spmd_train_step_anneal = build_spmd_train_step_spheroid(
                 config,
                 buffers,

@@ -430,7 +430,9 @@ class TestAutotuneLibrary(unittest.TestCase):
         self.assertEqual(shell_split.shell_splits, 8)
         self.assertLess(shell_split.static_weights_bytes, replicated.static_weights_bytes)
         self.assertLess(shell_split.opt_state_bytes, replicated.opt_state_bytes)
-        self.assertLess(shell_split.activation_bytes, replicated.activation_bytes)
+        # Under 2D FSDP ("shells"), weights and global batch shard across devices, while each device
+        # still runs all num_shells sequentially for its per-device local batch_size.
+        self.assertEqual(shell_split.activation_bytes, replicated.activation_bytes)
         self.assertLess(shell_split.peak_hbm_bytes, replicated.peak_hbm_bytes)
 
     def test_architecture_signature_uses_shells_when_present(self):

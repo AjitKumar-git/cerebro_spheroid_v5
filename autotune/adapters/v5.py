@@ -332,19 +332,29 @@ def benchmark_v5_model(
         else:
             key = jax.random.PRNGKey(42)
             key, init_key = jax.random.split(key)
-            params, buffers = init_params_v5(init_key, config)
-            if target_dtype != jnp.float32:
-                params = {
-                    k: v.astype(target_dtype) if jnp.issubdtype(v.dtype, jnp.floating) else v
-                    for k, v in params.items()
-                }
-            opt_state = init_spheroid_opt_state(params)
             if use_shell_spmd:
-                from src.jax.sharding import create_v5_mesh, shard_params, shard_opt_state, get_mesh_axis_sizes
+                from src.jax.sharding import (
+                    create_v5_mesh,
+                    get_mesh_axis_sizes,
+                    init_sharded_params_and_opt_state,
+                )
                 mesh = create_v5_mesh(devices=avail_devices[:num_devices], mp_size=mp_size, config=config)
                 fsdp_size, _ = get_mesh_axis_sizes(mesh)
-                params = shard_params(params, mesh)
-                opt_state = shard_opt_state(opt_state, mesh)
+                params, buffers, opt_state = init_sharded_params_and_opt_state(
+                    lambda k: init_params_v5(k, config),
+                    init_spheroid_opt_state,
+                    init_key,
+                    mesh,
+                    target_dtype=target_dtype,
+                )
+            else:
+                params, buffers = init_params_v5(init_key, config)
+                if target_dtype != jnp.float32:
+                    params = {
+                        k: v.astype(target_dtype) if jnp.issubdtype(v.dtype, jnp.floating) else v
+                        for k, v in params.items()
+                    }
+                opt_state = init_spheroid_opt_state(params)
             _V5_PARAM_TEMPLATE_CACHE[cache_key] = (params, buffers, opt_state)
 
         step_fn_key = (preset, remat, dtype_str, cfg_sig, eff_split_by, num_devices if use_shell_spmd else 1, mp_size if use_shell_spmd else 1)
@@ -362,7 +372,7 @@ def benchmark_v5_model(
                     pad_id=0,
                     weight_decay=1e-4,
                     remat=remat,
-                    donate=False,
+                    donate=True,
                 )
             else:
                 train_step_fn = build_train_step_spheroid(
@@ -422,9 +432,9 @@ def benchmark_v5_model(
 
         # 3. Ahead-Of-Time XLA Compilation & Warmup. Use the same fixed
         # synthetic batch for baseline and timed steps so loss velocity is comparable.
-        # Release the template cache reference when estimated utilization is high so
-        # benchmark peak HBM does not double-count static weights + optimizer state.
-        if theo_mem.hbm_utilization_pct >= 50.0:
+        # Release the template cache reference before donated SPMD steps (or high HBM
+        # utilization) so buffers are donated in-place without double-counting weights+opt.
+        if use_shell_spmd or theo_mem.hbm_utilization_pct >= 50.0:
             _V5_PARAM_TEMPLATE_CACHE.pop(cache_key, None)
 
         key = jax.random.PRNGKey(101)
@@ -461,6 +471,10 @@ def benchmark_v5_model(
             jax.block_until_ready(loss)
             step_times.append(time.time() - t0_step)
             last_loss = loss
+
+        # Re-cache live donated SPMD buffers for subsequent probes when utilization has headroom
+        if use_shell_spmd and theo_mem.hbm_utilization_pct < 75.0:
+            _V5_PARAM_TEMPLATE_CACHE[cache_key] = (params, buffers, opt_state)
 
         final_loss_val = float(last_loss)
         if not math.isfinite(init_loss_val) or not math.isfinite(final_loss_val):

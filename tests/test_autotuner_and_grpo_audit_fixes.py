@@ -390,6 +390,94 @@ class TestGRPOAuditFixes(unittest.TestCase):
         prompts = {_gen_code_synthesis(rng, i, difficulty=(i % 3) + 1)["prompt"] for i in range(80)}
         self.assertGreater(len(prompts), 25)
 
+    def test_v5_base_fsdp_memory_estimator_prunes_remat_false_oom_and_allows_remat_true(self):
+        """FSDP ('shells') must NOT divide sequential num_shells activations by shell_splits.
+
+        On 8 x TPU v5 lite (15.7 GB HBM) with v5_base (796M params, 48 shells, D=1024, seq=2048):
+        - remat=False at batch 8 or 16 must be predicted OOM in 0ms (skipping 4+ min XLA compile crashes)
+        - remat=True at batch 32 must be predicted safe so bisection explores remat=True immediately.
+        """
+        v5_base_param_bytes = 796_159_956 * 2
+        tpu_v5e_mem = int(15.7 * (1024**3))
+
+        remat_false_b16 = estimate_peak_hbm(
+            param_bytes=v5_base_param_bytes,
+            batch_size=16,
+            seq_len=2048,
+            prompt_len=1,
+            num_shells=48,
+            surface_dim=1024,
+            remat=False,
+            bytes_per_tok=2,
+            vocab_size=32000,
+            total_memory_bytes=tpu_v5e_mem,
+            num_devices=8,
+            split_by="shells",
+        )
+        remat_false_b8 = estimate_peak_hbm(
+            param_bytes=v5_base_param_bytes,
+            batch_size=8,
+            seq_len=2048,
+            prompt_len=1,
+            num_shells=48,
+            surface_dim=1024,
+            remat=False,
+            bytes_per_tok=2,
+            vocab_size=32000,
+            total_memory_bytes=tpu_v5e_mem,
+            num_devices=8,
+            split_by="shells",
+        )
+        remat_true_b32 = estimate_peak_hbm(
+            param_bytes=v5_base_param_bytes,
+            batch_size=32,
+            seq_len=2048,
+            prompt_len=1,
+            num_shells=48,
+            surface_dim=1024,
+            remat=True,
+            bytes_per_tok=2,
+            vocab_size=32000,
+            total_memory_bytes=tpu_v5e_mem,
+            num_devices=8,
+            split_by="shells",
+        )
+
+        self.assertTrue(remat_false_b16.predicted_oom)
+        self.assertTrue(remat_false_b8.predicted_oom)
+        self.assertFalse(remat_true_b32.predicted_oom)
+        self.assertLess(remat_true_b32.peak_hbm_gb, 8.0)
+
+    def test_v5_oom_fixes_structural_guards(self):
+        """Verify all 4 TPU v5_base FSDP OOM fixes remain wired in model, sharding, adapter, and trainer."""
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            v5_src = f.read()
+        # 1. No upfront [B*T, K, D] base_s_flat materialization before chunking
+        self.assertNotIn("base_s_flat =", v5_src)
+        self.assertIn("coupled_4d = state[:, None, :, :] +", v5_src)
+        # 2. Scanned sync_inward_cascade (not unrolled Python loop over K-2..0) + remat checkpointing
+        self.assertIn("def _cascade_shell_step(", v5_src)
+        self.assertIn("cascade_body = jax.checkpoint(_cascade_shell_step) if use_remat else _cascade_shell_step", v5_src)
+        self.assertIn("par_motor_fn = jax.checkpoint(_par_plan_motor) if use_remat else _par_plan_motor", v5_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "sharding.py"), "r", encoding="utf-8") as f:
+            sharding_src = f.read()
+        self.assertIn("def init_sharded_opt_state(", sharding_src)
+        self.assertIn("def init_sharded_params_and_opt_state(", sharding_src)
+        self.assertIn("jax.eval_shape", sharding_src)
+
+        with open(os.path.join(repo_root, "autotune", "adapters", "v5.py"), "r", encoding="utf-8") as f:
+            adapter_src = f.read()
+        self.assertIn("init_sharded_params_and_opt_state", adapter_src)
+        self.assertIn("donate=True", adapter_src)
+
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            trainer_src = f.read()
+        self.assertIn("init_sharded_opt_state(init_spheroid_opt_state, params, spmd_mesh)", trainer_src)
+        self.assertIn('jax.devices("cpu")', trainer_src)
+
 
 if __name__ == "__main__":
     unittest.main()

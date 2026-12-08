@@ -152,15 +152,20 @@ def estimate_peak_hbm(
     # 2. Total sequence tokens per batch element
     total_tokens = max(1, prompt_len + seq_len)
 
-    # 3. Activation multiplier (per-TPU local shells when split by shells):
-    local_shells = max(1, math.ceil(num_shells / eff_shell_splits)) if eff_shell_splits > 1 else num_shells
+    # 3. Activation multiplier:
+    # Under 2D FSDP/MP ("shells" splitting), weights and global batch B are sharded across devices,
+    # NOT the sequential K shell activations for each device's local micro-batch `batch_size`.
+    # Every device still executes all `num_shells` sequentially for its local batch:
+    # - remat=False saves SwiGLU + inward-phi intermediates across all `num_shells` (~10 tensors/shell)
+    # - remat=True keeps only chunked boundary & motor/sensory residuals (~10 tensors total)
     if remat:
-        act_factor = 4
+        act_factor = 10
     else:
-        act_factor = max(4, local_shells * 2)
+        act_factor = max(4, num_shells * 10)
 
-    # 4. Activation bytes & materialized logits cross-entropy projection
-    logits_bytes = int(batch_size * seq_len * vocab_size * bytes_per_tok) if vocab_size > 0 else 0
+    # 4. Activation bytes & chunked cross-entropy logits projection (_ce_loss_chunk caps at 4096 tokens)
+    logits_tokens = min(batch_size * seq_len, 4096) if remat else min(batch_size * seq_len, 8192)
+    logits_bytes = int(logits_tokens * vocab_size * bytes_per_tok) if vocab_size > 0 else 0
     activation_bytes = int(
         batch_size * total_tokens * surface_dim * bytes_per_tok * act_factor + logits_bytes
     )
