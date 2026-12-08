@@ -224,15 +224,21 @@ def score_multiple_choice_loglik(
     letters = ["A", "B", "C", "D"][:len(choices)]
     pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
     bos_id = getattr(tokenizer, "bos_token_id", None)
-    prompt_toks = tokenizer.encode(prompt, add_special_tokens=False)
-    if bos_id is not None and (not prompt_toks or prompt_toks[0] != int(bos_id)):
-        prompt_toks = [int(bos_id)] + prompt_toks
+    ctx = prompt.rstrip()
+    ctx_raw = tokenizer.encode(ctx, add_special_tokens=False)
 
     for i, ch in enumerate(choices):
-        comp_str = f" {letters[i]}) {ch}"
-        comp_toks = tokenizer.encode(comp_str, add_special_tokens=False)
+        cont = ch.strip() or letters[i]
+        full_raw = tokenizer.encode(f"{ctx} {cont}", add_special_tokens=False)
+        split_idx = 0
+        max_lcp = min(len(ctx_raw), len(full_raw))
+        while split_idx < max_lcp and ctx_raw[split_idx] == full_raw[split_idx]:
+            split_idx += 1
+        p_base = full_raw[:split_idx] if split_idx > 0 else ctx_raw
+        comp_toks = full_raw[split_idx:]
         if not comp_toks:
-            comp_toks = tokenizer.encode(f" {letters[i]}", add_special_tokens=False)
+            comp_toks = tokenizer.encode(cont, add_special_tokens=False)
+        prompt_toks = ([int(bos_id)] + list(p_base)) if (bos_id is not None and (not p_base or p_base[0] != int(bos_id))) else list(p_base)
         _, avg_lp = engine.score_continuation(prompt_toks, comp_toks, pad_id=pad_id)
         choice_losses.append(-float(avg_lp))
 

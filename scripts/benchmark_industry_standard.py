@@ -186,7 +186,15 @@ def load_hellaswag_dataset(limit: Optional[int] = 100) -> List[Dict[str, Any]]:
     items = []
 
     for row in ds:
-        ctx = _clean_hellaswag_text(row.get("ctx", ""))
+        ctx_a = str(row.get("ctx_a", "")).strip()
+        ctx_b = str(row.get("ctx_b", "")).strip()
+        act_lbl = str(row.get("activity_label", "")).strip()
+        if ctx_a and ctx_b:
+            ctx_b_cap = (ctx_b[0].upper() + ctx_b[1:]) if ctx_b else ""
+            raw_ctx = f"{act_lbl}: {ctx_a} {ctx_b_cap}" if act_lbl else f"{ctx_a} {ctx_b_cap}"
+        else:
+            raw_ctx = row.get("ctx", "")
+        ctx = _clean_hellaswag_text(raw_ctx)
         endings = [_clean_hellaswag_text(e) for e in row.get("endings", [])]
         lbl = str(row.get("label", "")).strip()
         if ctx and len(endings) == 4 and lbl.isdigit():
@@ -398,6 +406,46 @@ def _encode_prompt_with_bos(tokenizer: Any, prompt_str: str, max_ctx: int) -> Li
     return toks
 
 
+def _encode_prompt_and_continuation(
+    tokenizer: Any,
+    prompt_str: str,
+    choice_str: str,
+    max_ctx: int,
+) -> Tuple[List[int], List[int]]:
+    """Encodes `(prompt_str, choice_str)` into `(prompt_ids, continuation_ids)` without SentencePiece double-space (`▁▁`) artifacts.
+
+    Tokenizes `ctx + " " + cont` as a single contiguous string and slices at the longest common prefix
+    with `ctx`, eliminating the spurious leading space token (`29871` / `'▁'`) that SentencePiece
+    `Prepend('▁')` emits when encoding a space-prefixed continuation string in isolation.
+    """
+    ctx = prompt_str.rstrip()
+    cont = choice_str.strip()
+    if not cont:
+        return _encode_prompt_with_bos(tokenizer, ctx, max_ctx), []
+
+    ctx_raw = tokenizer.encode(ctx, add_special_tokens=False)
+    full_raw = tokenizer.encode(f"{ctx} {cont}", add_special_tokens=False)
+
+    split_idx = 0
+    max_lcp = min(len(ctx_raw), len(full_raw))
+    while split_idx < max_lcp and ctx_raw[split_idx] == full_raw[split_idx]:
+        split_idx += 1
+
+    p_base = full_raw[:split_idx] if split_idx > 0 else ctx_raw
+    cont_ids = full_raw[split_idx:]
+    if not cont_ids:
+        cont_ids = tokenizer.encode(cont, add_special_tokens=False)
+
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+    if bos_id is not None and (not p_base or p_base[0] != bos_id):
+        p_ids = [int(bos_id)] + list(p_base)
+    else:
+        p_ids = list(p_base)
+    if len(p_ids) > max_ctx:
+        p_ids = ([int(bos_id)] + p_ids[-(max_ctx - 1):]) if bos_id is not None else p_ids[-max_ctx:]
+    return p_ids, list(cont_ids)
+
+
 def score_multiple_choice(
     engine: JAXCerebroEngine,
     tokenizer: Any,
@@ -420,7 +468,6 @@ def score_multiple_choice(
         prompt_str = prompt.rstrip()
 
     max_ctx = max(128, int(getattr(engine.config, "max_seq_len", 2048)) - 64)
-    p_toks = _encode_prompt_with_bos(tokenizer, prompt_str, max_ctx)
     pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
     letters = ["A", "B", "C", "D"][:len(choices)]
 
@@ -428,10 +475,10 @@ def score_multiple_choice(
     losses_norm: List[float] = []
     for idx, ch in enumerate(choices):
         lbl = letters[idx] if idx < len(letters) else str(idx + 1)
-        comp_str = f" {lbl}) {ch.strip()}" if include_labels else f" {ch.strip()}"
-        ct = tokenizer.encode(comp_str, add_special_tokens=False)
+        comp_str = f"{lbl}) {ch.strip()}" if include_labels else ch.strip()
+        p_toks, ct = _encode_prompt_and_continuation(tokenizer, prompt_str, comp_str, max_ctx)
         if not ct:
-            ct = tokenizer.encode(f" {lbl}", add_special_tokens=False)
+            p_toks, ct = _encode_prompt_and_continuation(tokenizer, prompt_str, lbl, max_ctx)
         if not ct:
             losses_unnorm.append(999.0)
             losses_norm.append(999.0)
@@ -461,11 +508,7 @@ def score_winogrande_cloze(
     suffix = suffix.lstrip()
     max_ctx = max(128, int(getattr(engine.config, "max_seq_len", 2048)) - 64)
     pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
-
-    cont_str = f" {suffix}" if suffix else "."
-    ct = tokenizer.encode(cont_str, add_special_tokens=False)
-    if not ct:
-        return score_multiple_choice(engine, tokenizer, sentence, choices, protocol=protocol, include_labels=False)
+    cont_str = suffix if suffix else "."
 
     losses_unnorm: List[float] = []
     losses_norm: List[float] = []
@@ -473,7 +516,9 @@ def score_winogrande_cloze(
         ctx_str = f"{prefix} {ch.strip()}".strip()
         if protocol == "stim_act":
             ctx_str = format_stimulus_prompt(ctx_str) + " <act>"
-        p_toks = _encode_prompt_with_bos(tokenizer, ctx_str, max_ctx)
+        p_toks, ct = _encode_prompt_and_continuation(tokenizer, ctx_str, cont_str, max_ctx)
+        if not ct:
+            return score_multiple_choice(engine, tokenizer, sentence, choices, protocol=protocol, include_labels=False)
         sum_lp, avg_lp = engine.score_continuation(p_toks, ct, pad_id=pad_id)
         losses_unnorm.append(-float(sum_lp))
         losses_norm.append(-float(avg_lp))
@@ -702,10 +747,15 @@ def run_academic_benchmark_suite(
 
         t0 = time.time()
         for idx, item in enumerate(items, 1):
-            letters = ["A", "B", "C", "D"][:len(item["choices"])]
-            opts_str = "\n".join(f"{lbl}. {ch.strip()}" for lbl, ch in zip(letters, item["choices"]))
-            prompt = f"{item['question'].strip()}\n{opts_str}\nAnswer:"
-            pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, letters, device, protocol=active_protocol, include_labels=False)
+            if active_protocol == "raw" and num_fewshot == 0:
+                # Lighteval mmlu_cloze formulation used for 0-shot base models (SmolLM2-135M ref)
+                prompt = f"Question: {item['question'].strip()}\nAnswer:"
+                pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, item["choices"], device, protocol=active_protocol, include_labels=False)
+            else:
+                letters = ["A", "B", "C", "D"][:len(item["choices"])]
+                opts_str = "\n".join(f"{lbl}. {ch.strip()}" for lbl, ch in zip(letters, item["choices"]))
+                prompt = f"{item['question'].strip()}\n{opts_str}\nAnswer:"
+                pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, letters, device, protocol=active_protocol, include_labels=False)
             ok_u = (pu == item["answer_idx"])
             ok_n = (pn == item["answer_idx"])
             if ok_u: corr_u += 1
@@ -759,7 +809,12 @@ def run_academic_benchmark_suite(
 
         t0 = time.time()
         for idx, item in enumerate(items, 1):
-            prompt = f"Question: {item['question']}\nAnswer:"
+            q_stem = item["question"].strip()
+            if active_protocol == "raw" and not q_stem.endswith("?"):
+                # EleutherAI lm-evaluation-harness openbookqa standard: direct question_stem completion
+                prompt = q_stem
+            else:
+                prompt = f"Question: {q_stem}\nAnswer:"
             pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, item["choices"], device, protocol=active_protocol, include_labels=False)
             ok_u = (pu == item["answer_idx"])
             ok_n = (pn == item["answer_idx"])

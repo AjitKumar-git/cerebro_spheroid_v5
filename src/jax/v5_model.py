@@ -1808,18 +1808,30 @@ def training_rollout(
                 tf_k = jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype)
                 tf_v = jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype)
         else:
-            # Shifted feedback (e.g. SFT / continuation chunks): mask invalid keys with rematted chunked MHA
-            tf_flux, (tf_k, tf_v) = encode_sensory(
-                params,
-                safe_feed,
-                config=config,
-                pos_offset=resp_pos_offset,
-                is_causal=True,
-                attn_mask=target_valid,
-                use_remat=use_remat,
-                mesh=mesh,
-            )
+            # Shifted feedback (e.g. SFT / continuation chunks): slot 0 is silence (-100), so encode safe_feed[:, 1:]
+            # and mask any trailing invalid keys without slot-0 dummy-token contamination.
+            if target_len > 1:
+                tf_flux_tail, (tf_k_tail, tf_v_tail) = encode_sensory(
+                    params,
+                    safe_feed[:, 1:],
+                    config=config,
+                    pos_offset=resp_pos_offset + 1,
+                    is_causal=True,
+                    attn_mask=target_valid[:, :, :, 1:].at[:, :, :, 0].set(True),
+                    use_remat=use_remat,
+                    mesh=mesh,
+                )
+                tf_flux = jnp.concatenate([jnp.zeros((B, 1, surface_dim), dtype=tf_flux_tail.dtype), tf_flux_tail], axis=1)
+                tf_k = jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=tf_k_tail.dtype), tf_k_tail], axis=2)
+                tf_v = jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=tf_v_tail.dtype), tf_v_tail], axis=2)
+            else:
+                tf_flux = jnp.zeros((B, 1, surface_dim), dtype=target_dtype)
+                tf_k = jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype)
+                tf_v = jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype)
+        valid_kv = (prev_tokens >= 0)[:, None, :, None].astype(target_dtype)
         tf_flux = (tf_flux * valid_feed).astype(target_dtype)
+        tf_k = (tf_k * valid_kv).astype(target_dtype)
+        tf_v = (tf_v * valid_kv).astype(target_dtype)
 
         # Causal Key/Value Accumulation:
         # Prompt keys [B, H, total_prompt_L, head_dim] + prev_tokens keys [B, H, target_len, head_dim]

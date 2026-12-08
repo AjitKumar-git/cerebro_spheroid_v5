@@ -1648,6 +1648,8 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         tree = _ast.parse(bench_src)
         helper_names = {
             "_clean_hellaswag_text",
+            "_encode_prompt_with_bos",
+            "_encode_prompt_and_continuation",
             "_normalize_numeric_str",
             "extract_numerical_answer",
             "_format_arc_fewshot_prefix",
@@ -1671,6 +1673,42 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
             "format_stimulus_prompt": lambda p: f"<stim> {p.strip()} </stim>",
         }
         exec(compile(helper_mod, "<benchmark_helpers>", "exec"), ns)
+
+        # Verify _encode_prompt_and_continuation prevents SentencePiece Prepend('▁') double-space (29871) token
+        class _DummySentencePieceTokenizer:
+            bos_token_id = 1
+            def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
+                del add_special_tokens
+                # Mirrors data/tokenizer/tokenizer.json: Prepend('▁') + Replace(' ', '▁')
+                norm = "▁" + text.replace(" ", "▁")
+                out: List[int] = []
+                i = 0
+                while i < len(norm):
+                    if norm.startswith("▁Answer:", i):
+                        out.extend([673, 29901])
+                        i += len("▁Answer:")
+                    elif norm.startswith("▁water", i):
+                        out.append(4094)
+                        i += len("▁water")
+                    elif norm.startswith("▁A", i):
+                        out.append(319)
+                        i += len("▁A")
+                    elif norm[i] == "▁":
+                        out.append(29871)
+                        i += 1
+                    else:
+                        out.append(ord(norm[i]))
+                        i += 1
+                return out
+
+        sp_tok = _DummySentencePieceTokenizer()
+        # Naive encoding of " water" emits bogus leading 29871 ('▁') token
+        self.assertEqual(sp_tok.encode(" water", add_special_tokens=False), [29871, 4094])
+        # Contiguous pair encoding eliminates 29871 and yields [4094] ('▁water')
+        p_ids_sp, c_ids_sp = ns["_encode_prompt_and_continuation"](sp_tok, "Answer:", "water", 128)
+        self.assertEqual(p_ids_sp, [1, 673, 29901])
+        self.assertEqual(c_ids_sp, [4094])
+        self.assertNotIn(29871, c_ids_sp)
 
         # Verify HellaSwag ActivityNet marker cleanup
         cleaned_hs = ns["_clean_hellaswag_text"](
@@ -1697,15 +1735,20 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertEqual(prompt_stim.count("</stim>"), 2)
         self.assertTrue(prompt_stim.endswith("<act>"))
 
-        # 3. Verify frontier suite BOS prefix and extensive benchmark key lookup
+        # 3. Verify frontier suite boundary slicing, extensive benchmark key lookup, and JAX v5_model mask guard
         with open(os.path.join(REPO_ROOT, "scripts", "benchmark_frontier_suite.py"), "r", encoding="utf-8") as f:
             frontier_src = f.read()
-        self.assertIn("if bos_id is not None and (not prompt_toks or prompt_toks[0] != int(bos_id)):", frontier_src)
+        self.assertIn('full_raw = tokenizer.encode(f"{ctx} {cont}", add_special_tokens=False)', frontier_src)
 
         with open(os.path.join(REPO_ROOT, "scripts", "run_extensive_full_benchmark.py"), "r", encoding="utf-8") as f:
             ext_src = f.read()
         self.assertIn('p_data.get("regex_accuracy_percent"', ext_src)
         self.assertIn('tot.get("regex_accuracy_percent"', ext_src)
+
+        with open(os.path.join(REPO_ROOT, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            v5_jax_src = f.read()
+        self.assertIn("attn_mask=target_valid[:, :, :, 1:].at[:, :, :, 0].set(True)", v5_jax_src)
+        self.assertIn("tf_k = (tf_k * valid_kv).astype(target_dtype)", v5_jax_src)
 
 
 if __name__ == "__main__":
