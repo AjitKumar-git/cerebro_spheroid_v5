@@ -223,7 +223,10 @@ def score_multiple_choice_loglik(
     choice_losses: List[float] = []
     letters = ["A", "B", "C", "D"][:len(choices)]
     pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
+    bos_id = getattr(tokenizer, "bos_token_id", None)
     prompt_toks = tokenizer.encode(prompt, add_special_tokens=False)
+    if bos_id is not None and (not prompt_toks or prompt_toks[0] != int(bos_id)):
+        prompt_toks = [int(bos_id)] + prompt_toks
 
     for i, ch in enumerate(choices):
         comp_str = f" {letters[i]}) {ch}"
@@ -242,7 +245,7 @@ def evaluate_generative_response(
     tokenizer: Any,
     prompt: str,
     max_tokens: int = 80,
-    temperature: float = 0.1,
+    temperature: float = 0.0,
     device: Optional[Any] = None,
 ) -> str:
     """Generates autoregressive response with low-temperature pure-JAX decoding."""
@@ -261,18 +264,29 @@ def evaluate_generative_response(
 
 def extract_gsm8k_number(text: str) -> Optional[str]:
     """Extracts final numerical answer from GSM8K style generation."""
+    def _norm(val_str: str) -> str:
+        c = val_str.replace(",", "").strip()
+        if "." in c:
+            try:
+                v = float(c)
+                if v.is_integer():
+                    return str(int(v))
+            except ValueError:
+                pass
+        return c
+
     # Pattern 1: #### 72
-    m = re.search(r"####\s*(-?\d+(?:\.\d+)?)", text)
+    m = re.search(r"####\s*\$?(-?\d[\d,]*(?:\.\d+)?)", text)
     if m:
-        return m.group(1).replace(",", "")
+        return _norm(m.group(1))
     # Pattern 2: The answer is 72 / is 72.
-    m2 = re.search(r"(?:answer is|equals?|=)\s*\$?(-?\d+(?:\.\d+)?)", text, re.IGNORECASE)
+    m2 = re.search(r"(?:answer is|equals?|=)\s*\$?(-?\d[\d,]*(?:\.\d+)?)", text, re.IGNORECASE)
     if m2:
-        return m2.group(1).replace(",", "")
+        return _norm(m2.group(1))
     # Pattern 3: Last integer or float in text
-    nums = re.findall(r"-?\d+", text)
+    nums = re.findall(r"-?\d[\d,]*(?:\.\d+)?", text)
     if nums:
-        return nums[-1]
+        return _norm(nums[-1])
     return None
 
 

@@ -1623,6 +1623,90 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
             jax_grpo_src = f.read()
         self.assertIn("jnp.sum(ratio * mask) / valid_tok_denom", jax_grpo_src)
 
+    def test_32_evaluation_benchmark_audit_invariants(self):
+        """Verifies evaluation benchmark harness invariants across eval_runtime and benchmark suites."""
+        with open(os.path.join(REPO_ROOT, "src", "jax", "eval_runtime.py"), "r", encoding="utf-8") as f:
+            eval_rt_src = f.read()
+        # 1. Clean evaluation config & disabled anchor loss in _get_scorer and compute_loss
+        self.assertIn("def _build_eval_config(self) -> ModelConfigV5:", eval_rt_src)
+        self.assertEqual(eval_rt_src.count("use_anchor_loss=False"), 2)
+        self.assertIn('"use_energy_regularization": False', eval_rt_src)
+        self.assertIn('"use_adaptive_thinking": False', eval_rt_src)
+        self.assertIn("elif bos_id is not None and prompt_ids[0] != int(bos_id):", eval_rt_src)
+        self.assertIn("full_prompt_deliberation: Optional[bool] = None", eval_rt_src)
+
+        # 2. Industry benchmark harness invariants
+        with open(os.path.join(REPO_ROOT, "scripts", "benchmark_industry_standard.py"), "r", encoding="utf-8") as f:
+            bench_src = f.read()
+        self.assertIn("def _clean_hellaswag_text(text: str) -> str:", bench_src)
+        self.assertIn("def _build_arc_prompt(fs_prefix: str, question: str, protocol: str)", bench_src)
+        self.assertIn("max_new_tokens=128", bench_src)
+        self.assertIn("temperature=0.0", bench_src)
+
+        # Load pure-Python helper functions from benchmark_industry_standard without requiring jax/datasets
+        import ast as _ast
+        tree = _ast.parse(bench_src)
+        helper_names = {
+            "_clean_hellaswag_text",
+            "_normalize_numeric_str",
+            "extract_numerical_answer",
+            "_format_arc_fewshot_prefix",
+            "_build_arc_prompt",
+        }
+        helper_mod = _ast.Module(
+            body=[
+                n for n in tree.body
+                if isinstance(n, _ast.FunctionDef) and n.name in helper_names
+            ],
+            type_ignores=[],
+        )
+        from typing import Any, Dict, List, Optional, Tuple
+        ns = {
+            "re": re,
+            "Optional": Optional,
+            "List": List,
+            "Dict": Dict,
+            "Any": Any,
+            "Tuple": Tuple,
+            "format_stimulus_prompt": lambda p: f"<stim> {p.strip()} </stim>",
+        }
+        exec(compile(helper_mod, "<benchmark_helpers>", "exec"), ns)
+
+        # Verify HellaSwag ActivityNet marker cleanup
+        cleaned_hs = ns["_clean_hellaswag_text"](
+            "[header] How to bake a cake [title] Preheat the oven [step] Set temperature to 350."
+        )
+        self.assertNotIn("[header]", cleaned_hs)
+        self.assertNotIn("[title]", cleaned_hs)
+        self.assertNotIn("[step]", cleaned_hs)
+        self.assertIn("How to bake a cake. Preheat the oven", cleaned_hs)
+
+        # Verify GSM8K numerical extraction handles commas, decimals, dollar signs, and trailing .0
+        extract_fn = ns["extract_numerical_answer"]
+        self.assertEqual(extract_fn("Step 1: 500 * 3 = 1,500. #### $1,500.00"), "1500")
+        self.assertEqual(extract_fn("Therefore, the answer is $12,345.5"), "12345.5")
+        self.assertEqual(extract_fn("We get 20 + 1.5 = 21.5 liters in total."), "21.5")
+        self.assertEqual(extract_fn("Total cost is 1,000 dollars."), "1000")
+
+        # Verify ARC few-shot prompt building does not double-wrap <stim>...</stim> in stim_act mode
+        sample_fs = [{"question": "What is H2O?", "choices": ["Water", "Salt"], "answer_idx": 0}]
+        fs_stim = ns["_format_arc_fewshot_prefix"](sample_fs, protocol="stim_act")
+        prompt_stim, eff_proto = ns["_build_arc_prompt"](fs_stim, "What is NaCl?", "stim_act")
+        self.assertEqual(eff_proto, "raw")
+        self.assertEqual(prompt_stim.count("<stim>"), 2)
+        self.assertEqual(prompt_stim.count("</stim>"), 2)
+        self.assertTrue(prompt_stim.endswith("<act>"))
+
+        # 3. Verify frontier suite BOS prefix and extensive benchmark key lookup
+        with open(os.path.join(REPO_ROOT, "scripts", "benchmark_frontier_suite.py"), "r", encoding="utf-8") as f:
+            frontier_src = f.read()
+        self.assertIn("if bos_id is not None and (not prompt_toks or prompt_toks[0] != int(bos_id)):", frontier_src)
+
+        with open(os.path.join(REPO_ROOT, "scripts", "run_extensive_full_benchmark.py"), "r", encoding="utf-8") as f:
+            ext_src = f.read()
+        self.assertIn('p_data.get("regex_accuracy_percent"', ext_src)
+        self.assertIn('tot.get("regex_accuracy_percent"', ext_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

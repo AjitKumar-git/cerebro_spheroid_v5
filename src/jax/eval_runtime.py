@@ -87,8 +87,32 @@ class JAXCerebroEngine:
         self.meta = meta or {}
         self.mesh = mesh
         self._fast_gen_fn = None
-        self._score_jit_cache: Dict[int, Any] = {}
+        self._score_jit_cache: Dict[Tuple[int, int], Any] = {}
         self._rng = jax.random.PRNGKey(0)
+
+    def _build_eval_config(self) -> ModelConfigV5:
+        """Builds a clean evaluation config with all auxiliary training regularizers disabled."""
+        fields = {f.name: getattr(self.config, f.name) for f in self.config.__dataclass_fields__.values()}
+        fields.update({
+            "use_selective_loss": False,
+            "z_loss_weight": 0.0,
+            "use_energy_regularization": False,
+            "energy_reg_weight": 0.0,
+            "use_adaptive_thinking": False,
+            "thinking_cost_weight": 0.0,
+            "router_loss_weight": 0.0,
+            "num_mtp_heads": 1,
+        })
+        return ModelConfigV5(**fields)
+
+    def _is_sft_checkpoint(self) -> bool:
+        """Detects whether the loaded model is an SFT / instruction-tuned checkpoint."""
+        meta = self.meta or {}
+        for k in ("stage", "model", "sync_model", "checkpoint", "preset"):
+            val = str(meta.get(k, "")).lower()
+            if any(tok in val for tok in ("sft", "instruct", "chat", "grpo", "aligned")):
+                return True
+        return False
 
     @classmethod
     def from_preset(
@@ -219,10 +243,13 @@ class JAXCerebroEngine:
         del top_p, kwargs  # Reserved for API parity with PyTorch generate_text
         pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
         eos_id = getattr(tokenizer, "eos_token_id", 2) or 2
+        bos_id = getattr(tokenizer, "bos_token_id", None)
         formatted = prompt if raw_prompt else format_stimulus_prompt(prompt)
         prompt_ids = tokenizer.encode(formatted, add_special_tokens=False)
         if not prompt_ids:
-            prompt_ids = [getattr(tokenizer, "bos_token_id", 1) or 1]
+            prompt_ids = [int(bos_id) if bos_id is not None else 1]
+        elif bos_id is not None and prompt_ids[0] != int(bos_id):
+            prompt_ids = [int(bos_id)] + prompt_ids
 
         out_ids = self.generate_ids(
             prompt_ids,
@@ -272,19 +299,19 @@ class JAXCerebroEngine:
     def _get_scorer(self, prompt_len: int, target_len: int):
         key = (int(prompt_len), int(target_len))
         if key not in self._score_jit_cache:
-            cfg = self.config
+            eval_cfg = self._build_eval_config()
             bufs = self.buffers
             mesh = self.mesh
 
             @jax.jit
             def _score_fn(p, q_ids, tgt_ids, fb_ids, pad_id_val):
-                # Returns mean cross-entropy loss over valid continuation tokens
+                # Returns unweighted mean cross-entropy loss over valid continuation tokens
                 return training_rollout(
                     params=p,
                     prompts=q_ids,
                     target_len=target_len,
                     buffers=bufs,
-                    config=cfg,
+                    config=eval_cfg,
                     feedback_tokens=fb_ids,
                     feedback_is_shifted=True,
                     pad_id=pad_id_val,
@@ -292,6 +319,7 @@ class JAXCerebroEngine:
                     remat=False,
                     pure_teacher_forcing=True,
                     repetition_penalty=1.0,
+                    use_anchor_loss=False,
                     mesh=mesh,
                 )
 
@@ -303,45 +331,79 @@ class JAXCerebroEngine:
         prompt_ids: Sequence[int],
         continuation_ids: Sequence[int],
         pad_id: int = 0,
+        full_prompt_deliberation: Optional[bool] = None,
     ) -> Tuple[float, float]:
         """Computes (sum_logprob, avg_logprob) of `continuation_ids` given `prompt_ids` in pure JAX.
-        Uses 1-token BOS seed in `prompts` and passes `prompt_ids[1:] + continuation_ids` as
-        shifted `feedback_tokens` (with `-100` target masking on prompt tokens) for 1:1 parity
-        with `training_rollout`.
+        - For pretrain checkpoints (`full_prompt_deliberation=False`), uses a 1-token BOS seed in
+          `prompts` and passes `prompt_ids[1:] + continuation_ids` as shifted `feedback_tokens`
+          (with `-100` target masking on prompt tokens) for 1:1 parity with pretraining rollout.
+        - For SFT/instruction checkpoints (`full_prompt_deliberation=True`), passes the full
+          bucketed `prompt_ids` into `prompts` so subconscious deliberation cycles and sensory KV
+          probing attend over the entire question/stimulus before scoring `continuation_ids`.
         """
         cont = list(continuation_ids)
         if not cont:
             return -1e9, -1e9
         p_ids = list(prompt_ids) or [1]
 
+        use_full_prompt = self._is_sft_checkpoint() if full_prompt_deliberation is None else bool(full_prompt_deliberation)
         max_tot = max(32, int(self.config.max_phase_steps) - 2)
         if len(cont) >= max_tot:
             cont = cont[: max_tot - 1]
         n_cont = len(cont)
 
-        p_tail = p_ids[1:]
-        max_tail = max(0, max_tot - n_cont)
-        if len(p_tail) > max_tail:
-            p_tail = p_tail[-max_tail:] if max_tail > 0 else []
+        if use_full_prompt:
+            tgt_bucket = 8
+            while tgt_bucket < n_cont and tgt_bucket < max_tot:
+                tgt_bucket <<= 1
+            if tgt_bucket < n_cont:
+                tgt_bucket = n_cont
 
-        all_toks = p_tail + cont
-        tot = len(all_toks)
-        tot_bucket = 32
-        while tot_bucket < tot and tot_bucket < max_tot:
-            tot_bucket <<= 1
-        if tot_bucket < tot:
-            tot_bucket = tot
+            max_p = max(16, int(self.config.max_seq_len) - tgt_bucket - 2)
+            if len(p_ids) > max_p:
+                p_ids = [p_ids[0]] + p_ids[-(max_p - 1):]
+            p_bucket = 32
+            while p_bucket < len(p_ids) and p_bucket < max_p:
+                p_bucket <<= 1
+            if p_bucket < len(p_ids):
+                p_bucket = len(p_ids)
 
-        q_arr = np.array([[p_ids[0]]], dtype=np.int32)
-        tgt_arr = np.full((1, tot_bucket), -100, dtype=np.int32)
-        tgt_arr[0, len(p_tail) : len(p_tail) + n_cont] = cont
+            q_arr = np.full((1, p_bucket), int(pad_id), dtype=np.int32)
+            q_arr[0, : len(p_ids)] = p_ids
 
-        # Shifted feedback: [-100 (silence at t=0), all_toks[0], ..., all_toks[tot-2]]
-        fb_arr = np.full((1, tot_bucket), -100, dtype=np.int32)
-        if tot > 1:
-            fb_arr[0, 1:tot] = all_toks[:-1]
+            tgt_arr = np.full((1, tgt_bucket), -100, dtype=np.int32)
+            tgt_arr[0, :n_cont] = cont
 
-        score_fn = self._get_scorer(1, tot_bucket)
+            fb_arr = np.full((1, tgt_bucket), -100, dtype=np.int32)
+            if n_cont > 1:
+                fb_arr[0, 1:n_cont] = cont[:-1]
+
+            score_fn = self._get_scorer(p_bucket, tgt_bucket)
+        else:
+            p_tail = p_ids[1:]
+            max_tail = max(0, max_tot - n_cont)
+            if len(p_tail) > max_tail:
+                p_tail = p_tail[-max_tail:] if max_tail > 0 else []
+
+            all_toks = p_tail + cont
+            tot = len(all_toks)
+            tot_bucket = 32
+            while tot_bucket < tot and tot_bucket < max_tot:
+                tot_bucket <<= 1
+            if tot_bucket < tot:
+                tot_bucket = tot
+
+            q_arr = np.array([[p_ids[0]]], dtype=np.int32)
+            tgt_arr = np.full((1, tot_bucket), -100, dtype=np.int32)
+            tgt_arr[0, len(p_tail) : len(p_tail) + n_cont] = cont
+
+            # Shifted feedback: [-100 (silence at t=0), all_toks[0], ..., all_toks[tot-2]]
+            fb_arr = np.full((1, tot_bucket), -100, dtype=np.int32)
+            if tot > 1:
+                fb_arr[0, 1:tot] = all_toks[:-1]
+
+            score_fn = self._get_scorer(1, tot_bucket)
+
         mean_nll = float(jax.device_get(score_fn(self.params, q_arr, tgt_arr, fb_arr, int(pad_id))))
         if not math.isfinite(mean_nll):
             return -1e9, -1e9
@@ -356,16 +418,17 @@ class JAXCerebroEngine:
         feedback_tokens: Optional[Any] = None,
         pad_id: int = 0,
     ) -> float:
-        """Evaluates teacher-forced cross-entropy loss directly in JAX."""
+        """Evaluates unweighted teacher-forced cross-entropy loss directly in JAX."""
         p_arr = jnp.asarray(prompts, dtype=jnp.int32)
         t_arr = jnp.asarray(targets, dtype=jnp.int32)
         fb_arr = jnp.asarray(feedback_tokens, dtype=jnp.int32) if feedback_tokens is not None else None
+        eval_cfg = self._build_eval_config()
         loss = training_rollout(
             params=self.params,
             prompts=p_arr,
             target_len=int(t_arr.shape[1]),
             buffers=self.buffers,
-            config=self.config,
+            config=eval_cfg,
             feedback_tokens=fb_arr,
             feedback_is_shifted=True,
             pad_id=int(pad_id),
@@ -373,6 +436,7 @@ class JAXCerebroEngine:
             remat=False,
             pure_teacher_forcing=True,
             repetition_penalty=1.0,
+            use_anchor_loss=False,
             mesh=self.mesh,
         )
         return float(jax.device_get(loss))

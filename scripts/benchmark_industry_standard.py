@@ -143,6 +143,16 @@ def load_arc_dataset(split_name: str = "ARC-Challenge", limit: Optional[int] = 5
     return items
 
 
+def _clean_hellaswag_text(text: str) -> str:
+    """Standard EleutherAI lm-evaluation-harness cleanup for WikiHow/ActivityNet markers in HellaSwag."""
+    t = text.strip()
+    t = t.replace(" [title]", ". ")
+    t = re.sub(r"\[.*?\]", "", t)
+    t = t.replace("  ", " ")
+    t = re.sub(r"\s+\.", ".", t)
+    return t.strip()
+
+
 def load_hellaswag_dataset(limit: Optional[int] = 100) -> List[Dict[str, Any]]:
     """Loads HellaSwag from Rowan/hellaswag validation split."""
     cache_tag = f"all" if limit is None or limit <= 0 else str(limit)
@@ -151,14 +161,22 @@ def load_hellaswag_dataset(limit: Optional[int] = 100) -> List[Dict[str, Any]]:
     if os.path.exists(cache_file):
         try:
             with open(cache_file, "r") as f:
-                return json.load(f)
+                items = json.load(f)
+                for it in items:
+                    it["context"] = _clean_hellaswag_text(it.get("context", ""))
+                    it["choices"] = [_clean_hellaswag_text(c) for c in it.get("choices", [])]
+                return items
         except Exception:
             pass
     elif os.path.exists(all_cache_file):
         try:
             with open(all_cache_file, "r") as f:
                 items = json.load(f)
-                return items[:limit] if limit and limit > 0 else items
+                items = items[:limit] if limit and limit > 0 else items
+                for it in items:
+                    it["context"] = _clean_hellaswag_text(it.get("context", ""))
+                    it["choices"] = [_clean_hellaswag_text(c) for c in it.get("choices", [])]
+                return items
         except Exception:
             pass
 
@@ -168,8 +186,8 @@ def load_hellaswag_dataset(limit: Optional[int] = 100) -> List[Dict[str, Any]]:
     items = []
 
     for row in ds:
-        ctx = row.get("ctx", "").strip()
-        endings = row.get("endings", [])
+        ctx = _clean_hellaswag_text(row.get("ctx", ""))
+        endings = [_clean_hellaswag_text(e) for e in row.get("endings", [])]
         lbl = str(row.get("label", "")).strip()
         if ctx and len(endings) == 4 and lbl.isdigit():
             ans_idx = int(lbl)
@@ -465,17 +483,30 @@ def score_winogrande_cloze(
     return pred_unnorm, pred_norm, losses_unnorm, losses_norm
 
 
+def _normalize_numeric_str(num_str: str) -> str:
+    """Normalizes extracted numerical strings by stripping commas and redundant trailing '.0'."""
+    cleaned = num_str.replace(",", "").strip()
+    if "." in cleaned:
+        try:
+            val = float(cleaned)
+            if val.is_integer():
+                return str(int(val))
+        except ValueError:
+            pass
+    return cleaned
+
+
 def extract_numerical_answer(text: str) -> Optional[str]:
-    """Extracts numerical answer from generative chain-of-thought."""
-    m = re.search(r"####\s*(-?\d+(?:\.\d+)?)", text)
+    """Extracts numerical answer from generative chain-of-thought (handles commas and decimals)."""
+    m = re.search(r"####\s*\$?(-?\d[\d,]*(?:\.\d+)?)", text)
     if m:
-        return m.group(1).replace(",", "")
-    m2 = re.search(r"(?:answer is|equals?|=)\s*\$?(-?\d+(?:\.\d+)?)", text, re.IGNORECASE)
+        return _normalize_numeric_str(m.group(1))
+    m2 = re.search(r"(?:answer is|equals?|=)\s*\$?(-?\d[\d,]*(?:\.\d+)?)", text, re.IGNORECASE)
     if m2:
-        return m2.group(1).replace(",", "")
-    nums = re.findall(r"-?\d+", text)
+        return _normalize_numeric_str(m2.group(1))
+    nums = re.findall(r"-?\d[\d,]*(?:\.\d+)?", text)
     if nums:
-        return nums[-1]
+        return _normalize_numeric_str(nums[-1])
     return None
 
 
@@ -492,16 +523,30 @@ def calculate_stderr(accuracy_pct: float, n: int) -> float:
 # 3. MAIN BENCHMARK ENGINE
 # ==============================================================================
 
-def _format_arc_fewshot_prefix(fewshot_items: List[Dict[str, Any]]) -> str:
-    """Builds a few-shot prefix of solved ARC examples matching cloze `score_multiple_choice`."""
+def _format_arc_fewshot_prefix(fewshot_items: List[Dict[str, Any]], protocol: str = "raw") -> str:
+    """Builds a few-shot prefix of solved ARC examples matching the active prompt protocol."""
     if not fewshot_items:
         return ""
     blocks = []
     for ex in fewshot_items:
         ans_idx = int(ex["answer_idx"])
         ans_text = ex["choices"][ans_idx].strip()
-        blocks.append(f"Question: {ex['question']}\nAnswer: {ans_text}")
+        q_text = f"Question: {ex['question']}\nAnswer:"
+        if protocol == "stim_act":
+            blocks.append(f"{format_stimulus_prompt(q_text)} <act> {ans_text} </act>")
+        else:
+            blocks.append(f"{q_text} {ans_text}")
     return "\n\n".join(blocks) + "\n\n"
+
+
+def _build_arc_prompt(fs_prefix: str, question: str, protocol: str) -> Tuple[str, str]:
+    """Builds ARC prompt and effective scoring protocol so multi-turn few-shot examples are not double-wrapped."""
+    q_block = f"Question: {question}\nAnswer:"
+    if not fs_prefix:
+        return q_block, protocol
+    if protocol == "stim_act":
+        return f"{fs_prefix}{format_stimulus_prompt(q_block)} <act>", "raw"
+    return f"{fs_prefix}{q_block}", protocol
 
 
 def run_academic_benchmark_suite(
@@ -543,7 +588,7 @@ def run_academic_benchmark_suite(
     print(f"✓ Architecture    : {cfg.num_shells} concentric shells, {cfg.surface_dim}D surface, {cfg.thinking_cycles} cycles")
 
     if protocol == "auto":
-        is_sft = "sft" in os.path.basename(checkpoint_path).lower()
+        is_sft = "sft" in os.path.basename(checkpoint_path).lower() or model._is_sft_checkpoint()
         active_protocol = "stim_act" if is_sft else "raw"
     else:
         active_protocol = protocol
@@ -560,14 +605,17 @@ def run_academic_benchmark_suite(
     if "all" in tasks or "arc_challenge" in tasks:
         print(f"🔬 [Task] Evaluating ARC-Challenge (allenai/ai2_arc test split, {num_fewshot}-shot)...")
         items = load_arc_dataset("ARC-Challenge", limit=samples_per_task)
-        fs_prefix = _format_arc_fewshot_prefix(load_arc_dataset("ARC-Challenge", limit=num_fewshot, split="train")) if num_fewshot > 0 else ""
+        fs_prefix = _format_arc_fewshot_prefix(
+            load_arc_dataset("ARC-Challenge", limit=num_fewshot, split="train"),
+            protocol=active_protocol,
+        ) if num_fewshot > 0 else ""
         corr_u, corr_n = 0, 0
         details = []
 
         t0 = time.time()
         for idx, item in enumerate(items, 1):
-            prompt = f"{fs_prefix}Question: {item['question']}\nAnswer:"
-            pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, item["choices"], device, protocol=active_protocol)
+            prompt, eff_proto = _build_arc_prompt(fs_prefix, item["question"], active_protocol)
+            pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, item["choices"], device, protocol=eff_proto)
             ok_u = (pu == item["answer_idx"])
             ok_n = (pn == item["answer_idx"])
             if ok_u: corr_u += 1
@@ -589,14 +637,17 @@ def run_academic_benchmark_suite(
     if "all" in tasks or "arc_easy" in tasks:
         print(f"🔬 [Task] Evaluating ARC-Easy (allenai/ai2_arc test split, {num_fewshot}-shot)...")
         items = load_arc_dataset("ARC-Easy", limit=samples_per_task)
-        fs_prefix = _format_arc_fewshot_prefix(load_arc_dataset("ARC-Easy", limit=num_fewshot, split="train")) if num_fewshot > 0 else ""
+        fs_prefix = _format_arc_fewshot_prefix(
+            load_arc_dataset("ARC-Easy", limit=num_fewshot, split="train"),
+            protocol=active_protocol,
+        ) if num_fewshot > 0 else ""
         corr_u, corr_n = 0, 0
         details = []
 
         t0 = time.time()
         for idx, item in enumerate(items, 1):
-            prompt = f"{fs_prefix}Question: {item['question']}\nAnswer:"
-            pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, item["choices"], device, protocol=active_protocol)
+            prompt, eff_proto = _build_arc_prompt(fs_prefix, item["question"], active_protocol)
+            pu, pn, _, _ = score_multiple_choice(model, tokenizer, prompt, item["choices"], device, protocol=eff_proto)
             ok_u = (pu == item["answer_idx"])
             ok_n = (pn == item["answer_idx"])
             if ok_u: corr_u += 1
@@ -745,14 +796,14 @@ def run_academic_benchmark_suite(
                 model.generate_text(
                     prompt=prompt_str,
                     tokenizer=tokenizer,
-                    max_new_tokens=48,
-                    temperature=0.1,
+                    max_new_tokens=128,
+                    temperature=0.0,
                     repetition_penalty=1.15,
                     raw_prompt=True,
                 )
             ).strip()
             extracted = extract_numerical_answer(gen_ans)
-            target = item["target_number"]
+            target = _normalize_numeric_str(str(item["target_number"]))
             is_em = (extracted is not None and extracted == target)
             if is_em: corr_em += 1
             details.append({"q": item["question"][:60], "target": target, "pred": extracted, "correct": is_em})
