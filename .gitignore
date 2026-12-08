@@ -75,3 +75,7 @@ deploy/kaggle/**/dee
 
 # Local patch artifacts
 *.patch
+
+# Lean 4 / Lake build cache
+.lake/
+

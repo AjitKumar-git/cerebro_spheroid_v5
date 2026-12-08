@@ -1,0 +1,6 @@
+name = "CerebroSpheroidV5"
+version = "0.1.0"
+defaultTargets = ["CerebroSpheroidV5"]
+
+[[lean_lib]]
+name = "CerebroSpheroidV5"
