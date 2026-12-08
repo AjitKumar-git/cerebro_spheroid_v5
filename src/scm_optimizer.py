@@ -30,11 +30,15 @@ from typing import Dict, Any, Optional, Tuple, List
 
 def newton_schulz5(G: torch.Tensor, steps: int = 5, eps: float = 1e-7) -> torch.Tensor:
     """
-    Computes the nearest orthogonal matrix (matrix sign / polar factor)
-    via quintic Newton-Schulz iteration:
+    Computes an approximate orthogonal factor (matrix sign / polar factor)
+    via Muon's tuned 5-step quintic Newton-Schulz iteration:
         X_{k+1} = a X_k + (b X_k X_k^T + c (X_k X_k^T)^2) X_k
-    Coefficients (a=3.4445, b=-4.7750, c=2.0315) guarantee cubic convergence
-    for all matrices with singular values sigma in (0, sqrt(3)].
+    Unlike classical order-5 Newton-Schulz (15/8, -10/8, 3/8), which has an
+    exact unit fixed point p(1)=1 and cubic convergence on [0, 1], Muon's
+    coefficients (a=3.4445, b=-4.7750, c=2.0315) intentionally sacrifice the
+    exact unit fixed point (p(1)=0.701) to aggressively amplify small singular
+    values into an approximate ~[0.7, 1.15] band in 5 steps (verified in Lean 4
+    in formal/CerebroSpheroidV5/OptimizerAndSCMER.lean).
     """
     X = G.bfloat16() if G.dtype == torch.bfloat16 else G.float()
     transposed = False
