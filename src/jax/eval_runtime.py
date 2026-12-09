@@ -246,11 +246,17 @@ class JAXCerebroEngine:
         pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
         eos_id = getattr(tokenizer, "eos_token_id", 2) or 2
         bos_id = getattr(tokenizer, "bos_token_id", None)
-        formatted = prompt if raw_prompt else format_stimulus_prompt(prompt)
+        is_sft = self._is_sft_checkpoint()
+        if raw_prompt:
+            formatted = prompt
+        elif is_sft and "<|im_start|>" not in prompt:
+            formatted = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+        else:
+            formatted = format_stimulus_prompt(prompt)
         prompt_ids = tokenizer.encode(formatted, add_special_tokens=False)
         if not prompt_ids:
             prompt_ids = [int(bos_id) if bos_id is not None else 1]
-        elif bos_id is not None and prompt_ids[0] != int(bos_id):
+        elif (not is_sft) and (not raw_prompt) and bos_id is not None and prompt_ids[0] != int(bos_id):
             prompt_ids = [int(bos_id)] + prompt_ids
 
         out_ids = self.generate_ids(

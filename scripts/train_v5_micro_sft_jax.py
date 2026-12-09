@@ -118,6 +118,43 @@ def build_sft_examples(
     return examples
 
 
+def build_jsonl_sft_examples(
+    tokenizer: Any,
+    jsonl_path: str,
+    max_prompt_len: int = 256,
+    max_target_len: int = 320,
+    seed: int = 42,
+    shuffle: bool = True,
+) -> List[Tuple[List[int], List[int]]]:
+    import json
+
+    eos_id = getattr(tokenizer, "eos_token_id", 2) or 2
+    examples: List[Tuple[List[int], List[int]]] = []
+    skipped = 0
+    with open(jsonl_path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            prompt = str(row.get("prompt", "")).strip()
+            response = str(row.get("response", "")).strip()
+            if not prompt or not response:
+                skipped += 1
+                continue
+            p_str = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+            p_ids = encode_no_special(tokenizer, p_str)
+            t_ids = encode_no_special(tokenizer, response) + [eos_id]
+            if 2 <= len(p_ids) <= max_prompt_len and 2 <= len(t_ids) <= max_target_len:
+                examples.append((p_ids, t_ids))
+            else:
+                skipped += 1
+    if shuffle:
+        random.Random(seed).shuffle(examples)
+    print(f"✓ Loaded {len(examples):,} JSONL SFT examples from {jsonl_path} (skipped={skipped})")
+    return examples
+
+
 def collate_fixed(
     batch: List[Tuple[List[int], List[int]]],
     prompt_len: int,
@@ -130,7 +167,7 @@ def collate_fixed(
     fb_arr = np.full((B, target_len), -100, dtype=np.int32)
     for i, (p, t) in enumerate(batch):
         if p:
-            p_arr[i, :len(p)] = np.asarray(p, dtype=np.int32)
+            p_arr[i, prompt_len - len(p):] = np.asarray(p, dtype=np.int32)
         if t:
             t_arr[i, :len(t)] = np.asarray(t, dtype=np.int32)
         if len(t) > 1:
@@ -152,8 +189,12 @@ def main() -> None:
     parser.add_argument("--max_smoltalk", type=int, default=8000)
     parser.add_argument("--save_interval", type=int, default=500)
     parser.add_argument("--opt_memory_mode", type=str, default="compact", choices=["compact", "exact", "fp32"])
-    parser.add_argument("--num_mtp_heads", "--num-mtp-heads", dest="num_mtp_heads", type=int, default=1, help="Multi-Token Prediction heads for native speculative decoding (default: 1 = off; set 2..4 for SFT)")
+    parser.add_argument("--num_mtp_heads", "--num-mtp-heads", dest="num_mtp_heads", type=int, default=1, choices=[1, 2, 3, 4], help="Multi-Token Prediction heads (1: standard, 2-4: speculative decoding)")
     parser.add_argument("--mtp_loss_weight", "--mtp-loss-weight", dest="mtp_loss_weight", type=float, default=0.3, help="Auxiliary loss weight for MTP speculative heads (default: 0.3)")
+    parser.add_argument("--data_jsonl", type=str, default=None, help="Optional custom JSONL SFT dataset ({prompt, response})")
+    parser.add_argument("--val_jsonl", type=str, default=None, help="Optional held-out JSONL validation dataset")
+    parser.add_argument("--probe_prompt", type=str, default=None, help="Optional custom user prompt for post-SFT probe")
+    parser.add_argument("--bucket_prompts", type=str, default=None, help="Comma-separated prompt length buckets (e.g. '48,72,104') to minimize pad_id offset")
     args = parser.parse_args()
 
     tok_dir = os.path.join(WORKSPACE_ROOT, "data", "tokenizer")
@@ -162,30 +203,46 @@ def main() -> None:
 
     cfg = ModelConfigV5(**{
         **PRESETS_V5["v5_micro"],
-        "use_adaptive_thinking": True,
-        "sensory_position_steps": 2048,
-        "max_phase_steps": 2048,
-        "max_seq_len": 2048,
         "num_mtp_heads": max(1, int(args.num_mtp_heads)),
         "mtp_loss_weight": float(args.mtp_loss_weight),
     })
 
-    print(f"⏳ Loading {args.base_ckpt} into JAX ({jax.default_backend().upper()})...")
+    print(f"⏳ Loading {args.base_ckpt} into JAX ({jax.default_backend().upper()}, num_mtp_heads={args.num_mtp_heads})...")
     ckpt = load_raw_checkpoint_dict(args.base_ckpt)
     params, buffers = init_params_v5(jax.random.PRNGKey(0), cfg)
     loaded, buffers = adapt_and_load_checkpoint_weights(ckpt, params, jnp.bfloat16, cfg, buffers=buffers)
     params = jax.tree_util.tree_map(lambda x: x.astype(jnp.bfloat16) if hasattr(x, "dtype") and jnp.issubdtype(x.dtype, jnp.floating) else x, params)
     print(f"✓ Loaded {loaded} JAX parameter arrays.")
 
-    examples = build_sft_examples(
-        tokenizer,
-        max_gsm8k=args.max_gsm8k,
-        max_smoltalk=args.max_smoltalk,
-        max_prompt_len=args.prompt_len,
-        max_target_len=args.target_len,
-    )
+    if args.data_jsonl:
+        examples = build_jsonl_sft_examples(
+            tokenizer,
+            jsonl_path=args.data_jsonl,
+            max_prompt_len=args.prompt_len,
+            max_target_len=args.target_len,
+        )
+    else:
+        examples = build_sft_examples(
+            tokenizer,
+            max_gsm8k=args.max_gsm8k,
+            max_smoltalk=args.max_smoltalk,
+            max_prompt_len=args.prompt_len,
+            max_target_len=args.target_len,
+        )
     if not examples:
         raise RuntimeError("No SFT examples built!")
+
+    val_examples = (
+        build_jsonl_sft_examples(
+            tokenizer,
+            jsonl_path=args.val_jsonl,
+            max_prompt_len=args.prompt_len,
+            max_target_len=args.target_len,
+            shuffle=False,
+        )
+        if args.val_jsonl
+        else []
+    )
 
     warmup = max(10, int(0.08 * args.steps))
 
@@ -210,10 +267,49 @@ def main() -> None:
         grad_clip_norm=1.0,
     )
 
+    def _eval_val_loss() -> float | None:
+        if not val_examples:
+            return None
+        total_l = 0.0
+        n_batches = 0
+        for v_idx in range(0, len(val_examples), args.batch_size):
+            v_batch = val_examples[v_idx: v_idx + args.batch_size]
+            if not v_batch:
+                continue
+            q_v, r_v, fb_v = collate_fixed(v_batch, args.prompt_len, args.target_len, pad_id)
+            l_v, _ = compute_grad_step(
+                params,
+                q_v,
+                r_v,
+                feedback_tokens=None,
+                sampling_p=1.0,
+                deliberation_mode="teacher_forcing",
+            )
+            total_l += float(l_v)
+            n_batches += 1
+        return total_l / max(1, n_batches)
+
+    pre_val = _eval_val_loss()
+    if pre_val is not None:
+        print(f"📊 Pre-SFT Val Loss: {pre_val:.4f}", flush=True)
+
     os.makedirs(os.path.dirname(os.path.abspath(args.out_ckpt)), exist_ok=True)
     idx = 0
     t0 = time.time()
     running = 0.0
+
+    prompt_buckets = (
+        sorted(int(x.strip()) for x in args.bucket_prompts.split(",") if x.strip())
+        if args.bucket_prompts
+        else [args.prompt_len]
+    )
+
+    def _pick_prompt_len(batch: List[Tuple[List[int], List[int]]]) -> int:
+        max_p = max((len(p) for p, _ in batch), default=1)
+        for b_len in prompt_buckets:
+            if max_p <= b_len:
+                return b_len
+        return prompt_buckets[-1]
 
     for step in range(1, args.steps + 1):
         acc_grads = None
@@ -224,12 +320,13 @@ def main() -> None:
                 idx = 0
             batch = examples[idx: idx + args.batch_size]
             idx += args.batch_size
-            q_b, r_b, fb_b = collate_fixed(batch, args.prompt_len, args.target_len, pad_id)
+            cur_p_len = _pick_prompt_len(batch)
+            q_b, r_b, fb_b = collate_fixed(batch, cur_p_len, args.target_len, pad_id)
             loss_val, g = compute_grad_step(
                 params,
                 q_b,
                 r_b,
-                feedback_tokens=fb_b,
+                feedback_tokens=None,
                 sampling_p=1.0,
                 deliberation_mode="teacher_forcing",
             )
@@ -254,28 +351,39 @@ def main() -> None:
             )
             print(f"💾 Checkpoint saved at step {step} -> {args.out_ckpt}", flush=True)
 
-    # Probe post-SFT generation in JAX
-    probe_p = "<|im_start|>user\nNatalia sold clips to 48 of her friends in April, and then she sold half as many clips in May. How many clips did Natalia sell altogether in April and May?<|im_end|>\n<|im_start|>assistant\n"
-    p_arr = jnp.asarray([encode_no_special(tokenizer, probe_p)], dtype=jnp.int32)
-    logits_out = training_rollout(
+    post_val = _eval_val_loss()
+    if post_val is not None:
+        print(f"📊 Post-SFT Val Loss: {post_val:.4f} (pre={pre_val:.4f})", flush=True)
+
+    # Probe post-SFT generation using unified JAXCerebroEngine.generate_text
+    from src.jax.eval_runtime import JAXCerebroEngine
+
+    default_probe = (
+        "Host 8-core load average is 18.4, 15.2, 11.0. top shows 85% us, 2% wa. python3 PID 4412 is at 680% CPU. How do I stabilize?"
+        if args.data_jsonl
+        else "Natalia sold clips to 48 of her friends in April, and then she sold half as many clips in May. How many clips did Natalia sell altogether in April and May?"
+    )
+    user_probe = args.probe_prompt or default_probe
+    eval_engine = JAXCerebroEngine(
         params=params,
-        prompts=p_arr,
-        target_len=64,
         buffers=buffers,
         config=cfg,
-        pad_id=pad_id,
-        pure_teacher_forcing=False,
-        deliberation_mode="teacher_forcing",
+        meta={"stage": "sft", "preset": "v5_micro", "model": "v5_micro_sft"},
+    )
+    probe_text = eval_engine.generate_text(
+        prompt=user_probe,
+        tokenizer=tokenizer,
+        max_new_tokens=128,
+        temperature=0.0,
         repetition_penalty=1.15,
     )
-    gen_ids = np.asarray(jnp.argmax(logits_out[0], axis=-1)).tolist()
-    print("\n🔍 Post-SFT JAX Probe:", tokenizer.decode(gen_ids, skip_special_tokens=False))
+    print(f"\n🔍 Post-SFT JAX Probe:\n{probe_text}", flush=True)
 
     save_jax_safetensors(
         params=params,
         buffers=buffers,
         save_path=args.out_ckpt,
-        meta={"step": args.steps, "loss": step_loss, "preset": "v5_micro", "model": "v5_micro_sft", "config": cfg},
+        meta={"step": args.steps, "loss": step_loss, "val_loss": post_val, "preset": "v5_micro", "model": "v5_micro_sft", "num_mtp_heads": args.num_mtp_heads, "config": cfg},
         bare_bf16=True,
     )
     print(f"💾 Saved bare bf16 JAX SFT checkpoint to {args.out_ckpt}")
