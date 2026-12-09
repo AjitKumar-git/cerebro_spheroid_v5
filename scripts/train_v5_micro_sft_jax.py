@@ -152,6 +152,8 @@ def main() -> None:
     parser.add_argument("--max_smoltalk", type=int, default=8000)
     parser.add_argument("--save_interval", type=int, default=500)
     parser.add_argument("--opt_memory_mode", type=str, default="compact", choices=["compact", "exact", "fp32"])
+    parser.add_argument("--num_mtp_heads", "--num-mtp-heads", dest="num_mtp_heads", type=int, default=1, help="Multi-Token Prediction heads for native speculative decoding (default: 1 = off; set 2..4 for SFT)")
+    parser.add_argument("--mtp_loss_weight", "--mtp-loss-weight", dest="mtp_loss_weight", type=float, default=0.3, help="Auxiliary loss weight for MTP speculative heads (default: 0.3)")
     args = parser.parse_args()
 
     tok_dir = os.path.join(WORKSPACE_ROOT, "data", "tokenizer")
@@ -164,6 +166,8 @@ def main() -> None:
         "sensory_position_steps": 2048,
         "max_phase_steps": 2048,
         "max_seq_len": 2048,
+        "num_mtp_heads": max(1, int(args.num_mtp_heads)),
+        "mtp_loss_weight": float(args.mtp_loss_weight),
     })
 
     print(f"⏳ Loading {args.base_ckpt} into JAX ({jax.default_backend().upper()})...")

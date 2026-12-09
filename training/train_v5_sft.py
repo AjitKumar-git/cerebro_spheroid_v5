@@ -159,6 +159,8 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--loss_floor", "--loss-floor", dest="loss_floor", type=float, default=0.40, help="Loss floor threshold for governor")
     parser.add_argument("--encephalization_warmup_steps", "--encephalization-warmup-steps", dest="encephalization_warmup_steps", type=int, default=1000, help="Steps to smoothly transition motor surface readout from core to outer mantle")
     parser.add_argument("--opt_memory_mode", "--opt-memory-mode", dest="opt_memory_mode", type=str, default="compact", choices=["compact", "exact", "fp32"], help="Optimizer memory mode: compact (BF16 m + stochastic rounding, default), exact (BF16 m + uint16 low-bit residual), or fp32")
+    parser.add_argument("--num_mtp_heads", "--num-mtp-heads", dest="num_mtp_heads", type=int, default=1, help="Multi-Token Prediction (MTP) heads for native speculative decoding (default: 1 = off; set 2..4 during SFT)")
+    parser.add_argument("--mtp_loss_weight", "--mtp-loss-weight", dest="mtp_loss_weight", type=float, default=0.3, help="Auxiliary loss weight for MTP speculative heads when --num_mtp_heads > 1 (default: 0.3)")
 
     parsed = parser.parse_args(args_list)
     raw_args = args_list if args_list is not None else sys.argv[1:]
@@ -394,6 +396,7 @@ def main(args=None):
     print(f"  Batch Configuration : Micro Batch {args.batch_size} × Grad Accum {args.grad_accum} = Effective Batch {eff_batch_size}")
     print(f"  Context Budget      : Prompt={args.prompt_len} tok | Target={args.seq_len} tok")
     print(f"  Deliberation Policy : Mode={args.deliberation_mode} | Sampling P={args.sampling_p:.2f}")
+    print(f"  Speculative MTP     : num_mtp_heads={max(1, int(args.num_mtp_heads))} (loss_weight={args.mtp_loss_weight:g})")
     print(f"  Learning Rate Decay : {args.lr:g} -> {args.min_lr:g} ({args.warmup_steps} step warmup)")
     print(f"  Convergence Target  : Held-out Loss <= {args.target_eval_loss:.4f} (Consecutive threshold: {args.consistent_eval_threshold})")
     print(f"  Weight Decay        : {args.weight_decay:g}")
@@ -403,6 +406,8 @@ def main(args=None):
 
     # 1. Model Configuration & Memory Buffers
     config_dict = PRESETS_V5.get(base_preset, PRESETS_V5["v5_small"]).copy()
+    config_dict["num_mtp_heads"] = max(1, int(args.num_mtp_heads))
+    config_dict["mtp_loss_weight"] = float(args.mtp_loss_weight)
     config = ModelConfigV5(**config_dict)
     target_dtype, dtype_str = resolve_jax_compute_dtype(args.dtype)
 

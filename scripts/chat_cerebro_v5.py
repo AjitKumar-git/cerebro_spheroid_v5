@@ -77,6 +77,14 @@ class CerebroChatSession:
         max_new_tokens: int = 256,
         show_thinking: bool = True,
         raw_prompt: bool = False,
+        best_of_n: int = 1,
+        use_speculative: bool = True,
+        draft_k: int = 3,
+        draft_engine: Optional[JAXCerebroEngine] = None,
+        early_exit: bool = True,
+        consensus_k: Optional[int] = None,
+        skeleton_mode: bool = False,
+        skeleton_variants: int = 1,
     ):
         self.engine = model
         self.model = model
@@ -90,6 +98,14 @@ class CerebroChatSession:
         self.show_thinking = show_thinking
         self.raw_prompt = raw_prompt
         self.tri_head_mode = False
+        self.best_of_n = max(1, int(best_of_n))
+        self.use_speculative = bool(use_speculative)
+        self.draft_k = max(1, int(draft_k))
+        self.draft_engine = draft_engine
+        self.early_exit = bool(early_exit)
+        self.consensus_k = consensus_k
+        self.skeleton_mode = bool(skeleton_mode)
+        self.skeleton_variants = max(1, int(skeleton_variants))
         self.history: List[Dict[str, str]] = []
 
     def reset(self):
@@ -148,18 +164,84 @@ class CerebroChatSession:
         """Processes user input, runs subconscious deliberation in JAX, and emits parsed response."""
         t0 = time.time()
         formatted_prompt = user_text if self.raw_prompt else f"<|im_start|>user\n{user_text.strip()}<|im_end|>\n<|im_start|>assistant\n"
-        parsed = self.engine.generate_text(
-            prompt=formatted_prompt,
-            tokenizer=self.tokenizer,
-            max_new_tokens=self.max_new_tokens,
-            temperature=self.temperature,
-            top_p=self.top_p,
-            repetition_penalty=self.repetition_penalty,
-            thinking_cycles=self.thinking_cycles,
-            strict_act=False,
-            return_parsed=True,
-            raw_prompt=True,
+        inference_meta: Dict[str, Any] = {}
+
+        use_fast_spec_or_bon = (
+            self.best_of_n > 1
+            or (self.use_speculative and (self.draft_engine is not None or self.engine.has_mtp_heads()))
         )
+
+        if self.skeleton_mode:
+            sot_res = self.engine.generate_skeleton(
+                prompt=user_text,
+                tokenizer=self.tokenizer,
+                max_outline_tokens=min(96, max(48, self.max_new_tokens // 2)),
+                max_section_tokens=min(160, max(64, self.max_new_tokens)),
+                variants_per_section=self.skeleton_variants,
+                temperature=self.temperature,
+                repetition_penalty=self.repetition_penalty,
+                use_speculative=self.use_speculative,
+                draft_engine=self.draft_engine,
+                thinking_cycles=self.thinking_cycles,
+            )
+            stitched = sot_res.get("text", "")
+            parsed = {
+                "thinking": "",
+                "tool_calls": [],
+                "answer": stitched,
+                "raw": stitched,
+            }
+            inference_meta = {
+                "mode": "skeleton_of_thought" if sot_res.get("used_skeleton") else "skeleton_fallback",
+                "sections": len(sot_res.get("sections") or []),
+                "speculative_mode": sot_res.get("speculative_mode", "none"),
+            }
+        elif use_fast_spec_or_bon:
+            eff_consensus = self.consensus_k
+            if eff_consensus is None and self.early_exit and self.best_of_n >= 3:
+                eff_consensus = max(2, (self.best_of_n // 2) + 1)
+            bon_res = self.engine.generate_best_of_n(
+                prompt=formatted_prompt,
+                tokenizer=self.tokenizer,
+                max_new_tokens=self.max_new_tokens,
+                n_samples=self.best_of_n,
+                temperature=self.temperature,
+                repetition_penalty=self.repetition_penalty,
+                use_speculative=self.use_speculative,
+                draft_k=self.draft_k,
+                draft_engine=self.draft_engine,
+                early_exit=self.early_exit,
+                consensus_k=eff_consensus,
+                thinking_cycles=self.thinking_cycles,
+                raw_prompt=True,
+                return_parsed=True,
+            )
+            parsed = bon_res.get("parsed") or {"thinking": "", "tool_calls": [], "answer": bon_res.get("winner_text", ""), "raw": bon_res.get("winner_text", "")}
+            inference_meta = {
+                "mode": "best_of_n_speculative",
+                "n_samples": self.best_of_n,
+                "winner_index": bon_res.get("winner_index", 0),
+                "speculative_mode": bon_res.get("speculative_mode", "none"),
+                "acceptance_rate": bon_res.get("acceptance_rate", 0.0),
+                "early_exited": bon_res.get("early_exited", False),
+                "early_exit_reason": bon_res.get("early_exit_reason"),
+            }
+        else:
+            parsed = self.engine.generate_text(
+                prompt=formatted_prompt,
+                tokenizer=self.tokenizer,
+                max_new_tokens=self.max_new_tokens,
+                temperature=self.temperature,
+                top_p=self.top_p,
+                repetition_penalty=self.repetition_penalty,
+                thinking_cycles=self.thinking_cycles,
+                strict_act=False,
+                return_parsed=True,
+                raw_prompt=True,
+            )
+
+        if inference_meta:
+            parsed["inference_meta"] = inference_meta
 
         if parsed.get("tool_calls"):
             from src.tools.tool_dispatcher import execute_action
@@ -204,6 +286,23 @@ class CerebroChatSession:
         return parsed, elapsed, speed, tok_count
 
 
+def _format_inference_meta(meta: Dict[str, Any]) -> str:
+    if not meta:
+        return ""
+    parts: List[str] = []
+    mode = meta.get("mode")
+    if mode == "skeleton_of_thought":
+        parts.append(f"SoT({meta.get('sections', 0)} sections)")
+    elif mode == "best_of_n_speculative":
+        parts.append(f"Best-of-{meta.get('n_samples', 1)} (#{int(meta.get('winner_index', 0)) + 1})")
+    spec_mode = meta.get("speculative_mode")
+    if spec_mode and spec_mode != "none":
+        parts.append(f"Spec:{spec_mode} ({float(meta.get('acceptance_rate', 0.0)) * 100:.0f}% acc)")
+    if meta.get("early_exited"):
+        parts.append(f"EarlyExit:{meta.get('early_exit_reason') or 'yes'}")
+    return " | ".join(parts)
+
+
 def interactive_chat_loop(
     checkpoint_path: str,
     thinking_cycles: int = 4,
@@ -211,21 +310,45 @@ def interactive_chat_loop(
     raw_prompt: bool = False,
     dtype: str = "auto",
     mp_size: int = 1,
+    best_of_n: int = 1,
+    use_speculative: bool = True,
+    draft_k: int = 3,
+    draft_checkpoint: Optional[str] = None,
+    early_exit: bool = True,
+    consensus_k: Optional[int] = None,
+    skeleton_mode: bool = False,
+    skeleton_variants: int = 1,
 ):
     tok_dir = os.path.join(REPO_ROOT, "data", "tokenizer")
     tokenizer = build_tokenizer(tok_dir if os.path.exists(tok_dir) else "llama")
 
     engine, cfg, step, loss, eval_loss = load_chat_engine(checkpoint_path, dtype=dtype, mp_size=mp_size)
+    draft_engine = None
+    if draft_checkpoint:
+        draft_engine, _, _, _, _ = load_chat_engine(draft_checkpoint, dtype=dtype, mp_size=1)
     session = CerebroChatSession(
         model=engine,
         tokenizer=tokenizer,
         thinking_cycles=thinking_cycles,
         temperature=temperature,
         raw_prompt=raw_prompt,
+        best_of_n=best_of_n,
+        use_speculative=use_speculative,
+        draft_k=draft_k,
+        draft_engine=draft_engine,
+        early_exit=early_exit,
+        consensus_k=consensus_k,
+        skeleton_mode=skeleton_mode,
+        skeleton_variants=skeleton_variants,
     )
 
     devs = jax.devices()
     dev_desc = f"{jax.default_backend().upper()} x{len(devs)} ({devs[0].device_kind})" if devs else jax.default_backend().upper()
+    spec_label = (
+        f"External Draft ({os.path.basename(draft_checkpoint)}, K={draft_k})"
+        if draft_checkpoint
+        else (f"Native MTP Heads ({int(getattr(cfg, 'num_mtp_heads', 1)) - 1} heads)" if engine.has_mtp_heads() else "Ready (enable MTP in SFT or pass --draft-checkpoint)")
+    )
 
     print("\n" + "=" * 80)
     print("🧠 CEREBROSPHEROID V5: INTERACTIVE LOCAL CHAT TERMINAL (PURE JAX)")
@@ -235,11 +358,15 @@ def interactive_chat_loop(
     print(f"  • Training Milestone : Step {step_str} | Loss: {loss:.4f} | Eval Loss: {eval_loss:.4f}")
     print(f"  • Spheroid Manifold  : {cfg.num_shells} concentric shells | Surface: {cfg.surface_dim}D | Radial: {cfg.radial_dim}D")
     print(f"  • Subconscious Passes: {session.thinking_cycles} cycles/token (Deliberation Engine)")
+    print(f"  • Fast Inference     : Best-of-{session.best_of_n} | Spec: {spec_label} | EarlyExit: {session.early_exit} | SoT: {session.skeleton_mode}")
     print(f"  • JAX Device Mesh    : {dev_desc} (mp_size={mp_size})")
     print("-" * 80)
     print("Commands:")
     print("  /think [on|off]: Toggle deliberation scratchpad (<think>) display")
     print("  /tri [on|off]  : Toggle simultaneous 3-Head parallel generation")
+    print("  /bestof <N>    : Set shared-prefix Best-of-N candidate streams (1-16)")
+    print("  /spec [on|off] : Toggle speculative decoding (MTP heads / draft model)")
+    print("  /sot [on|off]  : Toggle Skeleton-of-Thought parallel section expansion")
     print("  /cycles <1-8>  : Adjust subconscious thinking passes")
     print("  /temp <0.1-1.0>: Adjust sampling temperature")
     print("  /tokens <len>  : Adjust maximum output tokens")
@@ -285,6 +412,41 @@ def interactive_chat_loop(
                 else:
                     session.tri_head_mode = True
                     print("⚙️ Simultaneous 3-Head Parallel Generation: ENABLED (Simultaneous Thinking, Action & Talking)")
+                continue
+
+            if user_input.startswith("/bestof"):
+                parts = user_input.split()
+                if len(parts) > 1 and parts[1].isdigit():
+                    session.best_of_n = max(1, min(16, int(parts[1])))
+                    print(f"⚙️ Shared-Prefix Best-of-N set to: {session.best_of_n} parallel stream(s)")
+                else:
+                    print(f"⚙️ Shared-Prefix Best-of-N is currently: {session.best_of_n}")
+                continue
+
+            if user_input.startswith("/spec"):
+                parts = user_input.split()
+                if len(parts) > 1 and parts[1].lower() in ("off", "false", "0"):
+                    session.use_speculative = False
+                    print("⚙️ Speculative Decoding: DISABLED")
+                elif len(parts) > 1 and parts[1].lower() in ("on", "true", "1"):
+                    session.use_speculative = True
+                    print("⚙️ Speculative Decoding: ENABLED")
+                else:
+                    session.use_speculative = not session.use_speculative
+                    print(f"⚙️ Speculative Decoding: {'ENABLED' if session.use_speculative else 'DISABLED'}")
+                continue
+
+            if user_input.startswith("/sot"):
+                parts = user_input.split()
+                if len(parts) > 1 and parts[1].lower() in ("off", "false", "0"):
+                    session.skeleton_mode = False
+                    print("⚙️ Skeleton-of-Thought Parallel Expansion: DISABLED")
+                elif len(parts) > 1 and parts[1].lower() in ("on", "true", "1"):
+                    session.skeleton_mode = True
+                    print("⚙️ Skeleton-of-Thought Parallel Expansion: ENABLED")
+                else:
+                    session.skeleton_mode = not session.skeleton_mode
+                    print(f"⚙️ Skeleton-of-Thought Parallel Expansion: {'ENABLED' if session.skeleton_mode else 'DISABLED'}")
                 continue
 
             if user_input.startswith("/cycles"):
@@ -374,7 +536,9 @@ def interactive_chat_loop(
 
             answer = (parsed.get("answer") or parsed.get("raw") or "...").split("<|im_end|>")[0].strip() or "..."
             print(f"\n🧠 CerebroSpheroid V5 > {answer}")
-            print(f"   ⏱️  {elapsed_sec*1000:.1f}ms | {tok_speed:.1f} tok/s | {num_toks} tokens | {session.thinking_cycles} thinking cycles")
+            meta_str = _format_inference_meta(parsed.get("inference_meta") or {})
+            meta_suffix = f" | {meta_str}" if meta_str else ""
+            print(f"   ⏱️  {elapsed_sec*1000:.1f}ms | {tok_speed:.1f} tok/s | {num_toks} tokens | {session.thinking_cycles} thinking cycles{meta_suffix}")
 
             temporal_info = parsed.get("temporal_decisions", {})
             if temporal_info:
@@ -417,11 +581,22 @@ def main():
     parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="JAX compute dtype")
     parser.add_argument("--mp-size", type=int, default=1, help="Tensor parallel shards across multiple TPUs/GPUs")
     parser.add_argument("--raw", action="store_true", help="Bypass ChatML formatting for base pretrained checkpoints")
+    parser.add_argument("--best-of-n", "--best_of_n", dest="best_of_n", type=int, default=1, help="Shared-prefix Best-of-N parallel decode streams (default: 1)")
+    parser.add_argument("--speculative", dest="speculative", action=argparse.BooleanOptionalAction, default=True, help="Enable speculative decoding via native MTP heads or --draft-checkpoint (default: True)")
+    parser.add_argument("--draft-k", "--draft_k", dest="draft_k", type=int, default=3, help="Speculative draft tokens per step for external draft model (default: 3)")
+    parser.add_argument("--draft-checkpoint", "--draft_checkpoint", dest="draft_checkpoint", type=str, default=None, help="Optional fast draft checkpoint (e.g. v5_micro drafting for v5_small/v5_base)")
+    parser.add_argument("--early-exit", "--early_exit", dest="early_exit", action=argparse.BooleanOptionalAction, default=True, help="Stop Best-of-N early once consensus/verifier passes (default: True)")
+    parser.add_argument("--consensus-k", "--consensus_k", dest="consensus_k", type=int, default=None, help="Majority consensus count to trigger early-exit in Best-of-N")
+    parser.add_argument("--skeleton", action="store_true", default=False, help="Enable Skeleton-of-Thought + parallel batched section expansion")
+    parser.add_argument("--skeleton-variants", "--skeleton_variants", dest="skeleton_variants", type=int, default=1, help="Candidate variants per section in Skeleton-of-Thought mode (default: 1)")
     parser.add_argument("--once", type=str, default=None, help="Run a single prompt and exit")
     args = parser.parse_args()
 
     if args.once is not None:
         engine, cfg, step, loss, eval_loss = load_chat_engine(args.checkpoint, dtype=args.dtype, mp_size=args.mp_size)
+        draft_engine = None
+        if args.draft_checkpoint:
+            draft_engine, _, _, _, _ = load_chat_engine(args.draft_checkpoint, dtype=args.dtype, mp_size=1)
         tok_dir = os.path.join(REPO_ROOT, "data", "tokenizer")
         tokenizer = build_tokenizer(tok_dir if os.path.exists(tok_dir) else "llama")
         session = CerebroChatSession(
@@ -430,11 +605,21 @@ def main():
             thinking_cycles=args.cycles,
             temperature=args.temp,
             raw_prompt=args.raw,
+            best_of_n=args.best_of_n,
+            use_speculative=args.speculative,
+            draft_k=args.draft_k,
+            draft_engine=draft_engine,
+            early_exit=args.early_exit,
+            consensus_k=args.consensus_k,
+            skeleton_mode=args.skeleton,
+            skeleton_variants=args.skeleton_variants,
         )
         parsed, elapsed_sec, tok_speed, num_toks = session.generate_reply(args.once)
         ans = (parsed.get("answer") or parsed.get("raw") or "").split("<|im_end|>")[0].strip()
+        meta_str = _format_inference_meta(parsed.get("inference_meta") or {})
+        meta_suffix = f" | {meta_str}" if meta_str else ""
         print(f"🧠 CerebroSpheroid V5 > {ans}")
-        print(f"   ⏱️  {elapsed_sec*1000:.1f}ms | {tok_speed:.1f} tok/s | {num_toks} tokens")
+        print(f"   ⏱️  {elapsed_sec*1000:.1f}ms | {tok_speed:.1f} tok/s | {num_toks} tokens{meta_suffix}")
         return
 
     interactive_chat_loop(
@@ -444,6 +629,14 @@ def main():
         raw_prompt=args.raw,
         dtype=args.dtype,
         mp_size=args.mp_size,
+        best_of_n=args.best_of_n,
+        use_speculative=args.speculative,
+        draft_k=args.draft_k,
+        draft_checkpoint=args.draft_checkpoint,
+        early_exit=args.early_exit,
+        consensus_k=args.consensus_k,
+        skeleton_mode=args.skeleton,
+        skeleton_variants=args.skeleton_variants,
     )
 
 

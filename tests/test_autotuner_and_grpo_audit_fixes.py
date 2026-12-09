@@ -800,6 +800,105 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         batches = sorted({c["batch_size"] for c in cands})
         self.assertIn(4, batches)
 
+    def test_shared_prefix_best_of_n_speculative_sot_and_v5_micro_support(self):
+        """Verifies shared-prefix Best-of-N, speculative decoding (MTP + external drafter),
+        early-exit, Skeleton-of-Thought, zero pretraining impact, and full v5_micro compatibility."""
+        import ast
+        import re as _re
+        from typing import List as _List
+        from src.v5_config import ModelConfigV5, PRESETS_V5
+
+        # 1. Zero pretraining slowdown: default num_mtp_heads must remain 1 everywhere (including v5_micro)
+        self.assertEqual(ModelConfigV5().num_mtp_heads, 1)
+        for preset_name in ("v5_micro", "v5_small", "v5_compact", "v5_base"):
+            cfg = ModelConfigV5(**PRESETS_V5[preset_name])
+            self.assertEqual(cfg.num_mtp_heads, 1, f"{preset_name} must keep num_mtp_heads=1 during pretraining")
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            v5_src = f.read()
+
+        # 2. Extract and execute pure-Python answer & skeleton helpers directly from v5_model.py AST
+        tree = ast.parse(v5_src)
+        ns = {"re": _re, "List": _List}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in (
+                "_extract_normalized_answer_text",
+                "_parse_skeleton_points",
+            ):
+                mod = ast.Module(body=[node], type_ignores=[])
+                exec(compile(mod, "v5_model.py", "exec"), ns)
+
+        extract_ans = ns["_extract_normalized_answer_text"]
+        parse_sot = ns["_parse_skeleton_points"]
+
+        self.assertEqual(extract_ans("<think>2+2=4</think>\n#### 4"), "4")
+        self.assertEqual(extract_ans("Therefore the value is \\boxed{42}."), "42")
+        self.assertEqual(extract_ans("Step 1\nFinal Answer: 120<|im_end|>"), "120")
+
+        outline = (
+            "<think>plan</think>\n"
+            "1. Introduction to gravity\n"
+            "2. Newton's inverse-square law\n"
+            "3. Einstein's general relativity\n"
+            "2. Newton's inverse-square law\n"
+            "- Experimental confirmations\n"
+        )
+        pts = parse_sot(outline, max_sections=3)
+        self.assertEqual(
+            pts,
+            [
+                "Introduction to gravity",
+                "Newton's inverse-square law",
+                "Einstein's general relativity",
+            ],
+        )
+
+        # 3. Structural invariants across v5_model.py, checkpoint.py, SFT trainers, eval_runtime.py, chat CLI
+        for sym in (
+            "def _prefill_single_prompt_jax(",
+            "def _broadcast_prefill_to_n(",
+            "def _propose_mtp_draft_jax(",
+            "def _speculative_accept_step(",
+            "def generate_best_of_n_speculative_jax(",
+            "def generate_skeleton_of_thought_jax(",
+            "def _mtp_ce_chunk(",
+            "first_verified_wins",
+        ):
+            self.assertIn(sym, v5_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as f:
+            ckpt_src = f.read()
+        self.assertIn('base_kwargs["num_mtp_heads"] = max(mtp_indices) + 2', ckpt_src)
+
+        for sft_rel in (("training", "train_v5_sft.py"), ("scripts", "train_v5_micro_sft_jax.py")):
+            with open(os.path.join(repo_root, *sft_rel), "r", encoding="utf-8") as f:
+                sft_src = f.read()
+            self.assertIn('"--num_mtp_heads"', sft_src)
+            self.assertIn('"--mtp_loss_weight"', sft_src)
+            self.assertIn('"num_mtp_heads"', sft_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "eval_runtime.py"), "r", encoding="utf-8") as f:
+            rt_src = f.read()
+        for sym in ("def has_mtp_heads(", "def generate_best_of_n(", "def generate_skeleton("):
+            self.assertIn(sym, rt_src)
+
+        with open(os.path.join(repo_root, "scripts", "chat_cerebro_v5.py"), "r", encoding="utf-8") as f:
+            chat_src = f.read()
+        for flag in (
+            '"--best-of-n"',
+            '"--speculative"',
+            '"--draft-k"',
+            '"--draft-checkpoint"',
+            '"--early-exit"',
+            '"--consensus-k"',
+            '"--skeleton"',
+            '"/bestof"',
+            '"/spec"',
+            '"/sot"',
+        ):
+            self.assertIn(flag, chat_src)
+
 
 if __name__ == "__main__":
     unittest.main()

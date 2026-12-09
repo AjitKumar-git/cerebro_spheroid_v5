@@ -753,12 +753,18 @@ def infer_v5_config_from_checkpoint(
 
         # Infer extra sensory layers count
         extra_indices = set()
+        mtp_indices = set()
         for k in state.keys():
             m = re.match(r"^(?:sensory|sensory_dnn)\.extra_layers\.(\d+)\.", k)
             if m:
                 extra_indices.add(int(m.group(1)))
+            m_mtp = re.match(r"^(?:motor|motor_decoder)\.mtp\.(\d+)\.", k)
+            if m_mtp:
+                mtp_indices.add(int(m_mtp.group(1)))
         if extra_indices:
             base_kwargs["num_sensory_layers"] = max(extra_indices) + 2
+        if mtp_indices:
+            base_kwargs["num_mtp_heads"] = max(mtp_indices) + 2
 
         # Infer optional architectural flags from key presence
         base_kwargs["use_sync_inward_cascade"] = any("sync_inward_phi" in k for k in state.keys())

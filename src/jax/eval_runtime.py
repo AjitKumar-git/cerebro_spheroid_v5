@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -30,7 +30,9 @@ from .checkpoint import (
 from .sharding import create_v5_mesh, resolve_valid_mp_size, shard_buffers, shard_params
 from .v5_model import (
     build_fast_generate_fn,
+    generate_best_of_n_speculative_jax,
     generate_causal_prefill_jax,
+    generate_skeleton_of_thought_jax,
     generate_tri_stream_jax,
     init_params_v5,
     training_rollout,
@@ -294,6 +296,129 @@ class JAXCerebroEngine:
             repetition_penalty=float(repetition_penalty),
             rng_key=sub_key,
             phased=phased,
+        )
+
+    def has_mtp_heads(self) -> bool:
+        """Returns True if trained Multi-Token Prediction (MTP) speculative heads exist in params."""
+        return (
+            int(getattr(self.config, "num_mtp_heads", 1)) > 1
+            and "motor.mtp.1.fc_gate.weight" in self.params
+        )
+
+    def generate_best_of_n(
+        self,
+        prompt: str,
+        tokenizer: Any,
+        max_new_tokens: int = 128,
+        n_samples: int = 4,
+        temperature: float = 0.7,
+        repetition_penalty: float = 1.15,
+        use_speculative: bool = True,
+        draft_k: int = 3,
+        draft_engine: Optional["JAXCerebroEngine"] = None,
+        verifier_fn: Optional[Callable[[str, List[int]], Any]] = None,
+        early_exit: bool = True,
+        consensus_k: Optional[int] = None,
+        chunk_size: int = 32,
+        thinking_cycles: Optional[int] = None,
+        raw_prompt: bool = False,
+        return_parsed: bool = True,
+        stop_token_ids: Optional[Sequence[int]] = None,
+        answer_extractor_fn: Optional[Callable[[str], str]] = None,
+    ) -> Dict[str, Any]:
+        """Runs shared-prefix Best-of-N + Speculative Decoding + Early-Exit in pure JAX."""
+        pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
+        eos_id = getattr(tokenizer, "eos_token_id", 2) or 2
+        bos_id = getattr(tokenizer, "bos_token_id", None)
+        formatted = prompt if raw_prompt else format_stimulus_prompt(prompt)
+        prompt_ids = tokenizer.encode(formatted, add_special_tokens=False)
+        if not prompt_ids:
+            prompt_ids = [int(bos_id) if bos_id is not None else 1]
+        elif bos_id is not None and prompt_ids[0] != int(bos_id):
+            prompt_ids = [int(bos_id)] + prompt_ids
+
+        cfg = self.config
+        if thinking_cycles is not None and int(thinking_cycles) != int(self.config.thinking_cycles):
+            cfg = ModelConfigV5(**{f.name: getattr(self.config, f.name) for f in self.config.__dataclass_fields__.values()})
+            cfg.thinking_cycles = int(thinking_cycles)
+
+        self._rng, sub_key = jax.random.split(self._rng)
+        res = generate_best_of_n_speculative_jax(
+            params=self.params,
+            prompt_ids=jnp.asarray([prompt_ids], dtype=jnp.int32),
+            max_new_tokens=int(max_new_tokens),
+            buffers=self.buffers,
+            config=cfg,
+            n_samples=max(1, int(n_samples)),
+            temperature=float(temperature),
+            repetition_penalty=float(repetition_penalty),
+            key=sub_key,
+            mesh=self.mesh,
+            tokenizer=tokenizer,
+            eos_id=int(eos_id),
+            stop_token_ids=stop_token_ids,
+            pad_id=int(pad_id),
+            use_speculative=bool(use_speculative),
+            draft_k=max(1, int(draft_k)),
+            draft_params=draft_engine.params if draft_engine is not None else None,
+            draft_buffers=draft_engine.buffers if draft_engine is not None else None,
+            draft_config=draft_engine.config if draft_engine is not None else None,
+            chunk_size=max(1, int(chunk_size)),
+            verifier_fn=verifier_fn,
+            early_exit=bool(early_exit),
+            consensus_k=consensus_k,
+            answer_extractor_fn=answer_extractor_fn,
+        )
+        res["n_samples"] = max(1, int(n_samples))
+        if return_parsed:
+            win_ids = list(res.get("winner_ids") or [])
+            if eos_id in win_ids:
+                win_ids = win_ids[: win_ids.index(eos_id)]
+            decoded = tokenizer.decode(win_ids, skip_special_tokens=False)
+            res["parsed"] = parse_model_output(decoded)
+        return res
+
+    def generate_skeleton(
+        self,
+        prompt: str,
+        tokenizer: Any,
+        max_outline_tokens: int = 96,
+        max_section_tokens: int = 128,
+        max_sections: int = 6,
+        variants_per_section: int = 1,
+        temperature: float = 0.6,
+        repetition_penalty: float = 1.15,
+        use_speculative: bool = True,
+        draft_engine: Optional["JAXCerebroEngine"] = None,
+        section_verifier_fn: Optional[Callable[[str, str], float]] = None,
+        thinking_cycles: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Runs Skeleton-of-Thought + parallel batched section expansion in pure JAX."""
+        cfg = self.config
+        if thinking_cycles is not None and int(thinking_cycles) != int(self.config.thinking_cycles):
+            cfg = ModelConfigV5(**{f.name: getattr(self.config, f.name) for f in self.config.__dataclass_fields__.values()})
+            cfg.thinking_cycles = int(thinking_cycles)
+
+        self._rng, sub_key = jax.random.split(self._rng)
+        return generate_skeleton_of_thought_jax(
+            params=self.params,
+            prompt=prompt,
+            tokenizer=tokenizer,
+            buffers=self.buffers,
+            config=cfg,
+            max_outline_tokens=int(max_outline_tokens),
+            max_section_tokens=int(max_section_tokens),
+            max_sections=int(max_sections),
+            variants_per_section=max(1, int(variants_per_section)),
+            temperature=float(temperature),
+            repetition_penalty=float(repetition_penalty),
+            key=sub_key,
+            mesh=self.mesh,
+            use_speculative=bool(use_speculative),
+            draft_params=draft_engine.params if draft_engine is not None else None,
+            draft_buffers=draft_engine.buffers if draft_engine is not None else None,
+            draft_config=draft_engine.config if draft_engine is not None else None,
+            section_verifier_fn=section_verifier_fn,
         )
 
     def _get_scorer(self, prompt_len: int, target_len: int):

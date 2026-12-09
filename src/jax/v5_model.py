@@ -13,10 +13,12 @@ Native Cloud TPU & GPU implementation:
 
 from __future__ import annotations
 
+from collections import Counter
 import inspect
 import math
+import re
 from dataclasses import asdict, dataclass
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import jax
 import jax.numpy as jnp
@@ -1157,6 +1159,9 @@ def emit_step(
     head_dim = D // num_heads
     top_k_res = getattr(config, "top_k_resonance", 0) if config is not None else 0
     q_pos = step_idx if query_position is None else query_position
+    step_idx_arr = jnp.asarray(step_idx, dtype=jnp.int32)
+    q_pos_arr = jnp.asarray(q_pos, dtype=jnp.int32)
+    q_pos_rope = q_pos_arr[:, None] if q_pos_arr.ndim == 1 else q_pos_arr
 
     keys, values = sensory_kv
     keys = constrain_sharding(keys, ("fsdp", "mp", None, None), mesh)
@@ -1176,7 +1181,7 @@ def emit_step(
             q_probe = jnp.matmul(probe_in, params["core.deliberation_probe.weight"].T).reshape(B, 1, num_heads, head_dim)
             q_probe = constrain_sharding(jnp.swapaxes(q_probe, 1, 2), ("fsdp", "mp", None, None), mesh)
             if config is not None and config.use_rope:
-                q_probe = apply_rope(q_probe, q_pos, theta=config.rope_theta)
+                q_probe = apply_rope(q_probe, q_pos_rope, theta=config.rope_theta)
             p_scores = jnp.matmul(q_probe, jnp.swapaxes(keys, -1, -2)) / math.sqrt(head_dim)
             if attn_mask is not None:
                 p_scores = jnp.where(attn_mask, p_scores, -1e4)
@@ -1208,7 +1213,7 @@ def emit_step(
 
     # 1. Learnable Scaled Phase Injection
     max_phase = params["motor.phase_embed.weight"].shape[0]
-    p_idx = jnp.clip(step_idx, 0, max_phase - 1)
+    p_idx = jnp.clip(step_idx_arr, 0, max_phase - 1)
     phase = params["motor.phase_embed.weight"][p_idx].astype(jnp.float32)
     p_norm = jnp.maximum(jnp.linalg.norm(phase, axis=-1, keepdims=True), 1e-6)
     p_scale_val = jnp.clip(params.get("motor.phase_scale", jnp.array(2.0, dtype=jnp.float32)), 0.05, 5.0).astype(jnp.float32)
@@ -1228,7 +1233,7 @@ def emit_step(
     q = jnp.matmul(query_surface, params["motor.q_proj.weight"].T).reshape(B, 1, num_heads, head_dim)
     q = constrain_sharding(jnp.swapaxes(q, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, 1, head_dim]
     if config is not None and config.use_rope:
-        q = apply_rope(q, q_pos, theta=config.rope_theta)
+        q = apply_rope(q, q_pos_rope, theta=config.rope_theta)
     scores = jnp.matmul(q, jnp.swapaxes(keys, -1, -2)) / math.sqrt(head_dim)
     if attn_mask is not None:
         scores = jnp.where(attn_mask, scores, -1e4)
@@ -1275,7 +1280,7 @@ def emit_step(
 
     # 5. Premotor Recurrent Executive Plan Update
     if use_plan:
-        phase_batch = jnp.repeat(p_scaled[None, :], B, axis=0)
+        phase_batch = jnp.broadcast_to(p_scaled[None, :], (B, D)) if p_scaled.ndim == 1 else p_scaled
         plan_input = jnp.concatenate([h_pre, phase_batch], axis=-1)
         p_gate = jax.nn.sigmoid(
             jnp.matmul(plan_input, params["motor.plan_gate.weight"].T) + params["motor.plan_gate.bias"].astype(st_dtype)
@@ -2863,32 +2868,66 @@ def training_rollout(
         if ponder_cost is not None and getattr(config, "use_adaptive_thinking", False):
             base_loss = base_loss + float(getattr(config, "thinking_cost_weight", 0.001)) * ponder_cost
 
-        # Multi-Token Prediction (MTP) auxiliary cross-entropy
+        # Multi-Token Prediction (MTP) auxiliary cross-entropy (chunked along T preserving FSDP axis 0)
         if getattr(config, "num_mtp_heads", 1) > 1:
             mtp_loss_sum = 0.0
-            h_btd = jnp.swapaxes(h_seq, 0, 1)  # [B, T, D]
+            h_btd = constrain_sharding(jnp.swapaxes(h_seq, 0, 1), ("fsdp", None, None), mesh)  # [B, T, D]
             h_prev = h_btd
             w_tok_emb = params.get("sensory.embedding.weight")
             for m in range(1, config.num_mtp_heads):
-                if T > m:
-                    tok_prefix = targets[:, m - 1:T - 1]
-                    emb_prefix = w_tok_emb[jnp.maximum(tok_prefix, 0)]  # [B, T - m, D]
-                    h_m_in = jnp.concatenate([h_prev[:, :T - m, :], emb_prefix], axis=-1)
+                if T > m and f"motor.mtp.{m}.fc_gate.weight" in params:
+                    Tm = T - m
+                    tok_prefix = targets[:, m - 1 : T - 1]
+                    emb_prefix = w_tok_emb[jnp.maximum(tok_prefix, 0)]  # [B, Tm, D]
+                    h_m_in = jnp.concatenate([h_prev[:, :Tm, :], emb_prefix], axis=-1)
                     gate_m = jax.nn.silu(jnp.matmul(h_m_in, params[f"motor.mtp.{m}.fc_gate.weight"].T))
                     val_m = jnp.matmul(h_m_in, params[f"motor.mtp.{m}.fc_val.weight"].T)
                     down_m = jnp.matmul(gate_m * val_m, params[f"motor.mtp.{m}.fc_down.weight"].T)
-                    h_m = rms_norm(h_prev[:, :T - m, :] + down_m, params[f"motor.mtp.{m}.norm.weight"])
-                    scale_m = params[f"motor.mtp.{m}.affine_scale"][None, None, :]
+                    h_m = constrain_sharding(
+                        rms_norm(h_prev[:, :Tm, :] + down_m, params[f"motor.mtp.{m}.norm.weight"]),
+                        ("fsdp", None, None),
+                        mesh,
+                    )
+                    scale_m = params[f"motor.mtp.{m}.affine_scale"][None, None, :].astype(target_dtype)
                     h_m_scaled = (h_m * scale_m) / temp
-                    logits_m = jnp.matmul(h_m_scaled, w_emb_t).astype(jnp.float32)
-                    tgt_m = targets[:, m:T]
-                    safe_tgt_m = jnp.maximum(tgt_m, 0)
-                    logp_m = jax.nn.log_softmax(logits_m, axis=-1)
-                    tgt_logp_m = jnp.take_along_axis(logp_m, safe_tgt_m[:, :, None], axis=-1).squeeze(-1)
-                    mask_m = (tgt_m >= 0).astype(jnp.float32)
-                    w_m = target_weights[:, m:T] if target_weights is not None else mask_m
-                    eff_w_m = mask_m * w_m
-                    mtp_loss_m = -jnp.sum(tgt_logp_m * eff_w_m) / jnp.maximum(jnp.sum(eff_w_m), 1.0)
+                    tgt_m = constrain_sharding(targets[:, m:T], ("fsdp", None), mesh)
+                    w_m_all = (
+                        constrain_sharding(target_weights[:, m:T].astype(jnp.float32), ("fsdp", None), mesh)
+                        if target_weights is not None
+                        else jnp.ones((B, Tm), dtype=jnp.float32)
+                    )
+                    mtp_chunk_t = Tm if Tm <= max_chunk_t else next(
+                        (c for c in (4096, 3072, 2048, 1536, 1024, 768, 512, 384, 256, 192, 128, 96, 64, 48, 32, 16, 8, 4, 2, 1) if c <= max_chunk_t and Tm % c == 0),
+                        1,
+                    )
+                    mtp_n_chunks = Tm // mtp_chunk_t
+
+                    def _mtp_ce_chunk(hc, tc, wc):
+                        hc = constrain_sharding(hc, ("fsdp", None, None), mesh)
+                        tc = constrain_sharding(tc, ("fsdp", None), mesh)
+                        wc = constrain_sharding(wc, ("fsdp", None), mesh)
+                        lg_c = constrain_sharding(jnp.matmul(hc, w_emb_t).astype(jnp.float32), ("fsdp", None, "mp"), mesh)
+                        st_c = jnp.maximum(tc, 0)
+                        tl_c = jnp.take_along_axis(lg_c, st_c[..., None], axis=-1).squeeze(-1)
+                        lse_c = jax.nn.logsumexp(lg_c, axis=-1)
+                        ce_c = lse_c - tl_c
+                        mk_c = (tc >= 0).astype(jnp.float32)
+                        ew_c = mk_c * wc
+                        return jnp.sum(ce_c * ew_c), jnp.sum(ew_c)
+
+                    if mtp_n_chunks == 1:
+                        m_lsum, m_msum = _mtp_ce_chunk(h_m_scaled, tgt_m, w_m_all)
+                    else:
+                        mtp_scan_fn = lambda _, inp: (None, _mtp_ce_chunk(inp[0], inp[1], inp[2]))
+                        mtp_scan_fn = jax.checkpoint(mtp_scan_fn) if (use_remat or mtp_n_chunks > 2) else mtp_scan_fn
+                        hc_s = jnp.swapaxes(h_m_scaled.reshape(B, mtp_n_chunks, mtp_chunk_t, surface_dim), 0, 1)
+                        tc_s = jnp.swapaxes(tgt_m.reshape(B, mtp_n_chunks, mtp_chunk_t), 0, 1)
+                        wc_s = jnp.swapaxes(w_m_all.reshape(B, mtp_n_chunks, mtp_chunk_t), 0, 1)
+                        _, (c_ls, c_ms) = lax.scan(mtp_scan_fn, None, (hc_s, tc_s, wc_s))
+                        m_lsum = jnp.sum(c_ls)
+                        m_msum = jnp.sum(c_ms)
+
+                    mtp_loss_m = m_lsum / jnp.maximum(m_msum, 1.0)
                     mtp_loss_sum = mtp_loss_sum + (0.3 / float(config.num_mtp_heads - 1)) * mtp_loss_m
                     h_prev = h_m
             base_loss = base_loss + mtp_loss_sum
@@ -3031,8 +3070,13 @@ def _encode_sensory_cached_step(
         if use_rope_cfg:
             q_s = apply_rope(q_s, rope_pos, theta=rope_theta)
             k_s = apply_rope(k_s, rope_pos, theta=rope_theta)
-        kb0 = lax.dynamic_update_slice(sens_k_buf[0], k_s.astype(sens_k_buf.dtype), (0, 0, slot, 0))
-        vb0 = lax.dynamic_update_slice(sens_v_buf[0], v_s.astype(sens_v_buf.dtype), (0, 0, slot, 0))
+        if slot.ndim == 1:
+            b_idx = jnp.arange(B, dtype=jnp.int32)
+            kb0 = sens_k_buf[0].at[b_idx, :, slot, :].set(k_s[:, :, 0, :].astype(sens_k_buf.dtype))
+            vb0 = sens_v_buf[0].at[b_idx, :, slot, :].set(v_s[:, :, 0, :].astype(sens_v_buf.dtype))
+        else:
+            kb0 = lax.dynamic_update_slice(sens_k_buf[0], k_s.astype(sens_k_buf.dtype), (0, 0, slot, 0))
+            vb0 = lax.dynamic_update_slice(sens_v_buf[0], v_s.astype(sens_v_buf.dtype), (0, 0, slot, 0))
         sens_k_buf = sens_k_buf.at[0].set(kb0)
         sens_v_buf = sens_v_buf.at[0].set(vb0)
         scores = jnp.matmul(q_s, jnp.swapaxes(kb0, -1, -2)) / math.sqrt(head_dim)
@@ -3055,8 +3099,13 @@ def _encode_sensory_cached_step(
                 if use_rope_cfg:
                     q_l = apply_rope(q_l, rope_pos, theta=rope_theta)
                     k_l = apply_rope(k_l, rope_pos, theta=rope_theta)
-                kbi = lax.dynamic_update_slice(sens_k_buf[idx + 1], k_l.astype(sens_k_buf.dtype), (0, 0, slot, 0))
-                vbi = lax.dynamic_update_slice(sens_v_buf[idx + 1], v_l.astype(sens_v_buf.dtype), (0, 0, slot, 0))
+                if slot.ndim == 1:
+                    b_idx = jnp.arange(B, dtype=jnp.int32)
+                    kbi = sens_k_buf[idx + 1].at[b_idx, :, slot, :].set(k_l[:, :, 0, :].astype(sens_k_buf.dtype))
+                    vbi = sens_v_buf[idx + 1].at[b_idx, :, slot, :].set(v_l[:, :, 0, :].astype(sens_v_buf.dtype))
+                else:
+                    kbi = lax.dynamic_update_slice(sens_k_buf[idx + 1], k_l.astype(sens_k_buf.dtype), (0, 0, slot, 0))
+                    vbi = lax.dynamic_update_slice(sens_v_buf[idx + 1], v_l.astype(sens_v_buf.dtype), (0, 0, slot, 0))
                 sens_k_buf = sens_k_buf.at[idx + 1].set(kbi)
                 sens_v_buf = sens_v_buf.at[idx + 1].set(vbi)
                 scores_l = jnp.matmul(q_l, jnp.swapaxes(kbi, -1, -2)) / math.sqrt(head_dim)
@@ -3359,6 +3408,1187 @@ def generate_causal_prefill_jax(
         jnp.arange(max_new_tokens, dtype=jnp.int32),
     )
     return [int(preds[i, 0]) for i in range(max_new_tokens)]
+
+
+def _extract_normalized_answer_text(text: str) -> str:
+    """Extracts a normalized final answer for majority-vote / consensus early exit."""
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return ""
+    for stop_tok in ("<|im_end|>", "<|endoftext|>", "</s>"):
+        if stop_tok in cleaned:
+            cleaned = cleaned.split(stop_tok)[0].strip()
+    if "</think>" in cleaned:
+        cleaned = cleaned.split("</think>")[-1].strip()
+    m_hash = re.search(r"####\s*([^\n]+)", cleaned)
+    if m_hash:
+        return re.sub(r"[\s,$]+", "", m_hash.group(1).strip()).lower()
+    m_box = re.search(r"\\boxed\{([^}]+)\}", cleaned)
+    if m_box:
+        return re.sub(r"\s+", "", m_box.group(1).strip()).lower()
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    tail = lines[-1] if lines else cleaned
+    tail = re.sub(r"^(?:final\s+answer|answer)\s*[:\-]\s*", "", tail, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", tail).strip().lower()
+
+
+def _parse_skeleton_points(outline_text: str, max_sections: int = 6) -> List[str]:
+    """Parses numbered or bulleted skeleton outline points into clean, deduplicated section headings."""
+    cleaned = str(outline_text or "")
+    if "</think>" in cleaned:
+        cleaned = cleaned.split("</think>")[-1]
+    points: List[str] = []
+    seen = set()
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = re.match(r"^(?:(?:\d+[.)]|[-*•])\s+)(.+)$", line)
+        if m:
+            pt = m.group(1).strip()
+            key = pt.lower()
+            if len(pt) >= 2 and key not in seen:
+                seen.add(key)
+                points.append(pt)
+                if len(points) >= max_sections:
+                    break
+    return points
+
+
+def _prefill_single_prompt_jax(
+    params: Dict[str, jnp.ndarray],
+    prompt_ids: jnp.ndarray,
+    max_new_tokens: int,
+    buffers: Tuple[jnp.ndarray, jnp.ndarray],
+    config: ModelConfigV5,
+    repetition_penalty: float = 1.15,
+    mesh: Optional[Any] = None,
+    memory_ids: Optional[jnp.ndarray] = None,
+    memory_kv: Optional[Tuple[jnp.ndarray, jnp.ndarray]] = None,
+    memory_valid_mask: Optional[jnp.ndarray] = None,
+    memory_keys_pre_rotated: bool = False,
+    kv_buckets: Optional[Tuple[int, ...]] = KV_CACHE_BUCKETS,
+    pad_id: int = 0,
+) -> Dict[str, Any]:
+    """Runs prompt prefill ONCE at batch_size=1 so Best-of-N decode streams share prefix KV."""
+    p_ids = jnp.asarray(prompt_ids, dtype=jnp.int32)
+    if p_ids.ndim == 1:
+        p_ids = p_ids[None, :]
+    elif p_ids.shape[0] > 1:
+        p_ids = p_ids[:1]
+
+    B, L = p_ids.shape
+    dtype = params["sensory.embedding.weight"].dtype
+    num_heads = config.num_heads if config is not None else 8
+    head_dim = config.surface_dim // num_heads
+    num_sens_layers = max(1, int(getattr(config, "num_sensory_layers", 1)))
+    use_rope_gen = bool(config is not None and config.use_rope)
+    rope_theta_gen = config.rope_theta if config is not None else 500000.0
+
+    mem_kv, mem_valid_mask, L_mem = _prepare_sensory_memory_prefix_jax(
+        params=params,
+        batch_size=B,
+        config=config,
+        pad_id=pad_id,
+        memory_ids=memory_ids,
+        memory_kv=memory_kv,
+        memory_valid_mask=memory_valid_mask,
+        mesh=mesh,
+    )
+
+    raw_sens_len = L + max_new_tokens + 8
+    raw_total_len = L_mem + L + max_new_tokens + 8
+    sens_total_len = _select_static_bucket(raw_sens_len, kv_buckets)
+    total_len = _select_static_bucket(raw_total_len, kv_buckets)
+
+    sens_k_buf = jnp.zeros((num_sens_layers, B, num_heads, sens_total_len, head_dim), dtype=dtype)
+    sens_v_buf = jnp.zeros((num_sens_layers, B, num_heads, sens_total_len, head_dim), dtype=dtype)
+    sens_valid_buf = jnp.zeros((B, 1, 1, sens_total_len), dtype=bool)
+
+    prompt_flux, (prompt_k, prompt_v), (sens_k_pre, sens_v_pre) = encode_sensory(
+        params,
+        p_ids,
+        config=config,
+        pos_offset=L_mem,
+        is_causal=True,
+        mesh=mesh,
+        return_layer_kv=True,
+    )
+    sens_k_buf = sens_k_buf.at[:, :, :, :L, :].set(sens_k_pre.astype(dtype))
+    sens_v_buf = sens_v_buf.at[:, :, :, :L, :].set(sens_v_pre.astype(dtype))
+    sens_valid_buf = sens_valid_buf.at[:, :, :, :L].set(True)
+
+    k_buf = jnp.zeros((B, num_heads, total_len, head_dim), dtype=dtype)
+    v_buf = jnp.zeros((B, num_heads, total_len, head_dim), dtype=dtype)
+    valid_buf = jnp.zeros((B, 1, 1, total_len), dtype=bool)
+    if mem_kv is not None and L_mem > 0:
+        mk_rot = (
+            mem_kv[0]
+            if (memory_keys_pre_rotated or not use_rope_gen)
+            else apply_rope(mem_kv[0], jnp.arange(L_mem, dtype=jnp.int32), theta=rope_theta_gen)
+        )
+        k_buf = k_buf.at[:, :, :L_mem, :].set(mk_rot.astype(dtype))
+        v_buf = v_buf.at[:, :, :L_mem, :].set(mem_kv[1].astype(dtype))
+        valid_buf = valid_buf.at[:, :, :, :L_mem].set(mem_valid_mask)
+
+    prompt_k_rot = (
+        apply_rope(prompt_k, jnp.arange(L, dtype=jnp.int32) + L_mem, theta=rope_theta_gen)
+        if use_rope_gen
+        else prompt_k
+    )
+    k_buf = k_buf.at[:, :, L_mem : L_mem + L, :].set(prompt_k_rot.astype(dtype))
+    v_buf = v_buf.at[:, :, L_mem : L_mem + L, :].set(prompt_v.astype(dtype))
+    valid_buf = valid_buf.at[:, :, :, L_mem : L_mem + L].set(True)
+
+    delib_kv = (k_buf[:, :, : L_mem + 1, :], v_buf[:, :, : L_mem + 1, :])
+    radial_profile = _compute_radial_profile_jax(config.num_shells, config=config, dtype=jnp.float32)
+    state = (
+        jnp.broadcast_to(prompt_flux[:, 0:1, :], (B, config.num_shells, config.surface_dim)).astype(jnp.float32)
+        * radial_profile
+    ).astype(dtype)
+    state, _, _ = deliberate_cycles_jax(
+        params,
+        state,
+        buffers,
+        config=config,
+        is_training=False,
+        sensory_kv=delib_kv,
+        return_energy=True,
+        mesh=mesh,
+        keys_pre_rotated=use_rope_gen,
+    )
+
+    plan = jnp.zeros((B, config.surface_dim), dtype=dtype)
+    trace = jnp.zeros((B, config.vocab_size), dtype=dtype)
+    aff_scale = params["motor.affine_scale"]
+    has_tri_aff = all(k in params for k in ("motor.affine_think", "motor.affine_act", "motor.affine_answer"))
+    aff_th = params["motor.affine_think"] if has_tri_aff else None
+    aff_ac = params["motor.affine_act"] if has_tri_aff else None
+    aff_an = params["motor.affine_answer"] if has_tri_aff else None
+    aff_default = (aff_scale * aff_an)[None, :].astype(dtype) if has_tri_aff else aff_scale[None, :].astype(dtype)
+
+    th_start = int(getattr(config, "think_token_id", None) or 29)
+    th_end = int(getattr(config, "think_end_token_id", None) or 30)
+    act_start = int(getattr(config, "tool_token_id", None) or getattr(config, "act_token_id", None) or 31)
+    act_end = int(getattr(config, "tool_end_token_id", None) or getattr(config, "act_end_token_id", None) or 32)
+    bos_flat = p_ids[:, 0]
+    mode_th = (bos_flat == th_start) & (bos_flat != th_end)
+    mode_ac = (bos_flat == act_start) & (bos_flat != act_end)
+
+    def _active_affine(m_th, m_ac):
+        if not has_tri_aff:
+            return aff_default
+        head_mod = jnp.where(
+            m_th[:, None],
+            aff_th[None, :],
+            jnp.where(m_ac[:, None], aff_ac[None, :], aff_an[None, :]),
+        )
+        return (aff_scale[None, :] * head_mod).astype(dtype)
+
+    keep_base_state = bool(getattr(config, "use_sensory_core_coupling", False)) and (
+        not bool(getattr(config, "use_per_token_efference", False))
+    )
+    pos_all = jnp.arange(total_len, dtype=jnp.int32)
+
+    if L > 1:
+        def _prefill_motor_step(carry, t):
+            st, tr, pl, m_th, m_ac = carry
+            feed = jnp.where(t == 0, jnp.zeros((B, config.surface_dim), dtype=dtype), prompt_flux[:, t, :].astype(dtype))
+            mask = valid_buf & (pos_all[None, None, None, :] <= (L_mem + t))
+            _, n_st, n_tr, n_pl = emit_step(
+                params,
+                st,
+                (k_buf, v_buf),
+                pl,
+                tr,
+                t,
+                buffers,
+                config=config,
+                auditory_feedback=feed,
+                repetition_penalty=repetition_penalty,
+                attn_mask=mask,
+                query_position=L_mem + t + 1,
+                affine_scale=_active_affine(m_th, m_ac),
+                keys_pre_rotated=True,
+                mesh=mesh,
+            )
+            nxt_p_tok = p_ids[:, t + 1]
+            n_m_th = (m_th | (nxt_p_tok == th_start)) & (nxt_p_tok != th_end)
+            n_m_ac = (m_ac | (nxt_p_tok == act_start)) & (nxt_p_tok != act_end)
+            next_st = st if keep_base_state else n_st.astype(dtype)
+            return (next_st, n_tr, n_pl.astype(dtype), n_m_th, n_m_ac), None
+
+        (state, trace, plan, mode_th, mode_ac), _ = jax.lax.scan(
+            _prefill_motor_step,
+            (state, trace, plan, mode_th, mode_ac),
+            jnp.arange(L - 1, dtype=jnp.int32),
+        )
+        init_thought = prompt_flux[:, L - 1, :].astype(dtype)
+    else:
+        init_thought = jnp.zeros((B, config.surface_dim), dtype=dtype)
+
+    return {
+        "state": state,
+        "trace": trace,
+        "plan": plan,
+        "thought": init_thought,
+        "k_buf": k_buf,
+        "v_buf": v_buf,
+        "valid_buf": valid_buf,
+        "sens_k_buf": sens_k_buf,
+        "sens_v_buf": sens_v_buf,
+        "sens_valid_buf": sens_valid_buf,
+        "mode_th": mode_th,
+        "mode_ac": mode_ac,
+        "L": L,
+        "L_mem": L_mem,
+        "total_len": total_len,
+        "sens_total_len": sens_total_len,
+        "dtype": dtype,
+        "use_rope": use_rope_gen,
+        "rope_theta": rope_theta_gen,
+        "keep_base_state": keep_base_state,
+        "has_tri_aff": has_tri_aff,
+        "aff_scale": aff_scale,
+        "aff_th": aff_th,
+        "aff_ac": aff_ac,
+        "aff_an": aff_an,
+        "aff_default": aff_default,
+        "th_start": th_start,
+        "th_end": th_end,
+        "act_start": act_start,
+        "act_end": act_end,
+    }
+
+
+def _broadcast_prefill_to_n(prefill: Dict[str, Any], n_samples: int) -> Tuple[Any, ...]:
+    """Broadcasts a single B=1 prefilled KV & core state across N parallel decode streams."""
+    N = max(1, int(n_samples))
+
+    def _tile_b(x: jnp.ndarray, axis: int = 0) -> jnp.ndarray:
+        if N == 1:
+            return x
+        reps = [1] * x.ndim
+        reps[axis] = N
+        return jnp.tile(x, tuple(reps))
+
+    return (
+        _tile_b(prefill["state"], 0),
+        _tile_b(prefill["trace"], 0),
+        _tile_b(prefill["plan"], 0),
+        _tile_b(prefill["thought"], 0),
+        _tile_b(prefill["k_buf"], 0),
+        _tile_b(prefill["v_buf"], 0),
+        _tile_b(prefill["valid_buf"], 0),
+        _tile_b(prefill["sens_k_buf"], 1),
+        _tile_b(prefill["sens_v_buf"], 1),
+        _tile_b(prefill["sens_valid_buf"], 0),
+        _tile_b(prefill["mode_th"], 0),
+        _tile_b(prefill["mode_ac"], 0),
+    )
+
+
+def _sample_per_stream_with_logprob(
+    logits: jnp.ndarray,
+    temperature: float,
+    rng_key: jax.Array,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """Samples (or argmaxes) one token per stream independently and returns (tok, logp, probs)."""
+    N = logits.shape[0]
+    logits_f32 = logits.astype(jnp.float32)
+    log_probs = jax.nn.log_softmax(logits_f32, axis=-1)
+    if temperature is not None and temperature > 1e-4:
+        scaled = logits_f32 / float(temperature)
+        probs = jax.nn.softmax(scaled, axis=-1)
+        keys = jax.random.split(rng_key, N)
+        toks = lax.stop_gradient(jax.vmap(jax.random.categorical)(keys, scaled)).astype(jnp.int32)
+    else:
+        probs = jax.nn.softmax(logits_f32, axis=-1)
+        toks = lax.stop_gradient(jnp.argmax(logits_f32, axis=-1)).astype(jnp.int32)
+    tok_lp = jnp.take_along_axis(log_probs, toks[:, None], axis=-1).squeeze(-1)
+    return toks, tok_lp, probs
+
+
+def _propose_mtp_draft_jax(
+    params: Dict[str, jnp.ndarray],
+    h_0: jnp.ndarray,
+    tok_0: jnp.ndarray,
+    config: ModelConfigV5,
+    temperature: float,
+    rng_key: jax.Array,
+    num_draft: int,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """Proposes `num_draft` speculative tokens per stream using trained MTP SwiGLU heads."""
+    dtype = h_0.dtype
+    w_tok_emb = params["sensory.embedding.weight"]
+    w_out = params.get("motor.head.weight", w_tok_emb)
+    temp = jnp.clip(params["motor.temperature_scale"].astype(jnp.float32), 0.1, 5.0).astype(dtype)
+
+    draft_toks: List[jnp.ndarray] = []
+    draft_probs: List[jnp.ndarray] = []
+    h_prev = h_0
+    tok_prev = tok_0
+    cur_key = rng_key
+
+    for m in range(1, num_draft + 1):
+        emb_prev = w_tok_emb[jnp.maximum(tok_prev, 0)].astype(dtype)
+        h_in = jnp.concatenate([h_prev, emb_prev], axis=-1)
+        gate_m = jax.nn.silu(jnp.matmul(h_in, params[f"motor.mtp.{m}.fc_gate.weight"].T))
+        val_m = jnp.matmul(h_in, params[f"motor.mtp.{m}.fc_val.weight"].T)
+        down_m = jnp.matmul(gate_m * val_m, params[f"motor.mtp.{m}.fc_down.weight"].T)
+        h_m = rms_norm(h_prev + down_m, params[f"motor.mtp.{m}.norm.weight"]).astype(dtype)
+        scale_m = params[f"motor.mtp.{m}.affine_scale"][None, :].astype(dtype)
+        logits_m = jnp.matmul((h_m * scale_m) / temp, w_out.T)
+        cur_key, sub_k = jax.random.split(cur_key)
+        d_tok, _, d_prob = _sample_per_stream_with_logprob(logits_m, temperature, sub_k)
+        draft_toks.append(d_tok)
+        draft_probs.append(d_prob)
+        h_prev = h_m
+        tok_prev = d_tok
+
+    return jnp.stack(draft_toks, axis=1), jnp.stack(draft_probs, axis=1)
+
+
+def _speculative_accept_step(
+    target_logits: jnp.ndarray,
+    draft_tok: jnp.ndarray,
+    draft_probs: jnp.ndarray,
+    temperature: float,
+    rng_key: jax.Array,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """Exact Leviathan et al. speculative verification (greedy-exact when temperature <= 1e-4)."""
+    N = target_logits.shape[0]
+    t_f32 = target_logits.astype(jnp.float32)
+    t_log_probs = jax.nn.log_softmax(t_f32, axis=-1)
+    if temperature is None or temperature <= 1e-4:
+        t_argmax = jnp.argmax(t_f32, axis=-1).astype(jnp.int32)
+        accepted = (draft_tok == t_argmax)
+        chosen = jnp.where(accepted, draft_tok, t_argmax)
+        chosen_lp = jnp.take_along_axis(t_log_probs, chosen[:, None], axis=-1).squeeze(-1)
+        return accepted, chosen, chosen_lp
+
+    p = jax.nn.softmax(t_f32 / float(temperature), axis=-1)
+    q = jnp.maximum(draft_probs.astype(jnp.float32), 1e-12)
+    p_d = jnp.take_along_axis(p, draft_tok[:, None], axis=-1).squeeze(-1)
+    q_d = jnp.take_along_axis(q, draft_tok[:, None], axis=-1).squeeze(-1)
+    accept_prob = jnp.minimum(1.0, p_d / q_d)
+
+    k_u, k_res = jax.random.split(rng_key)
+    u = jax.random.uniform(k_u, shape=(N,), dtype=jnp.float32)
+    accepted = u < accept_prob
+
+    residual = jnp.maximum(p - q, 0.0)
+    res_sum = jnp.sum(residual, axis=-1, keepdims=True)
+    res_probs = jnp.where(res_sum > 1e-8, residual / jnp.maximum(res_sum, 1e-8), p)
+    res_logits = jnp.log(jnp.maximum(res_probs, 1e-12))
+    res_keys = jax.random.split(k_res, N)
+    resampled = lax.stop_gradient(jax.vmap(jax.random.categorical)(res_keys, res_logits)).astype(jnp.int32)
+
+    chosen = jnp.where(accepted, draft_tok, resampled)
+    chosen_lp = jnp.take_along_axis(t_log_probs, chosen[:, None], axis=-1).squeeze(-1)
+    return accepted, chosen, chosen_lp
+
+
+def generate_best_of_n_speculative_jax(
+    params: Dict[str, jnp.ndarray],
+    prompt_ids: jnp.ndarray,
+    max_new_tokens: int,
+    buffers: Tuple[jnp.ndarray, jnp.ndarray],
+    config: ModelConfigV5,
+    n_samples: int = 4,
+    temperature: float = 0.7,
+    repetition_penalty: float = 1.15,
+    key: Optional[jax.Array] = None,
+    mesh: Optional[Any] = None,
+    tokenizer: Optional[Any] = None,
+    eos_id: int = 2,
+    stop_token_ids: Optional[Sequence[int]] = None,
+    pad_id: int = 0,
+    use_speculative: bool = True,
+    draft_k: int = 3,
+    draft_params: Optional[Dict[str, jnp.ndarray]] = None,
+    draft_buffers: Optional[Tuple[jnp.ndarray, jnp.ndarray]] = None,
+    draft_config: Optional[ModelConfigV5] = None,
+    chunk_size: int = 32,
+    verifier_fn: Optional[Callable[[str, List[int]], Any]] = None,
+    early_exit: bool = True,
+    consensus_k: Optional[int] = None,
+    answer_extractor_fn: Optional[Callable[[str], str]] = None,
+    memory_ids: Optional[jnp.ndarray] = None,
+    memory_kv: Optional[Tuple[jnp.ndarray, jnp.ndarray]] = None,
+    memory_valid_mask: Optional[jnp.ndarray] = None,
+    memory_keys_pre_rotated: bool = False,
+    kv_buckets: Optional[Tuple[int, ...]] = KV_CACHE_BUCKETS,
+) -> Dict[str, Any]:
+    """
+    Shared-Prefix Best-of-N + Speculative Decoding + Early-Exit ("First-Verified-Wins") in pure JAX.
+
+    Works on ALL CerebroSpheroid V5 presets (v5_micro, v5_small, v5_compact, v5_base):
+      1. Prefill Once (B=1): computes prompt sensory KV, arcuate KV, and BOS deliberation once,
+         then broadcasts across N parallel decode streams with zero extra prefill compute.
+      2. Speculative Decode (optional):
+         - Uses native trained MTP heads (`num_mtp_heads > 1`) when present in `params`, OR
+         - Uses an external fast draft model (e.g. `v5_micro` drafting for `v5_small`/`v5_base`), OR
+         - Runs standard batched shared-prefix Best-of-N decode when `num_mtp_heads == 1` and no drafter.
+      3. Chunked Early-Exit & Selection:
+         - Evaluates completed candidates after each `chunk_size` window via `verifier_fn` (or
+           `consensus_k` majority vote) and halts the batch immediately on first verified pass.
+    """
+    N = max(1, int(n_samples))
+    max_new = max(0, int(max_new_tokens))
+    if max_new == 0:
+        return {
+            "winner_ids": [],
+            "winner_text": "",
+            "winner_index": 0,
+            "winner_score": 0.0,
+            "all_token_ids": [[] for _ in range(N)],
+            "all_texts": ["" for _ in range(N)],
+            "all_scores": [0.0 for _ in range(N)],
+            "all_mean_logprobs": [0.0 for _ in range(N)],
+            "early_exited": False,
+            "early_exit_reason": None,
+            "speculative_mode": "none",
+            "accepted_spec_tokens": 0,
+            "drafted_spec_tokens": 0,
+            "acceptance_rate": 0.0,
+            "chunks_run": 0,
+        }
+
+    # 1. Shared-Prefix Prefill ONCE at B=1, then broadcast to N streams
+    prefill = _prefill_single_prompt_jax(
+        params=params,
+        prompt_ids=prompt_ids,
+        max_new_tokens=max_new,
+        buffers=buffers,
+        config=config,
+        repetition_penalty=repetition_penalty,
+        mesh=mesh,
+        memory_ids=memory_ids,
+        memory_kv=memory_kv,
+        memory_valid_mask=memory_valid_mask,
+        memory_keys_pre_rotated=memory_keys_pre_rotated,
+        kv_buckets=kv_buckets,
+        pad_id=pad_id,
+    )
+    L = prefill["L"]
+    L_mem = prefill["L_mem"]
+    total_len = prefill["total_len"]
+    sens_total_len = prefill["sens_total_len"]
+    dtype = prefill["dtype"]
+    use_rope_gen = prefill["use_rope"]
+    rope_theta_gen = prefill["rope_theta"]
+    keep_base_state = prefill["keep_base_state"]
+    has_tri_aff = prefill["has_tri_aff"]
+    aff_scale = prefill["aff_scale"]
+    aff_th = prefill["aff_th"]
+    aff_ac = prefill["aff_ac"]
+    aff_an = prefill["aff_an"]
+    aff_default = prefill["aff_default"]
+    th_start = prefill["th_start"]
+    th_end = prefill["th_end"]
+    act_start = prefill["act_start"]
+    act_end = prefill["act_end"]
+
+    state, trace, plan, thought, k_buf, v_buf, valid_buf, sens_k_buf, sens_v_buf, sens_valid_buf, mode_th, mode_ac = (
+        _broadcast_prefill_to_n(prefill, N)
+    )
+    pos_all = jnp.arange(total_len, dtype=jnp.int32)
+    sens_pos_all = jnp.arange(sens_total_len, dtype=jnp.int32)
+    b_idx = jnp.arange(N, dtype=jnp.int32)
+
+    def _active_affine(m_th, m_ac):
+        if not has_tri_aff:
+            return aff_default
+        head_mod = jnp.where(
+            m_th[:, None],
+            aff_th[None, :],
+            jnp.where(m_ac[:, None], aff_ac[None, :], aff_an[None, :]),
+        )
+        return (aff_scale[None, :] * head_mod).astype(dtype)
+
+    # Detect speculative mode: External Drafter > Native MTP Heads > Standard Best-of-N
+    avail_mtp = 0
+    if use_speculative:
+        cfg_mtp = max(1, int(getattr(config, "num_mtp_heads", 1)))
+        for m in range(1, cfg_mtp):
+            if f"motor.mtp.{m}.fc_gate.weight" in params:
+                avail_mtp = m
+            else:
+                break
+
+    use_ext_drafter = bool(use_speculative and draft_params is not None and draft_config is not None)
+    use_mtp_spec = bool(use_speculative and (not use_ext_drafter) and avail_mtp >= 1)
+    spec_mode = "external_drafter" if use_ext_drafter else ("mtp_heads" if use_mtp_spec else "none")
+    eff_draft_k = max(1, int(draft_k)) if use_ext_drafter else avail_mtp
+
+    draft_bundle = None
+    if use_ext_drafter:
+        d_bufs = draft_buffers
+        if d_bufs is None:
+            _, d_bufs = init_params_v5(jax.random.PRNGKey(0), draft_config)
+        d_prefill = _prefill_single_prompt_jax(
+            params=draft_params,
+            prompt_ids=prompt_ids,
+            max_new_tokens=max_new,
+            buffers=d_bufs,
+            config=draft_config,
+            repetition_penalty=repetition_penalty,
+            mesh=None,
+            memory_ids=memory_ids,
+            kv_buckets=kv_buckets,
+            pad_id=pad_id,
+        )
+        d_state_tuple = _broadcast_prefill_to_n(d_prefill, N)
+        draft_bundle = (d_prefill, d_bufs, d_state_tuple)
+
+    def _advance_kv_one_token(
+        p_dict, cfg_obj, carry_tuple, tok_ids, stream_pos, L_val, Lm_val, tot_len, s_tot_len, dt, u_rope, r_theta, k_base, m_ref
+    ):
+        st, tr, pl, _th, kb, vb, valb, skb, svb, svalb, m_th, m_ac = carry_tuple
+        kv_slot = jnp.minimum(Lm_val + L_val + stream_pos, tot_len - 1)
+        s_slot = jnp.minimum(L_val + stream_pos, s_tot_len - 1)
+        n_valb = valb.at[b_idx, 0, 0, kv_slot].set(True)
+        n_svalb = svalb.at[b_idx, 0, 0, s_slot].set(True)
+        s_pos = jnp.arange(s_tot_len, dtype=jnp.int32)
+        sens_mask = n_svalb & (s_pos[None, None, None, :] <= s_slot[:, None, None, None])
+        t_flux, (tk, tv), n_skb, n_svb = _encode_sensory_cached_step(
+            p_dict,
+            tok_ids[:, None],
+            Lm_val + L_val + stream_pos,
+            skb,
+            svb,
+            sens_mask,
+            config=cfg_obj,
+            cache_slot=s_slot,
+        )
+        tk_rot = apply_rope(tk, kv_slot[:, None], theta=r_theta) if u_rope else tk
+        n_kb = kb.at[b_idx, :, kv_slot, :].set(tk_rot[:, :, 0, :].astype(dt))
+        n_vb = vb.at[b_idx, :, kv_slot, :].set(tv[:, :, 0, :].astype(dt))
+        th_s = int(getattr(cfg_obj, "think_token_id", None) or 29)
+        th_e = int(getattr(cfg_obj, "think_end_token_id", None) or 30)
+        ac_s = int(getattr(cfg_obj, "tool_token_id", None) or getattr(cfg_obj, "act_token_id", None) or 31)
+        ac_e = int(getattr(cfg_obj, "tool_end_token_id", None) or getattr(cfg_obj, "act_end_token_id", None) or 32)
+        n_m_th = (m_th | (tok_ids == th_s)) & (tok_ids != th_e)
+        n_m_ac = (m_ac | (tok_ids == ac_s)) & (tok_ids != ac_e)
+        return (
+            st, tr, pl, t_flux[:, 0, :].astype(dt),
+            n_kb, n_vb, n_valb, n_skb, n_svb, n_svalb, n_m_th, n_m_ac,
+        )
+
+    def _single_emit_step(carry_tuple, stream_pos, step_rng):
+        st, tr, pl, th, kb, vb, valb, skb, svb, svalb, m_th, m_ac = carry_tuple
+        t = (L - 1) + stream_pos
+        feed = jnp.where((t == 0)[:, None], jnp.zeros_like(th), th)
+        mask = valb & (pos_all[None, None, None, :] <= (L_mem + t)[:, None, None, None])
+        logits, n_st, n_tr, n_pl, h_0 = emit_step(
+            params,
+            st,
+            (kb, vb),
+            pl,
+            tr,
+            t,
+            buffers,
+            config=config,
+            auditory_feedback=feed,
+            repetition_penalty=repetition_penalty,
+            attn_mask=mask,
+            query_position=L_mem + t + 1,
+            affine_scale=_active_affine(m_th, m_ac),
+            keys_pre_rotated=True,
+            mesh=mesh,
+            return_hidden=True,
+        )
+        tok, tok_lp, _ = _sample_per_stream_with_logprob(logits, temperature, step_rng)
+        next_st = st if keep_base_state else n_st.astype(dtype)
+        upd_carry = _advance_kv_one_token(
+            params, config,
+            (next_st, n_tr, n_pl.astype(dtype), th, kb, vb, valb, skb, svb, svalb, m_th, m_ac),
+            tok, stream_pos, L, L_mem, total_len, sens_total_len, dtype, use_rope_gen, rope_theta_gen, keep_base_state, mesh,
+        )
+        return upd_carry, tok, tok_lp, h_0, logits
+
+    # JIT-compiled standard chunk decoder (used when spec_mode == "none")
+    eff_chunk = max(1, min(int(chunk_size), max_new))
+
+    def _run_std_chunk(carry_tuple, start_pos, chunk_rng, n_steps: int):
+        def _body(c, i):
+            cur_pos = start_pos + i
+            s_key = jax.random.fold_in(chunk_rng, i)
+            n_c, tok, tok_lp, _, _ = _single_emit_step(c, cur_pos, s_key)
+            return n_c, (tok, tok_lp)
+
+        return jax.lax.scan(_body, carry_tuple, jnp.arange(n_steps, dtype=jnp.int32))
+
+    std_chunk_jits: Dict[int, Callable] = {}
+
+    def _get_std_chunk_fn(n_steps: int) -> Callable:
+        if n_steps not in std_chunk_jits:
+            std_chunk_jits[n_steps] = jax.jit(lambda c, sp, rk: _run_std_chunk(c, sp, rk, n_steps))
+        return std_chunk_jits[n_steps]
+
+    # Host tracking per stream
+    stream_tokens: List[List[int]] = [[] for _ in range(N)]
+    stream_logprobs: List[List[float]] = [[] for _ in range(N)]
+    finished: List[bool] = [False for _ in range(N)]
+    verified_scores: List[Optional[float]] = [None for _ in range(N)]
+    verified_passed: List[bool] = [False for _ in range(N)]
+    stop_set = {int(eos_id)}
+    if stop_token_ids:
+        stop_set.update(int(x) for x in stop_token_ids)
+
+    gen_key = key if key is not None else jax.random.PRNGKey(42)
+    cur_carry = (
+        state, trace, plan, thought,
+        k_buf, v_buf, valid_buf,
+        sens_k_buf, sens_v_buf, sens_valid_buf,
+        mode_th, mode_ac,
+    )
+    stream_pos = jnp.zeros((N,), dtype=jnp.int32)
+    draft_carry = draft_bundle[2] if draft_bundle is not None else None
+
+    total_drafted = 0
+    total_accepted = 0
+    chunks_run = 0
+    early_exited = False
+    early_exit_reason: Optional[str] = None
+    early_winner_idx: Optional[int] = None
+
+    def _decode_stream_text(toks: List[int]) -> str:
+        if tokenizer is None:
+            return " ".join(str(t) for t in toks)
+        try:
+            return str(tokenizer.decode(toks, skip_special_tokens=False))
+        except Exception:
+            return str(tokenizer.decode(toks))
+
+    def _evaluate_finished_streams() -> bool:
+        nonlocal early_exited, early_exit_reason, early_winner_idx
+        extractor = answer_extractor_fn or _extract_normalized_answer_text
+        for idx_s in range(N):
+            if not finished[idx_s] or verified_scores[idx_s] is not None:
+                continue
+            txt_s = _decode_stream_text(stream_tokens[idx_s])
+            if verifier_fn is not None:
+                vres = verifier_fn(txt_s, stream_tokens[idx_s])
+                if isinstance(vres, tuple):
+                    passed_s = bool(vres[0])
+                    score_s = float(vres[1])
+                elif isinstance(vres, bool):
+                    passed_s = bool(vres)
+                    score_s = 1.0 if passed_s else 0.0
+                else:
+                    score_s = float(vres)
+                    passed_s = score_s > 0.0
+                verified_passed[idx_s] = passed_s
+                verified_scores[idx_s] = score_s
+                if early_exit and passed_s:
+                    early_exited = True
+                    early_exit_reason = "first_verified_wins"
+                    early_winner_idx = idx_s
+                    return True
+
+        if early_exit and consensus_k is not None and int(consensus_k) >= 2:
+            ans_groups: Dict[str, List[int]] = {}
+            for idx_s in range(N):
+                if finished[idx_s] and stream_tokens[idx_s]:
+                    ans_key = extractor(_decode_stream_text(stream_tokens[idx_s]))
+                    if ans_key:
+                        ans_groups.setdefault(ans_key, []).append(idx_s)
+            for ans_key, idxs in ans_groups.items():
+                if len(idxs) >= int(consensus_k):
+                    best_i = max(
+                        idxs,
+                        key=lambda i: sum(stream_logprobs[i]) / max(1, len(stream_logprobs[i])),
+                    )
+                    early_exited = True
+                    early_exit_reason = f"consensus_{len(idxs)}_of_{N}"
+                    early_winner_idx = best_i
+                    return True
+        return False
+
+    def _append_stream_token(idx_s: int, tok_int: int, lp_val: float) -> None:
+        if finished[idx_s] or len(stream_tokens[idx_s]) >= max_new:
+            return
+        stream_tokens[idx_s].append(tok_int)
+        stream_logprobs[idx_s].append(lp_val)
+        if tok_int in stop_set or len(stream_tokens[idx_s]) >= max_new:
+            finished[idx_s] = True
+
+    def _mask_kv_to_pos(c_tuple, pos_vec, L_v, Lm_v, tot_l, s_tot_l):
+        st, tr, pl, th, kb, vb, valb, skb, svb, svalb, m_th, m_ac = c_tuple
+        pa = jnp.arange(tot_l, dtype=jnp.int32)[None, None, None, :]
+        spa = jnp.arange(s_tot_l, dtype=jnp.int32)[None, None, None, :]
+        kv_end = (Lm_v + L_v + pos_vec - 1)[:, None, None, None]
+        s_end = (L_v + pos_vec - 1)[:, None, None, None]
+        n_valb = valb & (pa <= kv_end)
+        n_svalb = svalb & (spa <= s_end)
+        return (st, tr, pl, th, kb, vb, n_valb, skb, svb, n_svalb, m_th, m_ac)
+
+    def _select_carry_per_stream(snapshots: List[Tuple[Any, ...]], take_idx: jnp.ndarray) -> Tuple[Any, ...]:
+        """Selects each stream's exact state at its accepted speculative step index."""
+        out_fields = []
+        for field_i in range(len(snapshots[0])):
+            # sens_k_buf / sens_v_buf have batch axis at dim 1 ([num_layers, N, H, L, Dh])
+            if field_i in (7, 8):
+                stacked = jnp.stack([s[field_i] for s in snapshots], axis=0)  # [M, Ls, N, H, T, Dh]
+                # Gather along axis 0 per stream n at axis 2
+                sel = jnp.swapaxes(stacked, 0, 2)  # [N, Ls, M, H, T, Dh]
+                picked = sel[b_idx, :, take_idx]  # [N, Ls, H, T, Dh]
+                out_fields.append(jnp.swapaxes(picked, 0, 1))  # [Ls, N, H, T, Dh]
+            else:
+                stacked = jnp.stack([s[field_i] for s in snapshots], axis=0)  # [M, N, ...]
+                out_fields.append(stacked[take_idx, b_idx])
+        return tuple(out_fields)
+
+    if spec_mode == "none":
+        # Fast JIT-compiled chunked Best-of-N decoding (zero extra prefill cost)
+        produced = 0
+        while produced < max_new and not all(finished):
+            step_chunk = min(eff_chunk, max_new - produced)
+            gen_key, ck = jax.random.split(gen_key)
+            chunk_fn = _get_std_chunk_fn(step_chunk)
+            cur_carry, (tok_mat, lp_mat) = chunk_fn(cur_carry, stream_pos, ck)
+            tok_np = jax.device_get(tok_mat)  # [step_chunk, N]
+            lp_np = jax.device_get(lp_mat)    # [step_chunk, N]
+            for s_i in range(step_chunk):
+                for n_i in range(N):
+                    _append_stream_token(n_i, int(tok_np[s_i, n_i]), float(lp_np[s_i, n_i]))
+            stream_pos = stream_pos + step_chunk
+            produced += step_chunk
+            chunks_run += 1
+            if _evaluate_finished_streams():
+                break
+    else:
+        # Batched Speculative Decoding (Native MTP heads OR External Draft Model) with exact rollback
+        tokens_since_check = 0
+        while not all(finished) and min(len(t) for t in stream_tokens) < max_new:
+            gen_key, step_k = jax.random.split(gen_key)
+            if spec_mode == "mtp_heads":
+                # 1. Primary target token + hidden state h_0
+                c_after_0, tok_0, lp_0, h_0, _ = _single_emit_step(cur_carry, stream_pos, step_k)
+                gen_key, d_key = jax.random.split(gen_key)
+                # 2. Propose K lightweight MTP draft tokens
+                d_toks, d_probs = _propose_mtp_draft_jax(
+                    params, h_0, tok_0, config, temperature, d_key, eff_draft_k
+                )
+                # 3. Verify all K draft tokens across all N streams
+                snapshots: List[Tuple[Any, ...]] = [c_after_0]
+                ver_toks: List[jnp.ndarray] = [tok_0]
+                ver_lps: List[jnp.ndarray] = [lp_0]
+                all_acc = jnp.ones((N,), dtype=jnp.bool_)
+                acc_count = jnp.ones((N,), dtype=jnp.int32)  # tok_0 always accepted
+                walk_carry = c_after_0
+                for j in range(eff_draft_k):
+                    pos_j = stream_pos + (j + 1)
+                    st_j, tr_j, pl_j, th_j, kb_j, vb_j, valb_j, skb_j, svb_j, svalb_j, m_th_j, m_ac_j = walk_carry
+                    t_j = (L - 1) + pos_j
+                    feed_j = jnp.where((t_j == 0)[:, None], jnp.zeros_like(th_j), th_j)
+                    mask_j = valb_j & (pos_all[None, None, None, :] <= (L_mem + t_j)[:, None, None, None])
+                    t_logits_j, n_st_j, n_tr_j, n_pl_j = emit_step(
+                        params,
+                        st_j,
+                        (kb_j, vb_j),
+                        pl_j,
+                        tr_j,
+                        t_j,
+                        buffers,
+                        config=config,
+                        auditory_feedback=feed_j,
+                        repetition_penalty=repetition_penalty,
+                        attn_mask=mask_j,
+                        query_position=L_mem + t_j + 1,
+                        affine_scale=_active_affine(m_th_j, m_ac_j),
+                        keys_pre_rotated=True,
+                        mesh=mesh,
+                    )
+                    gen_key, v_key = jax.random.split(gen_key)
+                    acc_j, chosen_j, chosen_lp_j = _speculative_accept_step(
+                        t_logits_j, d_toks[:, j], d_probs[:, j, :], temperature, v_key
+                    )
+                    emit_active = all_acc
+                    acc_count = acc_count + emit_active.astype(jnp.int32)
+                    all_acc = all_acc & acc_j
+                    ver_toks.append(chosen_j)
+                    ver_lps.append(chosen_lp_j)
+                    next_st_j = st_j if keep_base_state else n_st_j.astype(dtype)
+                    walk_carry = _advance_kv_one_token(
+                        params, config,
+                        (next_st_j, n_tr_j, n_pl_j.astype(dtype), th_j, kb_j, vb_j, valb_j, skb_j, svb_j, svalb_j, m_th_j, m_ac_j),
+                        chosen_j, pos_j, L, L_mem, total_len, sens_total_len, dtype, use_rope_gen, rope_theta_gen, keep_base_state, mesh,
+                    )
+                    snapshots.append(walk_carry)
+
+                take_idx = jnp.clip(acc_count - 1, 0, len(snapshots) - 1)
+                cur_carry = _select_carry_per_stream(snapshots, take_idx)
+                stream_pos = stream_pos + acc_count
+                cur_carry = _mask_kv_to_pos(cur_carry, stream_pos, L, L_mem, total_len, sens_total_len)
+
+                vt_np = jax.device_get(jnp.stack(ver_toks, axis=1))   # [N, 1 + K]
+                vl_np = jax.device_get(jnp.stack(ver_lps, axis=1))    # [N, 1 + K]
+                ac_np = jax.device_get(acc_count)                     # [N]
+                active_streams = sum(1 for f in finished if not f)
+                total_drafted += active_streams * eff_draft_k
+                for n_i in range(N):
+                    if not finished[n_i]:
+                        n_acc = int(ac_np[n_i])
+                        total_accepted += max(0, n_acc - 1)
+                        for j in range(n_acc):
+                            _append_stream_token(n_i, int(vt_np[n_i, j]), float(vl_np[n_i, j]))
+                tokens_since_check += max(1, int(ac_np.max()))
+            else:
+                # External fast draft model (e.g. v5_micro drafting for v5_small/v5_base)
+                assert draft_bundle is not None and draft_carry is not None and draft_config is not None and draft_params is not None
+                d_prefill, d_bufs, _ = draft_bundle
+                d_L = d_prefill["L"]
+                d_Lm = d_prefill["L_mem"]
+                d_tot = d_prefill["total_len"]
+                d_stot = d_prefill["sens_total_len"]
+                d_dt = d_prefill["dtype"]
+                d_pos_all = jnp.arange(d_tot, dtype=jnp.int32)
+                d_keep_base = d_prefill["keep_base_state"]
+                d_aff_def = d_prefill["aff_default"]
+
+                # 1. Draft K tokens with fast draft model
+                d_tok_list: List[jnp.ndarray] = []
+                d_prob_list: List[jnp.ndarray] = []
+                d_walk = draft_carry
+                for j in range(eff_draft_k):
+                    dp_j = stream_pos + j
+                    dst, dtr, dpl, dth, dkb, dvb, dvalb, dskb, dsvb, dsvalb, dm_th, dm_ac = d_walk
+                    dt_j = (d_L - 1) + dp_j
+                    dfeed = jnp.where((dt_j == 0)[:, None], jnp.zeros_like(dth), dth)
+                    dmask = dvalb & (d_pos_all[None, None, None, :] <= (d_Lm + dt_j)[:, None, None, None])
+                    d_logits, dn_st, dn_tr, dn_pl = emit_step(
+                        draft_params, dst, (dkb, dvb), dpl, dtr, dt_j, d_bufs,
+                        config=draft_config, auditory_feedback=dfeed, repetition_penalty=repetition_penalty,
+                        attn_mask=dmask, query_position=d_Lm + dt_j + 1, affine_scale=d_aff_def,
+                        keys_pre_rotated=True, mesh=None,
+                    )
+                    gen_key, dk_j = jax.random.split(gen_key)
+                    dtok_j, _, dprob_j = _sample_per_stream_with_logprob(d_logits, temperature, dk_j)
+                    d_tok_list.append(dtok_j)
+                    d_prob_list.append(dprob_j)
+                    dn_st_eff = dst if d_keep_base else dn_st.astype(d_dt)
+                    d_walk = _advance_kv_one_token(
+                        draft_params, draft_config,
+                        (dn_st_eff, dn_tr, dn_pl.astype(d_dt), dth, dkb, dvb, dvalb, dskb, dsvb, dsvalb, dm_th, dm_ac),
+                        dtok_j, dp_j, d_L, d_Lm, d_tot, d_stot, d_dt, d_prefill["use_rope"], d_prefill["rope_theta"], d_keep_base, None,
+                    )
+
+                # 2. Target model verifies K proposed tokens (+ 1 bonus token if all K accepted)
+                t_snapshots: List[Tuple[Any, ...]] = []
+                d_snapshots: List[Tuple[Any, ...]] = []
+                ver_toks = []
+                ver_lps = []
+                all_acc = jnp.ones((N,), dtype=jnp.bool_)
+                acc_count = jnp.zeros((N,), dtype=jnp.int32)
+                t_walk = cur_carry
+                d_sync_walk = draft_carry
+                for j in range(eff_draft_k):
+                    pos_j = stream_pos + j
+                    st_j, tr_j, pl_j, th_j, kb_j, vb_j, valb_j, skb_j, svb_j, svalb_j, m_th_j, m_ac_j = t_walk
+                    t_j = (L - 1) + pos_j
+                    feed_j = jnp.where((t_j == 0)[:, None], jnp.zeros_like(th_j), th_j)
+                    mask_j = valb_j & (pos_all[None, None, None, :] <= (L_mem + t_j)[:, None, None, None])
+                    t_logits_j, n_st_j, n_tr_j, n_pl_j = emit_step(
+                        params, st_j, (kb_j, vb_j), pl_j, tr_j, t_j, buffers,
+                        config=config, auditory_feedback=feed_j, repetition_penalty=repetition_penalty,
+                        attn_mask=mask_j, query_position=L_mem + t_j + 1, affine_scale=_active_affine(m_th_j, m_ac_j),
+                        keys_pre_rotated=True, mesh=mesh,
+                    )
+                    gen_key, vk_j = jax.random.split(gen_key)
+                    acc_j, chosen_j, chosen_lp_j = _speculative_accept_step(
+                        t_logits_j, d_tok_list[j], d_prob_list[j], temperature, vk_j
+                    )
+                    acc_count = acc_count + all_acc.astype(jnp.int32)
+                    all_acc = all_acc & acc_j
+                    ver_toks.append(chosen_j)
+                    ver_lps.append(chosen_lp_j)
+                    next_st_j = st_j if keep_base_state else n_st_j.astype(dtype)
+                    t_walk = _advance_kv_one_token(
+                        params, config,
+                        (next_st_j, n_tr_j, n_pl_j.astype(dtype), th_j, kb_j, vb_j, valb_j, skb_j, svb_j, svalb_j, m_th_j, m_ac_j),
+                        chosen_j, pos_j, L, L_mem, total_len, sens_total_len, dtype, use_rope_gen, rope_theta_gen, keep_base_state, mesh,
+                    )
+                    t_snapshots.append(t_walk)
+                    d_sync_walk = _advance_kv_one_token(
+                        draft_params, draft_config, d_sync_walk, chosen_j, pos_j,
+                        d_L, d_Lm, d_tot, d_stot, d_dt, d_prefill["use_rope"], d_prefill["rope_theta"], d_keep_base, None,
+                    )
+                    d_snapshots.append(d_sync_walk)
+
+                # Bonus token when all K draft tokens were accepted
+                gen_key, bk = jax.random.split(gen_key)
+                t_bonus_carry, bonus_tok, bonus_lp, _, _ = _single_emit_step(t_walk, stream_pos + eff_draft_k, bk)
+                d_bonus_carry = _advance_kv_one_token(
+                    draft_params, draft_config, d_sync_walk, bonus_tok, stream_pos + eff_draft_k,
+                    d_L, d_Lm, d_tot, d_stot, d_dt, d_prefill["use_rope"], d_prefill["rope_theta"], d_keep_base, None,
+                )
+                t_snapshots.append(t_bonus_carry)
+                d_snapshots.append(d_bonus_carry)
+                ver_toks.append(bonus_tok)
+                ver_lps.append(bonus_lp)
+                acc_count = acc_count + all_acc.astype(jnp.int32)
+
+                take_idx = jnp.clip(acc_count - 1, 0, len(t_snapshots) - 1)
+                cur_carry = _select_carry_per_stream(t_snapshots, take_idx)
+                draft_carry = _select_carry_per_stream(d_snapshots, take_idx)
+                stream_pos = stream_pos + acc_count
+                cur_carry = _mask_kv_to_pos(cur_carry, stream_pos, L, L_mem, total_len, sens_total_len)
+                draft_carry = _mask_kv_to_pos(draft_carry, stream_pos, d_L, d_Lm, d_tot, d_stot)
+
+                vt_np = jax.device_get(jnp.stack(ver_toks, axis=1))
+                vl_np = jax.device_get(jnp.stack(ver_lps, axis=1))
+                ac_np = jax.device_get(acc_count)
+                active_streams = sum(1 for f in finished if not f)
+                total_drafted += active_streams * eff_draft_k
+                for n_i in range(N):
+                    if not finished[n_i]:
+                        n_acc = int(ac_np[n_i])
+                        total_accepted += max(0, n_acc - 1)
+                        for j in range(n_acc):
+                            _append_stream_token(n_i, int(vt_np[n_i, j]), float(vl_np[n_i, j]))
+                tokens_since_check += max(1, int(ac_np.max()))
+
+            if tokens_since_check >= eff_chunk or all(finished):
+                chunks_run += 1
+                tokens_since_check = 0
+                if _evaluate_finished_streams():
+                    break
+
+    # Final scoring & winner selection
+    all_texts = [_decode_stream_text(toks) for toks in stream_tokens]
+    all_mean_lps = [
+        (sum(lps) / float(max(1, len(lps)))) if lps else -1e9
+        for lps in stream_logprobs
+    ]
+
+    if verifier_fn is not None:
+        for idx_s in range(N):
+            if verified_scores[idx_s] is None:
+                vres = verifier_fn(all_texts[idx_s], stream_tokens[idx_s])
+                if isinstance(vres, tuple):
+                    verified_passed[idx_s] = bool(vres[0])
+                    verified_scores[idx_s] = float(vres[1])
+                elif isinstance(vres, bool):
+                    verified_passed[idx_s] = bool(vres)
+                    verified_scores[idx_s] = 1.0 if vres else 0.0
+                else:
+                    verified_scores[idx_s] = float(vres)
+                    verified_passed[idx_s] = verified_scores[idx_s] > 0.0
+        all_scores = [float(s if s is not None else -1e9) for s in verified_scores]
+        if early_winner_idx is not None:
+            winner_idx = early_winner_idx
+        else:
+            winner_idx = max(
+                range(N),
+                key=lambda i: (1 if verified_passed[i] else 0, all_scores[i], all_mean_lps[i]),
+            )
+    else:
+        all_scores = list(all_mean_lps)
+        if early_winner_idx is not None:
+            winner_idx = early_winner_idx
+        elif N >= 3:
+            extractor = answer_extractor_fn or _extract_normalized_answer_text
+            extracted = [extractor(t) for t in all_texts]
+            non_empty = [a for a in extracted if a]
+            counts = Counter(non_empty)
+            if counts:
+                top_ans, top_cnt = counts.most_common(1)[0]
+                if top_cnt >= 2:
+                    group_idxs = [i for i, a in enumerate(extracted) if a == top_ans]
+                    winner_idx = max(group_idxs, key=lambda i: all_mean_lps[i])
+                else:
+                    winner_idx = max(range(N), key=lambda i: all_mean_lps[i])
+            else:
+                winner_idx = max(range(N), key=lambda i: all_mean_lps[i])
+        else:
+            winner_idx = max(range(N), key=lambda i: all_mean_lps[i])
+
+    acc_rate = float(total_accepted) / float(max(1, total_drafted)) if total_drafted > 0 else 0.0
+    return {
+        "winner_ids": stream_tokens[winner_idx],
+        "winner_text": all_texts[winner_idx],
+        "winner_index": int(winner_idx),
+        "winner_score": float(all_scores[winner_idx]),
+        "all_token_ids": stream_tokens,
+        "all_texts": all_texts,
+        "all_scores": all_scores,
+        "all_mean_logprobs": all_mean_lps,
+        "early_exited": bool(early_exited),
+        "early_exit_reason": early_exit_reason,
+        "speculative_mode": spec_mode,
+        "accepted_spec_tokens": int(total_accepted),
+        "drafted_spec_tokens": int(total_drafted),
+        "acceptance_rate": acc_rate,
+        "chunks_run": int(chunks_run),
+    }
+
+
+def generate_skeleton_of_thought_jax(
+    params: Dict[str, jnp.ndarray],
+    prompt: str,
+    tokenizer: Any,
+    buffers: Tuple[jnp.ndarray, jnp.ndarray],
+    config: ModelConfigV5,
+    max_outline_tokens: int = 96,
+    max_section_tokens: int = 128,
+    max_sections: int = 6,
+    variants_per_section: int = 1,
+    temperature: float = 0.6,
+    repetition_penalty: float = 1.15,
+    key: Optional[jax.Array] = None,
+    mesh: Optional[Any] = None,
+    use_speculative: bool = True,
+    draft_params: Optional[Dict[str, jnp.ndarray]] = None,
+    draft_buffers: Optional[Tuple[jnp.ndarray, jnp.ndarray]] = None,
+    draft_config: Optional[ModelConfigV5] = None,
+    section_verifier_fn: Optional[Callable[[str, str], float]] = None,
+) -> Dict[str, Any]:
+    """
+    Skeleton-of-Thought + Mini-Batched Parallel Expansion in pure JAX.
+      1. Generates a concise numbered skeleton outline (using speculative decoding when available).
+      2. Expands all M sections (x variants_per_section) in a SINGLE parallel batched JAX pass.
+      3. Picks the highest-scoring variant per section and stitches the final response.
+    """
+    pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
+    eos_id = getattr(tokenizer, "eos_token_id", 2) or 2
+    bos_id = getattr(tokenizer, "bos_token_id", None)
+    rng = key if key is not None else jax.random.PRNGKey(42)
+
+    def _enc(text: str) -> List[int]:
+        ids = tokenizer.encode(text, add_special_tokens=False)
+        if not ids:
+            return [int(bos_id) if bos_id is not None else 1]
+        if bos_id is not None and ids[0] != int(bos_id):
+            return [int(bos_id)] + ids
+        return ids
+
+    # 1. Fast outline generation
+    outline_prompt = (
+        f"<|im_start|>user\n{prompt.strip()}\n"
+        f"Provide only a concise numbered outline of 3 to {max_sections} key points.<|im_end|>\n"
+        f"<|im_start|>assistant\n"
+    )
+    rng, k_out = jax.random.split(rng)
+    outline_res = generate_best_of_n_speculative_jax(
+        params=params,
+        prompt_ids=jnp.asarray([_enc(outline_prompt)], dtype=jnp.int32),
+        max_new_tokens=max_outline_tokens,
+        buffers=buffers,
+        config=config,
+        n_samples=1,
+        temperature=min(0.4, float(temperature)),
+        repetition_penalty=repetition_penalty,
+        key=k_out,
+        mesh=mesh,
+        tokenizer=tokenizer,
+        eos_id=eos_id,
+        pad_id=pad_id,
+        use_speculative=use_speculative,
+        draft_params=draft_params,
+        draft_buffers=draft_buffers,
+        draft_config=draft_config,
+    )
+    outline_text = outline_res["winner_text"].split("<|im_end|>")[0].strip()
+    points = _parse_skeleton_points(outline_text, max_sections=max_sections)
+
+    if len(points) < 2:
+        # Fallback cleanly to Best-of-N speculative generation when prompt isn't multi-section
+        rng, k_fb = jax.random.split(rng)
+        direct_prompt = f"<|im_start|>user\n{prompt.strip()}<|im_end|>\n<|im_start|>assistant\n"
+        fb_res = generate_best_of_n_speculative_jax(
+            params=params,
+            prompt_ids=jnp.asarray([_enc(direct_prompt)], dtype=jnp.int32),
+            max_new_tokens=max_section_tokens * 2,
+            buffers=buffers,
+            config=config,
+            n_samples=max(1, int(variants_per_section)),
+            temperature=temperature,
+            repetition_penalty=repetition_penalty,
+            key=k_fb,
+            mesh=mesh,
+            tokenizer=tokenizer,
+            eos_id=eos_id,
+            pad_id=pad_id,
+            use_speculative=use_speculative,
+            draft_params=draft_params,
+            draft_buffers=draft_buffers,
+            draft_config=draft_config,
+        )
+        return {
+            "text": fb_res["winner_text"].split("<|im_end|>")[0].strip(),
+            "outline": points,
+            "sections": [],
+            "used_skeleton": False,
+            "speculative_mode": fb_res["speculative_mode"],
+        }
+
+    # 2. Build ONE parallel batch of M * variants_per_section section expansion prompts
+    V = max(1, int(variants_per_section))
+    sec_prompts_ids: List[List[int]] = []
+    sec_owners: List[int] = []
+    for s_idx, pt in enumerate(points):
+        sp = (
+            f"<|im_start|>user\nTopic: {prompt.strip()}\n"
+            f"Write a clear, concise explanation for this section only: {pt}<|im_end|>\n"
+            f"<|im_start|>assistant\n"
+        )
+        sp_ids = _enc(sp)
+        for _ in range(V):
+            sec_prompts_ids.append(sp_ids)
+            sec_owners.append(s_idx)
+
+    B_sec = len(sec_prompts_ids)
+    max_p_len = max(len(x) for x in sec_prompts_ids)
+    p_bucket = _select_static_bucket(max_p_len, KV_CACHE_BUCKETS)
+    batch_p = jnp.full((B_sec, p_bucket), pad_id, dtype=jnp.int32)
+    for i, seq_i in enumerate(sec_prompts_ids):
+        batch_p = batch_p.at[i, : len(seq_i)].set(jnp.asarray(seq_i, dtype=jnp.int32))
+
+    # Batched parallel expansion across all M * V sequences simultaneously
+    gen_fn = build_fast_generate_fn(
+        config=config,
+        buffers=buffers,
+        mesh=mesh,
+        max_new_tokens=max_section_tokens,
+        pad_id=pad_id,
+        repetition_penalty=repetition_penalty,
+    )
+    rng, k_exp = jax.random.split(rng)
+    sec_out_ids = jax.device_get(
+        gen_fn(params, batch_p, temperature=float(temperature), key=k_exp, gen_tokens=max_section_tokens)
+    )
+
+    # 3. Pick best variant per section and concatenate
+    expanded_sections: List[Dict[str, Any]] = []
+    for s_idx, pt in enumerate(points):
+        cand_texts: List[str] = []
+        for i, owner in enumerate(sec_owners):
+            if owner != s_idx:
+                continue
+            toks_i = [int(t) for t in sec_out_ids[i].tolist()]
+            if eos_id in toks_i:
+                toks_i = toks_i[: toks_i.index(eos_id)]
+            txt_i = tokenizer.decode(toks_i, skip_special_tokens=False).split("<|im_end|>")[0].strip()
+            if "</think>" in txt_i:
+                txt_i = txt_i.split("</think>")[-1].strip()
+            cand_texts.append(txt_i)
+        if section_verifier_fn is not None:
+            best_txt = max(cand_texts, key=lambda t: float(section_verifier_fn(pt, t)))
+        else:
+            best_txt = max(cand_texts, key=lambda t: (len(t.split()) >= 4, -abs(len(t) - 240)))
+        expanded_sections.append({"heading": pt, "body": best_txt, "variants": cand_texts})
+
+    stitched = "\n\n".join(f"**{i + 1}. {sec['heading']}**\n{sec['body']}" for i, sec in enumerate(expanded_sections))
+    return {
+        "text": stitched,
+        "outline": points,
+        "sections": expanded_sections,
+        "used_skeleton": True,
+        "speculative_mode": outline_res["speculative_mode"],
+    }
 
 
 def build_fast_generate_fn(
