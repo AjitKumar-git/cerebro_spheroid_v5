@@ -204,7 +204,6 @@ def main() -> None:
     cfg = ModelConfigV5(**{
         **PRESETS_V5["v5_micro"],
         "num_mtp_heads": max(1, int(args.num_mtp_heads)),
-        "mtp_loss_weight": float(args.mtp_loss_weight),
     })
 
     print(f"⏳ Loading {args.base_ckpt} into JAX ({jax.default_backend().upper()}, num_mtp_heads={args.num_mtp_heads})...")
