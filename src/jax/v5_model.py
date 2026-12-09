@@ -801,34 +801,56 @@ def deliberate_step(
         s_top_out = constrain_sharding(s_top + down_top * shell_gains[K - 1], ("fsdp", None), mesh)
 
         def _cascade_shell_step(x_kp1, xs):
-            k_idx, s_k_in = xs
+            (
+                s_k_in,
+                a_k,
+                b_k,
+                phi_g_k,
+                phi_v_k,
+                phi_d_k,
+                intra_n_k,
+                intra_g_k,
+                intra_v_k,
+                intra_d_k,
+                gain_k,
+            ) = xs
             x_kp1 = constrain_sharding(x_kp1, ("fsdp", None), mesh)
             s_k_in = constrain_sharding(s_k_in, ("fsdp", None), mesh)
             normed_kp1 = rms_norm(x_kp1, sync_inward_norm_w)
-            phi_g = jax.nn.silu(jnp.matmul(normed_kp1, phi_w_gate[k_idx]))
-            phi_v = jnp.matmul(normed_kp1, phi_w_val[k_idx])
-            phi_k = jnp.matmul(phi_g * phi_v, phi_w_down[k_idx])
-            a_k = alphas[k_idx]
-            b_k = betas[k_idx]
+            phi_g = constrain_sharding(jax.nn.silu(jnp.matmul(normed_kp1, phi_g_k)), ("fsdp", "mp"), mesh)
+            phi_v = constrain_sharding(jnp.matmul(normed_kp1, phi_v_k), ("fsdp", "mp"), mesh)
+            phi_k = jnp.matmul(phi_g * phi_v, phi_d_k)
             msg_k = a_k * (b_k * x_kp1 + (1.0 - b_k) * phi_k)
             s_k = s_k_in + msg_k
 
             s_f32 = s_k.astype(jnp.float32)
             v_k = jnp.mean(jnp.square(s_f32), axis=-1, keepdims=True)
-            h_k = (s_f32 * jax.lax.rsqrt(v_k + 1e-6) * intra_norms_w[k_idx][None, :].astype(jnp.float32)).astype(st_dtype)
-            g_k = jax.nn.silu(jnp.matmul(h_k, intra_w_gate[k_idx]))
+            h_k = (s_f32 * jax.lax.rsqrt(v_k + 1e-6) * intra_n_k[None, :].astype(jnp.float32)).astype(st_dtype)
+            g_k = constrain_sharding(jax.nn.silu(jnp.matmul(h_k, intra_g_k)), ("fsdp", "mp"), mesh)
             if use_swiglu:
-                val_k = jnp.matmul(h_k, intra_w_val[k_idx])
-                down_k = jnp.matmul(g_k * val_k, intra_w_down[k_idx])
+                val_k = constrain_sharding(jnp.matmul(h_k, intra_v_k), ("fsdp", "mp"), mesh)
+                down_k = jnp.matmul(g_k * val_k, intra_d_k)
             else:
-                down_k = jnp.matmul(g_k, intra_w_down[k_idx])
-            s_k_out = constrain_sharding(s_k + down_k * shell_gains[k_idx], ("fsdp", None), mesh)
+                down_k = jnp.matmul(g_k, intra_d_k)
+            s_k_out = constrain_sharding(s_k + down_k * gain_k, ("fsdp", None), mesh)
             return s_k_out, s_k_out
 
         cascade_body = jax.checkpoint(_cascade_shell_step) if use_remat else _cascade_shell_step
-        k_indices = jnp.arange(K - 2, -1, -1, dtype=jnp.int32)
         s_in_rev = jnp.swapaxes(state[:, :-1, :], 0, 1)[::-1]  # [K - 1, B, D]
-        _, updated_rev = lax.scan(cascade_body, s_top_out, (k_indices, s_in_rev))
+        cascade_xs = (
+            s_in_rev,
+            alphas[::-1],
+            betas[::-1],
+            phi_w_gate[::-1],
+            phi_w_val[::-1],
+            phi_w_down[::-1],
+            intra_norms_w[:-1][::-1],
+            intra_w_gate[:-1][::-1],
+            intra_w_val[:-1][::-1],
+            intra_w_down[:-1][::-1],
+            shell_gains[:-1][::-1],
+        )
+        _, updated_rev = lax.scan(cascade_body, s_top_out, cascade_xs)
         updated_inner = jnp.swapaxes(updated_rev[::-1], 0, 1)  # [B, K - 1, D]
         work = constrain_sharding(
             jnp.concatenate([updated_inner, s_top_out[:, None, :]], axis=1),
@@ -2336,6 +2358,28 @@ def training_rollout(
                 state_rev_so = jnp.swapaxes(state[:, :-1, :], 0, 1)[::-1]  # [K-1, B, D]
                 rad_rev_so = rad_prof[0, :-1, 0][::-1]  # [K-1]
                 k_indices_so = jnp.arange(K_so - 2, -1, -1, dtype=jnp.int32)
+                core_ev_scale_rev_so = jnp.where(
+                    k_indices_so == 0,
+                    beta_core_val * ev_scale_val,
+                    0.0,
+                ).astype(target_dtype)
+                # Stream reversed per-shell weights through lax.scan xs (axis 0 unsharded in FSDP)
+                # so XLA pipelines 1-shell AllGathers behind compute and eliminates dynamic scatter-add grads.
+                shell_scan_xs_so = (
+                    state_rev_so,
+                    rad_rev_so,
+                    core_ev_scale_rev_so,
+                    alphas_so[::-1],
+                    betas_so[::-1],
+                    phi_g_so[::-1],
+                    phi_v_so[::-1],
+                    phi_d_so[::-1],
+                    intra_n_so[:-1][::-1],
+                    intra_g_so[:-1][::-1],
+                    intra_v_so[:-1][::-1],
+                    intra_d_so[:-1][::-1],
+                    gains_so[:-1][::-1],
+                )
 
                 def _run_shell_outer_block(tf_b, pr_b):
                     def _top_shell_step(tf_in, pr_in):
@@ -2347,9 +2391,9 @@ def training_rollout(
                         s_top_f32 = s_top.astype(jnp.float32)
                         v_top = jnp.mean(jnp.square(s_top_f32), axis=-1, keepdims=True)
                         h_top = (s_top_f32 * jax.lax.rsqrt(v_top + 1e-6) * intra_n_so[K_so - 1][None, None, :].astype(jnp.float32)).astype(target_dtype)
-                        g_top = jax.nn.silu(jnp.matmul(h_top, intra_g_so[K_so - 1]))
+                        g_top = constrain_sharding(jax.nn.silu(jnp.matmul(h_top, intra_g_so[K_so - 1])), ("fsdp", None, "mp"), mesh)
                         if use_swiglu_so:
-                            val_top = jnp.matmul(h_top, intra_v_so[K_so - 1])
+                            val_top = constrain_sharding(jnp.matmul(h_top, intra_v_so[K_so - 1]), ("fsdp", None, "mp"), mesh)
                             down_top = jnp.matmul(g_top * val_top, intra_d_so[K_so - 1])
                         else:
                             down_top = jnp.matmul(g_top, intra_d_so[K_so - 1])
@@ -2359,37 +2403,48 @@ def training_rollout(
                     s_top_out = top_fn(tf_b, pr_b)
 
                     def _shell_outer_step(x_kp1, xs):
-                        k_idx, st_k, rad_k = xs
+                        (
+                            st_k,
+                            rad_k,
+                            core_ev_k,
+                            a_k,
+                            b_k,
+                            phi_g_k,
+                            phi_v_k,
+                            phi_d_k,
+                            intra_n_k,
+                            intra_g_k,
+                            intra_v_k,
+                            intra_d_k,
+                            gain_k,
+                        ) = xs
                         x_kp1 = constrain_sharding(x_kp1, ("fsdp", None, None), mesh)
                         s_k_in = st_k[:, None, :] + (0.1 * rad_k) * tf_b
                         if use_delib_probe_cpl and pr_b is not None and use_dual_ground:
-                            c_scale = jnp.where(k_idx == 0, beta_core_val * ev_scale_val, 0.0).astype(target_dtype)
-                            s_k_in = s_k_in + c_scale * pr_b
+                            s_k_in = s_k_in + core_ev_k * pr_b
                         s_k_in = constrain_sharding(s_k_in, ("fsdp", None, None), mesh)
 
                         normed_kp1 = rms_norm(x_kp1, sync_norm_w_so)
-                        phi_g = jax.nn.silu(jnp.matmul(normed_kp1, phi_g_so[k_idx]))
-                        phi_v = jnp.matmul(normed_kp1, phi_v_so[k_idx])
-                        phi_k = jnp.matmul(phi_g * phi_v, phi_d_so[k_idx])
-                        a_k = alphas_so[k_idx]
-                        b_k = betas_so[k_idx]
+                        phi_g = constrain_sharding(jax.nn.silu(jnp.matmul(normed_kp1, phi_g_k)), ("fsdp", None, "mp"), mesh)
+                        phi_v = constrain_sharding(jnp.matmul(normed_kp1, phi_v_k), ("fsdp", None, "mp"), mesh)
+                        phi_k = jnp.matmul(phi_g * phi_v, phi_d_k)
                         msg_k = a_k * (b_k * x_kp1 + (1.0 - b_k) * phi_k)
                         s_k = s_k_in + msg_k
 
                         s_f32 = s_k.astype(jnp.float32)
                         v_k = jnp.mean(jnp.square(s_f32), axis=-1, keepdims=True)
-                        h_k = (s_f32 * jax.lax.rsqrt(v_k + 1e-6) * intra_n_so[k_idx][None, None, :].astype(jnp.float32)).astype(target_dtype)
-                        g_k = jax.nn.silu(jnp.matmul(h_k, intra_g_so[k_idx]))
+                        h_k = (s_f32 * jax.lax.rsqrt(v_k + 1e-6) * intra_n_k[None, None, :].astype(jnp.float32)).astype(target_dtype)
+                        g_k = constrain_sharding(jax.nn.silu(jnp.matmul(h_k, intra_g_k)), ("fsdp", None, "mp"), mesh)
                         if use_swiglu_so:
-                            val_k = jnp.matmul(h_k, intra_v_so[k_idx])
-                            down_k = jnp.matmul(g_k * val_k, intra_d_so[k_idx])
+                            val_k = constrain_sharding(jnp.matmul(h_k, intra_v_k), ("fsdp", None, "mp"), mesh)
+                            down_k = jnp.matmul(g_k * val_k, intra_d_k)
                         else:
-                            down_k = jnp.matmul(g_k, intra_d_so[k_idx])
-                        s_k_out = constrain_sharding(s_k + down_k * gains_so[k_idx], ("fsdp", None, None), mesh)
+                            down_k = jnp.matmul(g_k, intra_d_k)
+                        s_k_out = constrain_sharding(s_k + down_k * gain_k, ("fsdp", None, None), mesh)
                         return s_k_out, s_k_out
 
                     shell_body = jax.checkpoint(_shell_outer_step) if use_remat else _shell_outer_step
-                    _, updated_rev = lax.scan(shell_body, s_top_out, (k_indices_so, state_rev_so, rad_rev_so))
+                    _, updated_rev = lax.scan(shell_body, s_top_out, shell_scan_xs_so)
                     updated_inner = jnp.swapaxes(updated_rev[::-1], 0, 1)  # [B, K-1, tb, D]
                     work_bk = constrain_sharding(
                         jnp.concatenate([updated_inner, s_top_out[:, None, :, :]], axis=1),
@@ -2447,7 +2502,10 @@ def training_rollout(
                     readout_fn = jax.checkpoint(_tracts_and_readout) if use_remat else _tracts_and_readout
                     return readout_fn(work_bk)
 
-                shell_outer_max_bt = 2048 if num_shells >= 32 else (4096 if num_shells >= 16 else 8192)
+                if use_remat:
+                    shell_outer_max_bt = 4096 if num_shells >= 32 else (8192 if num_shells >= 16 else 16384)
+                else:
+                    shell_outer_max_bt = 2048 if num_shells >= 32 else (4096 if num_shells >= 16 else 8192)
                 max_t_blk = max(1, shell_outer_max_bt // local_b)
                 if T <= max_t_blk:
                     t_blk = T

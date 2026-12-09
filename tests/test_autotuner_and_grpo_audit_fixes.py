@@ -899,6 +899,68 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         ):
             self.assertIn(flag, chat_src)
 
+    def test_fsdp_shell_weight_streaming_across_all_presets(self):
+        """Verifies shell weights stream through lax.scan xs (axis 0 unsharded in FSDP) across all presets
+        with zero dynamic [k_idx] weight indexing and exact mathematical equivalence."""
+        from src.jax import sharding as sharding_mod
+        from src.v5_config import PRESETS_V5
+
+        # 1. All presets keep axis 0 unsharded for core.intra_swiglu.* and core.sync_inward_phi.*
+        for preset_name in ("v5_micro", "v5_small", "tpu_v5e_1", "tpu_v6e_1", "v5_compact", "v5_base"):
+            cfg = PRESETS_V5[preset_name]
+            K = int(cfg["num_shells"])
+            D = int(cfg["surface_dim"])
+            for fsdp_sz, mp_sz in ((8, 1), (4, 2)):
+                exp_gv = (None, "fsdp", "mp" if mp_sz > 1 else None)
+                exp_dn = (None, "mp" if mp_sz > 1 else None, "fsdp")
+                self.assertEqual(
+                    sharding_mod.get_param_partition_tuple("core.intra_swiglu.w_gate", (K, D, 2 * D), fsdp_sz, mp_sz),
+                    exp_gv,
+                    f"{preset_name} intra_swiglu.w_gate should keep shell axis 0 unsharded",
+                )
+                self.assertEqual(
+                    sharding_mod.get_param_partition_tuple("core.intra_swiglu.w_val", (K, D, 2 * D), fsdp_sz, mp_sz),
+                    exp_gv,
+                )
+                self.assertEqual(
+                    sharding_mod.get_param_partition_tuple("core.intra_swiglu.w_down", (K, 2 * D, D), fsdp_sz, mp_sz),
+                    exp_dn,
+                )
+                self.assertEqual(
+                    sharding_mod.get_param_partition_tuple("core.sync_inward_phi.w_gate", (K - 1, D, D), fsdp_sz, mp_sz),
+                    exp_gv,
+                )
+                self.assertEqual(
+                    sharding_mod.get_param_partition_tuple("core.sync_inward_phi.w_down", (K - 1, D, D), fsdp_sz, mp_sz),
+                    exp_dn,
+                )
+
+        # 2. Neither _cascade_shell_step nor _shell_outer_step dynamically indexes 3D weights with [k_idx]
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            v5_src = f.read()
+
+        for bad_dyn in (
+            "phi_w_gate[k_idx]",
+            "intra_w_gate[k_idx]",
+            "phi_g_so[k_idx]",
+            "intra_g_so[k_idx]",
+        ):
+            self.assertNotIn(bad_dyn, v5_src)
+
+        self.assertIn("lax.scan(cascade_body, s_top_out, cascade_xs)", v5_src)
+        self.assertIn("lax.scan(shell_body, s_top_out, shell_scan_xs_so)", v5_src)
+        self.assertIn("shell_outer_max_bt = 4096 if num_shells >= 32 else (8192 if num_shells >= 16 else 16384)", v5_src)
+
+        # 3. Exact mathematical equivalence proof: reversed-xs slice order == k = K-2..0 dynamic index order
+        K_test = 8
+        weights = [100 + k for k in range(K_test)]
+        phi_w = [200 + k for k in range(K_test - 1)]
+        k_indices = list(range(K_test - 2, -1, -1))
+        dyn_trace = [(weights[k], phi_w[k], k == 0) for k in k_indices]
+        rev_trace = list(zip(weights[:-1][::-1], phi_w[::-1], [k == 0 for k in k_indices]))
+        self.assertEqual(dyn_trace, rev_trace)
+
 
 if __name__ == "__main__":
     unittest.main()

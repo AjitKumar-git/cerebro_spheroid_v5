@@ -208,13 +208,14 @@ def get_param_partition_tuple(
         return _fit_pspec_to_shape(raw, shape, fsdp_size, mp_size)
 
     # 2. Concentric Shell 3D SwiGLU tensors:
-    #    w_gate / w_val: [K, D, 2D] -> shard K on fsdp (or D if K not divisible), hidden 2D on mp
-    #    w_down:         [K, 2D, D] -> shard K on fsdp, hidden 2D on mp (row-parallel)
+    #    Keep shell axis 0 unsharded (None) when D is FSDP-divisible so lax.scan streams 1 shell's
+    #    FSDP slice at a time (matching sync_inward_phi and MaxText/Llama scanned layers), avoiding
+    #    full-[K, D, 2D] AllGathers across all presets (v5_micro, v5_small, v5_compact, v5_base).
     if key in ("core.intra_swiglu.w_gate", "core.intra_swiglu.w_val") and ndim == 3:
-        raw = ("fsdp", None, "mp") if (fsdp_size > 1 and shape[0] % fsdp_size == 0) else (None, "fsdp", "mp")
+        raw = (None, "fsdp", "mp") if (fsdp_size > 1 and shape[1] % fsdp_size == 0) else ("fsdp", None, "mp")
         return _fit_pspec_to_shape(raw, shape, fsdp_size, mp_size)
     if key == "core.intra_swiglu.w_down" and ndim == 3:
-        raw = ("fsdp", "mp", None) if (fsdp_size > 1 and shape[0] % fsdp_size == 0) else (None, "mp", "fsdp")
+        raw = (None, "mp", "fsdp") if (fsdp_size > 1 and shape[2] % fsdp_size == 0) else ("fsdp", "mp", None)
         return _fit_pspec_to_shape(raw, shape, fsdp_size, mp_size)
 
     # 3. Sync Inward Cascade Phi 3D SwiGLU [K-1, D, D]
