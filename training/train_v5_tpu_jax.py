@@ -333,7 +333,7 @@ def parse_args(args_list=None):
     # Scheduled Sampling & Deliberation Curriculum
     parser.add_argument("--deliberation_mode", type=str, default="teacher_forcing", choices=["teacher_forcing", "scheduled", "pitfall_recovery", "internal", "interleaved", "dual_pass", "predictive_coding"], help="Deliberation feedback mode: 'teacher_forcing' uses pure ground truth (peak 200k tok/s); 'scheduled' anneals sampling_p smoothly; 'interleaved' alternates deliberation and teacher forcing; 'dual_pass' runs twin resonance passes; 'predictive_coding' trains predictive state innovation; 'pitfall_recovery' trains model to recover from erroneous thoughts")
     parser.add_argument("--schedule_steps", type=int, default=0, help="Steps to anneal from teacher-forcing down to min_sampling_p (default: 0)")
-    parser.add_argument("--min_sampling_p", type=float, default=1.0, help="Minimum teacher sampling floor (default: 1.0 for teacher-forcing)")
+    parser.add_argument("--min_sampling_p", type=float, default=0.95, help="Minimum teacher sampling floor (default: 0.95 so teacher forcing mixes 5%% model self-output feedback)")
     parser.add_argument("--pitfall_prob", type=float, default=0.15, help="Probability of exploring counterfactual/pitfall thoughts during deliberation (default: 0.15)")
     parser.add_argument("--loss_window_governor", action=argparse.BooleanOptionalAction, default=False, help="Automatically clamp deliberation and float sampling_p back to 1.0 if loss climbs above window ceiling (default: False)")
     parser.add_argument("--loss_ceiling", type=float, default=3.25, help="Upper loss boundary: if smoothed loss exceeds this, restore full (100%%) teacher forcing to prevent loss climb (default: 3.25)")
@@ -2483,8 +2483,10 @@ def main(args=None):
             return float(min_lr + (peak_lr - min_lr) * coeff)
 
     def get_sampling_p(step_idx: int, sched_steps: int, min_p: float, nominal_pitfall: float = 0.0, current_loss: Optional[float] = None) -> Tuple[float, float, float]:
-        if args.deliberation_mode == "teacher_forcing" or min_p >= 1.0 - 1e-4:
+        if min_p >= 1.0 - 1e-4:
             return 1.0, 0.0, 0.0
+        if args.deliberation_mode == "teacher_forcing":
+            return float(min_p), 0.0, 0.0
         if sched_steps <= 0:
             nominal_p = min_p
         elif args.deliberation_mode == "internal":

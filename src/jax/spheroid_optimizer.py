@@ -640,9 +640,7 @@ def _apply_spheroid_grads(
 
 
 def _is_pure_teacher_forcing(sampling_p: Any, deliberation_mode: str = "teacher_forcing") -> bool:
-    if deliberation_mode not in ("teacher_forcing", "pure_tf"):
-        return False
-    return (not isinstance(sampling_p, jax.Array)) and (float(sampling_p) >= 1.0 - 1e-4)
+    return deliberation_mode in ("teacher_forcing", "pure_tf")
 
 
 def build_spheroid_train_engine(

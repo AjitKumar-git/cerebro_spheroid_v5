@@ -2157,9 +2157,8 @@ def training_rollout(
         and (
             pure_teacher_forcing is True
             or (
-                (deliberation_mode in ("teacher_forcing", "pure_tf"))
-                and (not isinstance(sampling_p, jax.Array))
-                and (float(sampling_p) >= 1.0 - 1e-4)
+                (pure_teacher_forcing is not False)
+                and (deliberation_mode in ("teacher_forcing", "pure_tf"))
             )
         )
     )
@@ -2169,6 +2168,13 @@ def training_rollout(
         use_cent_readout = use_cent_readout_cfg
         use_core_coupling = bool(getattr(config, "use_sensory_core_coupling", False))
         use_par_plan = bool(getattr(config, "use_parallel_plan_scan", False)) and (not getattr(config, "use_per_token_efference", False))
+        samp_p_f32 = jnp.clip(jnp.asarray(sampling_p, dtype=jnp.float32), 0.0, 1.0)
+        samp_p_dt = samp_p_f32.astype(target_dtype)
+        one_minus_p_dt = (1.0 - samp_p_f32).astype(target_dtype)
+        use_self_feed_tf = (
+            isinstance(sampling_p, jax.Array)
+            or (float(sampling_p) < 1.0 - 1e-4)
+        )
 
         # 1. Precompute all T normalized phase clocks and motor surface vectors outside scan
         max_phase = params["motor.phase_embed.weight"].shape[0]
@@ -2718,7 +2724,23 @@ def training_rollout(
                     _, plan_out = lax.associative_scan(_assoc_op, (a_seq, b_seq), axis=1)
                     plan_prev = jnp.concatenate([init_plan[:, None, :].astype(jnp.float32), plan_out[:, :-1, :]], axis=1)
                     plan_prev = jnp.clip(plan_prev, -50.0, 50.0).astype(target_dtype)
-                    return jnp.swapaxes(rms_norm(h_pre + ig[4] * plan_prev, norm_mid_w), 0, 1)
+                    h_comb = h_pre + ig[4] * plan_prev
+                    if use_self_feed_tf and T > 1:
+                        h_self_prev = jnp.concatenate(
+                            [jnp.zeros((B, 1, surface_dim), dtype=target_dtype), lax.stop_gradient(h_pre[:, :-1, :])],
+                            axis=1,
+                        )
+                        h_comb = samp_p_dt * h_comb + one_minus_p_dt * (h_comb + ig[0] * h_self_prev)
+                    return jnp.swapaxes(rms_norm(h_comb, norm_mid_w), 0, 1)
+                if use_self_feed_tf and T > 1:
+                    h_self_prev = jnp.concatenate(
+                        [jnp.zeros((B, 1, surface_dim), dtype=target_dtype), lax.stop_gradient(h_pre[:, :-1, :])],
+                        axis=1,
+                    )
+                    h_pre = rms_norm(
+                        samp_p_dt * h_pre + one_minus_p_dt * (h_pre + ig[0] * h_self_prev),
+                        norm_mid_w,
+                    )
                 return jnp.swapaxes(h_pre, 0, 1)
 
             par_motor_fn = jax.checkpoint(_par_plan_motor) if use_remat else _par_plan_motor
@@ -2730,10 +2752,12 @@ def training_rollout(
                 0, 1,
             )
 
-            def _tf_coupled_step(cur_plan, xs):
+            def _tf_coupled_step(carry, xs):
+                cur_plan, prev_h = carry
                 ms_t, core_t, res_t, sp_t, p_scaled_t = xs
+                ms_blended = (samp_p_dt * ms_t + one_minus_p_dt * (ms_t + ig[0] * prev_h)) if use_self_feed_tf else ms_t
                 fused_in = jnp.concatenate([
-                    ms_t,
+                    ms_blended,
                     core_t,
                     res_t,
                     sp_t,
@@ -2749,10 +2773,14 @@ def training_rollout(
                     nxt_plan = jnp.clip(plan_decay * cur_plan + plan_write * p_gate * plan_update, -50.0, 50.0).astype(target_dtype)
                 else:
                     nxt_plan = cur_plan
-                return nxt_plan, h
+                return (nxt_plan, lax.stop_gradient(h)), h
 
             c_scan_fn = jax.checkpoint(_tf_coupled_step) if use_remat else _tf_coupled_step
-            _, h_seq = lax.scan(c_scan_fn, init_plan, (gated_ms_seq, gated_core_seq, gated_res_seq, gated_sp_seq, p_scaled_all))
+            _, h_seq = lax.scan(
+                c_scan_fn,
+                (init_plan, jnp.zeros((B, surface_dim), dtype=target_dtype)),
+                (gated_ms_seq, gated_core_seq, gated_res_seq, gated_sp_seq, p_scaled_all),
+            )
         else:
             motor_scan_fn = jax.checkpoint(_tf_motor_step) if use_remat else _tf_motor_step
             motor_init_state = state.at[:, 0, :].set(eff_core) if use_cent_readout else state

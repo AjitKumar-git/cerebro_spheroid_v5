@@ -607,6 +607,13 @@ class TestGRPOAuditFixes(unittest.TestCase):
             (None, "fsdp", "mp"),
         )
 
+        # 6. Teacher forcing with sampling_p=0.95 (5% self-output feedback) stays on the fast vectorized path
+        with open("cerebro_spheroid_v5/training/train_v5_tpu_jax.py" if os.path.exists("cerebro_spheroid_v5/training/train_v5_tpu_jax.py") else "training/train_v5_tpu_jax.py", "r", encoding="utf-8") as f:
+            train_src = f.read()
+        self.assertIn('parser.add_argument("--min_sampling_p", type=float, default=0.95', train_src)
+        self.assertIn("return float(min_p), 0.0, 0.0", train_src)
+        self.assertIn("h_comb = samp_p_dt * h_comb + one_minus_p_dt * (h_comb + ig[0] * h_self_prev)", v5_src)
+
     def test_spheroid_compact_and_exact_optimizer_memory_modes(self):
         """Verify Option 2 ('compact' default) and Option 1 ('exact' backup) optimizer memory shrinkage."""
         import struct
