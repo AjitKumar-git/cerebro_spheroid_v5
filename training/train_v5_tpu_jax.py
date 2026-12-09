@@ -2318,9 +2318,12 @@ def main(args=None):
                 int(getattr(args, "grad_accum", 1)),
                 int(getattr(args, "effective_batch_size", args.batch_size) // max(1, args.batch_size)),
             )
+            eval_bs = max(args.batch_size, spmd_fsdp_size if use_multi_tpu_spmd else 1)
+            if use_multi_tpu_spmd and spmd_fsdp_size > 1 and (eval_bs % spmd_fsdp_size != 0):
+                eval_bs = ((eval_bs + spmd_fsdp_size - 1) // spmd_fsdp_size) * spmd_fsdp_size
             new_batches, new_domains, new_weights = build_pretrain_eval_split(
                 tokenizer=tokenizer,
-                batch_size=args.batch_size,
+                batch_size=eval_bs,
                 prompt_len=eval_prompt_len,
                 target_len=target_length,
                 target_pad_id=pad_id,

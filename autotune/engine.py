@@ -843,9 +843,14 @@ class AutoTuner:
 
         if best_config is None:
             fb_dtype, _ = resolve_jax_compute_dtype(dtype)
+            conservative_acc_bs = (
+                (min_batch or 4)
+                if (target_ladder_seq >= 2048 or num_shells_cfg >= 32)
+                else (8 if target_ladder_seq >= 1024 else 16)
+            )
             best_config = {
                 "preset": preset,
-                "batch_size": 16 if (is_tpu or is_gpu) else 2,
+                "batch_size": conservative_acc_bs if (is_tpu or is_gpu) else 2,
                 "remat": True,
                 "seq_len": seq_len,
                 "prompt_len": prompt_len,

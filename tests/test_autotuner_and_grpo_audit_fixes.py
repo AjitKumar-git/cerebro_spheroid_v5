@@ -787,6 +787,20 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             grpo_k = f.read()
         self.assertIn("((completion_ids != pad_id) & (completion_ids >= 0))", grpo_k)
 
+    def test_ce_chunking_preserves_fsdp_axis_and_v5_base_ladder_includes_batch_4(self):
+        """Cross-entropy chunking must never flatten across FSDP batch axis B, and v5_base at 2048 must include batch 4."""
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            v5_src = f.read()
+        self.assertIn("h_scaled_btd.reshape(B, num_chunks, chunk_t, surface_dim)", v5_src)
+        self.assertNotIn("h_scaled.reshape(num_chunks, chunk_tokens, surface_dim)", v5_src)
+        self.assertIn('("fsdp", None, "mp")', v5_src)
+
+        cands = generate_vram_maximizing_candidates(preset="v5_base", total_gb=15.7, seq_len=2048, fast=True)
+        batches = sorted({c["batch_size"] for c in cands})
+        self.assertIn(4, batches)
+
 
 if __name__ == "__main__":
     unittest.main()
+

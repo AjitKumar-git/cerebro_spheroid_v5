@@ -70,7 +70,16 @@ def generate_vram_maximizing_candidates(
             else:
                 base_ladder = [8, 16, 32, 64, 96, 128, 192, 256, 384]
         else:  # v5_base / standard
-            base_ladder = [8, 16, 32, 48, 64, 96, 128]
+            if seq_len >= 4096:
+                base_ladder = [2, 4, 8]
+            elif seq_len >= 2048:
+                base_ladder = [4, 8, 16, 32]
+            elif seq_len >= 1024:
+                base_ladder = [4, 8, 16, 32, 64]
+            elif seq_len >= 512:
+                base_ladder = [8, 16, 32, 64]
+            else:
+                base_ladder = [8, 16, 32, 48, 64, 96, 128]
     elif total_gb >= 6.0:
         # Mid-tier workstation / gaming GPU: 8GB - 12GB
         if is_small_tier:

@@ -2274,10 +2274,6 @@ def training_rollout(
                 use_sync_inward_cfg
                 and ("core.sync_inward_alpha" in params)
                 and (num_shells >= 2)
-                and (
-                    (not use_remat)
-                    or ((num_shells * local_b * T * surface_dim * (2 if target_dtype in (jnp.bfloat16, jnp.float16) else 4)) <= (3200 * 1024 * 1024))
-                )
             )
 
             if use_shell_outer:
@@ -2811,22 +2807,35 @@ def training_rollout(
         temp = jnp.clip(params["motor.temperature_scale"].astype(jnp.float32), 0.1, 5.0).astype(target_dtype)
         affine = params["motor.affine_scale"][None, None, :].astype(target_dtype)
         active_affine = per_token_affine if per_token_affine is not None else affine
-        h_scaled = ((jnp.swapaxes(h_seq, 0, 1) * active_affine) / temp).reshape(B * T, surface_dim)
-        targets_flat = targets[:, :T].reshape(B * T)
+        h_scaled_btd = constrain_sharding(
+            (jnp.swapaxes(h_seq, 0, 1) * active_affine) / temp,
+            ("fsdp", None, None),
+            mesh,
+        )
+        targets_bt = constrain_sharding(targets[:, :T], ("fsdp", None), mesh)
         w_emb_t = params.get("motor.head.weight", params["sensory.embedding.weight"]).T
 
-        total_tokens = B * T
-        chunk_tokens = total_tokens if total_tokens <= 4096 else next(
-            (c for c in (4096, 3072, 2048, 1536, 1024, 768, 512, 384, 256, 192, 128, 64, 32, 16, 8, 4, 2, 1) if total_tokens % c == 0),
-            total_tokens,
+        fsdp_ways_ce = int(mesh.shape.get("fsdp", 1)) if (mesh is not None and hasattr(mesh, "shape")) else 1
+        local_b_ce = max(1, B // max(1, fsdp_ways_ce))
+        max_chunk_t = max(1, 4096 // local_b_ce)
+        chunk_t = T if T <= max_chunk_t else next(
+            (c for c in (4096, 3072, 2048, 1536, 1024, 768, 512, 384, 256, 192, 128, 96, 64, 48, 32, 16, 8, 4, 2, 1) if c <= max_chunk_t and T % c == 0),
+            1,
         )
-        num_chunks = total_tokens // chunk_tokens
-        weights_flat = target_weights[:, :T].reshape(B * T) if target_weights is not None else jnp.ones(total_tokens, dtype=jnp.float32)
+        num_chunks = T // chunk_t
+        weights_bt = (
+            constrain_sharding(target_weights[:, :T].astype(jnp.float32), ("fsdp", None), mesh)
+            if target_weights is not None
+            else jnp.ones((B, T), dtype=jnp.float32)
+        )
 
         def _ce_loss_chunk(h_c, t_c, w_c):
-            logits_c = constrain_sharding(jnp.matmul(h_c, w_emb_t).astype(jnp.float32), ("fsdp", "mp"), mesh)
+            h_c = constrain_sharding(h_c, ("fsdp", None, None), mesh)
+            t_c = constrain_sharding(t_c, ("fsdp", None), mesh)
+            w_c = constrain_sharding(w_c, ("fsdp", None), mesh)
+            logits_c = constrain_sharding(jnp.matmul(h_c, w_emb_t).astype(jnp.float32), ("fsdp", None, "mp"), mesh)
             safe_t = jnp.maximum(t_c, 0)
-            tgt_logits = jnp.take_along_axis(logits_c, safe_t[:, None], axis=-1).squeeze(-1)
+            tgt_logits = jnp.take_along_axis(logits_c, safe_t[..., None], axis=-1).squeeze(-1)
             lse = jax.nn.logsumexp(logits_c, axis=-1)
             ce_c = lse - tgt_logits
             mask_c = (t_c >= 0).astype(jnp.float32)
@@ -2835,13 +2844,13 @@ def training_rollout(
             return jnp.sum(loss_c), jnp.sum(eff_w), jnp.sum(ce_c * eff_w)
 
         if num_chunks == 1:
-            loss_sum, mask_sum, raw_ce_sum = _ce_loss_chunk(h_scaled, targets_flat, weights_flat)
+            loss_sum, mask_sum, raw_ce_sum = _ce_loss_chunk(h_scaled_btd, targets_bt, weights_bt)
         else:
             ce_fn = lambda _, inp: (None, _ce_loss_chunk(inp[0], inp[1], inp[2]))
             ce_scan = jax.checkpoint(ce_fn) if (use_remat or num_chunks > 2) else ce_fn
-            h_chunks = h_scaled.reshape(num_chunks, chunk_tokens, surface_dim)
-            t_chunks = targets_flat.reshape(num_chunks, chunk_tokens)
-            w_chunks = weights_flat.reshape(num_chunks, chunk_tokens)
+            h_chunks = jnp.swapaxes(h_scaled_btd.reshape(B, num_chunks, chunk_t, surface_dim), 0, 1)
+            t_chunks = jnp.swapaxes(targets_bt.reshape(B, num_chunks, chunk_t), 0, 1)
+            w_chunks = jnp.swapaxes(weights_bt.reshape(B, num_chunks, chunk_t), 0, 1)
             _, (chunk_losses, chunk_masks, chunk_raw_ces) = lax.scan(ce_scan, None, (h_chunks, t_chunks, w_chunks))
             loss_sum = jnp.sum(chunk_losses)
             mask_sum = jnp.sum(chunk_masks)
