@@ -2389,42 +2389,44 @@ def training_rollout(
 
                     shell_body = jax.checkpoint(_shell_outer_step) if use_remat else _shell_outer_step
                     _, updated_rev = lax.scan(shell_body, s_top_out, (k_indices_so, state_rev_so, rad_rev_so))
-                    work_k = jnp.concatenate([updated_rev[::-1], s_top_out[None, :, :, :]], axis=0)  # [K, B, tb, D]
+                    updated_inner = jnp.swapaxes(updated_rev[::-1], 0, 1)  # [B, K-1, tb, D]
+                    work_bk = constrain_sharding(
+                        jnp.concatenate([updated_inner, s_top_out[:, None, :, :]], axis=1),
+                        ("fsdp", None, None, None),
+                        mesh,
+                    )
 
-                    def _tracts_and_readout(wk):
-                        c0_base = wk[0].astype(jnp.float32)
+                    def _tracts_and_readout(wk_bk):
+                        wk_bk = constrain_sharding(wk_bk, ("fsdp", None, None, None), mesh)
+                        c0_base = wk_bk[:, 0, :, :].astype(jnp.float32)
                         sf_base = jnp.einsum(
-                            "k,kbtd->btd",
+                            "k,bktd->btd",
                             sf_shell_w_so,
-                            wk,
+                            wk_bk,
                             preferred_element_type=jnp.float32,
                         )
                         sp_base = (
                             jnp.einsum(
-                                "k,kbtd->btd",
+                                "k,bktd->btd",
                                 sp_shell_w_so,
-                                wk,
+                                wk_bk,
                                 preferred_element_type=jnp.float32,
                             )
                             if use_shell_tap
                             else jnp.zeros_like(c0_base)
                         )
 
-                        def _tract_accum(acc, xs):
-                            c0_a, sf_a, sp_a = acc
-                            src_m, w_m, sc_m, wc0, wsf, wsp = xs
-                            s_act = rms_norm(wk[src_m], rad_norm_w_so)
-                            flux_m = (jnp.matmul(s_act, w_m) * sc_m).astype(jnp.float32)
-                            c0_a = c0_a + wc0 * flux_m
-                            sf_a = sf_a + wsf * flux_m
-                            if use_shell_tap:
-                                sp_a = sp_a + wsp * flux_m
-                            return (c0_a, sf_a, sp_a), None
-
-                        (c0_f32, sf_f32, sp_pre_f32), _ = lax.scan(
-                            _tract_accum,
-                            (c0_base, sf_base, sp_base),
-                            (tr_src_so, tr_w_so, tr_scale_so, tr_w_c0_so, tr_w_sf_so, tr_w_sp_so),
+                        h_src = rms_norm(wk_bk[:, tr_src_so, :, :], rad_norm_w_so)
+                        flux_all = (
+                            jnp.einsum("bmtd,mde->bmte", h_src, tr_w_so)
+                            * tr_scale_so[None, :, None, None]
+                        ).astype(jnp.float32)
+                        c0_f32 = c0_base + jnp.einsum("m,bmtd->btd", tr_w_c0_so, flux_all)
+                        sf_f32 = sf_base + jnp.einsum("m,bmtd->btd", tr_w_sf_so, flux_all)
+                        sp_pre_f32 = (
+                            sp_base + jnp.einsum("m,bmtd->btd", tr_w_sp_so, flux_all)
+                            if use_shell_tap
+                            else sp_base
                         )
 
                         c0_dt = c0_f32.astype(target_dtype)
@@ -2442,9 +2444,9 @@ def training_rollout(
                         )
 
                     readout_fn = jax.checkpoint(_tracts_and_readout) if use_remat else _tracts_and_readout
-                    return readout_fn(work_k)
+                    return readout_fn(work_bk)
 
-                shell_outer_max_bt = 4096 if num_shells >= 32 else (8192 if num_shells >= 16 else 16384)
+                shell_outer_max_bt = 2048 if num_shells >= 32 else (4096 if num_shells >= 16 else 8192)
                 max_t_blk = max(1, shell_outer_max_bt // local_b)
                 if T <= max_t_blk:
                     t_blk = T

@@ -514,7 +514,7 @@ class TestGRPOAuditFixes(unittest.TestCase):
         self.assertIn("def _shell_outer_step(", v5_src)
         self.assertIn("shell_body = jax.checkpoint(_shell_outer_step) if use_remat else _shell_outer_step", v5_src)
         self.assertIn("def _tracts_and_readout(", v5_src)
-        self.assertIn("def _tract_accum(", v5_src)
+        self.assertIn('jnp.einsum("bmtd,mde->bmte", h_src, tr_w_so)', v5_src)
         self.assertIn("sp_pre = jnp.sum(shell_weights[None, :, None] * st_out, axis=1)", v5_src)
 
         # 4. Exact numerical parity proof: linear shortcut-tract folding + single shell_tap matmul
