@@ -226,8 +226,10 @@ def get_param_partition_tuple(
         return _fit_pspec_to_shape(raw, shape, fsdp_size, mp_size)
 
     # 4. Small-world axonal shortcut tracts [T_tracts, D, D]
+    # Keep tract axis 0 unsharded when D is FSDP-divisible so sparse MoT top_k gather & backward
+    # scatter-add are 100% local on axis 0 (avoids GSPMD sharded-gather layout hazards & cuts AllGather 6.7x).
     if key == "core.shortcut_weight" and ndim == 3:
-        raw = ("fsdp", None, "mp") if (fsdp_size > 1 and shape[0] % fsdp_size == 0) else (None, "fsdp", "mp")
+        raw = (None, "fsdp", "mp") if (fsdp_size > 1 and shape[1] % fsdp_size == 0) else ("fsdp", None, "mp")
         return _fit_pspec_to_shape(raw, shape, fsdp_size, mp_size)
 
     # 5. Radial wave propagation matrices [K-1, R, R]

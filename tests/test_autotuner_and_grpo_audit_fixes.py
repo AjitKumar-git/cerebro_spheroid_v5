@@ -585,6 +585,28 @@ class TestGRPOAuditFixes(unittest.TestCase):
         for a, b in zip(sp_ref, sp_fast):
             self.assertAlmostEqual(a, b, places=12)
 
+        # 5. TPU XLA layout & HBM guards:
+        #    - Offset-causal DPA capped at <= 1024 and 8-aligned K_len (never sends odd 2049 4D bool mask to DPA)
+        #    - Single-level chunk remat inside _chunked_mha_jax for probe & resonance (no outer double-remat)
+        #    - Sparse MoT top_k executes in float32 and core.shortcut_weight shards on axis 1 (local gather/scatter)
+        self.assertIn("max_offset_dpa_len = 1024", v5_src)
+        self.assertIn("and (K_len % 8 == 0 or K_len <= 256)", v5_src)
+        self.assertNotIn("probe_fn = jax.checkpoint(_parallel_delib_probe)", v5_src)
+        self.assertNotIn("res_fn = jax.checkpoint(_parallel_cross_resonance)", v5_src)
+        self.assertIn("top_cond_f32, top_idx = lax.top_k(cond_f32, k_val)", v5_src)
+        self.assertIn("tr_cond_f32, tr_idx_so = lax.top_k(cond_so_f32, k_tr_so)", v5_src)
+        self.assertNotIn("wk_f32 = wk.astype(jnp.float32)", v5_src)
+
+        from src.jax import sharding as sharding_mod
+        self.assertEqual(
+            sharding_mod.get_param_partition_tuple("core.shortcut_weight", (160, 1024, 1024), 8, 1),
+            (None, "fsdp", None),
+        )
+        self.assertEqual(
+            sharding_mod.get_param_partition_tuple("core.shortcut_weight", (160, 1024, 1024), 4, 2),
+            (None, "fsdp", "mp"),
+        )
+
     def test_spheroid_compact_and_exact_optimizer_memory_modes(self):
         """Verify Option 2 ('compact' default) and Option 1 ('exact' backup) optimizer memory shrinkage."""
         import struct

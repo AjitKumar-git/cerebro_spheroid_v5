@@ -474,13 +474,18 @@ def _chunked_mha_jax(
     is_std_causal_or_bi = (not is_causal) or (
         isinstance(query_pos_offset, int) and query_pos_offset == 0 and Q_len == K_len
     )
-    max_offset_dpa_len = 2048 if use_remat else 4096
+    # Keep offset-causal explicit-mask DPA restricted to short aligned sequences (<= 1024);
+    # for long/odd-length sequences (e.g. pretrain Q=2048, K=2049), always use query-chunked
+    # attention so peak HBM stays O(chunk_size * K_len) and XLA:TPU never lowers large
+    # non-aligned 4D bool masks inside dot_product_attention (avoids TPU emitter layout crashes).
+    max_offset_dpa_len = 1024
     is_offset_causal_dpa = (
         is_causal
         and _DPA_SUPPORTS_MASK
         and (not is_std_causal_or_bi)
         and Q_len <= max_offset_dpa_len
         and K_len <= max_offset_dpa_len
+        and (K_len % 8 == 0 or K_len <= 256)
     )
     if top_k_res == 0 and hasattr(jax.nn, "dot_product_attention") and can_use_dpa_mask and (is_std_causal_or_bi or is_offset_causal_dpa):
         q_bthd = jnp.swapaxes(q, 1, 2)
@@ -729,11 +734,13 @@ def _apply_shortcut_tracts(
     config: Optional[ModelConfigV5],
 ) -> jnp.ndarray:
     """Applies small-world shortcut tracts; gathers top-k tracts before einsum when use_sparse_mot=True."""
-    conductances = jax.nn.sigmoid(params["core.shortcut_gate"]).astype(st_dtype)
+    cond_f32 = jax.nn.sigmoid(params["core.shortcut_gate"].astype(jnp.float32))
+    conductances = cond_f32.astype(st_dtype)
     if config is not None and getattr(config, "use_sparse_mot", False):
         k_val = min(int(getattr(config, "top_k_tracts", 8)), conductances.shape[0])
         if k_val < conductances.shape[0]:
-            top_cond, top_idx = lax.top_k(conductances, k_val)
+            top_cond_f32, top_idx = lax.top_k(cond_f32, k_val)
+            top_cond = top_cond_f32.astype(st_dtype)
             sel_src = src_idx[top_idx]
             sel_dst = dst_idx[top_idx]
             sel_w = params["core.shortcut_weight"][top_idx]
@@ -2246,13 +2253,14 @@ def training_rollout(
                         query_pos_offset=total_prompt_L,
                         top_k_res=top_k_res,
                         chunk_size=512,
-                        use_remat=False,
+                        use_remat=use_remat,
                         mesh=mesh,
                     )
                     return rms_norm(p_heads, params["core.deliberation_probe_norm.weight"])
 
-                probe_fn = jax.checkpoint(_parallel_delib_probe) if use_remat else _parallel_delib_probe
-                probe_seq = constrain_sharding(probe_fn(probe_in_all), ("fsdp", None, None), mesh)
+                # Single-level remat lives inside _chunked_mha_jax's 512-token chunk scan
+                # (zero nested double-remat, 4x lower peak attention HBM during backprop).
+                probe_seq = constrain_sharding(_parallel_delib_probe(probe_in_all), ("fsdp", None, None), mesh)
             else:
                 probe_seq = None
 
@@ -2262,7 +2270,7 @@ def training_rollout(
                 and (num_shells >= 2)
                 and (
                     (not use_remat)
-                    or ((num_shells * local_b * T * surface_dim * (2 if target_dtype in (jnp.bfloat16, jnp.float16) else 4)) <= (1536 * 1024 * 1024))
+                    or ((num_shells * local_b * T * surface_dim * (2 if target_dtype in (jnp.bfloat16, jnp.float16) else 4)) <= (3200 * 1024 * 1024))
                 )
             )
 
@@ -2289,11 +2297,13 @@ def training_rollout(
                 gains_so = params["core.shell_gains"].astype(target_dtype)
                 rad_norm_w_so = params["core.radial_norm.weight"]
 
-                cond_so = jax.nn.sigmoid(params["core.shortcut_gate"]).astype(target_dtype)
+                cond_so_f32 = jax.nn.sigmoid(params["core.shortcut_gate"].astype(jnp.float32))
+                cond_so = cond_so_f32.astype(target_dtype)
                 if config is not None and getattr(config, "use_sparse_mot", False):
                     k_tr_so = min(int(getattr(config, "top_k_tracts", 8)), cond_so.shape[0])
                     if k_tr_so < cond_so.shape[0]:
-                        tr_cond_so, tr_idx_so = lax.top_k(cond_so, k_tr_so)
+                        tr_cond_f32, tr_idx_so = lax.top_k(cond_so_f32, k_tr_so)
+                        tr_cond_so = tr_cond_f32.astype(target_dtype)
                         tr_src_so = src_idx_so[tr_idx_so]
                         tr_dst_so = dst_idx_so[tr_idx_so]
                         tr_w_so = params["core.shortcut_weight"][tr_idx_so]
@@ -2376,11 +2386,20 @@ def training_rollout(
                     work_k = jnp.concatenate([updated_rev[::-1], s_top_out[None, :, :, :]], axis=0)  # [K, B, tb, D]
 
                     def _tracts_and_readout(wk):
-                        wk_f32 = wk.astype(jnp.float32)
-                        c0_base = wk_f32[0]
-                        sf_base = jnp.einsum("k,kbtd->btd", sf_shell_w_so, wk_f32)
+                        c0_base = wk[0].astype(jnp.float32)
+                        sf_base = jnp.einsum(
+                            "k,kbtd->btd",
+                            sf_shell_w_so,
+                            wk,
+                            preferred_element_type=jnp.float32,
+                        )
                         sp_base = (
-                            jnp.einsum("k,kbtd->btd", sp_shell_w_so, wk_f32)
+                            jnp.einsum(
+                                "k,kbtd->btd",
+                                sp_shell_w_so,
+                                wk,
+                                preferred_element_type=jnp.float32,
+                            )
                             if use_shell_tap
                             else jnp.zeros_like(c0_base)
                         )
@@ -2566,7 +2585,7 @@ def training_rollout(
                 query_pos_offset=total_prompt_L,
                 top_k_res=top_k_res,
                 chunk_size=512,
-                use_remat=False,
+                use_remat=use_remat,
                 mesh=mesh,
             )
             return rms_norm(
@@ -2574,8 +2593,9 @@ def training_rollout(
                 params["motor.resonance_norm.weight"],
             )
 
-        res_fn = jax.checkpoint(_parallel_cross_resonance) if use_remat else _parallel_cross_resonance
-        resonance_all = res_fn(query_surface_all)  # [B, T, D]
+        # Single-level remat lives inside _chunked_mha_jax's 512-token chunk scan
+        # (zero nested double-remat, 4x lower peak attention HBM during backprop).
+        resonance_all = _parallel_cross_resonance(query_surface_all)  # [B, T, D]
 
         # 3. Dynamic concentric shell pooling & vectorized depth-decayed efference recurrence setup
         if num_shells > 1:
