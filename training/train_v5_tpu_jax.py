@@ -1839,7 +1839,7 @@ def main(args=None):
             return safe_p, next_opt_s, loss_val
 
         def train_step_fn(p, opt_s, q_batch, r_batch, cur_lr, feedback_tokens=None, sampling_p=1.0, encephalization_alpha=1.0, target_weights=None):
-            pure_tf = (args.deliberation_mode in ("teacher_forcing", "pure_tf")) and (not isinstance(sampling_p, jax.Array)) and (float(sampling_p) >= 1.0)
+            pure_tf = args.deliberation_mode in ("teacher_forcing", "pure_tf")
             return _train_step_adamw_jit(
                 p, opt_s, q_batch, r_batch, cur_lr, feedback_tokens, sampling_p, pure_tf, args.deliberation_mode, encephalization_alpha, target_weights
             )
@@ -1902,7 +1902,7 @@ def main(args=None):
             return safe_p, next_opt_s
 
         def compute_grad_step(p, q_batch, r_batch, feedback_tokens=None, sampling_p=1.0, deliberation_mode=args.deliberation_mode, encephalization_alpha=1.0, target_weights=None):
-            pure_tf = (deliberation_mode in ("teacher_forcing", "pure_tf")) and (not isinstance(sampling_p, jax.Array)) and (float(sampling_p) >= 1.0)
+            pure_tf = deliberation_mode in ("teacher_forcing", "pure_tf")
             return _compute_grad_adamw_jit(p, q_batch, r_batch, feedback_tokens, sampling_p, pure_tf, deliberation_mode, encephalization_alpha, target_weights)
 
         apply_opt_step = _apply_opt_adamw_jit

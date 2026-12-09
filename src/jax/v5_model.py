@@ -2639,7 +2639,7 @@ def training_rollout(
         use_per_tok_eff = bool(getattr(config, "use_per_token_efference", False)) and (eff_proj_t is not None) and (eff_gate_t is not None)
 
         def _tf_motor_step(carry, xs):
-            cur_state, cur_plan = carry
+            cur_state, cur_plan, prev_h = carry
             ms_t, res_t, p_scaled_t = xs
 
             cur_core = cur_state[:, 0, :]
@@ -2649,8 +2649,13 @@ def training_rollout(
             else:
                 shell_pool = jnp.zeros((B, surface_dim), dtype=target_dtype)
 
-            fused_in = jnp.concatenate([
+            ms_blended = jnp.where(
+                samp_p_f32 < 1.0 - 1e-4,
+                samp_p_dt * ms_t + one_minus_p_dt * (ms_t + ig[0] * prev_h),
                 ms_t,
+            ) if use_self_feed_tf else ms_t
+            fused_in = jnp.concatenate([
+                ms_blended,
                 ig[1] * cur_core,
                 res_t,
                 ig[3] * shell_pool,
@@ -2681,7 +2686,7 @@ def training_rollout(
             else:
                 nxt_state = cur_state
 
-            return (nxt_state, nxt_plan), h
+            return (nxt_state, nxt_plan, lax.stop_gradient(h)), h
 
         if use_par_plan:
             # Parallel associative scan over T tokens (log2(T) depth instead of T-step sequential scan)
@@ -2730,17 +2735,23 @@ def training_rollout(
                             [jnp.zeros((B, 1, surface_dim), dtype=target_dtype), lax.stop_gradient(h_pre[:, :-1, :])],
                             axis=1,
                         )
-                        h_comb = samp_p_dt * h_comb + one_minus_p_dt * (h_comb + ig[0] * h_self_prev)
+                        h_comb = jnp.where(
+                            samp_p_f32 < 1.0 - 1e-4,
+                            samp_p_dt * h_comb + one_minus_p_dt * (h_comb + ig[0] * h_self_prev),
+                            h_comb,
+                        )
                     return jnp.swapaxes(rms_norm(h_comb, norm_mid_w), 0, 1)
                 if use_self_feed_tf and T > 1:
                     h_self_prev = jnp.concatenate(
                         [jnp.zeros((B, 1, surface_dim), dtype=target_dtype), lax.stop_gradient(h_pre[:, :-1, :])],
                         axis=1,
                     )
-                    h_pre = rms_norm(
+                    h_blended = jnp.where(
+                        samp_p_f32 < 1.0 - 1e-4,
                         samp_p_dt * h_pre + one_minus_p_dt * (h_pre + ig[0] * h_self_prev),
-                        norm_mid_w,
+                        h_pre,
                     )
+                    h_pre = rms_norm(h_blended, norm_mid_w)
                 return jnp.swapaxes(h_pre, 0, 1)
 
             par_motor_fn = jax.checkpoint(_par_plan_motor) if use_remat else _par_plan_motor
@@ -2755,7 +2766,11 @@ def training_rollout(
             def _tf_coupled_step(carry, xs):
                 cur_plan, prev_h = carry
                 ms_t, core_t, res_t, sp_t, p_scaled_t = xs
-                ms_blended = (samp_p_dt * ms_t + one_minus_p_dt * (ms_t + ig[0] * prev_h)) if use_self_feed_tf else ms_t
+                ms_blended = jnp.where(
+                    samp_p_f32 < 1.0 - 1e-4,
+                    samp_p_dt * ms_t + one_minus_p_dt * (ms_t + ig[0] * prev_h),
+                    ms_t,
+                ) if use_self_feed_tf else ms_t
                 fused_in = jnp.concatenate([
                     ms_blended,
                     core_t,
@@ -2784,7 +2799,11 @@ def training_rollout(
         else:
             motor_scan_fn = jax.checkpoint(_tf_motor_step) if use_remat else _tf_motor_step
             motor_init_state = state.at[:, 0, :].set(eff_core) if use_cent_readout else state
-            _, h_seq = lax.scan(motor_scan_fn, (motor_init_state, init_plan), (gated_ms_seq, gated_res_seq, p_scaled_all))
+            _, h_seq = lax.scan(
+                motor_scan_fn,
+                (motor_init_state, init_plan, jnp.zeros((B, surface_dim), dtype=target_dtype)),
+                (gated_ms_seq, gated_res_seq, p_scaled_all),
+            )
 
         # 4. Chunked Systolic Vocabulary Projection & Cross-Entropy Outside Sequential Scan
         temp = jnp.clip(params["motor.temperature_scale"].astype(jnp.float32), 0.1, 5.0).astype(target_dtype)

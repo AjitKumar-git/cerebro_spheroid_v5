@@ -612,7 +612,8 @@ class TestGRPOAuditFixes(unittest.TestCase):
             train_src = f.read()
         self.assertIn('parser.add_argument("--min_sampling_p", type=float, default=0.95', train_src)
         self.assertIn("return float(min_p), 0.0, 0.0", train_src)
-        self.assertIn("h_comb = samp_p_dt * h_comb + one_minus_p_dt * (h_comb + ig[0] * h_self_prev)", v5_src)
+        self.assertIn("samp_p_dt * h_comb + one_minus_p_dt * (h_comb + ig[0] * h_self_prev)", v5_src)
+        self.assertNotIn("float(sampling_p) >= 1.0", train_src)
 
     def test_spheroid_compact_and_exact_optimizer_memory_modes(self):
         """Verify Option 2 ('compact' default) and Option 1 ('exact' backup) optimizer memory shrinkage."""
