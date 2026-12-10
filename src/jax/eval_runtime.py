@@ -171,17 +171,34 @@ class JAXCerebroEngine:
     def count_parameters(self) -> Dict[str, Any]:
         return count_jax_parameters(self.params)
 
-    def _get_fast_generator(self, pad_id: int = 0, repetition_penalty: float = 1.2):
-        key = (int(pad_id), round(float(repetition_penalty), 4))
+    def _get_fast_generator(
+        self,
+        pad_id: int = 0,
+        repetition_penalty: float = 1.2,
+        thinking_cycles: Optional[int] = None,
+        full_prompt_deliberation: Optional[bool] = None,
+    ):
+        eff_cycles = int(thinking_cycles) if thinking_cycles is not None else int(self.config.thinking_cycles)
+        eff_full_delib = (
+            bool(full_prompt_deliberation)
+            if full_prompt_deliberation is not None
+            else self._is_sft_checkpoint()
+        )
+        key = (int(pad_id), round(float(repetition_penalty), 4), eff_cycles, eff_full_delib)
         if not isinstance(self._fast_gen_fn, dict):
             self._fast_gen_fn = {}
         if key not in self._fast_gen_fn:
+            cfg = self.config
+            if eff_cycles != int(self.config.thinking_cycles):
+                cfg = ModelConfigV5(**{f.name: getattr(self.config, f.name) for f in self.config.__dataclass_fields__.values()})
+                cfg.thinking_cycles = eff_cycles
             self._fast_gen_fn[key] = build_fast_generate_fn(
-                config=self.config,
+                config=cfg,
                 buffers=self.buffers,
                 mesh=self.mesh,
                 pad_id=int(pad_id),
                 repetition_penalty=float(repetition_penalty),
+                full_prompt_deliberation=eff_full_delib,
             )
         return self._fast_gen_fn[key]
 
@@ -193,30 +210,19 @@ class JAXCerebroEngine:
         repetition_penalty: float = 1.2,
         pad_id: int = 0,
         thinking_cycles: Optional[int] = None,
+        full_prompt_deliberation: Optional[bool] = None,
     ) -> np.ndarray:
-        """Fast JAX autoregressive generation using pre-rotated unified KV cache."""
+        """Fast JAX autoregressive generation aligned 1:1 with pretrain or SFT training_rollout."""
         arr = np.asarray(prompt_ids, dtype=np.int32)
         if arr.ndim == 1:
             arr = arr[None, :]
         self._rng, sub_key = jax.random.split(self._rng)
-        if thinking_cycles is not None and int(thinking_cycles) != int(self.config.thinking_cycles):
-            cfg_copy = ModelConfigV5(**{f.name: getattr(self.config, f.name) for f in self.config.__dataclass_fields__.values()})
-            cfg_copy.thinking_cycles = int(thinking_cycles)
-            gen_ids = generate_causal_prefill_jax(
-                params=self.params,
-                prompt_ids=jnp.asarray(arr, dtype=jnp.int32),
-                max_new_tokens=int(max_new_tokens),
-                buffers=self.buffers,
-                config=cfg_copy,
-                temperature=float(temperature),
-                repetition_penalty=float(repetition_penalty),
-                key=sub_key,
-                mesh=self.mesh,
-            )
-            out_arr = np.asarray(jax.device_get(gen_ids), dtype=np.int32)
-            return out_arr[None, :] if out_arr.ndim == 1 else out_arr
-
-        gen_fn = self._get_fast_generator(pad_id=pad_id, repetition_penalty=repetition_penalty)
+        gen_fn = self._get_fast_generator(
+            pad_id=pad_id,
+            repetition_penalty=repetition_penalty,
+            thinking_cycles=thinking_cycles,
+            full_prompt_deliberation=full_prompt_deliberation,
+        )
         gen_ids = gen_fn(
             self.params,
             arr,
@@ -235,6 +241,7 @@ class JAXCerebroEngine:
         repetition_penalty: float = 1.15,
         pad_id: int = 0,
         pad_prompt_len: int = 128,
+        thinking_cycles: Optional[int] = None,
     ) -> np.ndarray:
         """Exact training_rollout-aligned autoregressive generation for SFT/GRPO checkpoints."""
         arr = np.asarray(prompt_ids, dtype=np.int32)
@@ -244,6 +251,10 @@ class JAXCerebroEngine:
             padded = np.full((arr.shape[0], pad_prompt_len), pad_id, dtype=np.int32)
             padded[:, : arr.shape[1]] = arr
             arr = padded
+        cfg = self.config
+        if thinking_cycles is not None and int(thinking_cycles) != int(self.config.thinking_cycles):
+            cfg = ModelConfigV5(**{f.name: getattr(self.config, f.name) for f in self.config.__dataclass_fields__.values()})
+            cfg.thinking_cycles = int(thinking_cycles)
         self._rng, sub_key = jax.random.split(self._rng)
         if float(temperature) <= 1e-5:
             logits_out = training_rollout(
@@ -251,7 +262,7 @@ class JAXCerebroEngine:
                 prompts=jnp.asarray(arr, dtype=jnp.int32),
                 target_len=int(max_new_tokens),
                 buffers=self.buffers,
-                config=self.config,
+                config=cfg,
                 pad_id=pad_id,
                 pure_teacher_forcing=False,
                 deliberation_mode="teacher_forcing",
@@ -265,7 +276,7 @@ class JAXCerebroEngine:
                 prompts=jnp.asarray(arr, dtype=jnp.int32),
                 target_len=int(max_new_tokens),
                 buffers=self.buffers,
-                config=self.config,
+                config=cfg,
                 pad_id=pad_id,
                 pure_teacher_forcing=False,
                 deliberation_mode="teacher_forcing",
@@ -301,8 +312,12 @@ class JAXCerebroEngine:
         is_sft = self._is_sft_checkpoint()
         if raw_prompt:
             formatted = prompt
-        elif is_sft and "<|im_start|>" not in prompt:
-            formatted = f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+        elif is_sft:
+            formatted = (
+                prompt
+                if "<|im_start|>" in prompt
+                else f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+            )
         else:
             formatted = format_stimulus_prompt(prompt)
         prompt_ids = tokenizer.encode(formatted, add_special_tokens=False)
@@ -315,7 +330,7 @@ class JAXCerebroEngine:
         eff_rollout = (
             bool(use_rollout)
             if use_rollout is not None
-            else (is_sft and int(getattr(self.config, "surface_dim", 0)) == 384)
+            else (is_sft and (not raw_prompt) and int(getattr(self.config, "surface_dim", 0)) == 384)
         )
         if eff_rollout:
             out_ids = self.generate_rollout_ids(
@@ -325,6 +340,7 @@ class JAXCerebroEngine:
                 repetition_penalty=repetition_penalty,
                 pad_id=pad_id,
                 pad_prompt_len=pad_prompt_len,
+                thinking_cycles=thinking_cycles,
             )[0].tolist()
         else:
             out_ids = self.generate_ids(
@@ -334,15 +350,22 @@ class JAXCerebroEngine:
                 repetition_penalty=repetition_penalty,
                 pad_id=pad_id,
                 thinking_cycles=thinking_cycles,
+                full_prompt_deliberation=is_sft and (not raw_prompt),
             )[0].tolist()
 
         # Stop at EOS token
         if eos_id in out_ids:
             out_ids = out_ids[: out_ids.index(eos_id)]
-        decoded = tokenizer.decode(out_ids, skip_special_tokens=False)
+        raw_decoded = tokenizer.decode(out_ids, skip_special_tokens=False)
+        decoded = raw_decoded
+        hit_text_stop = False
+        for stop_str in ("<|im_end|>", "</s>"):
+            if stop_str in decoded:
+                decoded = decoded.split(stop_str, 1)[0]
+                hit_text_stop = True
         if return_parsed:
             return parse_model_output(decoded)
-        if strict_act:
+        if strict_act or hit_text_stop:
             return clean_motor_response(decoded)
         return tokenizer.decode(out_ids, skip_special_tokens=True)
 
@@ -404,11 +427,21 @@ class JAXCerebroEngine:
         pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
         eos_id = getattr(tokenizer, "eos_token_id", 2) or 2
         bos_id = getattr(tokenizer, "bos_token_id", None)
-        formatted = prompt if raw_prompt else format_stimulus_prompt(prompt)
+        is_sft = self._is_sft_checkpoint()
+        if raw_prompt:
+            formatted = prompt
+        elif is_sft:
+            formatted = (
+                prompt
+                if "<|im_start|>" in prompt
+                else f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
+            )
+        else:
+            formatted = format_stimulus_prompt(prompt)
         prompt_ids = tokenizer.encode(formatted, add_special_tokens=False)
         if not prompt_ids:
             prompt_ids = [int(bos_id) if bos_id is not None else 1]
-        elif bos_id is not None and prompt_ids[0] != int(bos_id):
+        elif (not is_sft) and (not raw_prompt) and bos_id is not None and prompt_ids[0] != int(bos_id):
             prompt_ids = [int(bos_id)] + prompt_ids
 
         cfg = self.config
@@ -442,6 +475,7 @@ class JAXCerebroEngine:
             early_exit=bool(early_exit),
             consensus_k=consensus_k,
             answer_extractor_fn=answer_extractor_fn,
+            full_prompt_deliberation=is_sft and (not raw_prompt),
         )
         res["n_samples"] = max(1, int(n_samples))
         if return_parsed:
@@ -449,6 +483,9 @@ class JAXCerebroEngine:
             if eos_id in win_ids:
                 win_ids = win_ids[: win_ids.index(eos_id)]
             decoded = tokenizer.decode(win_ids, skip_special_tokens=False)
+            for stop_str in ("<|im_end|>", "</s>"):
+                if stop_str in decoded:
+                    decoded = decoded.split(stop_str, 1)[0]
             res["parsed"] = parse_model_output(decoded)
         return res
 

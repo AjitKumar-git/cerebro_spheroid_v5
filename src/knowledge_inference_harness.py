@@ -175,6 +175,7 @@ class KnowledgeInferenceHarness:
                 memory_keys_pre_rotated=memory_keys_pre_rotated,
                 pad_id=self.pad_id,
             )
+            gen_ids = [int(x) for x in sampled]
         else:
             _, sampled = training_rollout(
                 params=self.jax_params,
@@ -192,7 +193,7 @@ class KnowledgeInferenceHarness:
                 memory_valid_mask=memory_valid_mask,
                 memory_keys_pre_rotated=memory_keys_pre_rotated,
             )
-        gen_ids = [int(x) for x in sampled[0]]
+            gen_ids = [int(x) for x in sampled[0]]
 
         decoded = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
         for stop_str in ("<|im_end|>", "</s>"):

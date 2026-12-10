@@ -132,10 +132,12 @@ def _extract_state_and_meta(ckpt: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[
 
 def reconstruct_checkpoint_config(checkpoint_path: str, preset: str = "v5_small") -> Tuple[ModelConfigV5, Dict[str, Any], Dict[str, Any]]:
     """Reconstructs the exact trained ModelConfigV5 from checkpoint metadata and tensor shapes."""
+    from src.jax.checkpoint import infer_v5_config_from_checkpoint
+
     ckpt = load_raw_checkpoint_dict(checkpoint_path)
     sd, meta = _extract_state_and_meta(ckpt)
 
-    cfg = infer_v5_config_from_state_dict(ckpt, default_preset=preset)
+    cfg = infer_v5_config_from_checkpoint(ckpt, default_preset=preset)
     n_extra_sensory = sum(
         1 for k in sd
         if (k.startswith("sensory_dnn.extra_layers.") or k.startswith("sensory.extra_layers.") or k.startswith("sensory.layers."))
@@ -144,8 +146,12 @@ def reconstruct_checkpoint_config(checkpoint_path: str, preset: str = "v5_small"
     cfg.num_sensory_layers = 1 + n_extra_sensory
     cfg.use_sensory_self_attn = "sensory.out_self.weight" in sd or "sensory_dnn.out_self.weight" in sd
     cfg.use_laminar_transport = "core.laminar_in_gate" in sd or "volumetric_core.laminar_in_gate" in sd
-    cfg.use_spectral_core_readout = "core.spectral_band_gates" in sd or "volumetric_core.spectral_band_gates" in sd
-    cfg.use_bidirectional_tracts = "core.radial_up_out.weight" in sd or "volumetric_core.radial_up_out.weight" in sd
+    cfg.use_spectral_core_readout = (
+        "motor.spectral_band_gains" in sd
+        or "motor.spectral_residual_gate" in sd
+        or "core.spectral_band_gates" in sd
+        or "volumetric_core.spectral_band_gates" in sd
+    )
     cfg.use_deliberation_probe = "core.deliberation_probe.weight" in sd or "deliberation_probe.weight" in sd
     hg_w = sd.get("core.halting_gate.weight", sd.get("halting_gate.weight"))
     cfg.use_adaptive_thinking = bool(hg_w is not None and float(np.max(np.abs(np.asarray(hg_w, dtype=np.float32)))) > 0.0)

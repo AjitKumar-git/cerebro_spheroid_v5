@@ -306,6 +306,8 @@ def normalize_model_name(model: Optional[str]) -> Optional[str]:
         return "v5_compact"
     if low in ("base", "v5_base"):
         return "v5_base"
+    if low in ("large", "v5_large"):
+        return "v5_large"
     return m
 
 _IN_FLIGHT_UPLOADS: Dict[str, int] = {}

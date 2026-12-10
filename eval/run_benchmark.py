@@ -78,13 +78,17 @@ def _infer_predicted_action(raw_generated: str) -> str:
     if not act_str:
         return ACTION_NAMES[ActionType.CHAT]
     if "python(" in act_str or "code" in act_str:
-        return ACTION_NAMES[ActionType.CODE_EXEC]
+        return ACTION_NAMES[ActionType.PYTHON]
+    if "bash(" in act_str or "shell" in act_str:
+        return ACTION_NAMES[ActionType.BASH]
     if "calc(" in act_str or "math" in act_str:
         return ACTION_NAMES[ActionType.CALCULATOR]
     if "search(" in act_str or "web" in act_str:
-        return ACTION_NAMES[ActionType.WEB_SEARCH]
-    if "file" in act_str or "read(" in act_str or "write(" in act_str:
-        return ACTION_NAMES[ActionType.FILE_IO]
+        return "search"
+    if "write(" in act_str or "file_write" in act_str:
+        return ACTION_NAMES[ActionType.FILE_WRITE]
+    if "file" in act_str or "read(" in act_str:
+        return ACTION_NAMES[ActionType.FILE_READ]
     return ACTION_NAMES[ActionType.CHAT]
 
 

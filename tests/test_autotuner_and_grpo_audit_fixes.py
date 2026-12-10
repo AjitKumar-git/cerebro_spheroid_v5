@@ -770,7 +770,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(repo_root, "scripts", "train_v5_micro_sft_jax.py"), "r", encoding="utf-8") as f:
             jax_sft = f.read()
-        self.assertIn("p_arr[i, :len(p)]", jax_sft)
+        self.assertTrue("p_arr[i, :len(p)]" in jax_sft or "p_arr[i, prompt_len - len(p):]" in jax_sft)
         self.assertNotIn("p_arr[i, -len(p):]", jax_sft)
         self.assertIn('"--opt_memory_mode"', jax_sft)
         self.assertIn('"config": cfg', jax_sft)
@@ -869,7 +869,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
 
         with open(os.path.join(repo_root, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as f:
             ckpt_src = f.read()
-        self.assertIn('base_kwargs["num_mtp_heads"] = max(mtp_indices) + 2', ckpt_src)
+        self.assertIn('base_kwargs["num_mtp_heads"] = max(mtp_indices) + 1', ckpt_src)
 
         for sft_rel in (("training", "train_v5_sft.py"), ("scripts", "train_v5_micro_sft_jax.py")):
             with open(os.path.join(repo_root, *sft_rel), "r", encoding="utf-8") as f:
@@ -950,7 +950,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
 
         self.assertIn("lax.scan(cascade_body, s_top_out, cascade_xs)", v5_src)
         self.assertIn("lax.scan(shell_body, s_top_out, shell_scan_xs_so)", v5_src)
-        self.assertIn("shell_outer_max_bt = 4096 if num_shells >= 32 else (8192 if num_shells >= 16 else 16384)", v5_src)
+        self.assertIn("shell_dim_prod = int(num_shells) * int(surface_dim)", v5_src)
 
         # 3. Exact mathematical equivalence proof: reversed-xs slice order == k = K-2..0 dynamic index order
         K_test = 8
@@ -960,6 +960,140 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         dyn_trace = [(weights[k], phi_w[k], k == 0) for k in k_indices]
         rev_trace = list(zip(weights[:-1][::-1], phi_w[::-1], [k == 0 for k in k_indices]))
         self.assertEqual(dyn_trace, rev_trace)
+
+    def test_rescaled_v5_presets_preserve_trained_micro_and_small(self):
+        """Frozen v5_micro/v5_small geometry must stay intact while v5_compact/v5_base/v5_large scale cleanly."""
+        from src.v5_config import PRESETS_V5, ModelConfigV5
+
+        # Frozen trained models: exact geometry preserved
+        micro = ModelConfigV5(**PRESETS_V5["v5_micro"])
+        self.assertEqual((micro.surface_dim, micro.radial_dim, micro.num_shells, micro.num_heads, micro.num_sensory_layers), (384, 192, 8, 6, 4))
+        self.assertEqual((micro.num_shortcut_tracts, micro.top_k_tracts), (24, 12))
+
+        for small_name in ("v5_small", "tpu_v5e_1", "tpu_v6e_1", "tpu_v6e"):
+            small = ModelConfigV5(**PRESETS_V5[small_name])
+            self.assertEqual((small.surface_dim, small.radial_dim, small.num_shells, small.num_heads, small.num_sensory_layers), (640, 256, 16, 8, 4))
+            self.assertEqual((small.num_shortcut_tracts, small.top_k_tracts), (40, 16))
+
+        # Rescaled untrained presets: head_dim=128, matched sensory depth
+        compact = ModelConfigV5(**PRESETS_V5["v5_compact"])
+        self.assertEqual((compact.surface_dim, compact.radial_dim, compact.num_shells, compact.num_heads, compact.num_sensory_layers), (2048, 768, 16, 16, 6))
+        self.assertEqual((compact.num_shortcut_tracts, compact.top_k_tracts), (64, 16))
+        self.assertEqual(compact.surface_dim // compact.num_heads, 128)
+
+        base = ModelConfigV5(**PRESETS_V5["v5_base"])
+        self.assertEqual((base.surface_dim, base.radial_dim, base.num_shells, base.num_heads, base.num_sensory_layers), (3072, 1024, 20, 24, 10))
+        self.assertEqual((base.num_shortcut_tracts, base.top_k_tracts), (128, 24))
+        self.assertEqual(base.surface_dim // base.num_heads, 128)
+
+        large = ModelConfigV5(**PRESETS_V5["v5_large"])
+        self.assertEqual((large.surface_dim, large.radial_dim, large.num_shells, large.num_heads, large.num_sensory_layers), (4096, 1536, 28, 32, 16))
+        self.assertEqual((large.num_shortcut_tracts, large.top_k_tracts), (160, 32))
+        self.assertEqual(large.surface_dim // large.num_heads, 128)
+
+    def test_inference_training_compatibility_audit(self):
+        """Verifies config/flag inference, cloud metadata, and JAX inference parity with training."""
+        from src.v5_config import PRESETS_V5, ModelConfigV5, infer_v5_config_from_state_dict
+        from src.agentic_harness import ACTION_NAMES, ActionType
+
+        class _FakeTensor:
+            def __init__(self, shape):
+                self.shape = tuple(shape)
+
+        # Synthetic JAX state dict matching real init_params_v5 key names for v5_small + num_mtp_heads=2
+        jax_state = {
+            "sensory.embedding.weight": _FakeTensor((32000, 640)),
+            "sensory.pos_embed.weight": _FakeTensor((2048, 640)),
+            "sensory.out_self.weight": _FakeTensor((640, 640)),
+            "sensory.extra_layers.0.norm1.weight": _FakeTensor((640,)),
+            "sensory.extra_layers.4.norm1.weight": _FakeTensor((640,)),  # 6 total sensory layers
+            "core.radial_in_proj.weight": _FakeTensor((192, 640)),
+            "core.shell_gains": _FakeTensor((16,)),
+            "core.intra_norms.weight": _FakeTensor((16, 640)),
+            "core.intra_w_gate": _FakeTensor((16, 640, 1280)),
+            "core.shortcut_weight": _FakeTensor((24, 640, 640)),
+            "core.shortcut_gate": _FakeTensor((24,)),
+            "core.sync_inward_phi.w_gate": _FakeTensor((15, 640, 640)),
+            "core.laminar_in_gate": _FakeTensor((16, 640)),
+            "core.laminar_out_gate": _FakeTensor((16, 640)),
+            "core.halting_gate.weight": _FakeTensor((1, 640)),
+            "core.deliberation_probe.weight": _FakeTensor((1, 640)),
+            "motor.phase_embed.weight": _FakeTensor((2048, 640)),
+            "motor.shell_score": _FakeTensor((16,)),
+            "motor.plan_proj.weight": _FakeTensor((640, 640)),
+            "motor.spectral_band_gains": _FakeTensor((16,)),
+            "motor.spectral_residual_gate": _FakeTensor((1,)),
+            "motor.spectral_norm.weight": _FakeTensor((640,)),
+            "motor.mtp.1.fc_gate.weight": _FakeTensor((1280, 640)),  # 1-indexed => num_mtp_heads == 2
+        }
+
+        # 1. src/v5_config.py: infer_v5_config_from_state_dict recognizes real JAX keys accurately
+        cfg_sd = infer_v5_config_from_state_dict(jax_state, default_preset="v5_small")
+        self.assertEqual(cfg_sd.surface_dim, 640)
+        self.assertEqual(cfg_sd.radial_dim, 192)
+        self.assertEqual(cfg_sd.num_shells, 16)
+        self.assertEqual(cfg_sd.num_shortcut_tracts, 24)
+        self.assertEqual(cfg_sd.num_sensory_layers, 6)
+        self.assertEqual(cfg_sd.num_mtp_heads, 2)  # NOT 3!
+        self.assertTrue(cfg_sd.use_tied_embeddings)
+        self.assertTrue(cfg_sd.use_swiglu)
+        self.assertTrue(cfg_sd.use_laminar_transport)
+        self.assertTrue(cfg_sd.use_spectral_core_readout)
+        self.assertTrue(cfg_sd.use_sync_inward_cascade)
+        self.assertTrue(cfg_sd.use_adaptive_thinking)
+        self.assertTrue(cfg_sd.use_deliberation_probe)
+        self.assertTrue(cfg_sd.use_sparse_mot)
+        self.assertTrue(cfg_sd.use_bidirectional_tracts)
+
+        # Untied motor.head.weight flips use_tied_embeddings -> False
+        untied_state = dict(jax_state)
+        untied_state["motor.head.weight"] = _FakeTensor((32000, 640))
+        cfg_untied = infer_v5_config_from_state_dict(untied_state, default_preset="v5_small")
+        self.assertFalse(cfg_untied.use_tied_embeddings)
+
+        # 2. Source-level invariants across checkpoint.py, v5_model.py, eval_runtime.py, harnesses
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as f:
+            ckpt_src = f.read()
+        self.assertIn('base_kwargs["num_mtp_heads"] = max(mtp_indices) + 1', ckpt_src)
+        self.assertIn('"spectral_band_gains"', ckpt_src)
+        self.assertIn('"laminar_in_gate"', ckpt_src)
+        self.assertNotIn('base_kwargs["use_sparse_mot"] = any("tract_router.weight"', ckpt_src)
+        self.assertNotIn('base_kwargs["use_bidirectional_tracts"] = any("shortcut_rev_gate"', ckpt_src)
+        # save_jax_cloud_bundle preserves stage, config, num_mtp_heads, use_sparse_mot
+        for req_meta in ('"stage"', '"config"', '"num_mtp_heads"', '"use_sparse_mot"', '"use_spectral_core_readout"'):
+            self.assertIn(req_meta, ckpt_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            v5_src = f.read()
+        # _emit_gen preserves clean refractory trace during prompt prefill
+        self.assertIn("nxt_t = jnp.where(is_pf_1d[:, None], cur_trace, nxt_t)", v5_src)
+        # RoPE query_position matches training distance (dist 1 to BOS at t=0, dist 0 to prev token at t>=1)
+        self.assertIn("q_pos = L_mem + jnp.maximum(t, 1)", v5_src)
+        # SFT full_prompt_deliberation supported in causal prefill, Best-of-N, and build_fast_generate_fn
+        self.assertGreaterEqual(v5_src.count("full_prompt_deliberation: bool = False"), 4)
+        # generate_tri_stream_jax uses cached sensory step + learned temperature_scale + no double penalty
+        tri_src = v5_src[v5_src.index("def generate_tri_stream_jax"):]
+        self.assertIn("_encode_sensory_cached_step(", tri_src)
+        self.assertIn('params["motor.temperature_scale"]', tri_src)
+        self.assertIn("emit_tri_head_logits_jax(params, h, temp=learned_temp)", tri_src)
+        self.assertIn("refractory_trace=None", tri_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "eval_runtime.py"), "r", encoding="utf-8") as f:
+            er_src = f.read()
+        self.assertIn("full_prompt_deliberation=eff_full_delib", er_src)
+        self.assertIn("full_prompt_deliberation=is_sft and (not raw_prompt)", er_src)
+        self.assertIn('for stop_str in ("<|im_end|>", "</s>"):', er_src)
+
+        with open(os.path.join(repo_root, "src", "knowledge_inference_harness.py"), "r", encoding="utf-8") as f:
+            kih_src = f.read()
+        self.assertIn("gen_ids = [int(x) for x in sampled]", kih_src)
+
+        with open(os.path.join(repo_root, "eval", "run_benchmark.py"), "r", encoding="utf-8") as f:
+            rb_src = f.read()
+        for bad_enum in ("ActionType.CODE_EXEC", "ActionType.WEB_SEARCH", "ActionType.FILE_IO"):
+            self.assertNotIn(bad_enum, rb_src)
+        self.assertIn(ActionType.PYTHON, ACTION_NAMES)
 
 
 if __name__ == "__main__":

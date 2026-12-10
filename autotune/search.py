@@ -69,13 +69,13 @@ def generate_vram_maximizing_candidates(
                 base_ladder = [8, 16, 32, 64]
             else:
                 base_ladder = [8, 16, 32, 64, 96, 128, 192, 256, 384]
-        else:  # v5_base / standard
+        else:  # v5_base (4B) / v5_large (10B)
             if seq_len >= 4096:
-                base_ladder = [2, 4, 8]
+                base_ladder = [1, 2, 4, 8]
             elif seq_len >= 2048:
-                base_ladder = [4, 8, 16, 32]
+                base_ladder = [2, 4, 8, 16]
             elif seq_len >= 1024:
-                base_ladder = [4, 8, 16, 32, 64]
+                base_ladder = [4, 8, 16, 32]
             elif seq_len >= 512:
                 base_ladder = [8, 16, 32, 64]
             else:
@@ -110,9 +110,9 @@ def generate_vram_maximizing_candidates(
 
     base_ladder = sorted(set(base_ladder).union(tier_common))
 
-    # For accelerators >= 16 GB, explicitly filter out 1, 2, 4, 8 for short seq_len (<1024)
-    # unless constrained by max_batch_size; keep small batches when seq_len >= 1024 on <28GB (e.g. TPU v5e-1).
-    if total_gb >= 16.0 and (total_gb >= 28.0 or seq_len < 1024):
+    # For accelerators >= 16 GB, filter out <32 for short seq_len (<1024) or small-tier models
+    # on >=28 GB; keep small batches for large models (v5_base 4B / v5_large 10B) at long seq_len >= 1024.
+    if total_gb >= 16.0 and ((total_gb >= 28.0 and is_small_tier) or seq_len < 1024):
         if max_batch_size is not None and max_batch_size < 32:
             pass  # Keep constrained sizes if user requested low cap
         else:

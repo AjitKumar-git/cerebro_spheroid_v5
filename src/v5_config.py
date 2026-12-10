@@ -100,12 +100,14 @@ class ModelConfigV5:
 
 
 PRESETS_V5: Dict[str, Dict[str, Any]] = {
+    # Frozen (~41M total / ~38M active) — trained checkpoint compatibility preserved
     "v5_micro": {
         "surface_dim": 384,
         "radial_dim": 192,
         "num_shells": 8,
         "num_shortcut_tracts": 24,
         "num_heads": 6,
+        "num_sensory_layers": 4,
         "top_k_tracts": 12,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
@@ -115,12 +117,14 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_adaptive_thinking": False,
         "use_energy_regularization": False,
     },
+    # Frozen (~135M total / ~124M active) — 6k-step training checkpoint compatibility preserved
     "v5_small": {
         "surface_dim": 640,
         "radial_dim": 256,
         "num_shells": 16,
         "num_shortcut_tracts": 40,
         "num_heads": 8,
+        "num_sensory_layers": 4,
         "top_k_tracts": 16,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
@@ -136,6 +140,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "num_shells": 16,
         "num_shortcut_tracts": 40,
         "num_heads": 8,
+        "num_sensory_layers": 4,
         "top_k_tracts": 16,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
@@ -151,6 +156,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "num_shells": 16,
         "num_shortcut_tracts": 40,
         "num_heads": 8,
+        "num_sensory_layers": 4,
         "top_k_tracts": 16,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
@@ -166,6 +172,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "num_shells": 16,
         "num_shortcut_tracts": 40,
         "num_heads": 8,
+        "num_sensory_layers": 4,
         "top_k_tracts": 16,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
@@ -175,12 +182,31 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_adaptive_thinking": False,
         "use_energy_regularization": False,
     },
+    # Rescaled 1B-class high-MFU tier (~1.37B total / ~1.14B active, head_dim=128, power-of-2 MXU aligned)
     "v5_compact": {
-        "surface_dim": 768,
-        "radial_dim": 512,
-        "num_shells": 32,
-        "num_shortcut_tracts": 96,
-        "num_heads": 8,
+        "surface_dim": 2048,
+        "radial_dim": 768,
+        "num_shells": 16,
+        "num_shortcut_tracts": 64,
+        "num_heads": 16,
+        "num_sensory_layers": 6,
+        "top_k_tracts": 16,
+        "thinking_cycles": 4,
+        "phase_scale": 2.0,
+        "use_sensory_self_attn": True,
+        "use_sparse_mot": True,
+        "use_deliberation_probe": True,
+        "use_adaptive_thinking": False,
+        "use_energy_regularization": False,
+    },
+    # Rescaled 4B-class flagship tier (~4.35B total / ~3.31B active, head_dim=128, 24 heads div by 8)
+    "v5_base": {
+        "surface_dim": 3072,
+        "radial_dim": 1024,
+        "num_shells": 20,
+        "num_shortcut_tracts": 128,
+        "num_heads": 24,
+        "num_sensory_layers": 10,
         "top_k_tracts": 24,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
@@ -190,13 +216,15 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_adaptive_thinking": False,
         "use_energy_regularization": False,
     },
-    "v5_base": {
-        "surface_dim": 1024,
-        "radial_dim": 768,
-        "num_shells": 48,
+    # Scaled 10B-class pod tier (~10.49B total / ~8.24B active, head_dim=128, 32 heads)
+    "v5_large": {
+        "surface_dim": 4096,
+        "radial_dim": 1536,
+        "num_shells": 28,
         "num_shortcut_tracts": 160,
-        "num_heads": 16,
-        "top_k_tracts": 24,
+        "num_heads": 32,
+        "num_sensory_layers": 16,
+        "top_k_tracts": 32,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -224,11 +252,23 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
 def infer_v5_config_from_state_dict(
     state_dict: Dict[str, Any],
     base_config: Optional[ModelConfigV5] = None,
+    default_preset: Optional[str] = None,
 ) -> ModelConfigV5:
     """Infers exact ModelConfigV5 dimensions and feature flags from any flat JAX/safetensors state dict."""
-    cfg = dataclasses.replace(base_config) if base_config is not None else ModelConfigV5()
+    if base_config is not None:
+        cfg = dataclasses.replace(base_config)
+    elif default_preset and default_preset in PRESETS_V5:
+        cfg = ModelConfigV5(**PRESETS_V5[default_preset])
+    else:
+        cfg = ModelConfigV5()
     if not isinstance(state_dict, dict):
         return cfg
+
+    # Unwrap full checkpoint dicts seamlessly if passed directly
+    if "model_state" in state_dict and isinstance(state_dict["model_state"], dict):
+        state_dict = state_dict["model_state"]
+    elif "params" in state_dict and isinstance(state_dict["params"], dict):
+        state_dict = state_dict["params"]
 
     def _shape(key: str) -> Optional[Tuple[int, ...]]:
         val = state_dict.get(key)
@@ -244,55 +284,121 @@ def infer_v5_config_from_state_dict(
     if pos_shape and len(pos_shape) >= 1:
         cfg.sensory_position_steps = pos_shape[0]
 
-    phase_shape = _shape("motor.phase_embed.weight") or _shape("motor_dnn.phase_embed.weight")
+    phase_shape = (
+        _shape("motor.phase_embed.weight")
+        or _shape("motor_decoder.phase_embed.weight")
+        or _shape("motor_dnn.phase_embed.weight")
+    )
     if phase_shape and len(phase_shape) >= 1:
         cfg.max_phase_steps = phase_shape[0]
 
     shell_shape = (
-        _shape("core.shell_w_up")
+        _shape("core.shell_gains")
+        or _shape("volumetric_core.shell_gains")
+        or _shape("core.intra_norms.weight")
+        or _shape("motor.shell_score")
+        or _shape("core.shell_w_up")
         or _shape("core.shell_w1")
         or _shape("volumetric_core.shell_w_up")
         or _shape("volumetric_core.shell_w1")
     )
-    if shell_shape and len(shell_shape) >= 2:
+    if shell_shape and len(shell_shape) >= 1:
         cfg.num_shells = shell_shape[0]
 
-    conv_shape = _shape("core.inward_w1") or _shape("volumetric_core.inward_w1")
-    if conv_shape and len(conv_shape) >= 2:
-        cfg.radial_dim = conv_shape[-1] if conv_shape[-2] == cfg.surface_dim else conv_shape[-2]
-        if shell_shape is None:
-            cfg.num_shells = conv_shape[0] + 1
+    rad_shape = _shape("core.radial_in_proj.weight") or _shape("volumetric_core.radial_in_proj.weight")
+    if rad_shape and len(rad_shape) == 2:
+        cfg.radial_dim = rad_shape[0]
+    else:
+        conv_shape = _shape("core.inward_w1") or _shape("volumetric_core.inward_w1")
+        if conv_shape and len(conv_shape) >= 2:
+            cfg.radial_dim = conv_shape[-1] if conv_shape[-2] == cfg.surface_dim else conv_shape[-2]
+            if shell_shape is None:
+                cfg.num_shells = conv_shape[0] + 1
 
-    tract_shape = _shape("core.tract_w1") or _shape("volumetric_core.tract_w1")
+    tract_shape = (
+        _shape("core.shortcut_weight")
+        or _shape("volumetric_core.shortcut_weight")
+        or _shape("core.shortcut_gate")
+        or _shape("core.tract_w1")
+        or _shape("volumetric_core.tract_w1")
+    )
     if tract_shape and len(tract_shape) >= 1:
         cfg.num_shortcut_tracts = tract_shape[0]
 
-    # Count stacked sensory self-attention layers if present
-    sensory_layer_indices = set()
+    # Count stacked sensory self-attention layers (JAX `extra_layers` and legacy `attn_layers`)
+    extra_layer_indices = set()
+    legacy_attn_indices = set()
+    mtp_indices = set()
     for k in state_dict.keys():
-        if k.startswith("sensory.attn_layers."):
+        if k.startswith(("sensory.extra_layers.", "sensory_dnn.extra_layers.")):
             parts = k.split(".")
             if len(parts) > 2 and parts[2].isdigit():
-                sensory_layer_indices.add(int(parts[2]))
-    if sensory_layer_indices:
-        cfg.num_sensory_layers = max(sensory_layer_indices) + 1
+                extra_layer_indices.add(int(parts[2]))
+        elif k.startswith("sensory.attn_layers."):
+            parts = k.split(".")
+            if len(parts) > 2 and parts[2].isdigit():
+                legacy_attn_indices.add(int(parts[2]))
+        elif k.startswith(("motor.mtp.", "motor_decoder.mtp.")):
+            parts = k.split(".")
+            if len(parts) > 2 and parts[2].isdigit():
+                mtp_indices.add(int(parts[2]))
+
+    if extra_layer_indices:
+        cfg.num_sensory_layers = max(extra_layer_indices) + 2
         cfg.use_sensory_self_attn = True
-    elif any(k.startswith("sensory.self_attn_") for k in state_dict.keys()):
-        cfg.num_sensory_layers = 1
+    elif legacy_attn_indices:
+        cfg.num_sensory_layers = max(legacy_attn_indices) + 1
+        cfg.use_sensory_self_attn = True
+    elif any(
+        k.startswith(("sensory.self_attn_", "sensory.q_self.", "sensory.out_self.", "sensory_dnn.out_self."))
+        for k in state_dict.keys()
+    ):
+        cfg.num_sensory_layers = max(1, int(cfg.num_sensory_layers))
         cfg.use_sensory_self_attn = True
 
-    cfg.use_tied_embeddings = not (
-        "motor.vocab_head.weight" in state_dict or "motor_dnn.vocab_head.weight" in state_dict
+    if mtp_indices:
+        cfg.num_mtp_heads = max(mtp_indices) + 1
+
+    has_model_tensors = any(
+        k.startswith(("sensory.", "sensory_dnn.", "core.", "volumetric_core.", "motor.", "motor_decoder."))
+        for k in state_dict.keys()
     )
-    cfg.use_swiglu = any(k.endswith("shell_w_up") or k.endswith("shell_w_gate") for k in state_dict.keys())
-    cfg.use_shell_tap = any("shell_score" in k for k in state_dict.keys())
-    cfg.use_plan = any("plan_w" in k or "plan_gate" in k for k in state_dict.keys())
-    cfg.use_deliberation_probe = any("delib_probe" in k for k in state_dict.keys())
-    cfg.use_laminar_transport = any("laminar_" in k for k in state_dict.keys())
-    if any("tract_router" in k for k in state_dict.keys()):
-        cfg.use_sparse_mot = True
-    cfg.use_adaptive_thinking = any("halt_proj" in k or "halt_gate" in k for k in state_dict.keys())
-    cfg.use_bidirectional_tracts = any("rev_tract_" in k or "outward_tract_" in k for k in state_dict.keys())
+    if has_model_tensors:
+        if any(
+            k in state_dict
+            for k in ("motor.head.weight", "motor_decoder.head.weight", "motor.vocab_head.weight", "motor_dnn.vocab_head.weight")
+        ):
+            cfg.use_tied_embeddings = False
+        cfg.use_swiglu = any(
+            (k.endswith(("shell_w_up", "shell_w_gate", "intra_w_gate", "intra_gate_proj.weight")) or "intra_w_gate" in k)
+            for k in state_dict.keys()
+        )
+        cfg.use_shell_tap = any("shell_score" in k for k in state_dict.keys())
+        cfg.use_plan = any(
+            ("plan_w" in k or "plan_gate" in k or "plan_proj" in k or "plan_gru" in k)
+            for k in state_dict.keys()
+        )
+        cfg.use_deliberation_probe = any(
+            ("deliberation_probe" in k or "delib_probe" in k) for k in state_dict.keys()
+        )
+        cfg.use_laminar_transport = any(
+            ("laminar_in_gate" in k or "laminar_out_gate" in k or "laminar_" in k)
+            for k in state_dict.keys()
+        )
+        cfg.use_spectral_core_readout = any(
+            ("spectral_band_gains" in k or "spectral_residual_gate" in k or "spectral_norm.weight" in k or "spectral_proj.weight" in k)
+            for k in state_dict.keys()
+        )
+        cfg.use_sync_inward_cascade = any("sync_inward_phi" in k for k in state_dict.keys())
+        cfg.use_per_token_efference = any("efference_gate.weight" in k for k in state_dict.keys())
+        if any("tract_router" in k for k in state_dict.keys()):
+            cfg.use_sparse_mot = True
+        cfg.use_adaptive_thinking = any(
+            ("halting_gate.weight" in k or "halt_proj" in k or "halt_gate" in k)
+            for k in state_dict.keys()
+        )
+        if any(("shortcut_rev_gate" in k or "rev_tract_" in k or "outward_tract_" in k) for k in state_dict.keys()):
+            cfg.use_bidirectional_tracts = True
     return cfg
 
 

@@ -563,9 +563,13 @@ def save_jax_cloud_bundle(
     }
     if meta:
         for mk in (
-            "model", "sync_model", "preset", "best_eval_loss", "ema_loss",
-            "use_rope", "max_phase_steps", "num_sensory_layers",
+            "model", "sync_model", "preset", "stage", "config", "best_eval_loss", "ema_loss",
+            "use_rope", "rope_theta", "max_seq_len", "max_phase_steps", "num_sensory_layers",
+            "thinking_cycles", "num_mtp_heads", "use_tied_embeddings",
             "use_centralized_readout", "use_shell_tap", "use_bidirectional_tracts",
+            "use_sparse_mot", "top_k_tracts", "use_laminar_transport",
+            "use_spectral_core_readout", "use_deliberation_probe", "use_adaptive_thinking",
+            "use_per_token_efference", "use_swiglu",
             "use_sensory_core_coupling", "use_parallel_plan_scan", "use_sequential_cascade",
             "use_sync_inward_cascade", "preserve_shell_norm_clamp", "use_core_halting",
             "top_k_resonance", "cumulative_tokens", "lifetime_tokens",
@@ -707,8 +711,12 @@ def infer_v5_config_from_checkpoint(
                 base_kwargs[k] = v
 
     for meta_k in (
-        "use_rope", "max_phase_steps", "num_sensory_layers", "use_centralized_readout",
-        "use_shell_tap", "use_bidirectional_tracts", "use_sensory_core_coupling",
+        "use_rope", "rope_theta", "max_seq_len", "max_phase_steps", "num_sensory_layers",
+        "thinking_cycles", "num_mtp_heads", "use_tied_embeddings",
+        "use_centralized_readout", "use_shell_tap", "use_bidirectional_tracts",
+        "use_sparse_mot", "top_k_tracts", "use_laminar_transport",
+        "use_spectral_core_readout", "use_deliberation_probe", "use_adaptive_thinking",
+        "use_per_token_efference", "use_swiglu", "use_sensory_core_coupling",
         "use_parallel_plan_scan", "use_sequential_cascade", "use_sync_inward_cascade",
         "preserve_shell_norm_clamp", "use_core_halting", "top_k_resonance",
     ):
@@ -751,7 +759,9 @@ def infer_v5_config_from_checkpoint(
                 base_kwargs["max_phase_steps"] = int(state[ph_k].shape[0])
                 break
 
-        # Infer extra sensory layers count
+        # Infer extra sensory layers count & MTP heads count
+        # Note: init_params_v5 indexes extra sensory layers 0..num_sensory_layers-2 (so max+2),
+        # while MTP auxiliary heads are 1-indexed motor.mtp.1..num_mtp_heads-1 (so max+1).
         extra_indices = set()
         mtp_indices = set()
         for k in state.keys():
@@ -764,16 +774,43 @@ def infer_v5_config_from_checkpoint(
         if extra_indices:
             base_kwargs["num_sensory_layers"] = max(extra_indices) + 2
         if mtp_indices:
-            base_kwargs["num_mtp_heads"] = max(mtp_indices) + 2
+            base_kwargs["num_mtp_heads"] = max(mtp_indices) + 1
 
-        # Infer optional architectural flags from key presence (preserve preset True defaults)
-        base_kwargs["use_sync_inward_cascade"] = bool(base_kwargs.get("use_sync_inward_cascade", False)) or any("sync_inward_phi" in k for k in state.keys())
-        base_kwargs["use_bidirectional_tracts"] = bool(base_kwargs.get("use_bidirectional_tracts", False)) or any("shortcut_rev_gate" in k for k in state.keys())
-        base_kwargs["use_sparse_mot"] = bool(base_kwargs.get("use_sparse_mot", False)) or any("tract_router.weight" in k for k in state.keys())
-        base_kwargs["use_per_token_efference"] = bool(base_kwargs.get("use_per_token_efference", False)) or any("efference_gate.weight" in k for k in state.keys())
-        base_kwargs["use_laminar_transport"] = bool(base_kwargs.get("use_laminar_transport", False)) or any("laminar_gain" in k for k in state.keys())
-        base_kwargs["use_spectral_core_readout"] = any(("spectral_proj.weight" in k or "spectral_band_gains" in k) for k in state.keys())
-        base_kwargs["use_adaptive_thinking"] = bool(base_kwargs.get("use_adaptive_thinking", False)) or any("halting_gate.weight" in k for k in state.keys())
+        has_model_tensors = any(
+            k.startswith(("sensory.", "sensory_dnn.", "core.", "volumetric_core.", "motor.", "motor_decoder."))
+            for k in state.keys()
+        )
+        if has_model_tensors:
+            # Infer optional architectural flags from actual JAX (and legacy) parameter keys.
+            # Note: `use_sparse_mot` and `use_bidirectional_tracts` do not allocate separate JAX
+            # parameter tensors (JAX uses `core.shortcut_gate` + `top_k_tracts` and symmetric
+            # small-world indices), so we preserve preset/config/meta values rather than forcing False.
+            base_kwargs["use_sync_inward_cascade"] = any("sync_inward_phi" in k for k in state.keys())
+            if any("shortcut_rev_gate" in k for k in state.keys()):
+                base_kwargs["use_bidirectional_tracts"] = True
+            if any("tract_router.weight" in k for k in state.keys()):
+                base_kwargs["use_sparse_mot"] = True
+            base_kwargs["use_per_token_efference"] = any("efference_gate.weight" in k for k in state.keys())
+            base_kwargs["use_laminar_transport"] = any(
+                ("laminar_in_gate" in k or "laminar_out_gate" in k or "laminar_gain" in k)
+                for k in state.keys()
+            )
+            base_kwargs["use_spectral_core_readout"] = any(
+                ("spectral_band_gains" in k or "spectral_residual_gate" in k or "spectral_norm.weight" in k or "spectral_proj.weight" in k)
+                for k in state.keys()
+            )
+            base_kwargs["use_adaptive_thinking"] = any("halting_gate.weight" in k for k in state.keys())
+            base_kwargs["use_deliberation_probe"] = any(
+                ("deliberation_probe" in k or "delib_probe" in k) for k in state.keys()
+            )
+            if any(k in state for k in ("sensory.embedding.weight", "sensory_dnn.embedding.weight")):
+                has_untied_head = any(
+                    k in state for k in ("motor.head.weight", "motor_decoder.head.weight")
+                )
+                if has_untied_head:
+                    base_kwargs["use_tied_embeddings"] = False
+                elif "use_tied_embeddings" not in base_kwargs:
+                    base_kwargs["use_tied_embeddings"] = True
 
         # Infer num_heads matching known presets if surface_dim changed
         s_dim = int(base_kwargs.get("surface_dim", 640))
@@ -785,8 +822,14 @@ def infer_v5_config_from_checkpoint(
             base_kwargs["num_heads"] = 8
         elif s_dim == 1024:
             base_kwargs["num_heads"] = 16
+        elif s_dim == 2048:
+            base_kwargs["num_heads"] = 16
+        elif s_dim == 3072:
+            base_kwargs["num_heads"] = 24
+        elif s_dim == 4096:
+            base_kwargs["num_heads"] = 32
         elif s_dim % int(base_kwargs.get("num_heads", 8)) != 0:
-            for cand in (16, 12, 8, 6, 4, 2, 1):
+            for cand in (32, 24, 16, 12, 8, 6, 4, 2, 1):
                 if s_dim % cand == 0:
                     base_kwargs["num_heads"] = cand
                     break
