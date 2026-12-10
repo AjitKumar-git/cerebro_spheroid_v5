@@ -11,6 +11,7 @@ and commits them atomically to Hugging Face (AjitKumar-Bio/DeepCode).
 import os
 import sys
 import re
+import ast
 import csv
 import json
 import time
@@ -102,15 +103,360 @@ def get_disk_status_gb(path: Path) -> tuple[float, float, float]:
     return stat.total / (1024 ** 3), stat.used / (1024 ** 3), stat.free / (1024 ** 3)
 
 
-def has_substantive_code(text: str) -> bool:
-    """Heuristic filter rejecting minified assets or non-code trivialities."""
+_FENCED_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", re.DOTALL)
+_NON_CODE_FENCE_LANGS = {"text", "txt", "plaintext", "markdown", "md", "diff", "log", "console", "output", "csv"}
+
+
+def normalize_language_tag(hint: str) -> str:
+    """Normalizes a language hint or fence tag into a canonical DeepCode language."""
+    h = (hint or "").strip().lower()
+    mapping = {
+        "py": "python",
+        "python": "python",
+        "python3": "python",
+        "rs": "rust",
+        "rust": "rust",
+        "ts": "typescript",
+        "tsx": "typescript",
+        "typescript": "typescript",
+        "js": "javascript",
+        "jsx": "javascript",
+        "javascript": "javascript",
+        "node": "javascript",
+        "go": "go",
+        "golang": "go",
+        "cpp": "cpp",
+        "c++": "cpp",
+        "cxx": "cpp",
+        "cc": "cpp",
+        "hpp": "cpp",
+        "c": "c",
+        "h": "c",
+        "c_cpp": "cpp",
+        "java": "java",
+    }
+    return mapping.get(h, "")
+
+
+def detect_code_language(text: str, hint: str = "") -> str:
+    """Detects the canonical DeepCode language from an explicit hint, fence tag, or source tokens."""
+    norm_hint = normalize_language_tag(hint)
+    if norm_hint:
+        return norm_hint
+
+    fenced = _FENCED_BLOCK_RE.findall(text)
+    for tag, _ in fenced:
+        norm_tag = normalize_language_tag(tag)
+        if norm_tag:
+            return norm_tag
+
+    has_c_include = False
+    has_cpp_marker = False
+    has_ts_marker = False
+    has_js_marker = False
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("//") or line.startswith("/*") or line.startswith("*"):
+            continue
+        if line.startswith("#") and not line.startswith(("#include", "#define", "#[", "#![")):
+            continue
+
+        if (line.startswith("package ") and not line.endswith(";")) or line.startswith("func ") or " := " in line:
+            return "go"
+        if (
+            line.startswith(("public class ", "private class ", "import java."))
+            or "System.out." in line
+            or "public static void main(" in line
+        ):
+            return "java"
+        if line.startswith(("fn ", "pub fn ", "pub async fn ", "use std::", "use crate::", "impl ", "impl<", "#[derive(", "let mut ")):
+            return "rust"
+        if (
+            line.startswith(("def ", "async def ", "elif "))
+            or (line.startswith("from ") and " import " in line)
+            or (line.startswith("class ") and line.endswith(":"))
+        ):
+            return "python"
+        if line.startswith("#include "):
+            has_c_include = True
+            if any(hdr in line for hdr in ("<iostream>", "<vector>", "<string>", "<algorithm>", "<map>", "<memory>")):
+                has_cpp_marker = True
+        if line.startswith(("template<", "template <", "namespace ", "using namespace ")) or "std::" in line or "cout <<" in line:
+            has_cpp_marker = True
+        if (
+            line.startswith(("interface ", "export interface ", "type ", "export type "))
+            or ": string" in line
+            or ": number" in line
+            or ": boolean" in line
+        ):
+            has_ts_marker = True
+        if (
+            line.startswith(("function ", "export function ", "const ", "let ", "var "))
+            or "console.log(" in line
+            or "module.exports" in line
+        ):
+            has_js_marker = True
+
+    if has_cpp_marker:
+        return "cpp"
+    if has_c_include:
+        return "c"
+    if has_ts_marker:
+        return "typescript"
+    if has_js_marker:
+        return "javascript"
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("import ") and not line.endswith(";") and "{" not in line:
+            return "python"
+        if line.startswith("struct "):
+            return "rust"
+    return "unknown"
+
+
+def _is_rust_lifetime(code: str, idx: int, is_rust: bool) -> bool:
+    n = len(code)
+    if idx + 1 >= n:
+        return False
+    nxt = code[idx + 1]
+    if not (nxt.isalpha() or nxt == "_"):
+        return False
+    prev = code[idx - 1] if idx > 0 else ""
+    if not (is_rust or prev in ("&", "<", ",", "+")):
+        return False
+    if idx + 2 < n and code[idx + 2] == "'":
+        return False
+    return True
+
+
+def _check_balanced_delimiters(code: str, lang: str) -> tuple[bool, str]:
+    """Comment-, escape-, backtick-, triple-quote-, and lifetime-aware delimiter and string scanner."""
+    is_rust = lang == "rust"
+    supports_backticks = lang in ("javascript", "typescript", "go", "unknown", "")
+    n = len(code)
+    stack: list[str] = []
+    in_string = False
+    in_triple = False
+    delim = ""
+    in_line_comment = False
+    in_block_comment = False
+    matching = {")": "(", "]": "[", "}": "{"}
+
+    i = 0
+    while i < n:
+        ch = code[i]
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and i + 1 < n and code[i + 1] == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_string:
+            if ch == "\\" and (delim != "`" or lang != "go") and i + 1 < n:
+                i += 2
+                continue
+            if in_triple:
+                if code[i : i + 3] == delim * 3:
+                    in_string = False
+                    in_triple = False
+                    i += 3
+                    continue
+            elif ch == delim:
+                in_string = False
+            i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and code[i + 1] == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and i + 1 < n and code[i + 1] == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == "#" and not (i + 1 < n and code[i + 1] in ("[", "!")):
+            in_line_comment = True
+            i += 1
+            continue
+
+        if ch in ('"', "'"):
+            if ch == "'":
+                prev_alnum = i > 0 and code[i - 1].isalnum()
+                if prev_alnum or _is_rust_lifetime(code, i, is_rust):
+                    i += 1
+                    continue
+            if code[i : i + 3] == ch * 3:
+                in_string = True
+                in_triple = True
+                delim = ch
+                i += 3
+                continue
+            in_string = True
+            in_triple = False
+            delim = ch
+        elif ch == "`" and supports_backticks:
+            in_string = True
+            in_triple = False
+            delim = "`"
+        elif ch in ("(", "[", "{"):
+            stack.append(ch)
+        elif ch in (")", "]", "}"):
+            if not stack or stack[-1] != matching[ch]:
+                return False, f"Unmatched closing delimiter '{ch}'"
+            stack.pop()
+        i += 1
+
+    if in_string:
+        return False, "Unclosed string literal"
+    if in_block_comment:
+        return False, "Unclosed block comment"
+    if stack:
+        return False, f"Unclosed delimiters: {stack}"
+    return True, "ok"
+
+
+def _validate_single_block(code: str, lang: str) -> tuple[bool, str]:
+    """Runs lightweight compiler / AST / syntax checks on a single code block."""
+    lines = code.splitlines()
+    for idx, raw_line in enumerate(lines, start=1):
+        stripped = raw_line.strip()
+        if stripped.startswith(("<<<<<<< ", ">>>>>>> ")) or stripped == "=======":
+            return False, f"Unresolved git merge conflict marker on line {idx}"
+
+    # Python: use built-in C-speed AST compiler (`ast.parse`)
+    if lang == "python":
+        try:
+            with warnings_suppress():
+                ast.parse(code)
+            return True, "ok"
+        except (SyntaxError, ValueError, TypeError) as exc:
+            return False, f"Python AST compile error: {exc}"
+
+    ok_delim, reason = _check_balanced_delimiters(code, lang)
+    if not ok_delim:
+        return False, reason
+
+    if lang == "go":
+        prev_unbraced_header = False
+        for idx, raw_line in enumerate(lines, start=1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith(("//", "/*", "*")):
+                continue
+            if prev_unbraced_header and stripped.startswith("{"):
+                return False, f"Go compiler error on line {idx}: newline before '{{'"
+            prev_unbraced_header = (
+                stripped.startswith(("func ", "type "))
+                and not stripped.endswith(("{", ",", "("))
+                and "{" not in stripped
+            )
+            if stripped.startswith("func ") and "(" not in stripped:
+                return False, f"Go compiler error on line {idx}: func missing '('"
+
+    elif lang == "rust":
+        for idx, raw_line in enumerate(lines, start=1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith(("//", "/*", "*")):
+                continue
+            if stripped.startswith(("fn ", "pub fn ", "pub async fn ", "async fn ")) and "(" not in stripped:
+                return False, f"Rust compiler error on line {idx}: fn missing '('"
+            if (stripped.startswith("def ") and stripped.endswith(":")) or stripped.startswith("elif "):
+                return False, f"Rust compiler error on line {idx}: invalid Python statement in Rust"
+
+    elif lang in ("c", "cpp"):
+        for idx, raw_line in enumerate(lines, start=1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith(("//", "/*", "*")):
+                continue
+            if stripped.startswith("#include"):
+                rest = stripped[len("#include") :].strip()
+                valid_inc = (rest.startswith("<") and ">" in rest) or (
+                    rest.startswith('"') and len(rest) >= 3 and '"' in rest[1:]
+                )
+                if not valid_inc:
+                    return False, f"C/C++ preprocessor error on line {idx}: malformed #include"
+
+    elif lang == "java":
+        for idx, raw_line in enumerate(lines, start=1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith(("//", "/*", "*")):
+                continue
+            if stripped.startswith(("package ", "import ")) and not stripped.endswith(";"):
+                return False, f"Java compiler error on line {idx}: package/import missing ';'"
+
+    elif lang in ("typescript", "javascript"):
+        for idx, raw_line in enumerate(lines, start=1):
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith(("//", "/*", "*")):
+                continue
+            if stripped.startswith(("function ", "export function ", "async function ")) and "(" not in stripped:
+                return False, f"JS/TS compiler error on line {idx}: function missing '('"
+
+    return True, "ok"
+
+
+class warnings_suppress:
+    """Context manager suppressing SyntaxWarning during ast.parse on raw escape sequences."""
+
+    def __enter__(self):
+        import warnings
+        self._ctx = warnings.catch_warnings()
+        self._ctx.__enter__()
+        warnings.simplefilter("ignore", SyntaxWarning)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return self._ctx.__exit__(exc_type, exc_val, exc_tb)
+
+
+def validate_code_syntax(text: str, lang: str = "") -> tuple[bool, str]:
+    """Validates code syntax across DeepCode languages (handles both raw code and fenced Markdown blocks)."""
+    if not text or not text.strip():
+        return False, "Empty code document"
+
+    if "```" in text:
+        fenced = _FENCED_BLOCK_RE.findall(text)
+        if not fenced:
+            return False, "Unclosed triple-backtick code fence"
+        checked_any = False
+        for tag, block in fenced:
+            if tag.strip().lower() in _NON_CODE_FENCE_LANGS:
+                continue
+            if not block.strip():
+                continue
+            checked_any = True
+            block_lang = detect_code_language(block, tag or lang)
+            ok, reason = _validate_single_block(block, block_lang)
+            if not ok:
+                return False, reason
+        return (True, "ok") if checked_any else (False, "No executable code blocks found")
+
+    detected = detect_code_language(text, lang)
+    return _validate_single_block(text, detected)
+
+
+def has_substantive_code(text: str, lang: str = "") -> bool:
+    """Heuristic + lightweight compiler filter rejecting minified assets, non-code trivialities, or syntax errors."""
     lines = [line.strip() for line in text.split("\n") if line.strip()]
     if len(lines) < 5:
         return False
     if any(len(line) > 1500 for line in lines):
         return False
-    code_keywords = ["def ", "class ", "import ", "fn ", "struct ", "impl ", "return", "for ", "while ", "let ", "const ", "var ", "function "]
-    return any(kw in text for kw in code_keywords)
+    code_keywords = [
+        "def ", "class ", "import ", "fn ", "struct ", "impl ", "return",
+        "for ", "while ", "let ", "const ", "var ", "function ", "func ",
+        "package ", "#include ", "interface ", "public ",
+    ]
+    if not any(kw in text for kw in code_keywords):
+        return False
+    is_valid, _ = validate_code_syntax(text, lang)
+    return is_valid
 
 
 def extract_code_text(item: dict) -> str:
@@ -394,12 +740,13 @@ def main():
 
     for src_repo, item in stream_code_items():
         text = extract_code_text(item)
-        if text and len(text.split()) >= 15 and has_substantive_code(text):
+        raw_lang = str(item.get("lang") or item.get("language") or "")
+        lang = detect_code_language(text, raw_lang) if text else "unknown"
+        if text and len(text.split()) >= 15 and has_substantive_code(text, lang):
             if skipped_count < args.skip_docs:
                 skipped_count += 1
                 continue
             cid = str(item.get("id", f"code_{doc_count}"))
-            lang = str(item.get("lang") or item.get("language") or "unknown")
             current_chunk.append((cid, text, src_repo, lang))
             doc_count += 1
 

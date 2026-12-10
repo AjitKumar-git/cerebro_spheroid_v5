@@ -186,6 +186,111 @@ class TestDeeRustAuditFixes(unittest.TestCase):
             self.assertIn('"--lsh-state"', b_src, msg=f"Missing --lsh-state in {builder_rel}")
             self.assertIn('if row_id == "id" and row_text == "text":', b_src, msg=f"Missing CSV header filter in {builder_rel}")
 
+    def test_code_validator_lightweight_compiler_checks_across_deepcode_languages(self):
+        src = self._read("code_validator.rs")
+        for symbol in (
+            "pub fn detect_language",
+            "fn validate_language_syntax",
+            "fn validate_python_syntax",
+            "fn validate_rust_syntax",
+            "fn validate_go_syntax",
+            "fn validate_c_cpp_syntax",
+            "fn validate_java_syntax",
+            "fn validate_ts_js_syntax",
+            "supports_backtick_strings",
+            "test_lightweight_compiler_checks_across_deepcode_languages",
+        ):
+            self.assertIn(symbol, src, msg=f"Missing {symbol} in code_validator.rs")
+
+    def test_deepcode_builder_multi_language_compiler_and_syntax_validation(self):
+        import importlib.util
+
+        saved = {}
+        for mod_name in ("pandas", "datasets", "huggingface_hub"):
+            if mod_name not in sys.modules:
+                saved[mod_name] = None
+                stub = types.ModuleType(mod_name)
+                if mod_name == "datasets":
+                    stub.load_dataset = lambda *a, **kw: None
+                elif mod_name == "huggingface_hub":
+                    stub.HfApi = object
+                sys.modules[mod_name] = stub
+
+        try:
+            builder_path = REPO_ROOT / "deploy" / "kaggle" / "deepcode_builder" / "deepcode_builder.py"
+            spec = importlib.util.spec_from_file_location("_deepcode_builder_test", builder_path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            def is_valid_syntax(code: str, lang: str) -> bool:
+                res = mod.validate_code_syntax(code, lang)
+                return res[0] if isinstance(res, tuple) else bool(res)
+
+            # 1. Python: AST compiler validation (ast.parse)
+            py_valid = "import math\ndef hypotenuse(a: float, b: float) -> float:\n    return math.sqrt(a * a + b * b)\n"
+            py_no_colon = "import math\ndef hypotenuse(a, b)\n    return a + b\n"
+            py_bad_indent = "def hypotenuse(a, b):\nreturn a + b\n"
+            self.assertTrue(is_valid_syntax(py_valid, "python"))
+            self.assertFalse(is_valid_syntax(py_no_colon, "python"))
+            self.assertFalse(is_valid_syntax(py_bad_indent, "python"))
+            self.assertTrue(mod.has_substantive_code(py_valid + "# extra line\nx = hypotenuse(3.0, 4.0)\n", "python"))
+            self.assertFalse(mod.has_substantive_code(py_no_colon + "# extra line\nx = hypotenuse(3.0, 4.0)\n", "python"))
+
+            # 2. Rust: lifetimes + fn signature + cross-language contamination guard
+            rs_valid = "pub fn borrow<'a>(x: &'a str) -> &'a str {\n    let y = x;\n    y\n}\n"
+            rs_bad_fn = "pub fn borrow {\n    let x = 1;\n}\n"
+            rs_unclosed = "pub fn borrow(x: &str) -> &str {\n    let y = x;\n"
+            self.assertTrue(is_valid_syntax(rs_valid, "rust"))
+            self.assertFalse(is_valid_syntax(rs_bad_fn, "rust"))
+            self.assertFalse(is_valid_syntax(rs_unclosed, "rust"))
+
+            # 3. Go: func signature + lexer brace placement rule + raw backtick strings
+            go_valid = "package main\nfunc add(a int, b int) int {\n    s := `raw { string`\n    return a + b + len(s)\n}\n"
+            go_bad_brace = "package main\nfunc add(a int, b int) int\n{\n    return a + b\n}\n"
+            self.assertTrue(is_valid_syntax(go_valid, "go"))
+            self.assertFalse(is_valid_syntax(go_bad_brace, "go"))
+
+            # 4. C & C++: #include header validation + delimiter balance
+            cpp_valid = "#include <vector>\n#include \"my_header.hpp\"\nint sum(const std::vector<int>& v) {\n    return v.size();\n}\n"
+            cpp_bad_inc = "#include <vector\nint main() { return 0; }\n"
+            c_valid = "#include <stdio.h>\nint main(void) {\n    printf(\"ok\\n\");\n    return 0;\n}\n"
+            self.assertTrue(is_valid_syntax(cpp_valid, "cpp"))
+            self.assertFalse(is_valid_syntax(cpp_bad_inc, "cpp"))
+            self.assertTrue(is_valid_syntax(c_valid, "c"))
+
+            # 5. Java: package/import semicolon enforcement + class balance
+            java_valid = "package com.cerebro;\nimport java.util.List;\npublic class App {\n    public static int run() { return 1; }\n}\n"
+            java_bad_import = "import java.util.List\npublic class App {\n    public static int run() { return 1; }\n}\n"
+            self.assertTrue(is_valid_syntax(java_valid, "java"))
+            self.assertFalse(is_valid_syntax(java_bad_import, "java"))
+
+            # 6. TypeScript & JavaScript: template literals + function syntax
+            ts_valid = "interface Item { id: number; }\nexport function fmt(x: Item): string {\n    return `id=${x.id}`;\n}\n"
+            ts_bad_fn = "export function fmt {\n    return 1;\n}\n"
+            js_valid = "const run = (x) => {\n    return `val: ${x}`;\n};\nmodule.exports = { run };\n"
+            self.assertTrue(is_valid_syntax(ts_valid, "typescript"))
+            self.assertFalse(is_valid_syntax(ts_bad_fn, "typescript"))
+            self.assertTrue(is_valid_syntax(js_valid, "javascript"))
+
+            # 7. Fenced Markdown instruction-code pairs & git merge conflict rejection
+            fenced_valid = "Solve the problem in Python:\n```python\ndef solve(n: int) -> int:\n    return n * 2\n```\n"
+            fenced_invalid = "Solve the problem in Python:\n```python\ndef solve(n: int)\n    return n * 2\n```\n"
+            merge_conflict = "def solve(n):\n<<<<<<< HEAD\n    return n + 1\n=======\n    return n * 2\n>>>>>>> branch\n"
+            self.assertTrue(is_valid_syntax(fenced_valid, "unknown"))
+            self.assertFalse(is_valid_syntax(fenced_invalid, "unknown"))
+            self.assertFalse(is_valid_syntax(merge_conflict, "python"))
+
+            # 8. Language detection fallback when metadata language is missing/unknown
+            self.assertEqual(mod.detect_code_language(py_valid, "unknown"), "python")
+            self.assertEqual(mod.detect_code_language(rs_valid, ""), "rust")
+            self.assertEqual(mod.detect_code_language(go_valid, None), "go")
+            self.assertEqual(mod.detect_code_language(java_valid, "unknown"), "java")
+            self.assertEqual(mod.detect_code_language(cpp_valid, "c++"), "cpp")
+        finally:
+            for mod_name in saved:
+                sys.modules.pop(mod_name, None)
+
+
 
 class TestHfCompactionAndRepairScripts(unittest.TestCase):
     """Tests scripts/compact_hf_datasets.py and scripts/repair_hf_datasets.py."""
