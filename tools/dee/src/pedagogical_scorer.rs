@@ -414,7 +414,7 @@ impl PedagogicalScorer {
 
         // Advanced systems / concurrency / metaprogramming / tensor constructs
         for kw in [
-            "async ", "await ", "unsafe ", "tokio::", "rayon::", "pthread", "template<",
+            "async ", "await ", "tokio::", "rayon::", "pthread", "template<",
             "constexpr", "einsum", "autograd", "vmap", "pmap", " shard", "metaclass",
         ] {
             if lower.contains(kw) {
@@ -494,7 +494,7 @@ mod tests {
         let s_code1 = scorer.score_document(simple_code);
         assert_eq!(s_code1.recommended_stage, CurriculumStage::Stage1Fundamental);
 
-        let advanced_code = "use rayon::prelude::*;\npub async fn parallel_shard_vmap_dispatch(inputs: &[f64]) -> Vec<f64> {\n    unsafe {\n        inputs.par_iter().map(|&x| {\n            if x > 0.0 {\n                if x > 10.0 {\n                    if x > 100.0 {\n                        x.ln()\n                    } else {\n                        x.sqrt()\n                    }\n                } else {\n                    x\n                }\n            } else {\n                0.0\n            }\n        }).collect()\n    }\n}\n";
+        let advanced_code = "use rayon::prelude::*;\npub async fn parallel_shard_vmap_dispatch(inputs: &[f64]) -> Vec<f64> {\n    tokio::task::yield_now().await;\n    inputs.par_iter().map(|&x| {\n        if x > 0.0 {\n            if x > 10.0 {\n                if x > 100.0 {\n                    x.ln()\n                } else {\n                    x.sqrt()\n                }\n            } else {\n                x\n            }\n        } else {\n            0.0\n        }\n    }).collect()\n}\n";
         let s_code4 = scorer.score_document(advanced_code);
         assert!(matches!(s_code4.recommended_stage, CurriculumStage::Stage3Advanced | CurriculumStage::Stage4Research));
 

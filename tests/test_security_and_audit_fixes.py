@@ -265,12 +265,19 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertNotIn("box.innerHTML", php)
 
     def test_09_rust_dee_zero_unsafe_and_no_readme_invariant(self):
-        """Verifies Rust minhash_lsh has zero unsafe blocks and repository obeys AGENTS.md no-README rule."""
-        minhash_path = os.path.join(REPO_ROOT, "tools", "dee", "src", "minhash_lsh.rs")
-        with open(minhash_path, "r", encoding="utf-8") as f:
+        """Verifies all Rust DEE sources have zero unsafe blocks and repository obeys AGENTS.md no-README rule."""
+        dee_src_dir = os.path.join(REPO_ROOT, "tools", "dee", "src")
+        for fname in sorted(os.listdir(dee_src_dir)):
+            if fname.endswith(".rs"):
+                fpath = os.path.join(dee_src_dir, fname)
+                with open(fpath, "r", encoding="utf-8") as f:
+                    rs_src = f.read()
+                self.assertNotIn("unsafe {", rs_src, f"Forbidden unsafe block in {fname}")
+        with open(os.path.join(dee_src_dir, "minhash_lsh.rs"), "r", encoding="utf-8") as f:
             rs = f.read()
-        self.assertNotIn("unsafe {", rs)
         self.assertIn("fnv1a_64_u64s", rs)
+        with open(os.path.join(dee_src_dir, "lib.rs"), "r", encoding="utf-8") as f:
+            self.assertIn("#![forbid(unsafe_code)]", f.read())
 
         # AGENTS.md invariant: NEVER create README.md anywhere in cerebro_spheroid_v5
         readmes = []

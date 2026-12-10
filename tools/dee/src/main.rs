@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use clap::{Parser, Subcommand};
 use dee::{
     evaluate_text_column, filter_dataset, generate_evidence_ledger, infer_schema_from_csv,

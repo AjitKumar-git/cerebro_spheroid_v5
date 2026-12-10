@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod code_validator;
 pub mod epistemic_markov;
 pub mod factual_verifier;
