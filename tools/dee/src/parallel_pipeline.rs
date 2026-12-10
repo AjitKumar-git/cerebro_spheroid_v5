@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use crate::minhash_lsh::{MinHashLshConfig, MinHashLshEngine};
+use crate::minhash_lsh::{MinHashLshConfig, MinHashLshEngine, PersistentLshState};
 use crate::pedagogical_scorer::{CurriculumStage, PedagogicalScorer};
 use crate::quality_filter::SystematicQualityFilter;
 use crate::temporal_verifier::TemporalVerifier;
@@ -54,6 +54,17 @@ impl ParallelPipeline {
         input_path: &Path,
         output_dir: &Path,
         text_column: Option<&str>,
+    ) -> Result<PipelineSummary, String> {
+        self.process_dataset_with_lsh_state(input_path, output_dir, text_column, None)
+    }
+
+    /// Executes the full multi-threaded pipeline with optional persistent cross-batch MinHash LSH state.
+    pub fn process_dataset_with_lsh_state(
+        &self,
+        input_path: &Path,
+        output_dir: &Path,
+        text_column: Option<&str>,
+        lsh_state_path: Option<&Path>,
     ) -> Result<PipelineSummary, String> {
         let start_time = std::time::Instant::now();
 
@@ -151,9 +162,20 @@ impl ParallelPipeline {
             return Err("Dataset contains 0 valid documents".to_string());
         }
 
-        // 2. MinHash LSH Global Deduplication
+        // 2. MinHash LSH Global Deduplication (with optional persistent cross-batch state)
         let doc_slices: Vec<&str> = documents.iter().map(|s| s.as_str()).collect();
-        let (dedup_mask, dedup_summary) = self.dedup_engine.deduplicate_texts(&doc_slices);
+        let (dedup_mask, dedup_summary) = if let Some(state_path) = lsh_state_path {
+            let mut state = PersistentLshState::load_or_default(
+                state_path,
+                self.dedup_engine.config.num_bands,
+                self.dedup_engine.config.rows_per_band,
+            )?;
+            let res = self.dedup_engine.deduplicate_texts_with_state(&doc_slices, &mut state);
+            state.save_to_file(state_path)?;
+            res
+        } else {
+            self.dedup_engine.deduplicate_texts(&doc_slices)
+        };
 
         // 3. Parallel Quality, Pedagogical & Verification Pipeline
         let stage1_docs = Mutex::new(Vec::new());

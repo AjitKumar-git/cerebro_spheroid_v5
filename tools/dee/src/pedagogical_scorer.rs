@@ -307,20 +307,55 @@ impl PedagogicalScorer {
         let awl_density = academic_words as f64 / words_f;
         let complex_ratio = complex_words as f64 / words_f;
 
-        // 5. SmolLM2 Curriculum Routing
-        let recommended_stage = if fkgl_clamped > 16.0 || awl_density >= 0.12 {
-            CurriculumStage::Stage4Research
-        } else if fkgl_clamped > 12.0 || awl_density >= 0.07 {
-            CurriculumStage::Stage3Advanced
-        } else if fkgl_clamped > 8.0 || awl_density >= 0.035 {
-            CurriculumStage::Stage2Intermediate
+        // 5. Domain-Aware SmolLM2 Curriculum Routing (Code, Math, or Natural Language Prose)
+        let is_code_dominant = crate::quality_filter::SystematicQualityFilter::is_code_document(trimmed)
+            || (trimmed.contains("```") && trimmed.matches('\n').count() >= 6);
+        let is_math_dominant = !is_code_dominant
+            && (trimmed.contains("$$")
+                || trimmed.contains("\\begin{")
+                || trimmed.contains("\\[")
+                || trimmed.matches('\\').count() >= 4);
+
+        let (effective_fkgl, recommended_stage) = if is_code_dominant {
+            let code_grade = Self::estimate_code_grade_level(trimmed);
+            let stage = if code_grade > 16.0 {
+                CurriculumStage::Stage4Research
+            } else if code_grade > 12.0 {
+                CurriculumStage::Stage3Advanced
+            } else if code_grade > 8.0 {
+                CurriculumStage::Stage2Intermediate
+            } else {
+                CurriculumStage::Stage1Fundamental
+            };
+            (code_grade, stage)
+        } else if is_math_dominant {
+            let math_grade = Self::estimate_math_grade_level(trimmed);
+            let stage = if math_grade > 16.0 {
+                CurriculumStage::Stage4Research
+            } else if math_grade > 12.0 {
+                CurriculumStage::Stage3Advanced
+            } else if math_grade > 8.0 {
+                CurriculumStage::Stage2Intermediate
+            } else {
+                CurriculumStage::Stage1Fundamental
+            };
+            (math_grade, stage)
         } else {
-            CurriculumStage::Stage1Fundamental
+            let stage = if fkgl_clamped > 16.0 || awl_density >= 0.12 {
+                CurriculumStage::Stage4Research
+            } else if fkgl_clamped > 12.0 || awl_density >= 0.07 {
+                CurriculumStage::Stage3Advanced
+            } else if fkgl_clamped > 8.0 || awl_density >= 0.035 {
+                CurriculumStage::Stage2Intermediate
+            } else {
+                CurriculumStage::Stage1Fundamental
+            };
+            (fkgl_clamped, stage)
         };
 
         let summary = format!(
             "FKGL Grade {:.1} (FRE {:.0}) | Dale-Chall {:.1} | AWL Density {:.1}% | Assigned -> {}",
-            fkgl_clamped,
+            effective_fkgl,
             fre,
             dale_chall,
             awl_density * 100.0,
@@ -328,7 +363,7 @@ impl PedagogicalScorer {
         );
 
         PedagogicalScore {
-            fkgl_grade_level: fkgl_clamped,
+            fkgl_grade_level: effective_fkgl,
             flesch_reading_ease: fre,
             dale_chall_score: dale_chall,
             academic_word_density: awl_density,
@@ -339,6 +374,92 @@ impl PedagogicalScorer {
             recommended_stage,
             pedagogical_summary: summary,
         }
+    }
+
+    /// Estimates structural/algorithmic curriculum grade level for source code documents
+    /// so code identifiers do not artificially inflate English syllable counts into Stage 4.
+    fn estimate_code_grade_level(text: &str) -> f64 {
+        let lower = text.to_lowercase();
+        let non_empty_lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let line_count = non_empty_lines.len();
+
+        let max_indent_spaces = text
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#') && !l.trim_start().starts_with("//"))
+            .map(|l| l.chars().take_while(|&c| c == ' ' || c == '\t').map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>())
+            .max()
+            .unwrap_or(0);
+        let nesting_depth = max_indent_spaces / 4;
+
+        let mut score = 6.0; // Stage 1 baseline for simple single-function code
+        if line_count > 35 {
+            score += 2.5;
+        }
+        if line_count > 90 {
+            score += 3.0;
+        }
+        if nesting_depth >= 3 {
+            score += 2.5;
+        }
+        if nesting_depth >= 5 {
+            score += 2.5;
+        }
+
+        // Intermediate OOP / data-structure constructs
+        for kw in ["class ", "struct ", "interface ", "try:", "except ", "lambda ", "yield "] {
+            if lower.contains(kw) {
+                score += 1.5;
+            }
+        }
+
+        // Advanced systems / concurrency / metaprogramming / tensor constructs
+        for kw in [
+            "async ", "await ", "unsafe ", "tokio::", "rayon::", "pthread", "template<",
+            "constexpr", "einsum", "autograd", "vmap", "pmap", " shard", "metaclass",
+        ] {
+            if lower.contains(kw) {
+                score += 2.5;
+            }
+        }
+
+        score.clamp(4.0, 24.0)
+    }
+
+    /// Estimates symbolic/proof curriculum grade level for mathematical documents
+    /// so LaTeX command names do not all collapse into Stage 4.
+    fn estimate_math_grade_level(text: &str) -> f64 {
+        let lower = text.to_lowercase();
+        let mut score = 6.5; // Stage 1 baseline for elementary arithmetic/algebra
+
+        // Stage 2: High school algebra, trigonometry, basic calculus
+        for kw in ["\\frac", "\\sqrt", "\\sin", "\\cos", "\\log", "quadratic", "polynomial", "derivative"] {
+            if lower.contains(kw) {
+                score += 1.0;
+            }
+        }
+
+        // Stage 3: Undergraduate linear algebra, multivariable calculus, probability
+        for kw in [
+            "\\int", "\\sum", "\\prod", "\\lim", "\\partial", "\\nabla", "eigenvalue",
+            "eigenvector", "jacobian", "lagrangian", "markov", "vector space",
+        ] {
+            if lower.contains(kw) {
+                score += 2.0;
+            }
+        }
+
+        // Stage 4: Graduate / frontier formal proofs, topology, measure theory, PDEs
+        for kw in [
+            "\\begin{proof}", "q.e.d.", "\\blacksquare", "theorem", "lemma", "corollary",
+            "manifold", "cohomology", "banach", "hilbert space", "stochastic differential",
+            "homeomorphism", "isomorphism", "martingale", "riemannian",
+        ] {
+            if lower.contains(kw) {
+                score += 3.0;
+            }
+        }
+
+        score.clamp(4.0, 24.0)
     }
 }
 
@@ -363,5 +484,26 @@ mod tests {
         assert!(score.fkgl_grade_level >= 13.0, "Expected graduate level, got {}", score.fkgl_grade_level);
         assert!(score.academic_word_density > 0.10);
         assert!(matches!(score.recommended_stage, CurriculumStage::Stage3Advanced | CurriculumStage::Stage4Research));
+    }
+
+    #[test]
+    fn test_domain_aware_code_and_math_stage_routing() {
+        let scorer = PedagogicalScorer::default();
+
+        let simple_code = "# Problem:\n# Compute the sum of positive integers in a list.\n\ndef sum_positive_values(numbers):\n    total = 0\n    for value in numbers:\n        if value > 0:\n            total += value\n    return total\n";
+        let s_code1 = scorer.score_document(simple_code);
+        assert_eq!(s_code1.recommended_stage, CurriculumStage::Stage1Fundamental);
+
+        let advanced_code = "use rayon::prelude::*;\npub async fn parallel_shard_vmap_dispatch(inputs: &[f64]) -> Vec<f64> {\n    unsafe {\n        inputs.par_iter().map(|&x| {\n            if x > 0.0 {\n                if x > 10.0 {\n                    if x > 100.0 {\n                        x.ln()\n                    } else {\n                        x.sqrt()\n                    }\n                } else {\n                    x\n                }\n            } else {\n                0.0\n            }\n        }).collect()\n    }\n}\n";
+        let s_code4 = scorer.score_document(advanced_code);
+        assert!(matches!(s_code4.recommended_stage, CurriculumStage::Stage3Advanced | CurriculumStage::Stage4Research));
+
+        let simple_math = "Solve for $x$ in the linear equation $$2x + 6 = 14$$ by subtracting $6$ from both sides to obtain $2x = 8$ and dividing by $2$ to get $x = 4$.";
+        let s_math1 = scorer.score_document(simple_math);
+        assert!(matches!(s_math1.recommended_stage, CurriculumStage::Stage1Fundamental | CurriculumStage::Stage2Intermediate));
+
+        let research_math = "Theorem 1. Let $\\mathcal{M}$ be a compact Riemannian manifold with cohomology group $H^k(\\mathcal{M})$ on a Hilbert space.\n\\begin{proof}\nBy the Banach isomorphism lemma and martingale convergence, $\\int_{\\mathcal{M}} \\nabla f \\, d\\mu = 0$. \\blacksquare\n\\end{proof}";
+        let s_math4 = scorer.score_document(research_math);
+        assert_eq!(s_math4.recommended_stage, CurriculumStage::Stage4Research);
     }
 }

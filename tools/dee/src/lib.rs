@@ -31,7 +31,7 @@ pub use ledger::{
 };
 pub use math_validator::{MathIntegrityReport, MathValidator};
 pub use minhash_lsh::{
-    DeduplicationSummary, DisjointSet, MinHashLshConfig, MinHashLshEngine,
+    DeduplicationSummary, DisjointSet, MinHashLshConfig, MinHashLshEngine, PersistentLshState,
 };
 pub use parallel_pipeline::{ParallelPipeline, PipelineSummary};
 pub use pedagogical_scorer::{

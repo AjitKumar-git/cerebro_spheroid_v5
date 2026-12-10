@@ -150,6 +150,42 @@ class TestDeeRustAuditFixes(unittest.TestCase):
         stress_src = (REPO_ROOT / "scripts" / "run_dee_stress_test.py").read_text(encoding="utf-8")
         self.assertIn("report_path.parent.mkdir(parents=True, exist_ok=True)", stress_src)
 
+    def test_dee_cross_batch_lsh_code_math_routing_decontamination_and_builders(self):
+        lsh_src = self._read("minhash_lsh.rs")
+        self.assertIn("pub struct PersistentLshState", lsh_src)
+        self.assertIn("pub fn deduplicate_texts_with_state", lsh_src)
+        self.assertIn("test_cross_batch_persistent_lsh_deduplication", lsh_src)
+
+        qf_src = self._read("quality_filter.rs")
+        self.assertIn("BenchmarkContaminationOrAiSlop", qf_src)
+        self.assertIn("pub fn is_code_document", qf_src)
+        self.assertIn("pub fn check_benchmark_and_ai_slop", qf_src)
+        self.assertIn("test_comment_prefixed_code_passes_while_canaries_and_slop_are_purged", qf_src)
+
+        ped_src = self._read("pedagogical_scorer.rs")
+        self.assertIn("fn estimate_code_grade_level", ped_src)
+        self.assertIn("fn estimate_math_grade_level", ped_src)
+        self.assertIn("test_domain_aware_code_and_math_stage_routing", ped_src)
+
+        pipe_src = self._read("parallel_pipeline.rs")
+        self.assertIn("pub fn process_dataset_with_lsh_state", pipe_src)
+        main_src = self._read("main.rs")
+        self.assertIn("lsh_state: Option<PathBuf>", main_src)
+
+        for builder_rel in (
+            "deploy/kaggle/deepweb_builder/deepweb_builder.py",
+            "deploy/kaggle/deepcode_builder/deepcode_builder.py",
+            "deploy/kaggle/deepmath_builder/deepmath_builder.py",
+            "deploy/kaggle/deepsynth_builder/deepsynth_builder.py",
+            "deploy/kaggle/tool_dataset/deepweb_builder.py",
+            "deploy/kaggle/tool_dataset/deepcode_builder.py",
+            "deploy/kaggle/tool_dataset/deepmath_builder.py",
+            "deploy/kaggle/tool_dataset/deepsynth_builder.py",
+        ):
+            b_src = (REPO_ROOT / builder_rel).read_text(encoding="utf-8")
+            self.assertIn('"--lsh-state"', b_src, msg=f"Missing --lsh-state in {builder_rel}")
+            self.assertIn('if row_id == "id" and row_text == "text":', b_src, msg=f"Missing CSV header filter in {builder_rel}")
+
 
 class TestHfCompactionAndRepairScripts(unittest.TestCase):
     """Tests scripts/compact_hf_datasets.py and scripts/repair_hf_datasets.py."""

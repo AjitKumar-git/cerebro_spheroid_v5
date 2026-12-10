@@ -189,6 +189,9 @@ enum Commands {
         /// Text column name (auto-detected if omitted).
         #[arg(short, long)]
         column: Option<String>,
+        /// Optional path to persistent cross-batch MinHash LSH state JSON file.
+        #[arg(long)]
+        lsh_state: Option<PathBuf>,
     },
 }
 
@@ -771,10 +774,16 @@ fn main() {
             input,
             output_dir,
             column,
+            lsh_state,
         } => {
             println!("Initializing DEE Multi-Threaded Parallel Pipeline...");
             let pipeline = ParallelPipeline::default();
-            match pipeline.process_dataset(&input, &output_dir, column.as_deref()) {
+            match pipeline.process_dataset_with_lsh_state(
+                &input,
+                &output_dir,
+                column.as_deref(),
+                lsh_state.as_deref(),
+            ) {
                 Ok(summary) => {
                     println!("================================================================================");
                     println!("DEE FULL PIPELINE EXECUTION COMPLETE");

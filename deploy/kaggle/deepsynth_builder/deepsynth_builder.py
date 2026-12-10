@@ -75,11 +75,16 @@ def fetch_hf_token_from_website() -> str:
     return ""
 
 
-def run_dee_pipeline(dee_bin: Path, input_csv: Path, output_dir: Path) -> dict:
-    """Executes multi-threaded DEE pipeline on a chunk CSV."""
+def run_dee_pipeline(dee_bin: Path, input_csv: Path, output_dir: Path, lsh_state_path: Path | None = None) -> dict:
+    """Executes multi-threaded DEE pipeline on a chunk CSV with optional persistent LSH state."""
     cmd = [str(dee_bin), "pipeline", str(input_csv), "-o", str(output_dir)]
+    if lsh_state_path is not None:
+        cmd.extend(["--lsh-state", str(lsh_state_path)])
     start = time.time()
     res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 and lsh_state_path is not None and "--lsh-state" in (res.stderr or ""):
+        cmd = [str(dee_bin), "pipeline", str(input_csv), "-o", str(output_dir)]
+        res = subprocess.run(cmd, capture_output=True, text=True)
     elapsed = time.time() - start
     if res.returncode != 0:
         print(f"DEE Pipeline error: {res.stderr}")
@@ -308,7 +313,8 @@ def main():
             for cid, ctext, _ in chunk_rows:
                 wtr.writerow([cid, ctext])
 
-        run_dee_pipeline(dee_bin, chunk_csv, chunk_out_dir)
+        lsh_state_file = args.output_dir / "lsh_state.json"
+        run_dee_pipeline(dee_bin, chunk_csv, chunk_out_dir, lsh_state_file)
 
         chunk_clean = 0
         for stage_key in stage_dirs:
@@ -317,7 +323,10 @@ def main():
                 try:
                     df = pd.read_csv(stage_csv, header=None, names=["id", "text"], on_bad_lines="skip")
                     if not df.empty:
+                        stage_kept = 0
                         for row_id, row_text in zip(df["id"].astype(str), df["text"].astype(str)):
+                            if row_id == "id" and row_text == "text":
+                                continue
                             stage_buffers[stage_key].append({
                                 "id": row_id,
                                 "text": row_text,
@@ -325,9 +334,10 @@ def main():
                                 "word_count": len(row_text.split()),
                             })
                             stage_buffer_bytes[stage_key] += len(row_text.encode("utf-8", errors="ignore"))
-                        stage_doc_totals[stage_key] += len(df)
-                        total_clean_docs += len(df)
-                        chunk_clean += len(df)
+                            stage_kept += 1
+                        stage_doc_totals[stage_key] += stage_kept
+                        total_clean_docs += stage_kept
+                        chunk_clean += stage_kept
                 except Exception as e:
                     print(f"Warning processing {stage_csv.name}: {e}")
 
