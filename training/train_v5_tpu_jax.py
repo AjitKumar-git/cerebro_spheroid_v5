@@ -19,6 +19,7 @@ High-throughput CerebroSpheroid V5 production trainer:
 
 import argparse
 from functools import partial
+import gc
 import glob
 import json
 import math
@@ -1644,9 +1645,18 @@ def main(args=None):
             else:
                 opt_state = init_spheroid_opt_state(params, memory_mode=opt_mem_mode)
         if use_multi_tpu_spmd:
-            mem_info = estimate_sharded_memory_summary(params, spmd_mesh, opt_memory_mode=opt_mem_mode)
-            spmd_layout_label = "Replicated DP-SPMD (Zero-PCIe-AllGather)" if use_replicated_dp_spmd else f"2D FSDP/SPMD"
-            active_mem_mb = mem_info["total_mb"] if use_replicated_dp_spmd else mem_info["per_device_mb"]
+            mem_info = estimate_sharded_memory_summary(
+                params,
+                spmd_mesh,
+                opt_memory_mode=opt_mem_mode,
+                replicated_params=use_replicated_dp_spmd,
+            )
+            spmd_layout_label = (
+                "ZeRO-1 Replicated DP-SPMD (Zero-PCIe-AllGather)"
+                if use_replicated_dp_spmd
+                else "2D FSDP/SPMD"
+            )
+            active_mem_mb = mem_info["per_device_mb"]
             print(
                 f"🧩 [Multi-{backend} {spmd_layout_label}] Active Mesh: (fsdp={spmd_fsdp_size}, mp={spmd_mp_size}) across {num_devices} devices | "
                 f"OptMode={opt_mem_mode} | Per-Device Weights+Opt: {active_mem_mb:.1f} MB (vs {mem_info['total_mb']:.1f} MB replicated) | "
@@ -1656,7 +1666,8 @@ def main(args=None):
                 from src.jax.checkpoint import restore_spheroid_opt_state
                 opt_state = restore_spheroid_opt_state(discovered_ckpt, params, memory_mode=opt_mem_mode)
                 params = shard_params(params, spmd_mesh, replicated_params=use_replicated_dp_spmd)
-                opt_state = shard_opt_state(opt_state, spmd_mesh, replicated_params=use_replicated_dp_spmd)
+                # ZeRO-1: always shard optimizer states across 'fsdp' even when weights are replicated
+                opt_state = shard_opt_state(opt_state, spmd_mesh, replicated_params=False)
             else:
                 params = shard_params(params, spmd_mesh, replicated_params=use_replicated_dp_spmd)
                 opt_state = init_sharded_opt_state(
@@ -2072,20 +2083,35 @@ def main(args=None):
                     else None
                 )
             try:
-                _warm_p, _warm_opt, initial_loss = spmd_train_step_anneal(
-                    params,
-                    opt_state,
-                    dummy_prompts,
-                    dummy_targets,
-                    args.lr,
-                    feedback_tokens=dummy_feedback,
-                    sampling_p=args.min_sampling_p,
-                    target_weights=dummy_weights,
-                    use_donation=False,
-                )
-                jax.block_until_ready(initial_loss)
-                init_loss_val = float(initial_loss)
-                del _warm_p, _warm_opt
+                if hasattr(spmd_train_step_anneal, "aot_compile"):
+                    # AOT-compile the exact donating production executable once — avoids compiling a
+                    # throwaway non-donating warmup executable that doubles compile time and pins VRAM.
+                    spmd_train_step_anneal.aot_compile(
+                        params,
+                        opt_state,
+                        dummy_prompts,
+                        dummy_targets,
+                        args.lr,
+                        feedback_tokens=dummy_feedback,
+                        sampling_p=args.min_sampling_p,
+                        target_weights=dummy_weights,
+                    )
+                    init_loss_val = float(best_eval_loss) if (start_step > 0 and math.isfinite(best_eval_loss)) else 0.0
+                else:
+                    _warm_p, _warm_opt, initial_loss = spmd_train_step_anneal(
+                        params,
+                        opt_state,
+                        dummy_prompts,
+                        dummy_targets,
+                        args.lr,
+                        feedback_tokens=dummy_feedback,
+                        sampling_p=args.min_sampling_p,
+                        target_weights=dummy_weights,
+                        use_donation=False,
+                    )
+                    jax.block_until_ready(initial_loss)
+                    init_loss_val = float(initial_loss)
+                    del _warm_p, _warm_opt
                 break
             except Exception as e_warm_spmd:
                 if is_rendezvous_error(e_warm_spmd):
@@ -2787,6 +2813,7 @@ def main(args=None):
     last_synced_loss_val: float = float(initial_ema_loss) if initial_ema_loss is not None else 3.0
     steps_since_shape_change: int = 0
     consistent_target_count = 0
+    _spmd_recovery_backup: Optional[Tuple[Any, Any]] = None
 
     # Diagnostic Tracking for Optimizer Health & Stability
     cumulative_skips = 0
@@ -2973,11 +3000,17 @@ def main(args=None):
             while not step_executed:
                 prompt_b, target_b, feedback_b, weights_b = None, None, None, None
                 consumed_micro_batches: List[Tuple[Any, ...]] = []
+                next_params, next_opt_state, next_loss = None, None, None
                 try:
                     if use_multi_tpu_spmd:
+                        # Before the very first donating step of a new (batch, seq, grad_accum) shape,
+                        # keep a clean host snapshot so an async GPU/TPU OOM can restore uncorrupted
+                        # weights/opt_state and cleanly retry at half micro-batch size.
+                        if steps_since_shape_change == 0 and _spmd_recovery_backup is None and params is not None:
+                            _spmd_recovery_backup = (unshard_to_host(params), unshard_to_host(opt_state))
                         q_spmd, r_spmd, fb_spmd, wt_spmd = _next_spmd_batch()
                         cur_spmd_step = spmd_train_step_anneal if (not is_frozen_active or is_anneal or param_masks is None) else (spmd_train_step_frozen or spmd_train_step_anneal)
-                        params, opt_state, loss = cur_spmd_step(
+                        next_params, next_opt_state, next_loss = cur_spmd_step(
                             params,
                             opt_state,
                             q_spmd,
@@ -2990,10 +3023,13 @@ def main(args=None):
                         )
                         step_tokens, step_prompt, step_loss, step_pad = _count_real_tokens(q_spmd, r_spmd)
                         if need_host_sync:
-                            loss_val = float(loss)
+                            loss_val = float(next_loss)
                             last_synced_loss_val = loss_val
                         else:
                             loss_val = last_synced_loss_val
+                        params, opt_state, loss = next_params, next_opt_state, next_loss
+                        next_params, next_opt_state, next_loss = None, None, None
+                        _spmd_recovery_backup = None
                         step_executed = True
                     elif use_multi_tpu_local_sgd:
                         q_shard, r_shard, fb_shard, wt_shard = _next_multi_tpu_round()
@@ -3083,8 +3119,28 @@ def main(args=None):
                     )
                     remat_changed = (oom_handler.remat != remat_choice)
                     remat_choice = oom_handler.remat
+                    steps_since_shape_change = 0
                     oom_handler.update_streamer(elastic_batcher or local_streamer)
                     if use_multi_tpu_spmd:
+                        # Release failed donated buffers & old XLA executables before restoring clean state
+                        if spmd_train_step_anneal is not None and hasattr(spmd_train_step_anneal, "clear_compiled"):
+                            spmd_train_step_anneal.clear_compiled()
+                        if spmd_train_step_frozen is not None and hasattr(spmd_train_step_frozen, "clear_compiled"):
+                            spmd_train_step_frozen.clear_compiled()
+                        spmd_train_step_anneal = None
+                        spmd_train_step_frozen = None
+                        next_params, next_opt_state, next_loss = None, None, None
+                        if _spmd_recovery_backup is not None:
+                            params = None
+                            opt_state = None
+                            jax.clear_caches()
+                            gc.collect()
+                            _bk_p, _bk_opt = _spmd_recovery_backup
+                            params = shard_params(_bk_p, spmd_mesh, replicated_params=use_replicated_dp_spmd)
+                            opt_state = shard_opt_state(_bk_opt, spmd_mesh, replicated_params=False)
+                        else:
+                            jax.clear_caches()
+                            gc.collect()
                         spmd_train_step_anneal = build_spmd_train_step_spheroid(
                             config,
                             buffers,
@@ -3688,10 +3744,18 @@ def main(args=None):
         final_fname = f"{args.preset}_latest.safetensors"
         b_ref = batcher if ("batcher" in locals() and batcher is not None) else (elastic_batcher if ("elastic_batcher" in locals() and elastic_batcher is not None) else None)
         ds_stats = b_ref.get_tokens_by_dataset() if (b_ref is not None and hasattr(b_ref, "get_tokens_by_dataset")) else {}
+        safe_final_loss = 0.0
+        if "loss" in locals() and loss is not None:
+            try:
+                safe_final_loss = float(loss)
+            except Exception:
+                safe_final_loss = float(last_synced_loss_val) if ("last_synced_loss_val" in locals() and last_synced_loss_val is not None) else (float(best_eval_loss) if ("best_eval_loss" in locals() and math.isfinite(best_eval_loss)) else 0.0)
+        elif "last_synced_loss_val" in locals() and last_synced_loss_val is not None:
+            safe_final_loss = float(last_synced_loss_val)
         final_meta = {
             "step": step_val,
-            "loss": float(loss) if "loss" in locals() else 0.0,
-            "ema_loss": ema_loss if ("ema_loss" in locals() and ema_loss is not None) else (float(loss) if "loss" in locals() else 0.0),
+            "loss": safe_final_loss,
+            "ema_loss": ema_loss if ("ema_loss" in locals() and ema_loss is not None) else safe_final_loss,
             "eval_loss": best_eval_loss if "best_eval_loss" in locals() else float("inf"),
             "preset": args.preset,
             "use_rope": config.use_rope,
@@ -3708,7 +3772,15 @@ def main(args=None):
             "timestamp": time.time(),
         }
         if "ckpt_mgr" in locals() and ckpt_mgr is not None:
-            ckpt_mgr.flush(_get_host_params(), buffers, final_fname, meta_dict=final_meta, opt_state=_get_host_opt_state())
+            try:
+                if "training_error" in locals() and training_error is not None and step_val <= start_step:
+                    print(f"ℹ️ [Checkpoint Guard] Skipping final flush because no new step completed past Step {start_step:,}.")
+                else:
+                    _final_p = _spmd_recovery_backup[0] if ("_spmd_recovery_backup" in locals() and _spmd_recovery_backup is not None and "training_error" in locals() and training_error is not None) else _get_host_params()
+                    _final_opt = _spmd_recovery_backup[1] if ("_spmd_recovery_backup" in locals() and _spmd_recovery_backup is not None and "training_error" in locals() and training_error is not None) else _get_host_opt_state()
+                    ckpt_mgr.flush(_final_p, buffers, final_fname, meta_dict=final_meta, opt_state=_final_opt)
+            except Exception as e_flush:
+                print(f"⚠️ [Checkpoint Flush Notice] Skipped final flush after device error: {e_flush}")
             ckpt_mgr.shutdown(wait=True)
 
         if args.cloud_sync:
@@ -3723,7 +3795,7 @@ def main(args=None):
                     tokens_by_dataset=ds_stats,
                     effective_batch_size=args.batch_size * (spmd_fsdp_size if ("use_multi_tpu_spmd" in locals() and use_multi_tpu_spmd) else 1) * (grad_accum if "grad_accum" in locals() else 1),
                     step=step_val,
-                    loss=float(loss) if "loss" in locals() else 0.0,
+                    loss=safe_final_loss,
                     tok_per_sec=float(tok_per_sec) if 'tok_per_sec' in locals() else 0.0,
                     run_id=run_id if "run_id" in locals() else None,
                     url=args.cloud_url,

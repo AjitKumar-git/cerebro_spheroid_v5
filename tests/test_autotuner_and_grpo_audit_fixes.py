@@ -1254,6 +1254,11 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("fp16_loss_scale = 256.0 if has_fp16_params else 1.0", opt_src)
         self.assertIn("replicated_params: bool = False", opt_src)
         self.assertIn('dtype=(jnp.float32 if getattr(x, "dtype", None) == jnp.float16 else x.dtype)', opt_src)
+        # ZeRO-1 opt_state + ZeRO-2 grad_accum sharding + AOT warmup compilation
+        self.assertIn("opt_shard = build_opt_state_sharding_tree(sample_opt_jit, mesh, replicated_params=False)", opt_src)
+        self.assertIn("grad_shard = build_param_sharding_tree(sample_params, mesh, replicated_params=False)", opt_src)
+        self.assertIn("spmd_step.aot_compile = aot_compile", opt_src)
+        self.assertIn("spmd_step.clear_compiled =", opt_src)
 
         with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
             v5_src = f.read()
@@ -1263,6 +1268,10 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             trainer_src = f.read()
         self.assertIn('os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.88")', trainer_src)
         self.assertIn("replicated_params=use_replicated_dp_spmd", trainer_src)
+        self.assertIn("spmd_train_step_anneal.aot_compile(", trainer_src)
+        self.assertIn("_spmd_recovery_backup", trainer_src)
+        self.assertIn("opt_state = shard_opt_state(opt_state, spmd_mesh, replicated_params=False)", trainer_src)
+        self.assertIn("safe_final_loss = 0.0", trainer_src)
 
 
 if __name__ == "__main__":

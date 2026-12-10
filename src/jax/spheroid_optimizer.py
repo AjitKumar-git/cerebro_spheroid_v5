@@ -1108,8 +1108,11 @@ def build_spmd_train_step_spheroid(
 
     fsdp_size, _ = get_mesh_axis_sizes(mesh)
     p_shard = build_param_sharding_tree(sample_params, mesh, replicated_params=replicated_params)
+    # ZeRO-1 / ZeRO-2: keep optimizer states and grad_accum carries sharded across 'fsdp'
+    # even when `replicated_params=True` keeps weights replicated for zero micro-batch AllGathers.
     sample_opt_jit, _ = _strip_redundant_f32_master_p(sample_params, sample_opt_state)
-    opt_shard = build_opt_state_sharding_tree(sample_opt_jit, mesh, replicated_params=replicated_params)
+    opt_shard = build_opt_state_sharding_tree(sample_opt_jit, mesh, replicated_params=False)
+    grad_shard = build_param_sharding_tree(sample_params, mesh, replicated_params=False) if fsdp_size > 1 else None
     replicated = NamedSharding(mesh, PartitionSpec())
     sharded_buffers = shard_buffers(buffers, mesh)
 
@@ -1120,11 +1123,18 @@ def build_spmd_train_step_spheroid(
         batch_shard = get_batch_sharding(mesh, ndim=2)
 
     compiled_variants: Dict[Tuple[bool, bool, bool, bool], Callable] = {}
+    aot_compiled: Dict[Tuple[Any, ...], Any] = {}
     donation_disabled_variants: Set[Tuple[bool, bool, bool]] = set()
 
-    def _get_variant(pure_tf: bool, has_fb: bool, has_weights: bool, allow_donate: bool) -> Callable:
+    def _get_variant(
+        pure_tf: bool,
+        has_fb: bool,
+        has_weights: bool,
+        allow_donate: bool,
+        cache_variant: bool = True,
+    ) -> Callable:
         ckey = (pure_tf, has_fb, has_weights, allow_donate)
-        if ckey in compiled_variants:
+        if cache_variant and ckey in compiled_variants:
             return compiled_variants[ckey]
 
         in_shardings = [p_shard, opt_shard, batch_shard, batch_shard, replicated]
@@ -1174,6 +1184,8 @@ def build_spmd_train_step_spheroid(
                     ),
                     p,
                 )
+                if grad_shard is not None:
+                    zero_grads = jax.lax.with_sharding_constraint(zero_grads, grad_shard)
 
                 def _accum_body(carry, mb):
                     g_acc, l_acc = carry
@@ -1206,6 +1218,8 @@ def build_spmd_train_step_spheroid(
                         mesh=mesh,
                     )
                     nxt_g = jax.tree_util.tree_map(lambda a, b: a + b, g_acc, mb_grads)
+                    if grad_shard is not None:
+                        nxt_g = jax.lax.with_sharding_constraint(nxt_g, grad_shard)
                     return (nxt_g, l_acc + mb_loss), None
 
                 if has_fb and has_weights:
@@ -1248,8 +1262,79 @@ def build_spmd_train_step_spheroid(
             out_shardings=(p_shard, opt_shard, replicated),
             donate_argnums=donate_argnums,
         )
-        compiled_variants[ckey] = jitted
+        if cache_variant:
+            compiled_variants[ckey] = jitted
         return jitted
+
+    def _build_args_and_key(
+        p,
+        opt_s,
+        q_batch,
+        r_batch,
+        base_lr,
+        feedback_tokens,
+        sampling_p,
+        encephalization_alpha,
+        target_weights,
+        use_donation,
+    ):
+        pure_tf = _is_pure_teacher_forcing(sampling_p, deliberation_mode)
+        has_fb = feedback_tokens is not None
+        has_w = target_weights is not None
+        vkey = (pure_tf, has_fb, has_w)
+        allow_don = (donate if use_donation is None else bool(use_donation)) and (vkey not in donation_disabled_variants)
+        opt_jit, stripped_mp_keys = _strip_redundant_f32_master_p(p, opt_s)
+        q_dev = jax.device_put(q_batch, batch_shard)
+        r_dev = jax.device_put(r_batch, batch_shard)
+        args_list = [p, opt_jit, q_dev, r_dev, jnp.asarray(base_lr, dtype=jnp.float32)]
+        if has_fb:
+            args_list.append(jax.device_put(feedback_tokens, batch_shard))
+        args_list.append(jnp.asarray(sampling_p, dtype=jnp.float32))
+        args_list.append(jnp.asarray(encephalization_alpha, dtype=jnp.float32))
+        if has_w:
+            args_list.append(jax.device_put(target_weights, batch_shard))
+        akey = (
+            pure_tf,
+            has_fb,
+            has_w,
+            allow_don,
+            tuple(q_dev.shape),
+            tuple(r_dev.shape),
+            tuple(feedback_tokens.shape) if has_fb else None,
+            tuple(target_weights.shape) if has_w else None,
+        )
+        return pure_tf, has_fb, has_w, vkey, allow_don, stripped_mp_keys, args_list, akey
+
+    def aot_compile(
+        p,
+        opt_s,
+        q_batch,
+        r_batch,
+        base_lr,
+        feedback_tokens=None,
+        sampling_p=1.0,
+        encephalization_alpha=1.0,
+        target_weights=None,
+    ):
+        """AOT-compiles the exact donating production executable without mutating weights or pinning a throwaway copy."""
+        pure_tf, has_fb, has_w, vkey, allow_don, _, args_list, akey = _build_args_and_key(
+            p, opt_s, q_batch, r_batch, base_lr, feedback_tokens, sampling_p, encephalization_alpha, target_weights, None
+        )
+        if akey in aot_compiled:
+            return aot_compiled[akey]
+        fn = _get_variant(pure_tf, has_fb, has_w, allow_don, cache_variant=True)
+        try:
+            compiled = fn.lower(*args_list).compile()
+        except Exception as exc:
+            if allow_don and _is_donation_conflict_error(exc):
+                donation_disabled_variants.add(vkey)
+                safe_fn = _get_variant(pure_tf, has_fb, has_w, False, cache_variant=True)
+                compiled = safe_fn.lower(*args_list).compile()
+                akey = (akey[0], akey[1], akey[2], False, akey[4], akey[5], akey[6], akey[7])
+            else:
+                raise
+        aot_compiled[akey] = compiled
+        return compiled
 
     def spmd_step(
         p,
@@ -1263,31 +1348,23 @@ def build_spmd_train_step_spheroid(
         target_weights=None,
         use_donation: Optional[bool] = None,
     ):
-        pure_tf = _is_pure_teacher_forcing(sampling_p, deliberation_mode)
-        has_fb = feedback_tokens is not None
-        has_w = target_weights is not None
-        vkey = (pure_tf, has_fb, has_w)
-        allow_don = (donate if use_donation is None else bool(use_donation)) and (vkey not in donation_disabled_variants)
-        fn = _get_variant(pure_tf, has_fb, has_w, allow_don)
-
-        opt_jit, stripped_mp_keys = _strip_redundant_f32_master_p(p, opt_s)
-
-        q_dev = jax.device_put(q_batch, batch_shard)
-        r_dev = jax.device_put(r_batch, batch_shard)
-        args_list = [p, opt_jit, q_dev, r_dev, jnp.asarray(base_lr, dtype=jnp.float32)]
-        if has_fb:
-            args_list.append(jax.device_put(feedback_tokens, batch_shard))
-        args_list.append(jnp.asarray(sampling_p, dtype=jnp.float32))
-        args_list.append(jnp.asarray(encephalization_alpha, dtype=jnp.float32))
-        if has_w:
-            args_list.append(jax.device_put(target_weights, batch_shard))
+        pure_tf, has_fb, has_w, vkey, allow_don, stripped_mp_keys, args_list, akey = _build_args_and_key(
+            p, opt_s, q_batch, r_batch, base_lr, feedback_tokens, sampling_p, encephalization_alpha, target_weights, use_donation
+        )
+        compiled_exec = aot_compiled.get(akey)
+        # Never permanently cache throwaway `use_donation=False` warmup variants when donation is enabled
+        keep_in_cache = not (donate and use_donation is False)
+        fn = compiled_exec if compiled_exec is not None else _get_variant(
+            pure_tf, has_fb, has_w, allow_don, cache_variant=keep_in_cache
+        )
 
         try:
             new_p, new_opt, loss_v = fn(*args_list)
         except Exception as exc:
             if allow_don and _is_donation_conflict_error(exc):
                 donation_disabled_variants.add(vkey)
-                safe_fn = _get_variant(pure_tf, has_fb, has_w, False)
+                aot_compiled.pop(akey, None)
+                safe_fn = _get_variant(pure_tf, has_fb, has_w, False, cache_variant=True)
                 new_p, new_opt, loss_v = safe_fn(*args_list)
             else:
                 raise
@@ -1301,6 +1378,8 @@ def build_spmd_train_step_spheroid(
             new_opt["master_p"] = rehydrated_mp
         return new_p, new_opt, loss_v
 
+    spmd_step.aot_compile = aot_compile
+    spmd_step.clear_compiled = lambda: (compiled_variants.clear(), aot_compiled.clear())
     return spmd_step
 
 

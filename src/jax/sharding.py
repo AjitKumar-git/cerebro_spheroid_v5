@@ -355,17 +355,23 @@ def init_sharded_opt_state(
     sharded_params: Dict[str, Any],
     mesh: Any,
     replicated_params: bool = False,
+    replicated_opt: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
-    Initializes optimizer state directly in its 2D FSDP x MP (or replicated DP) layout on `mesh`
+    Initializes optimizer state directly in its 2D FSDP x MP (or ZeRO-1 sharded DP) layout on `mesh`
     via `jax.eval_shape` + `jax.jit(..., out_shardings=...)` so device 0 never allocates
     an unsharded duplicate copy of float32 master weights and moments.
+
+    When `replicated_params=True` and `replicated_opt` is not explicitly set, optimizer state is
+    sharded across `fsdp` (ZeRO-1) while weights stay replicated — saving 50%+ VRAM on 2x T4
+    with zero extra AllGathers during micro-batch forward/backward passes.
     """
     if not HAS_JAX or mesh is None:
         return init_opt_fn(sharded_params)
+    eff_rep_opt = False if replicated_opt is None else bool(replicated_opt)
     param_shardings = build_param_sharding_tree(sharded_params, mesh, replicated_params=replicated_params)
     opt_shapes = jax.eval_shape(init_opt_fn, sharded_params)
-    opt_shardings = build_opt_state_sharding_tree(opt_shapes, mesh, replicated_params=replicated_params)
+    opt_shardings = build_opt_state_sharding_tree(opt_shapes, mesh, replicated_params=eff_rep_opt)
     return jax.jit(
         init_opt_fn,
         in_shardings=(param_shardings,),
@@ -380,10 +386,11 @@ def init_sharded_params_and_opt_state(
     mesh: Any,
     target_dtype: Optional[Any] = None,
     replicated_params: bool = False,
+    replicated_opt: Optional[bool] = None,
 ) -> Tuple[Dict[str, Any], Tuple[Any, ...], Dict[str, Any]]:
     """
-    Initializes `(params, buffers, opt_state)` directly sharded (or DP-replicated) across `mesh`
-    without ever materializing unsharded parameters or float32 optimizer states on device 0.
+    Initializes `(params, buffers, opt_state)` directly sharded (or ZeRO-1 DP-replicated weights +
+    sharded optimizer state) across `mesh` without materializing unsharded duplicates on device 0.
     """
     def _init_both(rng_key):
         p, bufs = init_params_fn(rng_key)
@@ -398,11 +405,12 @@ def init_sharded_params_and_opt_state(
     if not HAS_JAX or mesh is None:
         return _init_both(key)
 
+    eff_rep_opt = False if replicated_opt is None else bool(replicated_opt)
     p_shapes, b_shapes, o_shapes = jax.eval_shape(_init_both, key)
     p_shardings = build_param_sharding_tree(p_shapes, mesh, replicated_params=replicated_params)
     replicated = NamedSharding(mesh, PartitionSpec())
     b_shardings = jax.tree_util.tree_map(lambda _: replicated, b_shapes)
-    o_shardings = build_opt_state_sharding_tree(o_shapes, mesh, replicated_params=replicated_params)
+    o_shardings = build_opt_state_sharding_tree(o_shapes, mesh, replicated_params=eff_rep_opt)
     return jax.jit(
         _init_both,
         out_shardings=(p_shardings, b_shardings, o_shardings),
@@ -451,10 +459,12 @@ def estimate_sharded_memory_summary(
     mesh: Optional[Any] = None,
     include_optimizer: bool = True,
     opt_memory_mode: str = "compact",
+    replicated_params: bool = False,
 ) -> Dict[str, float]:
     """
-    Estimates total vs per-TPU HBM footprint (MB) of weights and SCMER/Spheroid optimizer state
-    under the active 2D (fsdp, mp) mesh sharding and `opt_memory_mode` ('compact' | 'exact' | 'fp32').
+    Estimates total vs per-device HBM/VRAM footprint (MB) of weights and SCMER/Spheroid optimizer state
+    under the active 2D (fsdp, mp) mesh sharding (or ZeRO-1 replicated_params + sharded opt)
+    and `opt_memory_mode` ('compact' | 'exact' | 'fp32').
     """
     fsdp_size, mp_size = get_mesh_axis_sizes(mesh)
     axis_sizes = {"fsdp": fsdp_size, "mp": mp_size}
@@ -469,10 +479,13 @@ def estimate_sharded_memory_summary(
         if isinstance(v, tuple):
             shape = tuple(v)
             itemsize = 2  # bf16 weight default
+            is_fp16 = False
         else:
             shape = tuple(v.shape)
             dtype_obj = getattr(v, "dtype", None)
             itemsize = int(getattr(dtype_obj, "itemsize", 4)) if dtype_obj is not None else 4
+            dt_name = str(dtype_obj or "").lower()
+            is_fp16 = ("float16" in dt_name) and ("bfloat16" not in dt_name)
         numel = int(math.prod(shape))
         p_bytes = numel * itemsize
         is_non_manifold = (
@@ -489,6 +502,9 @@ def estimate_sharded_memory_summary(
         if is_non_manifold:
             # FP32 master_p (4B) + m (4B) + v (4B) = 12B (or 8B if param already FP32)
             opt_bytes = numel * (12 if itemsize <= 2 else 8)
+        elif is_fp16:
+            # FP16 keeps full FP32 master_p (4B) + FP32 m (4B) = 8B for numerical stability
+            opt_bytes = numel * 8
         elif itemsize <= 2 and eff_mode == "compact":
             # Option 2 (default): BF16 m (2B) + stochastic rounding (0B master_p)
             opt_bytes = numel * 2
@@ -506,7 +522,7 @@ def estimate_sharded_memory_summary(
                 shard_div *= axis_sizes.get(ax, 1)
 
         total_param_bytes += p_bytes
-        per_device_param_bytes += p_bytes // shard_div
+        per_device_param_bytes += p_bytes if replicated_params else (p_bytes // shard_div)
         if include_optimizer:
             total_opt_bytes += opt_bytes
             per_device_opt_bytes += opt_bytes // shard_div

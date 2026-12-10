@@ -144,13 +144,20 @@ def estimate_peak_hbm(
 
     # 1. Static weights and optimizer state (calibrated for Spheroid memory modes)
     total_static_bytes = int(param_bytes)
+    replicated_floor = int(total_static_bytes * 0.05)
+    sharded_part = max(0, total_static_bytes - replicated_floor)
     if eff_shell_splits > 1:
         # In 2D FSDP/shell sharding, 1D norms/biases (~5%) remain replicated while multi-D weights shard.
-        replicated_floor = int(total_static_bytes * 0.05)
-        sharded_part = max(0, total_static_bytes - replicated_floor)
         static_bytes = max(1, replicated_floor + (sharded_part // eff_shell_splits))
+        opt_base_bytes = static_bytes
+    elif eff_split_mode == "dp" and num_devices > 1:
+        # ZeRO-1 DP-SPMD: weights stay replicated for zero microbatch AllGathers while
+        # optimizer states (master_p, m, v) shard across all `num_devices` along 'fsdp'.
+        static_bytes = total_static_bytes
+        opt_base_bytes = max(1, replicated_floor + (sharded_part // max(1, int(num_devices))))
     else:
         static_bytes = total_static_bytes
+        opt_base_bytes = total_static_bytes
 
     eff_opt_mode = str(opt_memory_mode or "compact").strip().lower()
     if bytes_per_tok <= 2:
@@ -165,7 +172,7 @@ def estimate_peak_hbm(
         # leaving only FP32 m (1.0x) + partial FP32 v (~0.2x). Unsharded non-SPMD keeps master_p + m + v (~2.5x).
         fp32_floor = 1.3 if (num_devices > 1 and eff_split_mode in ("shells", "dp")) else 2.5
         effective_opt_multiplier = fp32_floor if opt_multiplier is None else max(float(opt_multiplier), fp32_floor)
-    opt_bytes = int(static_bytes * effective_opt_multiplier)
+    opt_bytes = int(opt_base_bytes * effective_opt_multiplier)
 
     # 2. Total sequence tokens per batch element
     total_tokens = max(1, prompt_len + seq_len)
