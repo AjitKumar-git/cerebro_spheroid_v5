@@ -115,14 +115,22 @@ def main():
     # Launch with verified production configuration
     from_scratch = os.environ.get("FROM_SCRATCH", "false").lower() in ("true", "1")
     preset = os.environ.get("PRESET", "v5_compact")
+    preset_token_budgets = {
+        "v5_micro": 10_000_000_000,
+        "v5_small": 25_000_000_000,
+        "v5_compact": 10_000_000_000,
+        "v5_base": 30_000_000_000,
+        "v5_large": 50_000_000_000,
+    }
+    target_tokens = int(os.environ.get("TARGET_TOKENS", preset_token_budgets.get(preset, 10_000_000_000)))
     run_training(
-        preset=preset,                         # Model preset (default: v5_compact, 250M Params)
+        preset=preset,                         # Model preset (default: v5_compact, ~1.34B total / ~1.14B active)
         from_scratch=from_scratch,             # True: Clean start from Step 0; False: Resume
         auto_tune=True,                        # Adopts verified B=32, remat=True (192,360 tok/s on TPU v5 lite)
         force_tune=False,                      # Bypasses micro-benchmarks; adopts verified config
         effective_batch_size=256,              # Effective batch size (gradient accumulation over optimal micro-batch)
         save_interval=100,                     # Back up every 100 steps
-        target_tokens=41_400_000_000,          # 41.40 Billion Tokens target budget (15.7B + 15.7B + 5.0B + 5.0B)
+        target_tokens=target_tokens,           # Compute-optimal token budget (10B for v5_compact, 25B for v5_small, 30B for v5_base)
         dataset_source=os.environ.get("DATASET_SOURCE", "pretrain"),  # Pure Contiguous Pretraining (SmolLM2 4-stage curriculum: 90/10 -> 75/20/5 -> 70/20/10 -> 58/24/14/4)
         elastic_window=False,                  # Pure contiguous 100% loss-bearing sequences (zero prompt masking)
         thinking_cycles=4,                     # Matches v5_compact preset deliberation depth
