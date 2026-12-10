@@ -1,15 +1,17 @@
 # Agent Work State & Activity Tracker
 
-> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-10T05:19:41.387097+05:30` | **Session**: `fa05c9cb-8690-4596-940f-5c497af62e0e`
+> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-10T02:39:00-08:00` | **Session**: `e05ea0d7-b3ad-4a4b-88be-b553bcc9ffe3`
 
 ## Current / Active Objective
-**Goal**: yes
+**Goal**: Synchronize repository context (`context/*.md`, `context/opencode/v5.txt`, `WORK_STATE.md`) with training-inference parity fixes, rescaled `v5_small` (350M) preset & token budgets, zero-unsafe Rust DEE invariant, persistent cross-batch LSH, and 8-language DeepCode compiler/syntax validation.
 
 - **Phase**: `completed`
 - **Current Task**: Idle / Awaiting next request
 
 ## Summary of Completed Work
-Updated the dataset, re-ran SFT + GRPO on `v5_micro`, and verified in [chat_cerebro_v5.py](file:///home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/scripts/chat_cerebro_v5.py):
+1. **Training-vs-Inference Compatibility Audit (`749a072`)**: Dynamic shape-based config derivation in `src/jax/checkpoint.py`, causal KV prefill guards in `src/jax/v5_model.py`, quantization flag preservation in `src/jax/quantize.py`, and `EXPECTED_ZERO_INIT_GATES` classification in `scripts/audit_shell_utilization.py`.
+2. **Preset Rescaling & Token Budgets (`3bbced7`, `fc87e7e`)**: Rescaled `v5_small` to 350M-class MXU-aligned dimensions (`d=1024, r=384, L=6, K=16`) and aligned Colab/Kaggle pretraining token budgets (`v5_micro`: 10B, `v5_small`: 25B, `v5_compact`: 10B, `v5_base`: 30B).
+3. **DEE Upgrades & Zero-Unsafe Invariant (`0abeb11`, `d954a52`, `a3ebcfe`)**: Added persistent cross-batch MinHash LSH (`--lsh-state`), domain-aware code/math curriculum routing, benchmark canary decontamination, `#![forbid(unsafe_code)]`, and lightweight compiler/AST syntax validation across all 8 DeepCode languages (`python`, `rust`, `typescript`, `javascript`, `go`, `cpp`, `c`, `java`).
 
 ## Modified Files
 - [`AGENTS.md`](AGENTS.md)
@@ -365,20 +367,22 @@ Updated the dataset, re-ran SFT + GRPO on `v5_micro`, and verified in [chat_cere
 - [`tests/test_frontier_deepsft_builder.py`](tests/test_frontier_deepsft_builder.py)
 - [`scripts/build_system_monitor_sft_dataset.py`](scripts/build_system_monitor_sft_dataset.py)
 - [`scripts/build_system_info_grpo_dataset.py`](scripts/build_system_info_grpo_dataset.py)
+- [`tests/test_dee_and_hf_audit_fixes.py`](tests/test_dee_and_hf_audit_fixes.py)
+- [`deploy/kaggle/tool_dataset/deepcode_builder.py`](deploy/kaggle/tool_dataset/deepcode_builder.py)
+- [`context/opencode/v5.txt`](context/opencode/v5.txt)
 
 ## Recent Actions (Last 10)
 | Time | Tool | Details |
 | :--- | :--- | :--- |
-| `05:19:35` | `update_steps` | update_steps |
-| `05:19:30` | `run_command` | Verify "what is my cpu temp?" in chat_cerebro_v5.py |
-| `05:19:25` | `manage_task` | manage_task |
-| `05:19:20` | `run_command` | Verify "hi" in chat_cerebro_v5.py |
-| `05:18:54` | `update_steps` | update_steps |
-| `05:18:48` | `run_command` | Re-run GRPO from updated SFT checkpoint |
-| `05:15:53` | `update_steps` | update_steps |
-| `05:15:47` | `run_command` | Rebuild SFT dataset and train v5_micro (400 steps) |
-| `05:15:17` | `manage_task` | manage_task |
-| `05:10:22` | `update_steps` | update_steps |
+| `02:39:00` | `replace_file_content` | Update `context/full_project_audit.md`, `context/v5.md`, `context/pretraining_data_engineering_and_smollm2_curriculum_pipeline.md`, `context/CerebroSpheroid_V5_TPU_and_GPU_Training_Optimization.md`, `context/opencode/v5.txt` |
+| `01:09:36` | `run_command` | Push commit `a3ebcfe` (multi-language DeepCode compiler & syntax validation) to `origin/main` |
+| `01:05:16` | `run_command` | Run 24 unit tests in `tests/test_dee_and_hf_audit_fixes.py` + `test_09_rust_dee_zero_unsafe_and_no_readme_invariant` |
+| `00:58:00` | `replace_file_content` | Add 8-language lightweight compiler & AST syntax checks to `tools/dee/src/code_validator.rs` and `deepcode_builder.py` |
+| `00:46:00` | `run_command` | Push commit `d954a52` (remove `unsafe` block and enforce `#![forbid(unsafe_code)]` across `dee` crate) |
+| `00:38:00` | `run_command` | Push commit `0abeb11` (persistent cross-batch LSH state, code/math curriculum routing, benchmark decontamination) |
+| `00:15:00` | `run_command` | Push commit `fc87e7e` (rescale `v5_small` preset to 350M-class MXU-aligned config) |
+| `00:08:00` | `run_command` | Push commit `3bbced7` (update pretraining token budgets in Colab/Kaggle notebooks and `run_one_click_tpu.py`) |
+| `00:02:00` | `run_command` | Push commit `749a072` (training-inference compatibility audit and shell utilization zero-init gate classification) |
 
 ---
 *This file is automatically maintained by `auto-work-tracker`. Other agents can parse `.agents/work_state.json` or inspect this file directly to resume or review progress.*

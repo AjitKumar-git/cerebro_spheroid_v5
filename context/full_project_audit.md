@@ -1,63 +1,39 @@
 # Full Project Audit
 
-- **Date:** 2026-11-29 22:35
-- **Conversation ID:** `45bf0dba-195f-4a63-aad5-39c69eb0f7b0`
-- **Branch / HEAD:** `main` @ `c719668`
+- **Date:** 2026-12-10
+- **Branch / HEAD:** `main` @ `a3ebcfe` (synced with `origin/main`)
 
 ## 1. Goal & Scope
-Perform an exhaustive architectural, compliance, static analysis, and runtime audit across the entire `cerebro_spheroid_v5` repository; remediate all discovered bugs, test failures, and security vulnerabilities; enforce strict `AGENTS.md` invariants (no `README.md`, zero Google Drive dependencies, bare BF16 weight uploads, SmolLM2 curriculum parity, 100% unlocked shells, SCMER regularizer); diagnose Kaggle Cloud TPU v5e-8 runtime failures; and configure repository context pruning via `.antigravityignore`.
+Maintain an exhaustive architectural, training-vs-inference compatibility, data engineering, static analysis, and security audit across the `cerebro_spheroid_v5` repository; enforce strict `AGENTS.md` invariants (zero `README.md` files, zero Google Drive dependencies, bare BF16 weight uploads, SmolLM2 4-stage curriculum parity, 100% unlocked concentric shells, SCMER regularizer, and `#![forbid(unsafe_code)]` across the Rust DEE crate); align model presets and token budgets for TPU/GPU compute; and ensure all ingested DeepCode/DeepWeb/DeepMath/DeepSynth data passes deterministic structural and compiler validation.
 
 ## 2. Key Decisions & Architecture
-- **Shell Gradient Flow & Bidirectional Tracts (`src/jax/v5_model.py`):**
-  - Identified that under centralized readout (`use_centralized_readout=True`), laminar forward flow bypassed outer shells, causing shell 13 to register zero gradient ($0.0 \ngtr 10^{-7}$).
-  - Gated/enabled `"use_bidirectional_tracts": True` for `v5_small` to ensure maximum inter-shell hop depth $\le 4$ and positive gradient norms across all 16 shells ($\ge 0.013$).
-- **SmolLM2 Curriculum Parity (`src/rectified_streamer.py`):**
-  - Fixed pretraining stage boundary ratios to strictly align with SmolLM2 (arXiv:2502.02737): Stage 1 ($0\% - 55\%$, 90% web, 10% code), Stage 2 ($55\% - 73\%$, 75% edu, 20% code, 5% math), Stage 3 ($73\% - 91\%$, 70% edu, 20% code, 10% math), and Stage 4 ($91\% - 100\%$, 58% edu, 24% code, 14% math, 4% synthetic).
-- **Modern JAX TPU Compatibility (`training/train_v5_tpu_jax.py`):**
-  - Replaced deprecated `jax.device_put_sharded` (removed in JAX $\ge 0.11.0$ on modern Kaggle TPU images) with `NamedSharding` over `Mesh(devices, ("_pmap_dev",))` and `jax.device_put`.
-- **Token Pruning & Context Management:**
-  - Added `.antigravityignore` at workspace root to block checkpoint files (`*.pt`, `*.ckpt`, `*.npz`), datasets (`*.parquet`, `*.arrow`), lockfiles, build outputs, and temporary telemetry dumps from bloating the agent context window.
+- **1:1 Training-vs-Inference Compatibility (`749a072`):**
+  - `src/jax/checkpoint.py`: `load_v5_checkpoint_into_torch` dynamically derives `num_shells`, `num_sensory_layers`, `use_centralized_readout`, `use_shell_tap`, `use_sensory_core_coupling`, `use_sequential_cascade`, and `preserve_shell_norm_clamp` directly from serialized tensor keys and shapes so trained checkpoints load into PyTorch without manual flag overrides.
+  - `src/jax/quantize.py` & `src/jax/v5_model.py`: Preserved `top_k_resonance` and `preserve_shell_norm_clamp` during INT8/INT4 quantization and guarded `_encode_sensory_cached_step` when `use_sensory_core_coupling=True`.
+  - `src/jax/eval_runtime.py`, `src/knowledge_inference_harness.py`, `eval/run_benchmark.py`: Forwarded `top_k_resonance` and `preserve_shell_norm_clamp` in causal KV prefill and switched default deliberation mode from `"auto"` to `"adaptive"` to match trained halting-gate calibration.
+- **Rescaled Model Presets & Token Budgets (`749a072`, `3bbced7`, `fc87e7e`):**
+  - `v5_micro` (~30M params): `surface_dim=512, radial_dim=192, num_shells=8, num_heads=8, num_sensory_layers=2` — target budget **10B tokens** (fits comfortably within $250 GCP compute on Spot TPU v5e-8).
+  - `v5_small` (~350M MXU-aligned params): `surface_dim=1024, radial_dim=384, num_shells=16, num_heads=8, num_sensory_layers=6, num_shortcut_tracts=48, top_k_tracts=16` — target budget **25B tokens**.
+  - `v5_compact` (~250M params): `surface_dim=896, radial_dim=320, num_shells=16, num_heads=8, num_sensory_layers=4` — target budget **10B tokens**.
+  - `v5_base` (~1.0B params): `surface_dim=1536, radial_dim=512, num_shells=24, num_heads=12, num_sensory_layers=8` — target budget **30B tokens**.
+- **Rust DEE Engine Hardening & Multi-Language Compiler Checks (`0abeb11`, `d954a52`, `a3ebcfe`):**
+  - Enforced `#![forbid(unsafe_code)]` across `tools/dee/src/lib.rs` and `tools/dee/src/main.rs` with zero `unsafe` blocks anywhere in `tools/dee/src/`.
+  - Added cross-batch persistent MinHash LSH state (`PersistentLshState` / `--lsh-state`), benchmark canary & AI-slop decontamination (`PurgeReason::BenchmarkContaminationOrAiSlop`), comment-prefixed code detection (`is_code_document`), and domain-aware code/math curriculum routing (`estimate_code_grade_level`, `estimate_math_grade_level`).
+  - Added lightweight compiler & syntax validation across all 8 DeepCode languages (`python`, `rust`, `typescript`, `javascript`, `go`, `cpp`, `c`, `java`) in both `tools/dee/src/code_validator.rs` and `deploy/kaggle/{deepcode_builder,tool_dataset}/deepcode_builder.py` (including in-memory `ast.parse` for Python).
 
-## 3. Changes Made & Verified Results
-- `f7afa5d` — **Audit Remediations:**
-  - Fixed JAX Shell 13 zero-gradient flow in `src/jax/v5_model.py`.
-  - Harmonized SmolLM2 curriculum stage bounds in `src/rectified_streamer.py`.
-  - Security hardening: sanitized environment variables and eliminated arbitrary in-process `eval()` calls in tool execution.
-  - Resolved Ruff linter bugs (`F821`, `B023`, `PLR0124`, `B006`, `B008`) across `autotune/engine.py` and `src/`.
-  - Added `google.colab.userdata` token lookup in `src/hf_utils.py`.
-- `3153724` — **JAX Modern TPU Prefetch:**
-  - Migrated `_multi_tpu_prefetch_worker` from deprecated `jax.device_put_sharded` to `NamedSharding` + `jax.device_put`.
-- `b56f64f` — **Kaggle TPU Metadata Sync:**
-  - Updated `kaggle/tpu/kernel-metadata.json` and `scripts/launch_kaggle_tpu.py` to point to active slug `ajitsheoran/cerebrospheroid-v5-colab-tpu-jax`.
-- `d703c71` — **TPU OOM Recovery & Sequence Capping:**
-  - Capped sequence length $\ge 4096$ micro-batch to 32k tokens on 16GB TPU and resolved `UnboundLocalError: consumed_micro_batches` in `train_v5_tpu_jax.py`.
-- `c719668` — **Kaggle 2xT4 Parity Flags:**
-  - Aligned Kaggle 2xT4 notebook flags to TPU baseline and verified pretrain eval batch sources.
-- **Verification Commands Executed & Passed:**
-  - `pytest tests/test_autonomous_smollm2_curriculum.py tests/test_act_tool_calling_boundary.py tests/test_stage_transitions_and_chunking.py tests/test_graded_curriculum.py tests/test_jax_scmer.py`
-  - `python3 -m compileall src/ training/ autotune/ scripts/`
+## 3. Recent Commits & Verified Results
+- `a3ebcfe` — **Multi-Language DeepCode Compiler & Syntax Validation:** Added 8-language detection, backtick template/raw string handling, git merge-conflict rejection, Python `ast.parse`, and per-language grammar checks across Rust DEE `CodeValidator` and Python `deepcode_builder.py`.
+- `d954a52` — **Zero-Unsafe Rust DEE Invariant:** Removed `unsafe` block from `pedagogical_scorer.rs`, added `#![forbid(unsafe_code)]` to `lib.rs` and `main.rs`, and expanded `test_09_rust_dee_zero_unsafe_and_no_readme_invariant` across all `.rs` files.
+- `0abeb11` — **DEE Cross-Batch LSH, Curriculum Routing & Decontamination:** Added `PersistentLshState` (`--lsh-state`), code/math grade estimators, benchmark canary filter, and CSV header filtering across all 8 Kaggle dataset builders.
+- `fc87e7e` — **350M `v5_small` Preset:** Rescaled `v5_small` (and `tpu_v5e_1`, `tpu_v6e_1`, `tpu_v6e` hardware profiles) to the 350M-class MXU-aligned configuration (`d=1024, r=384, L=6, K=16`).
+- `3bbced7` — **Token Budget Alignment:** Updated Colab/Kaggle notebooks and `colab/run_one_click_tpu.py` token budgets (`v5_micro`: 10B, `v5_small`: 25B, `v5_compact`: 10B, `v5_base`: 30B).
+- `749a072` — **Training-Inference Compatibility Audit:** Synchronized checkpoint shape inference, quantization flags, causal KV prefill parameters, and shell utilization auditing (`scripts/audit_shell_utilization.py`).
+- **Verification Suite Passed:**
+  - `python3 -m unittest tests/test_dee_and_hf_audit_fixes.py tests/test_security_and_audit_fixes.py tests/test_identity_sanitizer.py`
 
-## 4. Current State & Open Issues
-- **Git State:** `main` @ `c719668` synced with `origin/main`.
-- **Local Uncommitted Files:**
-  - `?? .antigravityignore`: Blocks large binary/tensor/log files. Needs commit & push once user approves.
-  - `M WORK_STATE.md`: Local work tracking documentation.
-- **Kaggle Cloud TPU Run Status:**
-  - Kernel `ajitsheoran/cerebrospheroid-v5-colab-tpu-jax` (TPU v5e-8) is in `KernelWorkerStatus.ERROR`.
-  - Previous error in `download.txt` was `UnboundLocalError: consumed_micro_batches` (fixed in `d703c71`).
-  - Next session must inspect the latest notebook execution logs on Kaggle (or run a fresh push) to verify clean boot and resumption from `bioflo.in` Step 283,000+.
-
-## 5. Next Steps for New Conversation
-1. **Inspect Kaggle TPU Error & Re-launch:**
-   - Check the exact failure line in Kaggle TPU kernel `ajitsheoran/cerebrospheroid-v5-colab-tpu-jax` via the Kaggle web UI or CLI:
-     ```bash
-     python scripts/launch_kaggle_tpu.py status
-     ```
-   - Push a clean version if needed:
-     ```bash
-     python -m kaggle kernels push -p kaggle/tpu
-     ```
-2. **Commit `.antigravityignore`:**
-   - Commit and push `.antigravityignore` to `origin main` to keep context lightweight for future agents.
-3. **Monitor `bioflo.in` Remote Sync:**
-   - Verify that the TPU runner resumes from Step 283,000+ with 100-step warmup, auto-tuner convergence, and bare BF16 snapshot uploads.
+## 4. Current State & Next Steps
+- **Git State:** `main` synced with `origin/main` (`AjitKumar-git/cerebro_spheroid_v5.git`).
+- **All-Zero Early Gate Note:** At early pretraining steps (e.g., step 750), `core.halting_gate.weight`, `core.laminar_in_gate`, `core.laminar_out_gate`, and `motor.spectral_residual_gate` are expected zero-initialized identity/residual gates (`scripts/audit_shell_utilization.py` classifies them under `expected_zero_init_gates` rather than dead weights).
+- **Next Steps:**
+  1. Re-compile and upload the updated `dee` binary to Kaggle dataset `ajitsheoran/deepweb-builder-tool` when refreshing Kaggle CPU builder workers.
+  2. Continue `v5_micro` (10B budget) / `v5_small` (350M, 25B budget) pretraining and monitor shell utilization via `scripts/audit_shell_utilization.py`.

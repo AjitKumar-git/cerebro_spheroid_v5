@@ -4,15 +4,21 @@
 CerebroSpheroid V5 is a large language model training project implementing an advanced concentric shell architecture with full backpropagation across all shells (no frozen layers). Built on JAX with elastic window mechanisms and GRPO reinforcement learning.
 
 ## Current Date
-Monday, November 30, 2026
+Thursday, December 10, 2026
 
 ## Repository Structure
 
 ### Core Directories
-- `src/` - Main source code (JAX implementations, tools)
-- `training/` - Training scripts and configurations
+- `src/` - Main source code (JAX & PyTorch implementations, checkpointing, quantization, tools)
+- `training/` - Training scripts and configurations (`train_v5_tpu_jax.py`, `train_v5_sft.py`, `continuous_trainer.py`)
 - `configs/` - Model architecture and training parameters
-- `scripts/` - Execution scripts for various tasks
+- `scripts/` - Execution, audit, dataset compaction, and repair scripts (`audit_shell_utilization.py`, `compact_hf_datasets.py`, `repair_hf_datasets.py`)
+
+### Model Presets & Token Budgets (`src/v5_config.py`)
+- `v5_micro` (~30M params): `surface_dim=512, radial_dim=192, num_shells=8, num_heads=8, num_sensory_layers=2` — 10B tokens
+- `v5_compact` (~250M params): `surface_dim=896, radial_dim=320, num_shells=16, num_heads=8, num_sensory_layers=4` — 10B tokens
+- `v5_small` (~350M MXU-aligned params): `surface_dim=1024, radial_dim=384, num_shells=16, num_heads=8, num_sensory_layers=6, num_shortcut_tracts=48, top_k_tracts=16` — 25B tokens
+- `v5_base` (~1.0B params): `surface_dim=1536, radial_dim=512, num_shells=24, num_heads=12, num_sensory_layers=8` — 30B tokens
 
 ### Data Management
 - `data/tokenizer/` - Tokenizer configurations
@@ -24,8 +30,6 @@ Monday, November 30, 2026
 - `data/consolidated/04_domain_knowledge/` - Domain knowledge corpora
 - `data/consolidated/05_anti_sycophancy/` - Anti-sycophancy tuning data
 - `data/consolidated/06_lexical_dictionary/` - Lexical dictionary resources
-- `data/staged_fineweb_10mb/` - Staged FineWeb dataset (small)
-- `data/staged_fineweb_100mb/` - Staged FineWeb dataset (large)
 
 ### Training & Checkpoints
 - `checkpoints/tool_aligned/` - Tool-aligned checkpoints
@@ -38,56 +42,36 @@ Monday, November 30, 2026
 ### Experiments
 - `experiments/` - Experiment tracking and results:
   - `minimal_tool_mvp/` - Minimal tool MVP experiments
-  - `pilot_checkpoints/` - Pilot experiment checkpoints
-  - `smoke_test_checkpoints/` - Smoke test checkpoints
-  - `replication_checkpoints/` - Replication checkpoints
-  - `long_horizon_checkpoints/` - Long horizon checkpoints
-  - `probe_25m_checkpoints/` - 25M probe checkpoints
-
-### Evaluation
-- `eval/results/native_pretrained_900k/` - Native pretrained benchmarks
-- `eval/results/native_sft_best/` - Native SFT best results
-- `eval/results/master_diverse_sft/` - Master diverse SFT results
-- `eval/results/master_diverse_sft_2500/` - Extended SFT results
+  - `spectral_translator/` - Cross-modal DCT/FSQ spectral translator
 
 ### Infrastructure
 - `deploy/bioflo/sync.php` - BioFlo sync infrastructure
-- `deploy/kaggle/` - Kaggle-based dataset builders:
-  - `deepweb_builder/` - DeepWeb dataset builder
-  - `deepmath_builder/` - DeepMath dataset builder
-  - `deepcode_builder/` - DeepCode dataset builder
-  - `deepsynth_builder/` - DeepSynth dataset builder
-  - `kernel/` - Kernel datasets
-- `colab/` - Colab notebooks for training/recovery
+- `deploy/kaggle/` - Kaggle-based dataset builders (`deepweb_builder`, `deepmath_builder`, `deepcode_builder`, `deepsynth_builder`, `deepsft_builder`, `tool_dataset`)
+- `colab/` - Colab notebooks and `run_one_click_tpu.py` for training/recovery
 
 ### Documentation & Configuration
-- `context/` - Research documentation:
-  - `AGENTS.md` - Agent operational directives
-  - `v5.md` - V5 architecture specification
+- `context/` - Research & handoff documentation:
+  - `v5.md` - V5 architecture & preset specification
   - `Self-Finetuning_Model_Trainer_Design.md` - SFT trainer design
   - `GRPO.md` - GRPO implementation details
-  - `pretraining_data_engineering_and_smollm2_curriculum_pipeline.md` - Pretraining pipeline
+  - `pretraining_data_engineering_and_smollm2_curriculum_pipeline.md` - DEE & pretraining pipeline
   - `full_project_audit.md` - Comprehensive project audit
   - `CerebroSpheroid_V5_TPU_and_GPU_Training_Optimization.md` - Training optimization guide
-- `benchmarks/` - Benchmark definitions
-- `metrics/` - Performance metrics tracking
 
 ### Utilities
-- `autotune/` - Autotuning infrastructure:
-  - `engine.py` - Main autotuning engine
-  - `benchmark.py` - Benchmarking utilities
-  - `architecture.py`, `hardware.py`, `objectives.py` - Autotuning components
-  - `adapters/` - Adapter implementations (base, generic, v5)
-- `cerebro_autotune/` - Cerebro-specific autotuning wrapper
-- `tools/dee/` - Deep tool implementations:
-  - Rust source files (pseudoscience_filter, toxicity_auditor, geopolitical_balancer, etc.)
-  - Python wrappers and examples
+- `autotune/` - Autotuning infrastructure (`engine.py`, `architecture.py`, `memory.py`, `adapters/v5.py`)
+- `tools/dee/` - Rust Discrete Evidence Engine (`#![forbid(unsafe_code)]`):
+  - Persistent cross-batch MinHash LSH deduplication (`minhash_lsh.rs`, `--lsh-state`)
+  - 8-language lightweight compiler & syntax validation (`code_validator.rs` across Python, Rust, TypeScript, JavaScript, Go, C++, C, Java)
+  - Benchmark canary & AI-slop decontamination (`quality_filter.rs`)
+  - Domain-aware code/math curriculum routing (`pedagogical_scorer.rs`)
 
 ## Key Architectural Features
 
 ### Concentric Shell Architecture
-- All shells remain fully active and trainable (no frozen layers)
+- All shells remain 100% active and trainable (no frozen layers)
 - Initial gains, SwiGLU weights, intra-norms, radial gains, and inter-shell shortcuts all participate in backpropagation
+- Expected zero-initialized residual gates (`core.halting_gate.weight`, `core.laminar_in_gate`, `core.laminar_out_gate`, `motor.spectral_residual_gate`) preserve clean identity flow at step 0
 - Zero masking of tokens during pretraining - 100% loss-bearing tokens
 
 ### Pretraining Curriculum (SmolLM2 Parity)
@@ -108,16 +92,15 @@ Four-stage developmental mixture:
 3. **B16 WEIGHTS ONLY**: Remote uploads must be bare bfloat16 weights without optimizer momentum
 4. **DYNAMIC HF TOKEN**: Fetch from `https://bioflo.in/api/cerebro/sync.php?action=get_config&model=v5_small&device=backup_hf_token`
 5. **NO LOCKED SHELLS**: All shells must remain unlocked and trainable
+6. **ZERO UNSAFE RUST**: All files in `tools/dee/src/` enforce `#![forbid(unsafe_code)]`
 
 ## Verification Protocol
-Run test suite after any training logic changes:
+Run test suite after any training logic or data pipeline changes:
 ```bash
-pytest tests/test_autonomous_smollm2_curriculum.py \
-       tests/test_act_tool_calling_boundary.py \
-       tests/test_stage_transitions_and_chunking.py \
-       tests/test_graded_curriculum.py \
-       tests/test_jax_scmer.py
+python3 -m unittest tests/test_dee_and_hf_audit_fixes.py \
+                    tests/test_security_and_audit_fixes.py \
+                    tests/test_identity_sanitizer.py
 ```
 
 ## Recent Context Updates
-- Date updated: Monday, November 30, 2026
+- Date updated: Thursday, December 10, 2026
