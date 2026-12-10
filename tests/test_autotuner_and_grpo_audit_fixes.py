@@ -1273,8 +1273,56 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("opt_state = shard_opt_state(opt_state, spmd_mesh, replicated_params=False)", trainer_src)
         self.assertIn("safe_final_loss = 0.0", trainer_src)
 
+    def test_tpu_v5e_spmd_routing_local_sgd_batch_scaling_and_xla_cache(self):
+        """Regression test for 8x TPU v5e-8 v5_small compile stall and local_sgd grad_accum bug:
+        1) should_auto_use_spmd routes v5_small (324M) on 8x TPU v5e (15.7-16GB) to FSDP SPMD
+           instead of legacy pmap local_sgd, while keeping tiny v5_micro (40.7M) unchanged.
+        2) train_v5_tpu_jax.py configures persistent XLA disk cache before JIT compilation.
+        3) Batch scaling divides eff_target across eff_num_devices even under local_sgd, and
+           local_sgd warmup dummy_feedback matches pretraining (no double pmap compile).
+        """
+        from src.jax.sharding import should_auto_use_spmd
+
+        # v5_small (324.1M) on 8x TPU v5e -> 8-way FSDP SPMD (mp=1)
+        use_small_tpu, mp_small_tpu = should_auto_use_spmd(
+            324_103_844, num_devices=8, device_hbm_gb=15.7, backend="TPU"
+        )
+        self.assertTrue(use_small_tpu)
+        self.assertEqual(mp_small_tpu, 1)
+
+        # v5_micro (40.7M) on 8x TPU v5e -> preserves existing False behavior
+        use_micro_tpu, mp_micro_tpu = should_auto_use_spmd(
+            40_700_000, num_devices=8, device_hbm_gb=16.0, backend="TPU"
+        )
+        self.assertFalse(use_micro_tpu)
+        self.assertEqual(mp_micro_tpu, 1)
+
+        # 1.5B on 8x TPU v5e -> FSDP + MP (>=2)
+        use_large_tpu, mp_large_tpu = should_auto_use_spmd(
+            1_500_000_000, num_devices=8, device_hbm_gb=16.0, backend="TPU"
+        )
+        self.assertTrue(use_large_tpu)
+        self.assertGreaterEqual(mp_large_tpu, 2)
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            trainer_src = f.read()
+
+        # Persistent XLA compilation cache configured
+        self.assertIn('jax.config.update("jax_compilation_cache_dir",', trainer_src)
+        self.assertIn('jax.config.update("jax_persistent_cache_min_compile_time_secs", 2.0)', trainer_src)
+        # AutoTuner split_by honored and spmd_dp accounts for eff_num_devices under local_sgd
+        self.assertIn('tuned_split_by in ("shells", "dp")', trainer_src)
+        self.assertIn("spmd_dp = spmd_fsdp_size if use_multi_tpu_spmd else eff_num_devices", trainer_src)
+        # Local-SGD warmup dummy_feedback matches pretraining (no spurious has_fb=True compile)
+        pmap_warm_idx = trainer_src.index("elif use_multi_tpu_local_sgd:\n        dummy_prompts")
+        pmap_warm_slice = trainer_src[pmap_warm_idx : pmap_warm_idx + 600]
+        self.assertIn("if (elastic_batcher is not None)", pmap_warm_slice)
+        self.assertNotIn("if (elastic_batcher is not None or is_pretrain_source)", pmap_warm_slice)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 

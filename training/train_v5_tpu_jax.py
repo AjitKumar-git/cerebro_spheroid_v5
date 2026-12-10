@@ -831,6 +831,28 @@ def main(args=None):
 
     target_dtype, dtype_str = resolve_jax_compute_dtype(args.dtype)
 
+    # Enable persistent XLA compilation cache so TPU/GPU restarts load compiled binaries in seconds
+    xla_cache_dir = os.environ.get("JAX_COMPILATION_CACHE_DIR") or os.path.join(
+        os.path.abspath(args.checkpoint_dir), ".xla_cache"
+    )
+    xla_cache_active = None
+    try:
+        os.makedirs(xla_cache_dir, exist_ok=True)
+        jax.config.update("jax_compilation_cache_dir", xla_cache_dir)
+        jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+        jax.config.update("jax_persistent_cache_min_compile_time_secs", 2.0)
+        xla_cache_active = xla_cache_dir
+    except Exception:
+        try:
+            fallback_cache = "/tmp/cerebro_xla_cache"
+            os.makedirs(fallback_cache, exist_ok=True)
+            jax.config.update("jax_compilation_cache_dir", fallback_cache)
+            jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+            jax.config.update("jax_persistent_cache_min_compile_time_secs", 2.0)
+            xla_cache_active = fallback_cache
+        except Exception:
+            xla_cache_active = None
+
     print("=" * 80)
     print("⚡ CEREBROSPHEROID V5: PURE JAX HIGH-THROUGHPUT ENGINE")
     print("=" * 80)
@@ -840,6 +862,8 @@ def main(args=None):
     print(f"Precision       : {dtype_str}")
     print(f"Preset Target   : {args.preset}")
     print(f"Destination Dir : {args.checkpoint_dir}")
+    if xla_cache_active:
+        print(f"XLA Disk Cache  : {xla_cache_active}")
     print("=" * 80)
 
     # 2. Model Configuration & Parameters
@@ -1435,7 +1459,10 @@ def main(args=None):
     use_multi_tpu_spmd = (
         (num_devices > 1)
         and (args.optimizer in ("spheroid", "scmer"))
-        and (multi_mode in ("fsdp", "spmd") or (multi_mode == "auto" and auto_spmd))
+        and (
+            multi_mode in ("fsdp", "spmd")
+            or (multi_mode == "auto" and (auto_spmd or tuned_split_by in ("shells", "dp")))
+        )
     )
     use_multi_tpu_local_sgd = (
         (num_devices > 1)
@@ -1483,7 +1510,7 @@ def main(args=None):
         elif use_multi_tpu_spmd:
             spmd_mesh = rendezvous_info.get("mesh") or create_v5_mesh(devices=devices, mp_size=req_mp, config=config)
             spmd_fsdp_size, spmd_mp_size = get_mesh_axis_sizes(spmd_mesh)
-    spmd_dp = spmd_fsdp_size if use_multi_tpu_spmd else 1
+    spmd_dp = spmd_fsdp_size if use_multi_tpu_spmd else eff_num_devices
     use_replicated_dp_spmd = (
         use_multi_tpu_spmd
         and spmd_mp_size == 1
@@ -1521,8 +1548,10 @@ def main(args=None):
                 args.batch_size = max(1, eff_target // max(1, spmd_dp))
             args.grad_accum = max(1, eff_target // max(1, args.batch_size * spmd_dp))
         eff_bs = args.batch_size * spmd_dp * args.grad_accum
-        if spmd_dp > 1:
+        if use_multi_tpu_spmd and spmd_dp > 1:
             print(f"⚡ [Batch Scaling] Target Effective Batch Size: {eff_bs} (Micro Batch: {args.batch_size}/FSDP-shard × FSDP: {spmd_dp} × Grad Accum: {args.grad_accum})")
+        elif spmd_dp > 1:
+            print(f"⚡ [Batch Scaling] Target Effective Batch Size: {eff_bs} (Micro Batch: {args.batch_size}/replica × Replicas: {spmd_dp} × Grad Accum: {args.grad_accum})")
         else:
             print(f"⚡ [Batch Scaling] Target Effective Batch Size: {eff_bs} (Micro Batch: {args.batch_size} × Grad Accum: {args.grad_accum})")
 
@@ -2213,7 +2242,7 @@ def main(args=None):
         dummy_targets = np.zeros((eff_num_devices, eff_local_steps, args.batch_size, dummy_target_len), dtype=np.int32)
         dummy_feedback = (
             np.full((eff_num_devices, eff_local_steps, args.batch_size, dummy_target_len), dummy_fb_fill, dtype=np.int32)
-            if (elastic_batcher is not None or is_pretrain_source)
+            if (elastic_batcher is not None)
             else None
         )
         dummy_weights = (

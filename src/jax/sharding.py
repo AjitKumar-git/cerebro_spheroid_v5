@@ -567,8 +567,10 @@ def should_auto_use_spmd(
         if est_replicated_gb > 1.80 * float(device_hbm_gb) and num_devices >= 8:
             mp = 4
         return True, mp
-    if est_replicated_gb > 0.45 * float(device_hbm_gb):
-        # Very large model: shard across FSDP, and add MP when single-layer activations/vocab are huge
+    if est_replicated_gb > 0.20 * float(device_hbm_gb):
+        # Medium & large models (e.g. v5_small 324M+ on 16GB TPU v5e): shard across FSDP SPMD
+        # (single-controller jax.jit with buffer donation & zero replica drift, avoiding pmap scan
+        # + 250-op pmean compile stalls); add MP when single-layer activations/vocab are huge.
         mp = 2 if (est_replicated_gb > 0.90 * float(device_hbm_gb) and num_devices >= 4) else 1
         if est_replicated_gb > 1.80 * float(device_hbm_gb) and num_devices >= 8:
             mp = 4
