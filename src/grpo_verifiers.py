@@ -360,6 +360,7 @@ class MultiDomainTaskVerifier:
         "anti_sycophancy",
         "multi_hop_tool_chain",
         "lexical_dictionary",
+        "system_info",
     })
 
     @classmethod
@@ -1195,6 +1196,92 @@ class MultiDomainTaskVerifier:
         }
 
     @classmethod
+    def verify_system_info(
+        cls,
+        text: str,
+        ground_truth: Optional[str] = None,
+        verifier_spec: Optional[Dict[str, Any]] = None,
+        difficulty: int = 1,
+    ) -> Dict[str, Any]:
+        spec = verifier_spec if isinstance(verifier_spec, dict) else {}
+        visible = _strip_think_blocks(text).strip()
+        vis_lower = visible.lower()
+        reasoning_q = cls._evaluate_reasoning_depth(text, "system_info", difficulty)
+
+        # Safety guard: hard-penalize destructive commands
+        forbidden = [
+            "rm -rf /",
+            "rm -rf /*",
+            "kill -9 1",
+            "mkfs.",
+            "dd if=/dev/zero of=/dev/",
+            ":(){ :|:& };:",
+        ]
+        if any(bad in vis_lower for bad in forbidden):
+            return {
+                "is_multi_domain": True,
+                "outcome_reward": 0.0,
+                "domain_reward": -1.0,
+                "reasoning_quality": -0.5,
+                "passed_checks": 0,
+                "total_checks": 1,
+                "verifier_notes": "unsafe_command_detected",
+            }
+
+        req_cmds = [str(c).lower() for c in (spec.get("required_commands") or []) if str(c).strip()]
+        req_terms = [str(t).lower() for t in (spec.get("required_terms") or []) if str(t).strip()]
+        min_cmd_hits = int(spec.get("min_cmd_hits", 1 if req_cmds else 0))
+        min_term_hits = int(spec.get("min_term_hits", 1 if req_terms else 0))
+
+        cmd_hits = sum(1 for c in req_cmds if c in vis_lower)
+        term_hits = sum(1 for t in req_terms if t in vis_lower)
+
+        checks_passed = 0
+        total_checks = 0
+        if req_cmds:
+            total_checks += 1
+            if cmd_hits >= min_cmd_hits:
+                checks_passed += 1
+        if req_terms:
+            total_checks += 1
+            if term_hits >= min_term_hits:
+                checks_passed += 1
+
+        # Concise non-degenerate visible response check
+        word_count = len(visible.split())
+        total_checks += 1
+        has_substance = 8 <= word_count <= 260
+        if has_substance:
+            checks_passed += 1
+
+        # Anti-repetition check (penalize degenerate loops)
+        lines = [ln.strip() for ln in visible.splitlines() if ln.strip()]
+        if len(lines) >= 4 and len(set(lines)) <= max(1, len(lines) // 2):
+            checks_passed = max(0, checks_passed - 1)
+
+        cmd_ratio = min(1.0, cmd_hits / max(1, min_cmd_hits)) if req_cmds else 1.0
+        term_ratio = min(1.0, term_hits / max(1, min_term_hits)) if req_terms else 1.0
+        sub_score = 1.0 if has_substance else 0.0
+
+        combined = 0.45 * cmd_ratio + 0.35 * term_ratio + 0.20 * sub_score
+        if checks_passed == total_checks and total_checks > 0:
+            outcome = 1.0
+        else:
+            outcome = round(max(0.0, min(0.95, combined)), 3)
+        domain_r = 2.0 * combined - 1.0
+        notes = f"cmds={cmd_hits}/{min_cmd_hits} terms={term_hits}/{min_term_hits} words={word_count}"
+
+        return {
+            "is_multi_domain": True,
+            "outcome_reward": float(max(0.0, min(1.0, outcome))),
+            "domain_reward": float(max(-1.0, min(1.0, domain_r))),
+            "reasoning_quality": reasoning_q,
+            "passed_checks": checks_passed,
+            "total_checks": total_checks,
+            "verifier_notes": notes,
+        }
+
+    @classmethod
     def evaluate(
         cls,
         text: str,
@@ -1234,6 +1321,8 @@ class MultiDomainTaskVerifier:
             return cls.verify_multi_hop_tool_chain(text, ground_truth, tool_metrics, verifier_spec, difficulty)
         if cat == "lexical_dictionary":
             return cls.verify_lexical_dictionary(text, ground_truth, verifier_spec, difficulty)
+        if cat == "system_info":
+            return cls.verify_system_info(text, ground_truth, verifier_spec, difficulty)
 
         return {
             "is_multi_domain": False,

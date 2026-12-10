@@ -1,0 +1,632 @@
+{
+  "metadata": {
+    "checkpoint": "v5_micro_bioflo_latest.pt",
+    "step": 33536,
+    "loss": 3.6081454753875732,
+    "protocol": "raw",
+    "timestamp": "2026-12-07T10:09:43Z",
+    "device": "GPU x1 (NVIDIA GeForce RTX 3050 Laptop GPU)"
+  },
+  "summary": {
+    "arc_challenge": {
+      "acc": 22.0,
+      "acc_norm": 26.0,
+      "stderr": 6.203224967708329,
+      "n": 50,
+      "time_sec": 81.52150988578796
+    },
+    "arc_easy": {
+      "acc": 24.0,
+      "acc_norm": 30.0,
+      "stderr": 6.4807406984078595,
+      "n": 50,
+      "time_sec": 19.6756010055542
+    }
+  },
+  "details": {
+    "arc_challenge": [
+      {
+        "q": "An astronomer observes that a planet rotates faster after a ",
+        "target": "C",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "A group of engineers wanted to know how different building d",
+        "target": "B",
+        "pred": "B",
+        "correct": true
+      },
+      {
+        "q": "The end result in the process of photosynthesis is the produ",
+        "target": "C",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "A physicist wants to determine the speed a car must reach to",
+        "target": "D",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "An astronaut drops a 1.0 kg object and a 5.0 kg object on th",
+        "target": "D",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "Devil facial tumor disease (DFTD) is a disease that is decim",
+        "target": "B",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "A type of small mammal from the mountain regions of the west",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "Petrified palm trees are found in sedimentary rock near glac",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "Farmers in Wyoming were concerned because some of their chic",
+        "target": "B",
+        "pred": "B",
+        "correct": true
+      },
+      {
+        "q": "Copper is an element that is used in electrical wires. What ",
+        "target": "A",
+        "pred": "A",
+        "correct": true
+      },
+      {
+        "q": "According to cell classification, prokaryotic cells are sepa",
+        "target": "B",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "Which statement best describes the effect of the Sun on the ",
+        "target": "A",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "The morning temperature in a city is 41\u00b0F. If a sunny, mild ",
+        "target": "C",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "A class plans an investigation to see which brand of light b",
+        "target": "C",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "Which of these gases is the most abundant greenhouse gas in ",
+        "target": "C",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "At which temperature does water freeze?",
+        "target": "A",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "Fossil bones and teeth of dinosaurs have been researched for",
+        "target": "C",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "Molly was making iced tea by putting tea bags in boiling wat",
+        "target": "B",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "Logging companies cut trees in a forest and send the trees t",
+        "target": "A",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "It was once thought that living organisms could come from no",
+        "target": "C",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "Cells take in food for energy. The part of the cell that aid",
+        "target": "B",
+        "pred": "B",
+        "correct": true
+      },
+      {
+        "q": "When an electric current is passed through water (H_{2}O) us",
+        "target": "B",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "Which is a fact about penguins?",
+        "target": "A",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "A glass of water at 110\u00b0F is placed in a room next to a glas",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "Snow, rain, hail, and fog are all forms of",
+        "target": "B",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "Scott filled a tray with juice and put it in a freezer. The ",
+        "target": "D",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "On August 21, a flash flood warning was issued for the Las V",
+        "target": "B",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "Students heated three objects to different temperatures duri",
+        "target": "B",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "Tiny organisms called plankton live in oceans. Some plankton",
+        "target": "C",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "Which statement best explains why a tree branch floats on wa",
+        "target": "B",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "Students are observing two fossils in a lab. They are told b",
+        "target": "D",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "Earth's distance from the Sun enables water to be readily av",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "Which statement correctly describes a property of a type of ",
+        "target": "A",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "Which statement describes a positive effect of a scientific ",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "Which natural event occurs with the most frequency?",
+        "target": "A",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "A scientist maps a long region in which earthquakes originat",
+        "target": "A",
+        "pred": "A",
+        "correct": true
+      },
+      {
+        "q": "Which best describes how the sun might compare to a differen",
+        "target": "B",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "Which statement is true about the solar system?",
+        "target": "B",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "What is the main function of photosynthetic cells within a p",
+        "target": "C",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "Which of the following is the primary difference between hyd",
+        "target": "B",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "In the spring and early summer, bears often scratch their ba",
+        "target": "C",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "Which event occurs once per day?",
+        "target": "A",
+        "pred": "A",
+        "correct": true
+      },
+      {
+        "q": "What is the mass of a carbon atom that has 6 protons, 7 neut",
+        "target": "C",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "The speed of a sound wave varies as it travels through diffe",
+        "target": "D",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "Which statement best describes the energy changes that occur",
+        "target": "B",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "The best way to separate salt from water is with the use of",
+        "target": "B",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "Which is the best piece of equipment to determine the topogr",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "Which tool would be best to use to determine how long it tak",
+        "target": "C",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "To determine how closely related organisms are, scientists c",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "Which is an example of a learned behavior?",
+        "target": "A",
+        "pred": "C",
+        "correct": false
+      }
+    ],
+    "arc_easy": [
+      {
+        "q": "Which statement best explains why photosynthesis is the foun",
+        "target": "A",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "Which piece of safety equipment is used to keep mold spores ",
+        "target": "B",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "Meiosis is a type of cell division in which germ cells divid",
+        "target": "D",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "Which characteristic describes the texture of a kitten's fur",
+        "target": "D",
+        "pred": "D",
+        "correct": true
+      },
+      {
+        "q": "Which best describes the structure of an atom?",
+        "target": "B",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "To express the distance between the Milky Way galaxy and oth",
+        "target": "C",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "A student has just completed a laboratory activity. What is ",
+        "target": "A",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "Students are investigating the effects of different fertiliz",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "Plants use sunlight to make",
+        "target": "C",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "Which of these correctly identifies the way materials are tr",
+        "target": "A",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "When trees develop leaves in the spring, 10 changes occur on",
+        "target": "B",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "The circulatory system and the endocrine system work togethe",
+        "target": "B",
+        "pred": "B",
+        "correct": true
+      },
+      {
+        "q": "A student throws a ball into the air. While the ball travels",
+        "target": "B",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "Which of these will most likely harm a habitat?",
+        "target": "B",
+        "pred": "B",
+        "correct": true
+      },
+      {
+        "q": "All living and nonliving material is composed of",
+        "target": "B",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "Which process best explains how the Grand Canyon became so w",
+        "target": "B",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "As global temperatures increase, certain organisms will be m",
+        "target": "B",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "A dish of sugar water was left on a window sill. One week la",
+        "target": "D",
+        "pred": "D",
+        "correct": true
+      },
+      {
+        "q": "Using a softball bat to hit a softball is an example of usin",
+        "target": "B",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "When an igneous intrusion comes into contact with surroundin",
+        "target": "D",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "A research scientist writes a paper on the initial regrowth ",
+        "target": "D",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "Where do plants get most of the energy they need to live and",
+        "target": "D",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "Which is a statement about climate?",
+        "target": "D",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "While on a movie set, a stuntman jumps off the roof of a bui",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "Jessica wants to see cells in an oak tree leaf. Which tool i",
+        "target": "B",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "Biologists conduct investigations to learn about living orga",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "Which factor is most likely to cause the number of rabbits l",
+        "target": "B",
+        "pred": "B",
+        "correct": true
+      },
+      {
+        "q": "Seeds that remain inactive until the right conditions of lig",
+        "target": "B",
+        "pred": "B",
+        "correct": true
+      },
+      {
+        "q": "What allows a light bulb to give off light?",
+        "target": "A",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "What causes sound?",
+        "target": "B",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "Photosynthesis occurs in which of these organisms?",
+        "target": "A",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "In order for cells to grow at a normal rate, they must",
+        "target": "C",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "Marshall learned that plants need a substance from the air t",
+        "target": "A",
+        "pred": "A",
+        "correct": true
+      },
+      {
+        "q": "Antarctica is a continent at Earth's south pole. Fossils of ",
+        "target": "A",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "Which two theories of Moon formation propose that much or al",
+        "target": "C",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "When white, fluffy clouds appear in Massachusetts, the weath",
+        "target": "A",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "Plants and animals are composed of organic compounds. Which ",
+        "target": "D",
+        "pred": "A",
+        "correct": false
+      },
+      {
+        "q": "New research uncovers information that proves that the data ",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "Which is the greatest benefit of sexual reproduction?",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "The speed at which sound waves travel depends on the",
+        "target": "B",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "Which scientist is credited with discovering the first four ",
+        "target": "A",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "During science class, a teacher explains that the samples th",
+        "target": "B",
+        "pred": "B",
+        "correct": true
+      },
+      {
+        "q": "When the Northern Hemisphere is tilted away from the Sun cau",
+        "target": "A",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "A scientist found fossils of ocean shells on a mountain top.",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "A student sees many plants around a pond. The student can de",
+        "target": "A",
+        "pred": "D",
+        "correct": false
+      },
+      {
+        "q": "Darryl learns that freezing temperatures may help cause weat",
+        "target": "D",
+        "pred": "C",
+        "correct": false
+      },
+      {
+        "q": "A bond is formed when an electron is transferred from a sodi",
+        "target": "D",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "A group of fish was released into a local lake. This species",
+        "target": "C",
+        "pred": "C",
+        "correct": true
+      },
+      {
+        "q": "On a career day at school, an X-ray technician discusses her",
+        "target": "D",
+        "pred": "B",
+        "correct": false
+      },
+      {
+        "q": "In the United States, windmills have been used for farming f",
+        "target": "D",
+        "pred": "C",
+        "correct": false
+      }
+    ]
+  }
+}

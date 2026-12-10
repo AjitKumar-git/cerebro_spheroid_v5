@@ -110,7 +110,7 @@ class JAXCerebroEngine:
     def _is_sft_checkpoint(self) -> bool:
         """Detects whether the loaded model is an SFT / instruction-tuned checkpoint."""
         meta = self.meta or {}
-        for k in ("stage", "model", "sync_model", "checkpoint", "preset"):
+        for k in ("stage", "model", "sync_model", "checkpoint", "preset", "ckpt_path"):
             val = str(meta.get(k, "")).lower()
             if any(tok in val for tok in ("sft", "instruct", "chat", "grpo", "aligned")):
                 return True
@@ -166,7 +166,7 @@ class JAXCerebroEngine:
                 mesh = create_v5_mesh(devices[:eff_mp], mp_size=eff_mp)
                 params = shard_params(params, mesh)
                 buffers = shard_buffers(buffers, mesh)
-        return cls(params=params, buffers=buffers, config=cfg, meta=meta, mesh=mesh)
+        return cls(params=params, buffers=buffers, config=cfg, meta={**(meta or {}), "ckpt_path": ckpt_path}, mesh=mesh)
 
     def count_parameters(self) -> Dict[str, Any]:
         return count_jax_parameters(self.params)
@@ -227,6 +227,56 @@ class JAXCerebroEngine:
         out_arr = np.asarray(jax.device_get(gen_ids), dtype=np.int32)
         return out_arr[None, :] if out_arr.ndim == 1 else out_arr
 
+    def generate_rollout_ids(
+        self,
+        prompt_ids: Union[List[int], np.ndarray, jnp.ndarray],
+        max_new_tokens: int = 128,
+        temperature: float = 0.0,
+        repetition_penalty: float = 1.15,
+        pad_id: int = 0,
+        pad_prompt_len: int = 128,
+    ) -> np.ndarray:
+        """Exact training_rollout-aligned autoregressive generation for SFT/GRPO checkpoints."""
+        arr = np.asarray(prompt_ids, dtype=np.int32)
+        if arr.ndim == 1:
+            arr = arr[None, :]
+        if pad_prompt_len > 0 and arr.shape[1] < pad_prompt_len:
+            padded = np.full((arr.shape[0], pad_prompt_len), pad_id, dtype=np.int32)
+            padded[:, : arr.shape[1]] = arr
+            arr = padded
+        self._rng, sub_key = jax.random.split(self._rng)
+        if float(temperature) <= 1e-5:
+            logits_out = training_rollout(
+                params=self.params,
+                prompts=jnp.asarray(arr, dtype=jnp.int32),
+                target_len=int(max_new_tokens),
+                buffers=self.buffers,
+                config=self.config,
+                pad_id=pad_id,
+                pure_teacher_forcing=False,
+                deliberation_mode="teacher_forcing",
+                repetition_penalty=float(repetition_penalty),
+                return_tokens=False,
+            )
+            sampled = jnp.argmax(logits_out, axis=-1)
+        else:
+            _, sampled = training_rollout(
+                params=self.params,
+                prompts=jnp.asarray(arr, dtype=jnp.int32),
+                target_len=int(max_new_tokens),
+                buffers=self.buffers,
+                config=self.config,
+                pad_id=pad_id,
+                pure_teacher_forcing=False,
+                deliberation_mode="teacher_forcing",
+                repetition_penalty=float(repetition_penalty),
+                temperature=float(temperature),
+                key=sub_key,
+                return_tokens=True,
+            )
+        out_arr = np.asarray(jax.device_get(sampled), dtype=np.int32)
+        return out_arr[None, :] if out_arr.ndim == 1 else out_arr
+
     def generate_text(
         self,
         prompt: str,
@@ -239,6 +289,8 @@ class JAXCerebroEngine:
         return_parsed: bool = False,
         thinking_cycles: Optional[int] = None,
         raw_prompt: bool = False,
+        use_rollout: Optional[bool] = None,
+        pad_prompt_len: int = 128,
         **kwargs,
     ) -> Union[str, Dict[str, Any]]:
         """Generates text from a string prompt using pure JAX inference."""
@@ -259,14 +311,30 @@ class JAXCerebroEngine:
         elif (not is_sft) and (not raw_prompt) and bos_id is not None and prompt_ids[0] != int(bos_id):
             prompt_ids = [int(bos_id)] + prompt_ids
 
-        out_ids = self.generate_ids(
-            prompt_ids,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            repetition_penalty=repetition_penalty,
-            pad_id=pad_id,
-            thinking_cycles=thinking_cycles,
-        )[0].tolist()
+        # Auto-align v5_micro SFT/GRPO checkpoints trained via training_rollout(prompt_len=128)
+        eff_rollout = (
+            bool(use_rollout)
+            if use_rollout is not None
+            else (is_sft and int(getattr(self.config, "surface_dim", 0)) == 384)
+        )
+        if eff_rollout:
+            out_ids = self.generate_rollout_ids(
+                prompt_ids,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                repetition_penalty=repetition_penalty,
+                pad_id=pad_id,
+                pad_prompt_len=pad_prompt_len,
+            )[0].tolist()
+        else:
+            out_ids = self.generate_ids(
+                prompt_ids,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                repetition_penalty=repetition_penalty,
+                pad_id=pad_id,
+                thinking_cycles=thinking_cycles,
+            )[0].tolist()
 
         # Stop at EOS token
         if eos_id in out_ids:

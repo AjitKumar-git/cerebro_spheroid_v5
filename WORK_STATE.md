@@ -1,15 +1,15 @@
 # Agent Work State & Activity Tracker
 
-> **Status**: 🟡 `IN_PROGRESS` | **Last Updated**: `2026-12-08T22:44:43.107148+05:30` | **Session**: `932a6bba-24a1-454f-8905-8c6e6842e678`
+> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-10T05:19:41.387097+05:30` | **Session**: `fa05c9cb-8690-4596-940f-5c497af62e0e`
 
 ## Current / Active Objective
-**Goal**: pull the updated code
+**Goal**: yes
 
-- **Phase**: `executing`
-- **Current Task**: Executed run_command: View git diff of modified files
+- **Phase**: `completed`
+- **Current Task**: Idle / Awaiting next request
 
 ## Summary of Completed Work
-Pulled the latest updates on `main` from `origin/main` (`fe58c8f..9b20e6e`, fast-forward).
+Updated the dataset, re-ran SFT + GRPO on `v5_micro`, and verified in [chat_cerebro_v5.py](file:///home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/scripts/chat_cerebro_v5.py):
 
 ## Modified Files
 - [`AGENTS.md`](AGENTS.md)
@@ -355,20 +355,30 @@ Pulled the latest updates on `main` from `origin/main` (`fe58c8f..9b20e6e`, fast
 - [`scripts/train_v5_micro_local_sft.py`](scripts/train_v5_micro_local_sft.py)
 - [`scripts/train_v5_micro_sft_jax.py`](scripts/train_v5_micro_sft_jax.py)
 - [`scripts/train_v5_grpo_jax.py`](scripts/train_v5_grpo_jax.py)
+- [`deploy/kaggle/global_dedup/kernel-metadata.json`](deploy/kaggle/global_dedup/kernel-metadata.json)
+- [`../Mempatch/python_prototype/tools_registry.py`](../Mempatch/python_prototype/tools_registry.py)
+- [`../Mempatch/python_prototype/build_tools_db.py`](../Mempatch/python_prototype/build_tools_db.py)
+- [`../Mempatch/python_prototype/build_tool_calling_dataset.py`](../Mempatch/python_prototype/build_tool_calling_dataset.py)
+- [`../Mempatch/python_prototype/grpo_tool_05b.py`](../Mempatch/python_prototype/grpo_tool_05b.py)
+- [`../Mempatch/python_prototype/live_sft_05b.py`](../Mempatch/python_prototype/live_sft_05b.py)
+- [`scripts/repair_hf_datasets.py`](scripts/repair_hf_datasets.py)
+- [`tests/test_frontier_deepsft_builder.py`](tests/test_frontier_deepsft_builder.py)
+- [`scripts/build_system_monitor_sft_dataset.py`](scripts/build_system_monitor_sft_dataset.py)
+- [`scripts/build_system_info_grpo_dataset.py`](scripts/build_system_info_grpo_dataset.py)
 
 ## Recent Actions (Last 10)
 | Time | Tool | Details |
 | :--- | :--- | :--- |
-| `22:44:43` | `run_command` | View git diff of modified files |
-| `22:44:39` | `run_command` | Inspect logs, diff stat, and recent commits |
-| `22:44:35` | `run_command` | Check git status |
-| `22:40:09` | `run_command` | Git pull from origin |
-| `22:40:01` | `run_command` | Git status check |
-| `22:35:24` | `run_command` | Run 300-step multi-domain tool RLVR GRPO |
-| `22:22:52` | `update_focus` | update_focus |
-| `22:22:44` | `edit_file` | edit_file |
-| `22:22:44` | `edit_file` | edit_file |
-| `22:22:43` | `edit_file` | edit_file |
+| `05:19:35` | `update_steps` | update_steps |
+| `05:19:30` | `run_command` | Verify "what is my cpu temp?" in chat_cerebro_v5.py |
+| `05:19:25` | `manage_task` | manage_task |
+| `05:19:20` | `run_command` | Verify "hi" in chat_cerebro_v5.py |
+| `05:18:54` | `update_steps` | update_steps |
+| `05:18:48` | `run_command` | Re-run GRPO from updated SFT checkpoint |
+| `05:15:53` | `update_steps` | update_steps |
+| `05:15:47` | `run_command` | Rebuild SFT dataset and train v5_micro (400 steps) |
+| `05:15:17` | `manage_task` | manage_task |
+| `05:10:22` | `update_steps` | update_steps |
 
 ---
 *This file is automatically maintained by `auto-work-tracker`. Other agents can parse `.agents/work_state.json` or inspect this file directly to resume or review progress.*

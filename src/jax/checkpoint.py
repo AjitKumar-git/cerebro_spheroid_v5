@@ -766,14 +766,14 @@ def infer_v5_config_from_checkpoint(
         if mtp_indices:
             base_kwargs["num_mtp_heads"] = max(mtp_indices) + 2
 
-        # Infer optional architectural flags from key presence
-        base_kwargs["use_sync_inward_cascade"] = any("sync_inward_phi" in k for k in state.keys())
-        base_kwargs["use_bidirectional_tracts"] = any("shortcut_rev_gate" in k for k in state.keys())
-        base_kwargs["use_sparse_mot"] = any("tract_router.weight" in k for k in state.keys())
-        base_kwargs["use_per_token_efference"] = any("efference_gate.weight" in k for k in state.keys())
-        base_kwargs["use_laminar_transport"] = any("laminar_gain" in k for k in state.keys())
-        base_kwargs["use_spectral_core_readout"] = any("spectral_proj.weight" in k for k in state.keys())
-        base_kwargs["use_adaptive_thinking"] = any("halting_gate.weight" in k for k in state.keys())
+        # Infer optional architectural flags from key presence (preserve preset True defaults)
+        base_kwargs["use_sync_inward_cascade"] = bool(base_kwargs.get("use_sync_inward_cascade", False)) or any("sync_inward_phi" in k for k in state.keys())
+        base_kwargs["use_bidirectional_tracts"] = bool(base_kwargs.get("use_bidirectional_tracts", False)) or any("shortcut_rev_gate" in k for k in state.keys())
+        base_kwargs["use_sparse_mot"] = bool(base_kwargs.get("use_sparse_mot", False)) or any("tract_router.weight" in k for k in state.keys())
+        base_kwargs["use_per_token_efference"] = bool(base_kwargs.get("use_per_token_efference", False)) or any("efference_gate.weight" in k for k in state.keys())
+        base_kwargs["use_laminar_transport"] = bool(base_kwargs.get("use_laminar_transport", False)) or any("laminar_gain" in k for k in state.keys())
+        base_kwargs["use_spectral_core_readout"] = any(("spectral_proj.weight" in k or "spectral_band_gains" in k) for k in state.keys())
+        base_kwargs["use_adaptive_thinking"] = bool(base_kwargs.get("use_adaptive_thinking", False)) or any("halting_gate.weight" in k for k in state.keys())
 
         # Infer num_heads matching known presets if surface_dim changed
         s_dim = int(base_kwargs.get("surface_dim", 640))

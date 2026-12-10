@@ -167,7 +167,7 @@ def collate_fixed(
     fb_arr = np.full((B, target_len), -100, dtype=np.int32)
     for i, (p, t) in enumerate(batch):
         if p:
-            p_arr[i, prompt_len - len(p):] = np.asarray(p, dtype=np.int32)
+            p_arr[i, :len(p)] = np.asarray(p, dtype=np.int32)
         if t:
             t_arr[i, :len(t)] = np.asarray(t, dtype=np.int32)
         if len(t) > 1:
