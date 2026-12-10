@@ -275,20 +275,33 @@ def get_param_partition_spec(key: str, shape: Tuple[int, ...], mesh: Any) -> Any
     return PartitionSpec(*tup)
 
 
-def build_param_sharding_tree(params: Dict[str, Any], mesh: Any) -> Dict[str, Any]:
+def build_param_sharding_tree(
+    params: Dict[str, Any],
+    mesh: Any,
+    replicated_params: bool = False,
+) -> Dict[str, Any]:
     """Builds a dict of NamedShardings matching every tensor in `params`."""
+    if replicated_params:
+        replicated = NamedSharding(mesh, PartitionSpec())
+        return {k: replicated for k in params.keys()}
     return {
         k: NamedSharding(mesh, get_param_partition_spec(k, tuple(v.shape), mesh))
         for k, v in params.items()
     }
 
 
-def build_opt_state_sharding_tree(opt_state: Dict[str, Any], mesh: Any) -> Dict[str, Any]:
+def build_opt_state_sharding_tree(
+    opt_state: Dict[str, Any],
+    mesh: Any,
+    replicated_params: bool = False,
+) -> Dict[str, Any]:
     """
     Builds a pytree of NamedShardings mirroring `opt_state` so float32 master weights,
     momentum `m`, variance `v`, and `power_v` are sharded identically to `params`.
     """
     replicated = NamedSharding(mesh, PartitionSpec())
+    if replicated_params:
+        return jax.tree_util.tree_map(lambda _: replicated, opt_state)
     out: Dict[str, Any] = {}
     for k, val in opt_state.items():
         if k in ("m", "v", "master_p", "master_low16") and isinstance(val, dict):
@@ -308,18 +321,26 @@ def build_opt_state_sharding_tree(opt_state: Dict[str, Any], mesh: Any) -> Dict[
     return out
 
 
-def shard_params(params: Dict[str, Any], mesh: Any) -> Dict[str, Any]:
-    """Places every parameter tensor onto `mesh` using its 2D FSDP x MP NamedSharding."""
-    shardings = build_param_sharding_tree(params, mesh)
+def shard_params(
+    params: Dict[str, Any],
+    mesh: Any,
+    replicated_params: bool = False,
+) -> Dict[str, Any]:
+    """Places every parameter tensor onto `mesh` using its 2D FSDP x MP (or replicated DP) NamedSharding."""
+    shardings = build_param_sharding_tree(params, mesh, replicated_params=replicated_params)
     return {
         k: jax.device_put(v, shardings[k])
         for k, v in params.items()
     }
 
 
-def shard_opt_state(opt_state: Dict[str, Any], mesh: Any) -> Dict[str, Any]:
+def shard_opt_state(
+    opt_state: Dict[str, Any],
+    mesh: Any,
+    replicated_params: bool = False,
+) -> Dict[str, Any]:
     """Places optimizer state pytree onto `mesh` matching parameter sharding."""
-    shardings = build_opt_state_sharding_tree(opt_state, mesh)
+    shardings = build_opt_state_sharding_tree(opt_state, mesh, replicated_params=replicated_params)
     return jax.tree_util.tree_map(lambda x, s: jax.device_put(x, s), opt_state, shardings)
 
 
@@ -333,17 +354,18 @@ def init_sharded_opt_state(
     init_opt_fn: Any,
     sharded_params: Dict[str, Any],
     mesh: Any,
+    replicated_params: bool = False,
 ) -> Dict[str, Any]:
     """
-    Initializes optimizer state directly in its 2D FSDP x MP sharded layout on `mesh`
-    via `jax.eval_shape` + `jax.jit(..., out_shardings=...)` so TPU 0 never allocates
-    an unsharded full-model copy of float32 master weights and moments.
+    Initializes optimizer state directly in its 2D FSDP x MP (or replicated DP) layout on `mesh`
+    via `jax.eval_shape` + `jax.jit(..., out_shardings=...)` so device 0 never allocates
+    an unsharded duplicate copy of float32 master weights and moments.
     """
     if not HAS_JAX or mesh is None:
         return init_opt_fn(sharded_params)
-    param_shardings = build_param_sharding_tree(sharded_params, mesh)
+    param_shardings = build_param_sharding_tree(sharded_params, mesh, replicated_params=replicated_params)
     opt_shapes = jax.eval_shape(init_opt_fn, sharded_params)
-    opt_shardings = build_opt_state_sharding_tree(opt_shapes, mesh)
+    opt_shardings = build_opt_state_sharding_tree(opt_shapes, mesh, replicated_params=replicated_params)
     return jax.jit(
         init_opt_fn,
         in_shardings=(param_shardings,),
@@ -357,10 +379,11 @@ def init_sharded_params_and_opt_state(
     key: Any,
     mesh: Any,
     target_dtype: Optional[Any] = None,
+    replicated_params: bool = False,
 ) -> Tuple[Dict[str, Any], Tuple[Any, ...], Dict[str, Any]]:
     """
-    Initializes `(params, buffers, opt_state)` directly sharded across `mesh` without
-    ever materializing unsharded parameters or float32 optimizer states on device 0.
+    Initializes `(params, buffers, opt_state)` directly sharded (or DP-replicated) across `mesh`
+    without ever materializing unsharded parameters or float32 optimizer states on device 0.
     """
     def _init_both(rng_key):
         p, bufs = init_params_fn(rng_key)
@@ -376,10 +399,10 @@ def init_sharded_params_and_opt_state(
         return _init_both(key)
 
     p_shapes, b_shapes, o_shapes = jax.eval_shape(_init_both, key)
-    p_shardings = build_param_sharding_tree(p_shapes, mesh)
+    p_shardings = build_param_sharding_tree(p_shapes, mesh, replicated_params=replicated_params)
     replicated = NamedSharding(mesh, PartitionSpec())
     b_shardings = jax.tree_util.tree_map(lambda _: replicated, b_shapes)
-    o_shardings = build_opt_state_sharding_tree(o_shapes, mesh)
+    o_shardings = build_opt_state_sharding_tree(o_shapes, mesh, replicated_params=replicated_params)
     return jax.jit(
         _init_both,
         out_shardings=(p_shardings, b_shardings, o_shardings),
@@ -535,4 +558,39 @@ def should_auto_use_spmd(
             mp = 4
         return True, mp
     return False, 1
+
+
+def should_auto_use_replicated_dp(
+    total_params: int,
+    num_devices: int,
+    device_hbm_gb: float = 16.0,
+    backend: str = "gpu",
+    dtype_str: str = "float16",
+    mp_size: int = 1,
+) -> bool:
+    """
+    Determines whether single-controller multi-GPU SPMD should replicate weights+optimizer state
+    across devices (`split_by='dp'`, sharding only the batch across 'fsdp') instead of FSDP sharding.
+
+    On PCIe multi-GPU nodes without NVLink (e.g., Kaggle 2x T4 with NCCL_P2P_DISABLE=1), FSDP
+    triggers per-layer AllGather/ReduceScatter across host RAM on every micro-batch. When
+    replicated weights + optimizer state comfortably fit (< 40% of per-GPU VRAM), Replicated DP-SPMD
+    keeps single-controller `jax.jit` stability while reducing communication to 1 AllReduce per step.
+    """
+    if num_devices <= 1 or mp_size > 1:
+        return False
+    if str(backend or "").lower() not in ("gpu", "cuda", "rocm"):
+        return False
+    dt_l = str(dtype_str or "").lower()
+    if "bfloat16" in dt_l or "bf16" in dt_l:
+        # BF16 compact: 2B weights + ~2.6B opt = ~4.6B/param
+        bytes_per_param = 4.8
+    elif "float16" in dt_l or "fp16" in dt_l:
+        # FP16: 2B weights + 4B master_p + 4B m + ~0.4B v = ~10.4B/param
+        bytes_per_param = 10.5
+    else:
+        # FP32 SPMD (redundant master_p stripped): 4B weights + 4B m + ~0.8B v = ~8.8B/param
+        bytes_per_param = 9.0
+    replicated_gb = (float(total_params) * bytes_per_param) / (1024.0 ** 3)
+    return replicated_gb <= (0.40 * float(device_hbm_gb))
 

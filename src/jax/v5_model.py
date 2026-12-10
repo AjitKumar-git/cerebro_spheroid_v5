@@ -2533,6 +2533,8 @@ def training_rollout(
                         shell_outer_max_bt = 4096
                     else:
                         shell_outer_max_bt = 8192
+                if jnp.dtype(target_dtype).itemsize >= 4:
+                    shell_outer_max_bt = max(256, shell_outer_max_bt // 2)
                 max_t_blk = max(1, shell_outer_max_bt // local_b)
                 if T <= max_t_blk:
                     t_blk = T

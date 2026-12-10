@@ -1096,7 +1096,176 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             self.assertNotIn(bad_enum, rb_src)
         self.assertIn(ActionType.PYTHON, ACTION_NAMES)
 
+    def test_t4_autotuner_oom_fp16_and_replicated_dp_fixes(self):
+        """Verifies 2x T4 AutoTuner OOM fixes, FP16 Tensor Core dtype resolution,
+        sequence-aware candidate ladders, and replicated DP-SPMD ('dp') routing."""
+        from unittest.mock import patch
+        import autotune.hardware as hw_mod
+        from autotune.memory import estimate_v5_param_count, resolve_shell_splits
+        from src.jax.sharding import should_auto_use_replicated_dp
+        from src.v5_config import ModelConfigV5, PRESETS_V5
+
+        # 1. resolve_jax_compute_dtype('auto') picks FP16 on Tesla T4 / V100, BF16 on A100/L4/TPU, FP32 on CPU
+        for dev_kind, is_tpu, is_gpu, expected_dt in (
+            ("Tesla T4", False, True, "float16"),
+            ("Tesla V100-SXM2-16GB", False, True, "float16"),
+            ("NVIDIA A100-SXM4-80GB", False, True, "bfloat16"),
+            ("NVIDIA L4", False, True, "bfloat16"),
+            ("TPU v5 lite", True, False, "bfloat16"),
+            ("CPU", False, False, "float32"),
+        ):
+            fake_hw = {"is_tpu": is_tpu, "is_gpu": is_gpu, "device_kind": dev_kind}
+            with patch.object(hw_mod, "get_hardware_info", return_value=fake_hw):
+                dt, label = hw_mod.resolve_jax_compute_dtype("auto")
+                self.assertEqual(str(dt), expected_dt, f"Unexpected auto dtype for {dev_kind}: {label}")
+
+        # 2. Sequence-aware 6-12 GB candidate ladder (catches T4's 10.9 GB JAX pool limit)
+        cands_t4_10gb = generate_vram_maximizing_candidates("v5_small", total_gb=10.9, seq_len=2048, fast=True)
+        batches_10gb = sorted({c["batch_size"] for c in cands_t4_10gb})
+        self.assertEqual(batches_10gb, [2, 4, 8, 16])
+        self.assertNotIn(64, batches_10gb)
+        self.assertNotIn(128, batches_10gb)
+
+        cands_t4_13gb = generate_vram_maximizing_candidates("v5_small", total_gb=13.0, seq_len=2048, fast=True)
+        batches_13gb = sorted({c["batch_size"] for c in cands_t4_13gb})
+        self.assertIn(4, batches_13gb)
+        self.assertIn(8, batches_13gb)
+        self.assertIn(16, batches_13gb)
+
+        # 3. should_auto_use_replicated_dp routes v5_small (338M) FP16 on 2x T4 to DP-SPMD,
+        #    while keeping TPU and larger v5_compact (1.34B) on FSDP ('shells')
+        small_params = estimate_v5_param_count(ModelConfigV5(**PRESETS_V5["v5_small"]))
+        compact_params = estimate_v5_param_count(ModelConfigV5(**PRESETS_V5["v5_compact"]))
+        self.assertGreater(small_params, 300_000_000)
+        self.assertLess(small_params, 380_000_000)
+        self.assertTrue(
+            should_auto_use_replicated_dp(
+                small_params, num_devices=2, device_hbm_gb=13.0, backend="GPU", dtype_str="float16", mp_size=1
+            )
+        )
+        self.assertFalse(
+            should_auto_use_replicated_dp(
+                compact_params, num_devices=2, device_hbm_gb=13.0, backend="GPU", dtype_str="float16", mp_size=1
+            )
+        )
+        self.assertFalse(
+            should_auto_use_replicated_dp(
+                small_params, num_devices=8, device_hbm_gb=16.0, backend="TPU", dtype_str="bfloat16", mp_size=1
+            )
+        )
+        self.assertEqual(resolve_shell_splits(16, 2, "dp"), 1)
+
+        # 4. Memory estimator predicts safe for v5_small FP16 DP-SPMD remat=True on 2x T4 (13.0 GB)
+        est_t4_dp_b8 = estimate_peak_hbm(
+            param_bytes=small_params * 2,
+            batch_size=8,
+            seq_len=2048,
+            prompt_len=1,
+            num_shells=16,
+            surface_dim=1024,
+            num_sensory_layers=6,
+            use_sensory_core_coupling=True,
+            remat=True,
+            bytes_per_tok=2,
+            dtype_is_fp16=True,
+            vocab_size=32000,
+            total_memory_bytes=int(13.0 * (1024**3)),
+            num_devices=2,
+            split_by="dp",
+        )
+        self.assertFalse(est_t4_dp_b8.predicted_oom)
+        self.assertLess(est_t4_dp_b8.peak_hbm_gb, 11.0)
+
+        # 5. AutoTuner end-to-end on mocked 2x Tesla T4 resolves split_by='dp' and picks valid batch
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = HardwareConfigCache(cache_path=os.path.join(tmpdir, "hw.json"))
+            seen_splits = []
+
+            def fake_t4_bench(**kwargs):
+                seen_splits.append(kwargs.get("split_by"))
+                bs = kwargs["batch_size"]
+                remat = kwargs["remat"]
+                if (not remat and bs >= 8) or bs > 16:
+                    return {
+                        "preset": "v5_small",
+                        "batch_size": bs,
+                        "remat": remat,
+                        "seq_len": 2048,
+                        "prompt_len": 1,
+                        "dtype": "float16",
+                        "steps_per_sec": 0.0,
+                        "tok_per_sec": 0.0,
+                        "step_ms": 0.0,
+                        "memory_gb": 0.0,
+                        "memory_utilization_pct": 0.0,
+                        "status": "OOM",
+                    }
+                tok_s = 12000.0 + bs * 500.0
+                return {
+                    "preset": "v5_small",
+                    "batch_size": bs,
+                    "remat": remat,
+                    "seq_len": 2048,
+                    "prompt_len": 1,
+                    "dtype": "float16",
+                    "steps_per_sec": tok_s / (bs * 2048),
+                    "tok_per_sec": tok_s,
+                    "step_ms": 1000.0 * (bs * 2048) / tok_s,
+                    "memory_gb": 7.5,
+                    "memory_utilization_pct": 58.0,
+                    "status": "PASS",
+                }
+
+            hw_t4 = {
+                "device_kind": "Tesla T4",
+                "platform": "gpu",
+                "is_tpu": False,
+                "is_gpu": True,
+                "memory_type": "VRAM",
+                "total_memory_bytes": int(13.0 * (1024**3)),
+                "total_gb": 13.0,
+                "hardware_signature": "Tesla_T4_13GB",
+                "device_count": 2,
+            }
+            with patch.object(hw_mod, "get_hardware_info", return_value=hw_t4):
+                tuner = AutoTuner(
+                    cache_manager=cache,
+                    benchmark_fn=fake_t4_bench,
+                    hardware_info=hw_t4,
+                    upload_winner=False,
+                    verbose=False,
+                    fast=True,
+                )
+                winner = tuner.tune(preset="v5_small", seq_len=2048, num_devices=2, split_by="auto", force_tune=True)
+            self.assertEqual(winner["split_by"], "dp")
+            self.assertTrue(len(seen_splits) > 0 and all(s == "dp" for s in seen_splits))
+            self.assertGreaterEqual(winner["batch_size"], 4)
+
+        # 6. Structural invariants across adapter, optimizer, model, and trainer
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "autotune", "adapters", "v5.py"), "r", encoding="utf-8") as f:
+            adapter_src = f.read()
+        self.assertIn("def _resolve_v5_split_strategy(", adapter_src)
+        self.assertIn("pre_mem = estimate_v5_peak_hbm(", adapter_src)
+        self.assertIn("replicated_params=replicated_params", adapter_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as f:
+            opt_src = f.read()
+        self.assertIn("fp16_loss_scale = 256.0 if has_fp16_params else 1.0", opt_src)
+        self.assertIn("replicated_params: bool = False", opt_src)
+        self.assertIn('dtype=(jnp.float32 if getattr(x, "dtype", None) == jnp.float16 else x.dtype)', opt_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            v5_src = f.read()
+        self.assertIn("if jnp.dtype(target_dtype).itemsize >= 4:", v5_src)
+
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            trainer_src = f.read()
+        self.assertIn('os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.88")', trainer_src)
+        self.assertIn("replicated_params=use_replicated_dp_spmd", trainer_src)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 

@@ -272,8 +272,11 @@ def _compute_loss_and_grads(
     """Computes loss and gradients for SpheroidOptimizer with static teacher-forcing dispatch."""
     target_len = r_batch.shape[1]
 
+    has_fp16_params = any(getattr(v, "dtype", None) == jnp.float16 for v in p.values())
+    fp16_loss_scale = 256.0 if has_fp16_params else 1.0
+
     def _loss_fn(param_dict):
-        return training_rollout(
+        raw_loss = training_rollout(
             param_dict,
             q_batch,
             target_len,
@@ -292,8 +295,25 @@ def _compute_loss_and_grads(
             mesh=mesh,
             memory_ids=memory_ids,
         )
+        return raw_loss * fp16_loss_scale if has_fp16_params else raw_loss
 
-    return jax.value_and_grad(_loss_fn, allow_int=True)(p)
+    loss_val, grads = jax.value_and_grad(_loss_fn, allow_int=True)(p)
+    if has_fp16_params:
+        inv_scale = jnp.asarray(1.0 / fp16_loss_scale, dtype=jnp.float32)
+        loss_val = loss_val.astype(jnp.float32) * inv_scale
+        grads = jax.tree_util.tree_map(
+            lambda g: (
+                (g.astype(jnp.float32) * inv_scale)
+                if getattr(g, "dtype", None) == jnp.float16
+                else (
+                    (g * inv_scale.astype(g.dtype))
+                    if (hasattr(g, "dtype") and jnp.issubdtype(g.dtype, jnp.floating))
+                    else g
+                )
+            ),
+            grads,
+        )
+    return loss_val, grads
 
 
 def _scmer_grad(
@@ -1016,6 +1036,7 @@ def build_spmd_train_step_spheroid(
     grad_clip_norm: float = 1.0,
     lr_1d_scale: float = 0.2,
     donate: bool = True,
+    replicated_params: bool = False,
 ) -> Callable:
     """
     2D Multi-TPU SPMD (FSDP x Tensor/Model Parallel) training step for SpheroidOptimizer/SCMER.
@@ -1086,9 +1107,9 @@ def build_spmd_train_step_spheroid(
         )
 
     fsdp_size, _ = get_mesh_axis_sizes(mesh)
-    p_shard = build_param_sharding_tree(sample_params, mesh)
+    p_shard = build_param_sharding_tree(sample_params, mesh, replicated_params=replicated_params)
     sample_opt_jit, _ = _strip_redundant_f32_master_p(sample_params, sample_opt_state)
-    opt_shard = build_opt_state_sharding_tree(sample_opt_jit, mesh)
+    opt_shard = build_opt_state_sharding_tree(sample_opt_jit, mesh, replicated_params=replicated_params)
     replicated = NamedSharding(mesh, PartitionSpec())
     sharded_buffers = shard_buffers(buffers, mesh)
 
@@ -1146,7 +1167,13 @@ def build_spmd_train_step_spheroid(
                     mesh=mesh,
                 )
             else:
-                zero_grads = jax.tree_util.tree_map(lambda x: jnp.zeros_like(x), p)
+                zero_grads = jax.tree_util.tree_map(
+                    lambda x: jnp.zeros(
+                        x.shape,
+                        dtype=(jnp.float32 if getattr(x, "dtype", None) == jnp.float16 else x.dtype),
+                    ),
+                    p,
+                )
 
                 def _accum_body(carry, mb):
                     g_acc, l_acc = carry
@@ -1284,10 +1311,11 @@ def build_spmd_eval_step(
     sample_params: Dict[str, jnp.ndarray],
     pad_id: int = 0,
     deliberation_mode: str = "teacher_forcing",
+    replicated_params: bool = False,
 ) -> Callable:
     """
-    Builds a 2D SPMD-sharded JIT evaluation function that executes directly across
-    all TPUs in `mesh` without gathering weights to a single device.
+    Builds a 2D SPMD-sharded (or DP-replicated) JIT evaluation function that executes directly across
+    all devices in `mesh` without gathering weights to a single device.
     """
     from jax.sharding import NamedSharding, PartitionSpec
     try:
@@ -1295,7 +1323,7 @@ def build_spmd_eval_step(
     except ImportError:
         from src.jax.sharding import build_param_sharding_tree, get_batch_sharding, shard_buffers
 
-    p_shard = build_param_sharding_tree(sample_params, mesh)
+    p_shard = build_param_sharding_tree(sample_params, mesh, replicated_params=replicated_params)
     b_shard = get_batch_sharding(mesh, ndim=2)
     replicated = NamedSharding(mesh, PartitionSpec())
     sharded_buffers = shard_buffers(buffers, mesh)

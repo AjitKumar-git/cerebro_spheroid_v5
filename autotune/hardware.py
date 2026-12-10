@@ -14,6 +14,10 @@ _BF16_GPU_MARKERS = (
     "a10", "a30", "a40", "a6000", "rtx 30", "rtx 40", "rtx 50",
 )
 
+_FP16_GPU_MARKERS = (
+    "t4", "v100", "rtx 20", "t1000", "t2000", "quadro rtx", "titan rtx", "p100",
+)
+
 
 @dataclass
 class HardwareInfo:
@@ -135,7 +139,8 @@ def get_hardware_info() -> Dict[str, Any]:
 
 def resolve_jax_compute_dtype(dtype: str = "auto") -> Tuple[Any, str]:
     """
-    Resolves optimal compute precision matching TPU MXU vs Ampere/Hopper Tensor Cores vs T4/CPU.
+    Resolves optimal compute precision matching TPU MXU vs Ampere/Hopper BF16 Tensor Cores
+    vs Turing/Volta FP16 Tensor Cores (T4/V100) vs CPU FP32.
     """
     try:
         import jax.numpy as jnp
@@ -159,6 +164,8 @@ def resolve_jax_compute_dtype(dtype: str = "auto") -> Tuple[Any, str]:
             return bfloat16_t, f"bfloat16 (Native {dev_kind} MXU)"
         if is_gpu and any(tok in dev_lower for tok in _BF16_GPU_MARKERS):
             return bfloat16_t, f"bfloat16 (Native {dev_kind} Tensor Core)"
+        if is_gpu and any(tok in dev_lower for tok in _FP16_GPU_MARKERS):
+            return float16_t, f"float16 (Native {dev_kind} Tensor Core + Auto Loss Scaling)"
         return float32_t, f"float32 ({dev_kind if is_gpu else 'CPU'})"
 
     if dtype in ("bf16", "bfloat16"):

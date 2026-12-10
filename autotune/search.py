@@ -47,11 +47,11 @@ def generate_vram_maximizing_candidates(
         # Standard datacenter accelerator: TPU v5e-1 (16GB), T4 (16GB), V100 (16GB), L4 (24GB), RTX 3090/4090 (24GB)
         if is_small_tier:
             if seq_len >= 4096:
-                base_ladder = [4, 8, 16]
+                base_ladder = [2, 4, 8, 16]
             elif seq_len >= 2048:
-                base_ladder = [8, 16, 32]
+                base_ladder = [4, 8, 16, 32]
             elif seq_len >= 1024:
-                base_ladder = [16, 32, 64]
+                base_ladder = [8, 16, 32, 64]
             elif seq_len >= 512:
                 base_ladder = [16, 32, 64, 128]
             elif max_batch_size is not None and max_batch_size <= 64:
@@ -62,9 +62,9 @@ def generate_vram_maximizing_candidates(
             if seq_len >= 4096:
                 base_ladder = [2, 4, 8]
             elif seq_len >= 2048:
-                base_ladder = [4, 8, 16]
+                base_ladder = [2, 4, 8, 16]
             elif seq_len >= 1024:
-                base_ladder = [8, 16, 32]
+                base_ladder = [4, 8, 16, 32]
             elif seq_len >= 512:
                 base_ladder = [8, 16, 32, 64]
             else:
@@ -81,20 +81,42 @@ def generate_vram_maximizing_candidates(
             else:
                 base_ladder = [8, 16, 32, 48, 64, 96, 128]
     elif total_gb >= 6.0:
-        # Mid-tier workstation / gaming GPU: 8GB - 12GB
+        # Mid-tier workstation / gaming GPU or T4 under JAX 75% prealloc (~10.9 GB):
+        # MUST scale down with seq_len so long contexts (2048+) probe safe micro-batches (2, 4, 8, 16).
         if is_small_tier:
-            base_ladder = [16, 32, 64, 96, 128, 192, 256]
+            if seq_len >= 4096:
+                base_ladder = [1, 2, 4, 8]
+            elif seq_len >= 2048:
+                base_ladder = [2, 4, 8, 16]
+            elif seq_len >= 1024:
+                base_ladder = [4, 8, 16, 32]
+            elif seq_len >= 512:
+                base_ladder = [8, 16, 32, 64]
+            else:
+                base_ladder = [16, 32, 64, 96, 128, 192, 256]
         elif is_compact_tier:
-            base_ladder = [8, 16, 32, 48, 64, 96]
+            if seq_len >= 4096:
+                base_ladder = [1, 2, 4]
+            elif seq_len >= 2048:
+                base_ladder = [1, 2, 4, 8]
+            elif seq_len >= 1024:
+                base_ladder = [2, 4, 8, 16]
+            else:
+                base_ladder = [8, 16, 32, 48, 64, 96]
         else:
-            base_ladder = [4, 8, 16, 24, 32]
+            if seq_len >= 2048:
+                base_ladder = [1, 2, 4]
+            elif seq_len >= 1024:
+                base_ladder = [1, 2, 4, 8]
+            else:
+                base_ladder = [4, 8, 16, 24, 32]
     else:
         # Entry GPU (e.g. 4GB) or CPU
-        base_ladder = [2, 4, 8, 16]
+        base_ladder = [1, 2, 4, 8] if seq_len >= 1024 else [2, 4, 8, 16]
 
     # Common set of probe sizes based on hardware memory tier:
     # On accelerators with >= 16 GB (TPU v5e-1, v6e, v5p, H100, A100), start at 32 or 64
-    # and skip 1, 2, 4, 8 entirely to avoid wasting compilation cycles.
+    # for short sequences, and stay sequence-adaptive at >= 1024 to avoid OOM anchor probes.
     if total_gb >= 64.0:
         tier_common = {64, 128, 256, 512, 1024, 2048}
     elif total_gb >= 28.0:
@@ -104,14 +126,14 @@ def generate_vram_maximizing_candidates(
     elif total_gb >= 12.0:
         tier_common = set() if seq_len >= 1024 else {16, 32, 48, 64, 128, 256}
     elif total_gb >= 6.0:
-        tier_common = {8, 16, 32, 48, 64, 128}
+        tier_common = set() if seq_len >= 1024 else {8, 16, 32, 48, 64, 128}
     else:
-        tier_common = {1, 2, 4, 8, 16, 32}
+        tier_common = set() if seq_len >= 1024 else {1, 2, 4, 8, 16, 32}
 
     base_ladder = sorted(set(base_ladder).union(tier_common))
 
     # For accelerators >= 16 GB, filter out <32 for short seq_len (<1024) or small-tier models
-    # on >=28 GB; keep small batches for large models (v5_base 4B / v5_large 10B) at long seq_len >= 1024.
+    # on >=28 GB; keep small batches for long contexts (seq_len >= 1024) on <= 24 GB accelerators.
     if total_gb >= 16.0 and ((total_gb >= 28.0 and is_small_tier) or seq_len < 1024):
         if max_batch_size is not None and max_batch_size < 32:
             pass  # Keep constrained sizes if user requested low cap
@@ -130,14 +152,14 @@ def generate_vram_maximizing_candidates(
 
     if fast and len(base_ladder) > 4:
         # Fast geometric ladder: powers of 2 only, removing fine-grained linear steps
-        if total_gb >= 12.0 and min_batch_size is None and max_batch_size is None:
-            # On 12GB+ datacenter accelerators, avoid testing tiny 1, 2, 4, 8
+        if total_gb >= 12.0 and seq_len < 1024 and min_batch_size is None and max_batch_size is None:
+            # On 12GB+ datacenter accelerators at short seq_len, avoid testing tiny 1, 2, 4, 8
             min_floor = 16 if total_gb < 28.0 else (32 if total_gb < 64.0 else 64)
             base_ladder = [b for b in base_ladder if b >= min_floor and (b & (b - 1) == 0)]
         else:
             base_ladder = [b for b in base_ladder if (b & (b - 1) == 0)]
         if not base_ladder:
-            base_ladder = [16, 32, 64, 128]
+            base_ladder = [2, 4, 8, 16] if seq_len >= 2048 else [16, 32, 64, 128]
 
     candidates = []
     for b in base_ladder:

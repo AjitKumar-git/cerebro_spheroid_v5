@@ -65,16 +65,17 @@ def resolve_shell_splits(
     split_by: str = "shells",
 ) -> int:
     """
-    Resolves how many multi-TPU devices split the concentric shells.
+    Resolves how many multi-accelerator devices shard the model weights.
 
     When `split_by` is `"shells"` (or `"auto"` with `num_devices > 1`), returns
     the largest clean divisor of `num_shells` and `num_devices` (i.e. `num_devices`
     when `num_shells % num_devices == 0`, otherwise `gcd(num_shells, num_devices)`).
+    When `split_by` is `"dp"` (replicated data-parallel SPMD), weights stay replicated (1).
     """
     n_dev = max(1, int(num_devices))
     n_shells = max(1, int(num_shells))
     mode = str(split_by or "none").lower()
-    if n_dev <= 1 or n_shells <= 1 or mode in ("none", "replicated", "off"):
+    if n_dev <= 1 or n_shells <= 1 or mode in ("none", "replicated", "off", "dp"):
         return 1
     if mode in ("shells", "auto"):
         if n_shells % n_dev == 0:
@@ -103,25 +104,33 @@ def estimate_peak_hbm(
     split_by: str = "auto",
     shell_splits: Optional[int] = None,
     opt_memory_mode: str = "compact",
+    use_sensory_core_coupling: bool = True,
+    num_sensory_layers: int = 4,
+    dtype_is_fp16: bool = False,
 ) -> MemoryBreakdown:
     """
-    Computes exact theoretical peak accelerator memory based on tensor shapes:
+    Computes accurate theoretical peak accelerator memory based on tensor shapes:
 
     1. Static Weights:
-       W_bytes = sum(size * itemsize) (divided across shell_splits when split_by="shells")
+       W_bytes = sum(size * itemsize) (divided across shell_splits when split_by="shells";
+       kept replicated when split_by="dp" or "none").
 
     2. Optimizer State:
-       O_bytes = W_bytes * opt_multiplier (calibrated for Spheroid in BF16):
-       - opt_memory_mode='compact' (default): ~1.3x (BF16 m + stochastic rounding, FP32 vocab/1D)
-       - opt_memory_mode='exact' (backup):    ~2.3x (BF16 m + uint16 low-bit residual, FP32 vocab/1D)
-       - opt_memory_mode='fp32' (legacy):     ~4.5x (FP32 master_p + FP32 m + FP32 v)
+       - BF16 Spheroid:
+         * opt_memory_mode='compact' (default): ~1.3x (BF16 m + stochastic rounding, FP32 vocab/1D)
+         * opt_memory_mode='exact' (backup):    ~2.3x (BF16 m + uint16 low-bit residual, FP32 vocab/1D)
+         * opt_memory_mode='fp32' (legacy):     ~4.5x (FP32 master_p + FP32 m + FP32 v)
+       - FP16 Spheroid: ~4.2x of FP16 weights (FP32 master_p 2x + FP32 m 2x + partial FP32 v 0.2x)
+       - FP32 Spheroid: ~1.3x under SPMD shell sharding (redundant FP32 master_p is stripped)
+         or ~2.5x unsharded.
 
     3. Activation Footprint:
-       - remat=False: all num_shells intermediate activations held simultaneously
-       - remat=True: only chunked boundary & residual checkpoints stored
+       - remat=True: chunked boundary & residual checkpoints (~10 tensors total)
+       - remat=False with use_sensory_core_coupling=True: all num_shells intermediates held simultaneously
+       - remat=False with use_sensory_core_coupling=False: shells run at sequence level, only sensory layers per-token
 
-    4. Distributed Collective & Replica Buffers:
-       - num_devices > 1: reserves cross-device pmean / all-reduce / all-gather buffer capacity
+    4. Distributed Collective Buffers:
+       - num_devices > 1: reserves streamed AllGather / gradient AllReduce scratch headroom
     """
     eff_split_mode = str(split_by or "auto").lower()
     if eff_split_mode == "auto":
@@ -145,26 +154,31 @@ def estimate_peak_hbm(
 
     eff_opt_mode = str(opt_memory_mode or "compact").strip().lower()
     if bytes_per_tok <= 2:
-        mode_floor = {"compact": 1.3, "exact": 2.3, "fp32": 4.5}.get(eff_opt_mode, 1.3)
+        if dtype_is_fp16:
+            # FP16 keeps full FP32 master_p (2x) + FP32 m (2x) + partial FP32 v (~0.2x) of 2B params
+            mode_floor = 4.2
+        else:
+            mode_floor = {"compact": 1.3, "exact": 2.3, "fp32": 4.5}.get(eff_opt_mode, 1.3)
         effective_opt_multiplier = mode_floor if opt_multiplier is None else max(float(opt_multiplier), mode_floor)
     else:
-        # FP32 Spheroid still stores master_p (1x) + first moment m (1x) + partial second moment v (~0.5x).
-        effective_opt_multiplier = 2.5 if opt_multiplier is None else max(float(opt_multiplier), 2.5)
+        # Under SPMD (split_by="shells" or "dp"), _strip_redundant_f32_master_p eliminates duplicate FP32 master_p,
+        # leaving only FP32 m (1.0x) + partial FP32 v (~0.2x). Unsharded non-SPMD keeps master_p + m + v (~2.5x).
+        fp32_floor = 1.3 if (num_devices > 1 and eff_split_mode in ("shells", "dp")) else 2.5
+        effective_opt_multiplier = fp32_floor if opt_multiplier is None else max(float(opt_multiplier), fp32_floor)
     opt_bytes = int(static_bytes * effective_opt_multiplier)
 
     # 2. Total sequence tokens per batch element
     total_tokens = max(1, prompt_len + seq_len)
 
     # 3. Activation multiplier:
-    # Under 2D FSDP/MP ("shells" splitting), weights and global batch B are sharded across devices,
-    # NOT the sequential K shell activations for each device's local micro-batch `batch_size`.
-    # Every device still executes all `num_shells` sequentially for its local batch:
-    # - remat=False saves SwiGLU + inward-phi intermediates across all `num_shells` (~10 tensors/shell)
-    # - remat=True keeps only chunked boundary & motor/sensory residuals (~10 tensors total)
+    # Under 2D FSDP/MP ("shells" splitting) or DP ("dp"), weights and global batch B are distributed
+    # across devices, while each device executes all `num_shells` sequentially for its local micro-batch.
     if remat:
         act_factor = 10
-    else:
+    elif use_sensory_core_coupling:
         act_factor = max(4, num_shells * 10)
+    else:
+        act_factor = max(4, max(1, int(num_sensory_layers)) * 8)
 
     # 4. Activation bytes & chunked cross-entropy logits projection (_ce_loss_chunk caps at 4096 tokens)
     logits_tokens = min(batch_size * seq_len, 4096) if remat else min(batch_size * seq_len, 8192)
@@ -173,9 +187,11 @@ def estimate_peak_hbm(
         batch_size * total_tokens * surface_dim * bytes_per_tok * act_factor + logits_bytes
     )
 
-    # 5. Distributed collective communication headroom (cross-replica pmean / all-reduce / all-gather buffers)
+    # 5. Distributed collective communication headroom:
+    # Streamed lax.scan shell FSDP all-gathers one shell slice at a time (~25% of sharded static weights),
+    # whereas replicated DP all-reduces gradients in bucketed passes (~25% of static weights).
     if num_devices > 1:
-        collective_bytes = max(int(static_bytes), int(total_static_bytes // max(1, int(num_devices))))
+        collective_bytes = max(int(static_bytes * 0.25), int(total_static_bytes // max(1, int(num_devices) * 4)))
     else:
         collective_bytes = 0
 
@@ -194,6 +210,7 @@ def estimate_peak_hbm(
         # Optimal greedy saturation envelope: 60% to 90% utilization
         is_greedy_safe = (util_pct >= 60.0) and (not predicted_oom)
 
+    resolved_split_label = eff_split_mode if (eff_shell_splits > 1 or eff_split_mode == "dp") else "none"
     return MemoryBreakdown(
         static_weights_bytes=static_bytes,
         static_weights_gb=static_bytes / (1024**3),
@@ -209,9 +226,24 @@ def estimate_peak_hbm(
         hbm_utilization_pct=util_pct,
         predicted_oom=predicted_oom,
         is_greedy_safe=is_greedy_safe,
-        split_by=eff_split_mode if eff_shell_splits > 1 else "none",
+        split_by=resolved_split_label,
         shell_splits=eff_shell_splits,
     )
+
+
+def estimate_v5_param_count(config: Any) -> int:
+    """Fast pure-Python parameter count estimate for ModelConfigV5 without allocating tensors."""
+    vocab = int(getattr(config, "vocab_size", 32000))
+    d = int(getattr(config, "surface_dim", getattr(config, "hidden_dim", 768)))
+    k = int(getattr(config, "num_shells", 16))
+    n_sens = int(getattr(config, "num_sensory_layers", 4))
+    n_tracts = int(getattr(config, "num_shortcut_tracts", 48))
+    tied = bool(getattr(config, "use_tied_embeddings", True))
+    emb_params = (vocab * d) * (1 if tied else 2)
+    sensory_params = max(1, n_sens) * (10 * d * d)
+    core_params = (k * 9 * d * d) + (n_tracts * d * d)
+    motor_params = 8 * d * d
+    return int(emb_params + sensory_params + core_params + motor_params)
 
 
 def estimate_v5_peak_hbm(
@@ -232,19 +264,22 @@ def estimate_v5_peak_hbm(
     """Convenience wrapper tailored for CerebroSpheroid V5 configurations."""
     # Determine bytes per token / element
     dt_str = str(dtype).lower()
-    bytes_per_tok = 2 if ("16" in dt_str or "bf16" in dt_str or "fp16" in dt_str) else 4
+    is_bf16 = "bfloat16" in dt_str or "bf16" in dt_str
+    is_fp16 = (not is_bf16) and ("float16" in dt_str or "fp16" in dt_str)
+    bytes_per_tok = 2 if (is_bf16 or is_fp16 or "16" in dt_str) else 4
 
     # Extract model structural hyperparameters
-    num_shells = getattr(config, "num_shells", 12)
-    surface_dim = getattr(config, "surface_dim", getattr(config, "hidden_dim", 768))
-    vocab = getattr(config, "vocab_size", 32000)
+    num_shells = int(getattr(config, "num_shells", 12))
+    surface_dim = int(getattr(config, "surface_dim", getattr(config, "hidden_dim", 768)))
+    vocab = int(getattr(config, "vocab_size", 32000))
+    use_coupling = bool(getattr(config, "use_sensory_core_coupling", True))
+    num_sensory_layers = int(getattr(config, "num_sensory_layers", 4))
 
     # Calculate parameter bytes
     if params:
         param_bytes = sum(p.size * p.itemsize for p in params.values())
     else:
-        est_params = (vocab * surface_dim) + (num_shells * 4 * surface_dim * surface_dim) + (surface_dim * vocab)
-        param_bytes = est_params * bytes_per_tok
+        param_bytes = estimate_v5_param_count(config) * bytes_per_tok
 
     target_seq = seq_len
     if worst_case_seq_len is not None and worst_case_seq_len > seq_len:
@@ -266,4 +301,7 @@ def estimate_v5_peak_hbm(
         split_by=split_by,
         shell_splits=shell_splits,
         opt_memory_mode=opt_memory_mode,
+        use_sensory_core_coupling=use_coupling,
+        num_sensory_layers=num_sensory_layers,
+        dtype_is_fp16=is_fp16,
     )

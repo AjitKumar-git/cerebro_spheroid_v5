@@ -30,7 +30,46 @@ from .cache import (
     save_local_hardware_config,
 )
 from .benchmark import BenchmarkRunner
-from .memory import estimate_peak_hbm, resolve_shell_splits
+from .memory import estimate_peak_hbm, estimate_v5_param_count, resolve_shell_splits
+
+
+def _resolve_engine_split_by(
+    split_by: str,
+    *,
+    is_tpu: bool,
+    is_gpu: bool,
+    eff_devs: int,
+    total_gb: float,
+    model_config: Optional[Any],
+    dtype: str,
+    mp_size: int = 1,
+) -> str:
+    raw_split = str(split_by or "auto").lower()
+    if raw_split != "auto":
+        return raw_split
+    if eff_devs <= 1:
+        return "none"
+    if is_tpu:
+        return "shells"
+    if is_gpu:
+        try:
+            from src.jax.sharding import should_auto_use_replicated_dp
+            est_params = estimate_v5_param_count(model_config) if model_config is not None else 338_000_000
+            dt_l = str(dtype or "auto").lower()
+            eff_dt = "float16" if dt_l in ("auto", "fp16", "float16") else dt_l
+            if should_auto_use_replicated_dp(
+                total_params=est_params,
+                num_devices=eff_devs,
+                device_hbm_gb=total_gb,
+                backend="gpu",
+                dtype_str=eff_dt,
+                mp_size=mp_size,
+            ):
+                return "dp"
+        except Exception:
+            pass
+        return "shells"
+    return "none"
 
 
 def extract_model_shape_hash(
@@ -181,11 +220,15 @@ class AutoTuner:
         sig = hw["hardware_signature"]
         eff_devs = int(num_devices) if num_devices and num_devices > 0 else int(hw.get("device_count", 1))
         is_tpu = hw.get("is_tpu", False)
-        raw_split = str(split_by or "auto").lower()
-        eff_split_by = (
-            "shells"
-            if (raw_split == "auto" and is_tpu and eff_devs > 1)
-            else ("none" if raw_split == "auto" else raw_split)
+        is_gpu = hw.get("is_gpu", False)
+        eff_split_by = _resolve_engine_split_by(
+            split_by,
+            is_tpu=is_tpu,
+            is_gpu=is_gpu,
+            eff_devs=eff_devs,
+            total_gb=float(hw.get("total_gb", 16.0)),
+            model_config=eff_model_cfg,
+            dtype=dtype,
         )
 
         cache_sig = build_cache_signature(
@@ -507,11 +550,15 @@ class AutoTuner:
         total_gb = hw["total_gb"]
         sig = hw["hardware_signature"]
         eff_devs = int(num_devices) if num_devices and num_devices > 0 else int(hw.get("device_count", 1))
-        raw_split = str(split_by or "auto").lower()
-        eff_split_by = (
-            "shells"
-            if (raw_split == "auto" and is_tpu and eff_devs > 1)
-            else ("none" if raw_split == "auto" else raw_split)
+        eff_split_by = _resolve_engine_split_by(
+            split_by,
+            is_tpu=is_tpu,
+            is_gpu=is_gpu,
+            eff_devs=eff_devs,
+            total_gb=float(total_gb),
+            model_config=model_config,
+            dtype=dtype,
+            mp_size=int(kwargs.get("mp_size", 1) or 1),
         )
         num_shells_cfg = int(
             getattr(model_config, "num_shells", None)
@@ -593,9 +640,16 @@ class AutoTuner:
 
                 eff_surface_dim = _cfg_attr("surface_dim", _cfg_attr("hidden_dim", 768))
                 eff_vocab = _cfg_attr("vocab_size", 32000)
+                eff_sens_layers = _cfg_attr("num_sensory_layers", 4)
                 dt_l = str(dtype).lower()
+                is_bf16 = "bf16" in dt_l or "bfloat16" in dt_l
+                is_fp16 = (not is_bf16) and ("fp16" in dt_l or "float16" in dt_l)
                 eff_bpt = 4 if ("32" in dt_l or "fp32" in dt_l) else 2
-                est_params = (eff_vocab * eff_surface_dim) + (num_shells_cfg * 4 * eff_surface_dim * eff_surface_dim) + (eff_surface_dim * eff_vocab)
+                est_params = (
+                    estimate_v5_param_count(model_config)
+                    if model_config is not None
+                    else ((eff_vocab * eff_surface_dim) + (num_shells_cfg * 9 * eff_surface_dim * eff_surface_dim))
+                )
                 est_param_bytes = int(est_params * eff_bpt)
 
                 est = estimate_peak_hbm(
@@ -613,6 +667,8 @@ class AutoTuner:
                     split_by=eff_split_by,
                     shell_splits=eff_shell_splits,
                     opt_memory_mode=eff_opt_mode,
+                    num_sensory_layers=eff_sens_layers,
+                    dtype_is_fp16=is_fp16,
                 )
                 if est.predicted_oom:
                     if verbose:
@@ -688,23 +744,21 @@ class AutoTuner:
         target_ladder_seq = worst_case_seq_len if (worst_case_seq_len and worst_case_seq_len > seq_len) else seq_len
 
         # Smart candidate ladder generation: on >=16GB accelerators, start at 32 or 64 for short seqs,
-        # but allow smaller micro-batches on 16GB-24GB (e.g. TPU v5e-1) for long contexts (>=1024) to avoid OOM.
+        # while preserving small safe micro-batches (2, 4, 8) at long contexts (>=1024) on <=24GB devices.
         min_batch = None
         if total_gb >= 64.0 and max_batch_size is None:
             min_batch = 64
         elif total_gb >= 28.0 and max_batch_size is None:
             min_batch = 32
         elif total_gb >= 16.0 and max_batch_size is None:
-            if target_ladder_seq >= 4096:
-                min_batch = 4
-            elif target_ladder_seq >= 2048:
-                min_batch = 8
+            if target_ladder_seq >= 2048:
+                min_batch = None  # Let search.py model-tier & seq-aware ladder include 2/4/8
             elif target_ladder_seq >= 1024:
-                min_batch = 16
+                min_batch = 8
             else:
                 min_batch = 32
         elif total_gb >= 12.0 and max_batch_size is None:
-            min_batch = 4 if target_ladder_seq >= 2048 else (8 if target_ladder_seq >= 1024 else 16)
+            min_batch = None if target_ladder_seq >= 1024 else 16
 
         if candidates is None:
             candidates = generate_vram_maximizing_candidates(

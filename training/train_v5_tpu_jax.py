@@ -62,6 +62,10 @@ if (
         _gpu_out = _subp.check_output(
             ["nvidia-smi", "-L"], stderr=_subp.DEVNULL, text=True, timeout=2.0
         )
+        if _gpu_out.strip():
+            # Unlock ~88% GPU VRAM (e.g. ~13.0 GB vs JAX default 10.9 GB on 15 GB T4) while leaving
+            # ~1.8 GB headroom for CUDA driver / NCCL / cuBLAS workspace.
+            os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.88")
         _t4_count = sum(1 for _ln in _gpu_out.splitlines() if "t4" in _ln.lower())
         if _t4_count >= 2:
             # Dual PCIe Tesla T4 nodes (no NVLink) can stall in NCCL Acquire clique unless P2P/IB are disabled
@@ -127,6 +131,7 @@ from src.jax.sharding import (
     unshard_to_host,
     estimate_sharded_memory_summary,
     should_auto_use_spmd,
+    should_auto_use_replicated_dp,
 )
 from src.jax.rendezvous import (
     acquire_multidevice_clique_or_fallback,
@@ -1276,6 +1281,7 @@ def main(args=None):
     worst_case_seq = max(args.seq_len, args.total_window, getattr(args, "target_seq_len", 0) or 0)
     require_tuned_remat = (remat_arg == "true")
 
+    tuned_split_by: Optional[str] = None
     if args.auto_tune:
         _pre_multi_mode = getattr(args, "multi_tpu", "auto")
         _pre_total_params = sum(int(np.prod(v.shape)) for v in params.values())
@@ -1298,16 +1304,27 @@ def main(args=None):
             and (args.optimizer in ("spheroid", "scmer"))
             and (_pre_multi_mode in ("fsdp", "spmd") or (_pre_multi_mode == "auto" and _pre_auto_spmd))
         )
-        _pre_split_by = "shells" if _pre_use_spmd else "none"
         _pre_mp_size = (
             1
             if (not _pre_use_spmd or _pre_multi_mode == "fsdp")
             else (int(args.mp_size) if int(getattr(args, "mp_size", 0)) > 0 else (_pre_auto_mp if _pre_multi_mode == "auto" else 1))
         )
-        # Offload unsharded outer `params` from TPU 0 to host CPU while the autotuner probes
-        # HBM (saves 1.6-3.2 GB on TPU 0 for 800M+ models); params will be sharded directly
-        # from host CPU onto `spmd_mesh` right after autotuning.
-        if _pre_use_spmd:
+        _pre_use_dp = (
+            _pre_use_spmd
+            and (_pre_multi_mode == "auto")
+            and should_auto_use_replicated_dp(
+                _pre_total_params,
+                num_devices,
+                device_hbm_gb=_pre_hw_dev_gb,
+                backend=backend,
+                dtype_str=str(target_dtype),
+                mp_size=_pre_mp_size,
+            )
+        )
+        _pre_split_by = ("dp" if _pre_use_dp else "shells") if _pre_use_spmd else "none"
+        # Offload unsharded outer `params` from accelerator 0 to host CPU while the autotuner
+        # probes memory so neither single-GPU/TPU nor multi-device probes double-allocate weights.
+        if backend.lower() != "cpu":
             try:
                 _cpu_devs = jax.devices("cpu")
                 if _cpu_devs:
@@ -1339,6 +1356,8 @@ def main(args=None):
         )
         if not getattr(args, "batch_size_explicit", False):
             args.batch_size = best_cfg["batch_size"]
+        if best_cfg.get("split_by"):
+            tuned_split_by = str(best_cfg["split_by"]).lower()
         if remat_arg == "auto":
             remat_choice = bool(best_cfg["remat"])
         elif not getattr(args, "remat_explicit", False) and bool(best_cfg.get("remat", False)):
@@ -1354,7 +1373,8 @@ def main(args=None):
             _gc.collect()
         except Exception:
             pass
-        print(f"\n⚡ Applying Tuned Hyperparameters: batch_size={args.batch_size}, remat={remat_choice}")
+        split_tag = f", split_by={tuned_split_by}" if tuned_split_by else ""
+        print(f"\n⚡ Applying Tuned Hyperparameters: batch_size={args.batch_size}, remat={remat_choice}, dtype={str(target_dtype).replace('jax.numpy.', '')}{split_tag}")
         if "tok_per_sec" in best_cfg and best_cfg["tok_per_sec"] > 0:
             m_type = best_cfg.get("memory_type", "HBM" if ("tpu" in dev_kind or "tpu" in backend.lower()) else "VRAM")
             v_gb = best_cfg.get("memory_gb", best_cfg.get("vram_gb", 0))
@@ -1463,6 +1483,25 @@ def main(args=None):
             spmd_mesh = rendezvous_info.get("mesh") or create_v5_mesh(devices=devices, mp_size=req_mp, config=config)
             spmd_fsdp_size, spmd_mp_size = get_mesh_axis_sizes(spmd_mesh)
     spmd_dp = spmd_fsdp_size if use_multi_tpu_spmd else 1
+    use_replicated_dp_spmd = (
+        use_multi_tpu_spmd
+        and spmd_mp_size == 1
+        and (
+            tuned_split_by == "dp"
+            or (
+                tuned_split_by is None
+                and multi_mode == "auto"
+                and should_auto_use_replicated_dp(
+                    total_param_count_spmd,
+                    num_devices,
+                    device_hbm_gb=hw_dev_gb,
+                    backend=backend,
+                    dtype_str=str(target_dtype),
+                    mp_size=spmd_mp_size,
+                )
+            )
+        )
+    )
 
     # 7. Effective Batch Size & Target Token Budget Scheduling
     if getattr(args, "effective_batch_size_explicit", False) and args.effective_batch_size > 0:
@@ -1606,22 +1645,25 @@ def main(args=None):
                 opt_state = init_spheroid_opt_state(params, memory_mode=opt_mem_mode)
         if use_multi_tpu_spmd:
             mem_info = estimate_sharded_memory_summary(params, spmd_mesh, opt_memory_mode=opt_mem_mode)
+            spmd_layout_label = "Replicated DP-SPMD (Zero-PCIe-AllGather)" if use_replicated_dp_spmd else f"2D FSDP/SPMD"
+            active_mem_mb = mem_info["total_mb"] if use_replicated_dp_spmd else mem_info["per_device_mb"]
             print(
-                f"🧩 [Multi-{backend} 2D SPMD] Active Mesh: (fsdp={spmd_fsdp_size}, mp={spmd_mp_size}) across {num_devices} devices | "
-                f"OptMode={opt_mem_mode} | Per-Device Weights+Opt: {mem_info['per_device_mb']:.1f} MB (vs {mem_info['total_mb']:.1f} MB replicated) | "
+                f"🧩 [Multi-{backend} {spmd_layout_label}] Active Mesh: (fsdp={spmd_fsdp_size}, mp={spmd_mp_size}) across {num_devices} devices | "
+                f"OptMode={opt_mem_mode} | Per-Device Weights+Opt: {active_mem_mb:.1f} MB (vs {mem_info['total_mb']:.1f} MB replicated) | "
                 f"Global Micro-Batch: {args.batch_size * spmd_fsdp_size} ({args.batch_size}/FSDP-shard) x GradAccum: {grad_accum}"
             )
             if _is_resuming_opt:
                 from src.jax.checkpoint import restore_spheroid_opt_state
                 opt_state = restore_spheroid_opt_state(discovered_ckpt, params, memory_mode=opt_mem_mode)
-                params = shard_params(params, spmd_mesh)
-                opt_state = shard_opt_state(opt_state, spmd_mesh)
+                params = shard_params(params, spmd_mesh, replicated_params=use_replicated_dp_spmd)
+                opt_state = shard_opt_state(opt_state, spmd_mesh, replicated_params=use_replicated_dp_spmd)
             else:
-                params = shard_params(params, spmd_mesh)
+                params = shard_params(params, spmd_mesh, replicated_params=use_replicated_dp_spmd)
                 opt_state = init_sharded_opt_state(
                     lambda p: init_spheroid_opt_state(p, memory_mode=opt_mem_mode),
                     params,
                     spmd_mesh,
+                    replicated_params=use_replicated_dp_spmd,
                 )
             spmd_train_step_anneal = build_spmd_train_step_spheroid(
                 config,
@@ -1642,6 +1684,7 @@ def main(args=None):
                 scmer_margin=eff_scmer_margin,
                 scmer_pair_samples=eff_scmer_pairs,
                 donate=True,
+                replicated_params=use_replicated_dp_spmd,
             )
             spmd_train_step_frozen = build_spmd_train_step_spheroid(
                 config,
@@ -1662,6 +1705,7 @@ def main(args=None):
                 scmer_margin=eff_scmer_margin,
                 scmer_pair_samples=eff_scmer_pairs,
                 donate=True,
+                replicated_params=use_replicated_dp_spmd,
             ) if param_masks is not None else spmd_train_step_anneal
             compute_grad_step, apply_opt_step, train_step_fn = None, None, None
         elif use_multi_tpu_local_sgd:
@@ -2115,6 +2159,7 @@ def main(args=None):
                     scmer_margin=eff_scmer_margin,
                     scmer_pair_samples=eff_scmer_pairs,
                     donate=True,
+                    replicated_params=use_replicated_dp_spmd,
                 )
                 spmd_train_step_frozen = build_spmd_train_step_spheroid(
                     config,
@@ -2135,6 +2180,7 @@ def main(args=None):
                     scmer_margin=eff_scmer_margin,
                     scmer_pair_samples=eff_scmer_pairs,
                     donate=True,
+                    replicated_params=use_replicated_dp_spmd,
                 ) if param_masks is not None else spmd_train_step_anneal
     elif use_multi_tpu_local_sgd:
         dummy_prompts = np.zeros((eff_num_devices, eff_local_steps, args.batch_size, dummy_prompt_len), dtype=np.int32)
@@ -2430,6 +2476,7 @@ def main(args=None):
             params,
             pad_id=pad_id,
             deliberation_mode=args.deliberation_mode,
+            replicated_params=use_replicated_dp_spmd,
         )
     else:
         @jax.jit
@@ -3057,6 +3104,7 @@ def main(args=None):
                             scmer_margin=eff_scmer_margin,
                             scmer_pair_samples=eff_scmer_pairs,
                             donate=True,
+                            replicated_params=use_replicated_dp_spmd,
                         )
                         spmd_train_step_frozen = build_spmd_train_step_spheroid(
                             config,
@@ -3077,6 +3125,7 @@ def main(args=None):
                             scmer_margin=eff_scmer_margin,
                             scmer_pair_samples=eff_scmer_pairs,
                             donate=True,
+                            replicated_params=use_replicated_dp_spmd,
                         ) if param_masks is not None else spmd_train_step_anneal
                     elif use_multi_tpu_local_sgd:
                         if "_multi_tpu_queue" in locals() and _multi_tpu_queue is not None:
