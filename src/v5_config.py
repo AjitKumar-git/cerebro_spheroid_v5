@@ -117,14 +117,14 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_adaptive_thinking": False,
         "use_energy_regularization": False,
     },
-    # Frozen (~135M total / ~124M active) — 6k-step training checkpoint compatibility preserved
+    # Rescaled 350M-class tier (~338M total / ~304M active, head_dim=128, power-of-2 MXU aligned)
     "v5_small": {
-        "surface_dim": 640,
-        "radial_dim": 256,
+        "surface_dim": 1024,
+        "radial_dim": 384,
         "num_shells": 16,
-        "num_shortcut_tracts": 40,
+        "num_shortcut_tracts": 48,
         "num_heads": 8,
-        "num_sensory_layers": 4,
+        "num_sensory_layers": 6,
         "top_k_tracts": 16,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
@@ -135,12 +135,12 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_energy_regularization": False,
     },
     "tpu_v5e_1": {
-        "surface_dim": 640,
-        "radial_dim": 256,
+        "surface_dim": 1024,
+        "radial_dim": 384,
         "num_shells": 16,
-        "num_shortcut_tracts": 40,
+        "num_shortcut_tracts": 48,
         "num_heads": 8,
-        "num_sensory_layers": 4,
+        "num_sensory_layers": 6,
         "top_k_tracts": 16,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
@@ -151,12 +151,12 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_energy_regularization": False,
     },
     "tpu_v6e_1": {
-        "surface_dim": 640,
-        "radial_dim": 256,
+        "surface_dim": 1024,
+        "radial_dim": 384,
         "num_shells": 16,
-        "num_shortcut_tracts": 40,
+        "num_shortcut_tracts": 48,
         "num_heads": 8,
-        "num_sensory_layers": 4,
+        "num_sensory_layers": 6,
         "top_k_tracts": 16,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
@@ -167,12 +167,12 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_energy_regularization": False,
     },
     "tpu_v6e": {
-        "surface_dim": 640,
-        "radial_dim": 256,
+        "surface_dim": 1024,
+        "radial_dim": 384,
         "num_shells": 16,
-        "num_shortcut_tracts": 40,
+        "num_shortcut_tracts": 48,
         "num_heads": 8,
-        "num_sensory_layers": 4,
+        "num_sensory_layers": 6,
         "top_k_tracts": 16,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
@@ -255,10 +255,12 @@ def infer_v5_config_from_state_dict(
     default_preset: Optional[str] = None,
 ) -> ModelConfigV5:
     """Infers exact ModelConfigV5 dimensions and feature flags from any flat JAX/safetensors state dict."""
+    ckpt_preset = state_dict.get("preset") if isinstance(state_dict, dict) and isinstance(state_dict.get("preset"), str) else None
+    eff_preset = ckpt_preset if (ckpt_preset and ckpt_preset in PRESETS_V5) else default_preset
     if base_config is not None:
         cfg = dataclasses.replace(base_config)
-    elif default_preset and default_preset in PRESETS_V5:
-        cfg = ModelConfigV5(**PRESETS_V5[default_preset])
+    elif eff_preset and eff_preset in PRESETS_V5:
+        cfg = ModelConfigV5(**PRESETS_V5[eff_preset])
     else:
         cfg = ModelConfigV5()
     if not isinstance(state_dict, dict):

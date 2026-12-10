@@ -439,13 +439,13 @@ class TestVRAMTunerAndSync(unittest.TestCase):
         self.assertIn("tpu_v6e", JAX_PRESETS)
         self.assertIn("tpu_v6e_1", PRESETS_V5)
         self.assertIn("tpu_v6e", PRESETS_V5)
-        self.assertEqual(JAX_PRESETS["tpu_v6e_1"]["surface_dim"], 640)
+        self.assertEqual(JAX_PRESETS["tpu_v6e_1"]["surface_dim"], 1024)
         self.assertEqual(JAX_PRESETS["tpu_v6e_1"]["num_shells"], 16)
 
         # Inferred config normalization
         dummy_state = {"preset": "tpu_v6e_1"}
         inferred = infer_v5_config_from_state_dict(dummy_state)
-        self.assertEqual(inferred.surface_dim, 640)
+        self.assertEqual(inferred.surface_dim, 1024)
         self.assertEqual(inferred.num_shells, 16)
 
 

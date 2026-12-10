@@ -821,7 +821,7 @@ def infer_v5_config_from_checkpoint(
         elif s_dim == 768:
             base_kwargs["num_heads"] = 8
         elif s_dim == 1024:
-            base_kwargs["num_heads"] = 16
+            base_kwargs["num_heads"] = 8
         elif s_dim == 2048:
             base_kwargs["num_heads"] = 16
         elif s_dim == 3072:

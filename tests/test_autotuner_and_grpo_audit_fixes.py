@@ -972,8 +972,9 @@ class TestEndToEndAuditFixes(unittest.TestCase):
 
         for small_name in ("v5_small", "tpu_v5e_1", "tpu_v6e_1", "tpu_v6e"):
             small = ModelConfigV5(**PRESETS_V5[small_name])
-            self.assertEqual((small.surface_dim, small.radial_dim, small.num_shells, small.num_heads, small.num_sensory_layers), (640, 256, 16, 8, 4))
-            self.assertEqual((small.num_shortcut_tracts, small.top_k_tracts), (40, 16))
+            self.assertEqual((small.surface_dim, small.radial_dim, small.num_shells, small.num_heads, small.num_sensory_layers), (1024, 384, 16, 8, 6))
+            self.assertEqual((small.num_shortcut_tracts, small.top_k_tracts), (48, 16))
+            self.assertEqual(small.surface_dim // small.num_heads, 128)
 
         # Rescaled untrained presets: head_dim=128, matched sensory depth
         compact = ModelConfigV5(**PRESETS_V5["v5_compact"])
