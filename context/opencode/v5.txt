@@ -15,10 +15,11 @@ Thursday, December 10, 2026
 - `scripts/` - Execution, audit, dataset compaction, and repair scripts (`audit_shell_utilization.py`, `compact_hf_datasets.py`, `repair_hf_datasets.py`)
 
 ### Model Presets & Token Budgets (`src/v5_config.py`)
-- `v5_micro` (~30M params): `surface_dim=512, radial_dim=192, num_shells=8, num_heads=8, num_sensory_layers=2` — 10B tokens
-- `v5_compact` (~250M params): `surface_dim=896, radial_dim=320, num_shells=16, num_heads=8, num_sensory_layers=4` — 10B tokens
-- `v5_small` (~350M MXU-aligned params): `surface_dim=1024, radial_dim=384, num_shells=16, num_heads=8, num_sensory_layers=6, num_shortcut_tracts=48, top_k_tracts=16` — 25B tokens
-- `v5_base` (~1.0B params): `surface_dim=1536, radial_dim=512, num_shells=24, num_heads=12, num_sensory_layers=8` — 30B tokens
+- `v5_micro` (`38M active / 41M total`): `surface_dim=384, radial_dim=192, num_shells=8, num_heads=6, num_sensory_layers=4, num_shortcut_tracts=24, top_k_tracts=12` — 10B tokens
+- `v5_small` (`304M active / 338M total`, 350M-class MXU-aligned): `surface_dim=1024, radial_dim=384, num_shells=16, num_heads=8, num_sensory_layers=6, num_shortcut_tracts=48, top_k_tracts=16` — 25B tokens (~115k tok/s on v5e-8; ~28B–32B in $250 Spot)
+- `v5_compact` (`1.14B active / 1.34B total`, rescaled 1B-class high-MFU): `surface_dim=2048, radial_dim=768, num_shells=16, num_heads=16, num_sensory_layers=6, num_shortcut_tracts=64, top_k_tracts=16` — 10B tokens (~36k tok/s on v5e-8; ~9B–10.5B in $250 Spot)
+- `v5_base` (`3.31B active / 4.29B total`, rescaled 4.3B flagship): `surface_dim=3072, radial_dim=1024, num_shells=20, num_heads=24, num_sensory_layers=10, num_shortcut_tracts=128, top_k_tracts=24` — 30B tokens (~12k tok/s on v5e-8)
+- `v5_large` (`8.24B active / 10.49B total`, 10B-class pod): `surface_dim=4096, radial_dim=1536, num_shells=28, num_heads=32, num_sensory_layers=16, num_shortcut_tracts=160, top_k_tracts=32`
 
 ### Data Management
 - `data/tokenizer/` - Tokenizer configurations

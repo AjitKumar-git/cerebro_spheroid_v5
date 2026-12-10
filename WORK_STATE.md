@@ -10,7 +10,7 @@
 
 ## Summary of Completed Work
 1. **Training-vs-Inference Compatibility Audit (`749a072`)**: Dynamic shape-based config derivation in `src/jax/checkpoint.py`, causal KV prefill guards in `src/jax/v5_model.py`, quantization flag preservation in `src/jax/quantize.py`, and `EXPECTED_ZERO_INIT_GATES` classification in `scripts/audit_shell_utilization.py`.
-2. **Preset Rescaling & Token Budgets (`3bbced7`, `fc87e7e`)**: Rescaled `v5_small` to 350M-class MXU-aligned dimensions (`d=1024, r=384, L=6, K=16`) and aligned Colab/Kaggle pretraining token budgets (`v5_micro`: 10B, `v5_small`: 25B, `v5_compact`: 10B, `v5_base`: 30B).
+2. **Preset Rescaling & Token Budgets (`3bbced7`, `fc87e7e`)**: Rescaled `v5_small` to 350M-class MXU-aligned dimensions (`304M active / 338M total`, `d=1024, r=384, L=6, K=16`), `v5_compact` to 1B-class (`1.14B / 1.34B`, `d=2048`), `v5_base` to 4.3B-class (`3.31B / 4.29B`, `d=3072`), and aligned Colab/Kaggle pretraining token budgets (`v5_micro`: 10B, `v5_small`: 25B, `v5_compact`: 10B, `v5_base`: 30B).
 3. **DEE Upgrades & Zero-Unsafe Invariant (`0abeb11`, `d954a52`, `a3ebcfe`)**: Added persistent cross-batch MinHash LSH (`--lsh-state`), domain-aware code/math curriculum routing, benchmark canary decontamination, `#![forbid(unsafe_code)]`, and lightweight compiler/AST syntax validation across all 8 DeepCode languages (`python`, `rust`, `typescript`, `javascript`, `go`, `cpp`, `c`, `java`).
 
 ## Modified Files

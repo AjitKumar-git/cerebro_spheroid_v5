@@ -4,7 +4,7 @@
 - **Branch / HEAD:** `main` @ `a3ebcfe`
 
 ## 1. Goal & Scope
-Build, audit, and harden the autonomous pretraining data curation pipeline for CerebroSpheroid V5 (`v5_micro` ~30M, `v5_compact` ~250M, `v5_small` ~350M, `v5_base` ~1.0B). Maintain the Rust Discrete Evidence Engine (DEE) and the 4 streaming dataset builders (`DeepWeb`, `DeepMath`, `DeepCode`, `DeepSynth`) on Kaggle CPU workers streaming directly into Hugging Face (`AjitKumar-Bio/`).
+Build, audit, and harden the autonomous pretraining data curation pipeline for CerebroSpheroid V5 (`v5_micro` 38M/41M, `v5_small` 304M/338M, `v5_compact` 1.14B/1.34B, `v5_base` 3.31B/4.29B). Maintain the Rust Discrete Evidence Engine (DEE) and the 4 streaming dataset builders (`DeepWeb`, `DeepMath`, `DeepCode`, `DeepSynth`) on Kaggle CPU workers streaming directly into Hugging Face (`AjitKumar-Bio/`).
 
 ## 2. Key Decisions & Architecture
 - **Cross-Batch Persistent MinHash LSH Deduplication (`tools/dee/src/minhash_lsh.rs`, `0abeb11`):**
