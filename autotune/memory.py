@@ -107,6 +107,7 @@ def estimate_peak_hbm(
     use_sensory_core_coupling: bool = True,
     num_sensory_layers: int = 4,
     dtype_is_fp16: bool = False,
+    engram_param_bytes: int = 0,
 ) -> MemoryBreakdown:
     """
     Computes accurate theoretical peak accelerator memory based on tensor shapes:
@@ -173,6 +174,16 @@ def estimate_peak_hbm(
         fp32_floor = 1.3 if (num_devices > 1 and eff_split_mode in ("shells", "dp")) else 2.5
         effective_opt_multiplier = fp32_floor if opt_multiplier is None else max(float(opt_multiplier), fp32_floor)
     opt_bytes = int(opt_base_bytes * effective_opt_multiplier)
+
+    # 1b. Optional Engram packed table: always row-sharded across all devices under SPMD
+    #     with bf16 weights (2B) + fp32 AdamW states (master_p 4B + m 4B + v 4B = 12B -> 14B/param total).
+    if engram_param_bytes > 0:
+        eg_shard_div = max(1, int(num_devices)) if (eff_shell_splits > 1 or (eff_split_mode == "dp" and num_devices > 1)) else 1
+        eg_static_per_dev = max(1, int(engram_param_bytes) // eg_shard_div)
+        eg_opt_mult = 6.0 if bytes_per_tok <= 2 else 2.0  # 12B/2B=6x for bf16/fp16; 8B/4B=2x for fp32
+        eg_opt_per_dev = int(eg_static_per_dev * eg_opt_mult)
+        static_bytes += eg_static_per_dev
+        opt_bytes += eg_opt_per_dev
 
     # 2. Total sequence tokens per batch element
     total_tokens = max(1, prompt_len + seq_len)
@@ -250,7 +261,14 @@ def estimate_v5_param_count(config: Any) -> int:
     sensory_params = max(1, n_sens) * (10 * d * d)
     core_params = (k * 9 * d * d) + (n_tracts * d * d)
     motor_params = 8 * d * d
-    return int(emb_params + sensory_params + core_params + motor_params)
+    engram_params = 0
+    if bool(getattr(config, "use_engram", False)):
+        try:
+            from src.v5_config import resolve_engram_layout
+            engram_params = int(resolve_engram_layout(config)["total_params"])
+        except Exception:
+            engram_params = 0
+    return int(emb_params + sensory_params + core_params + motor_params + engram_params)
 
 
 def estimate_v5_peak_hbm(
@@ -282,11 +300,24 @@ def estimate_v5_peak_hbm(
     use_coupling = bool(getattr(config, "use_sensory_core_coupling", True))
     num_sensory_layers = int(getattr(config, "num_sensory_layers", 4))
 
-    # Calculate parameter bytes
+    # Calculate parameter bytes (split Engram packed table so it uses exact 14B/param AdamW sharded accounting)
+    engram_param_bytes = 0
     if params:
-        param_bytes = sum(p.size * p.itemsize for p in params.values())
+        eg_arr = params.get("engram.table.weight")
+        if eg_arr is not None:
+            engram_param_bytes = int(eg_arr.size * eg_arr.itemsize)
+        param_bytes = sum(
+            int(p.size * p.itemsize) for k, p in params.items() if k != "engram.table.weight"
+        )
     else:
-        param_bytes = estimate_v5_param_count(config) * bytes_per_tok
+        if bool(getattr(config, "use_engram", False)):
+            try:
+                from src.v5_config import resolve_engram_layout
+                engram_param_bytes = int(resolve_engram_layout(config)["total_params"]) * bytes_per_tok
+            except Exception:
+                engram_param_bytes = 0
+        total_est_bytes = estimate_v5_param_count(config) * bytes_per_tok
+        param_bytes = max(0, total_est_bytes - engram_param_bytes)
 
     target_seq = seq_len
     if worst_case_seq_len is not None and worst_case_seq_len > seq_len:
@@ -311,4 +342,5 @@ def estimate_v5_peak_hbm(
         use_sensory_core_coupling=use_coupling,
         num_sensory_layers=num_sensory_layers,
         dtype_is_fp16=is_fp16,
+        engram_param_bytes=engram_param_bytes,
     )

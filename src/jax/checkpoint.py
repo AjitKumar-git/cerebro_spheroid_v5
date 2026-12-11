@@ -573,6 +573,7 @@ def save_jax_cloud_bundle(
             "use_sensory_core_coupling", "use_parallel_plan_scan", "use_sequential_cascade",
             "use_sync_inward_cascade", "preserve_shell_norm_clamp", "use_core_halting",
             "top_k_resonance", "cumulative_tokens", "lifetime_tokens",
+            "use_engram", "engram_preset", "engram_head_dim", "engram_gate_init", "engram_row_align",
         ):
             if mk in meta:
                 bare_meta[mk] = meta[mk]
@@ -719,6 +720,7 @@ def infer_v5_config_from_checkpoint(
         "use_per_token_efference", "use_swiglu", "use_sensory_core_coupling",
         "use_parallel_plan_scan", "use_sequential_cascade", "use_sync_inward_cascade",
         "preserve_shell_norm_clamp", "use_core_halting", "top_k_resonance",
+        "use_engram", "engram_preset", "engram_head_dim", "engram_gate_init", "engram_row_align",
     ):
         if meta_k in ckpt and ckpt[meta_k] is not None:
             base_kwargs[meta_k] = ckpt[meta_k]
@@ -730,6 +732,19 @@ def infer_v5_config_from_checkpoint(
                 base_kwargs["vocab_size"] = int(state[emb_k].shape[0])
                 base_kwargs["surface_dim"] = int(state[emb_k].shape[1])
                 break
+
+        # Infer Engram N-gram table configuration if present
+        if "engram.table.weight" in state and hasattr(state["engram.table.weight"], "shape") and len(state["engram.table.weight"].shape) == 2:
+            eg_rows, eg_hd = int(state["engram.table.weight"].shape[0]), int(state["engram.table.weight"].shape[1])
+            base_kwargs["use_engram"] = True
+            base_kwargs["engram_head_dim"] = eg_hd
+            if "engram_preset" not in base_kwargs:
+                from src.v5_config import resolve_engram_layout
+                for p_name in ("balanced", "high_capacity", "test"):
+                    lay = resolve_engram_layout(preset=p_name, head_dim=eg_hd)
+                    if eg_rows in (lay["padded_rows"], lay["total_prime_rows"]):
+                        base_kwargs["engram_preset"] = p_name
+                        break
 
         # Infer radial_dim from radial_in_proj
         for rad_k in ("core.radial_in_proj.weight", "volumetric_core.radial_in_proj.weight"):
@@ -1478,7 +1493,7 @@ class AsyncCheckpointManager:
                 last_up = self._last_cloud_upload_at.get(target_type, 0.0)
                 if force_cloud or (self.min_cloud_upload_interval_sec <= 0.0) or ((now - last_up) >= self.min_cloud_upload_interval_sec):
                     try:
-                        from src.cloud_sync import push_checkpoint_async
+                        from src.cloud_sync import is_upload_in_flight, push_checkpoint_async
                         step_val = int(meta_dict.get("step", 0)) if meta_dict else 0
                         if target_type == "best":
                             raw_loss = meta_dict.get("eval_loss", meta_dict.get("loss", 0.0)) if meta_dict else 0.0
@@ -1488,35 +1503,40 @@ class AsyncCheckpointManager:
                         loss_val = loss_f if (math.isfinite(loss_f) and abs(loss_f) < 1e30) else 0.0
                         sync_model = meta_dict.get("sync_model") if meta_dict else None
 
-                        # Stage compressed bare-BF16 Safetensors ZIP bundle:
-                        #   - Zero PyTorch needed
-                        #   - ~30-35% smaller upload via BF16 byte-plane shuffle + ZIP_DEFLATED
-                        #   - Strictly valid ZIP passing live bioflo.in ZipArchive::CHECKCONS
-                        upload_stage = f"{local_path}.upload.{os.getpid()}.{time.time_ns()}.safetensors.zip"
-                        _, raw_sz, comp_sz = save_jax_cloud_bundle(
-                            params_cpu,
-                            buffers_cpu,
-                            upload_stage,
-                            meta=meta_dict,
-                            byte_shuffle=self.cloud_byte_shuffle,
-                            compresslevel=self.cloud_compress_level,
-                        )
-                        ratio_pct = (1.0 - (comp_sz / max(raw_sz, 1))) * 100.0
-                        print(
-                            f"📦 [Cloud Bundle] Bare BF16 Safetensors compressed "
-                            f"{raw_sz / (1024**2):.1f} MB -> {comp_sz / (1024**2):.1f} MB (-{ratio_pct:.1f}%)"
-                        )
-                        push_checkpoint_async(
-                            upload_stage,
-                            step=step_val,
-                            loss=loss_val,
-                            target_type=target_type,
-                            model=sync_model,
-                            url=self.cloud_url,
-                            token=self.cloud_token,
-                            chunk_size_mb=15,
-                        )
-                        self._last_cloud_upload_at[target_type] = now
+                        if (not force_cloud) and is_upload_in_flight(model=sync_model, target_type=target_type, step=step_val):
+                            # Avoid wasting ~25-30s CPU + ~435MB disk write compressing a bundle that
+                            # push_checkpoint would immediately discard as a duplicate in-flight upload.
+                            pass
+                        else:
+                            # Stage compressed bare-BF16 Safetensors ZIP bundle:
+                            #   - Zero PyTorch needed
+                            #   - ~30-35% smaller upload via BF16 byte-plane shuffle + ZIP_DEFLATED
+                            #   - Strictly valid ZIP passing live bioflo.in ZipArchive::CHECKCONS
+                            upload_stage = f"{local_path}.upload.{os.getpid()}.{time.time_ns()}.safetensors.zip"
+                            _, raw_sz, comp_sz = save_jax_cloud_bundle(
+                                params_cpu,
+                                buffers_cpu,
+                                upload_stage,
+                                meta=meta_dict,
+                                byte_shuffle=self.cloud_byte_shuffle,
+                                compresslevel=self.cloud_compress_level,
+                            )
+                            ratio_pct = (1.0 - (comp_sz / max(raw_sz, 1))) * 100.0
+                            print(
+                                f"📦 [Cloud Bundle] Bare BF16 Safetensors compressed "
+                                f"{raw_sz / (1024**2):.1f} MB -> {comp_sz / (1024**2):.1f} MB (-{ratio_pct:.1f}%)"
+                            )
+                            push_checkpoint_async(
+                                upload_stage,
+                                step=step_val,
+                                loss=loss_val,
+                                target_type=target_type,
+                                model=sync_model,
+                                url=self.cloud_url,
+                                token=self.cloud_token,
+                                chunk_size_mb=15,
+                            )
+                            self._last_cloud_upload_at[target_type] = now
                     except Exception as sync_err:
                         print(f"⚠️ [cloud_sync] Async upload notice: {sync_err}")
         except Exception as err:
@@ -1526,7 +1546,6 @@ class AsyncCheckpointManager:
                 del params_cpu, buffers_cpu, opt_state_cpu
             except Exception:
                 pass
-            gc.collect()
 
     def _prune_scratch(self):
         try:
@@ -1562,7 +1581,9 @@ class AsyncCheckpointManager:
                     del params_cpu, buffers_cpu, opt_state_cpu, current_job
                 except Exception:
                     pass
-                gc.collect()
+                # Lightweight gen-1 collection avoids stop-the-world GIL pauses across multi-GB RSS;
+                # NumPy arrays are freed immediately by reference counting once dropped above.
+                gc.collect(1)
 
             with self._active_lock:
                 if self._pending_critical:
@@ -1572,6 +1593,34 @@ class AsyncCheckpointManager:
                     self._pending_latest = None
                 else:
                     current_job = None
+
+    @staticmethod
+    def _needs_device_get(tree: Any) -> bool:
+        if not HAS_JAX or jax is None or tree is None:
+            return False
+        jax_array_type = getattr(jax, "Array", None)
+        leaves = jax.tree_util.tree_leaves(tree) if hasattr(jax, "tree_util") else [tree]
+        for leaf in leaves:
+            if leaf is None or isinstance(leaf, (int, float, bool, str, bytes)):
+                continue
+            if HAS_NUMPY and np is not None and isinstance(leaf, (np.ndarray, np.generic)):
+                continue
+            if jax_array_type is not None and isinstance(leaf, jax_array_type):
+                return True
+            if hasattr(leaf, "block_until_ready") or hasattr(leaf, "sharding"):
+                return True
+        return False
+
+    @classmethod
+    def _to_host_if_device(cls, tree: Any) -> Any:
+        if tree is None or not cls._needs_device_get(tree):
+            return tree
+        return jax.device_get(tree)
+
+    def is_busy(self) -> bool:
+        """Returns True if a background checkpoint save/compression job is currently running."""
+        with self._active_lock:
+            return self._active_future is not None and not self._active_future.done()
 
     def dispatch(
         self,
@@ -1595,13 +1644,17 @@ class AsyncCheckpointManager:
                 except Exception as err:
                     print(f"⚠️ [AsyncCheckpoint] Previous write warning: {err}")
 
+        # Pull any device-resident arrays to host OUTSIDE _active_lock so main-thread D2H never
+        # contends with background worker lock acquisition, and skip already-host NumPy snapshots.
+        t_d2h = time.perf_counter()
+        params_cpu = self._to_host_if_device(params)
+        buffers_cpu = self._to_host_if_device(buffers)
+        opt_state_cpu = self._to_host_if_device(opt_state) if opt_state is not None else None
+        d2h_sec = time.perf_counter() - t_d2h
+
+        job = (params_cpu, buffers_cpu, eff_filename, meta_dict, opt_state_cpu, target_slot)
+
         with self._active_lock:
-            params_cpu = jax.device_get(params) if HAS_JAX else params
-            buffers_cpu = jax.device_get(buffers) if HAS_JAX else buffers
-            opt_state_cpu = (jax.device_get(opt_state) if HAS_JAX else opt_state) if opt_state is not None else None
-
-            job = (params_cpu, buffers_cpu, eff_filename, meta_dict, opt_state_cpu, target_slot)
-
             if self._active_future is None or self._active_future.done():
                 fut = self.executor.submit(self._run_job_and_drain, job)
                 self._active_future = fut
@@ -1614,7 +1667,8 @@ class AsyncCheckpointManager:
 
             rss_gb = get_current_rss_gb()
             step_str = f" @ Step {meta_dict.get('step', '?')}" if meta_dict else ""
-            print(f"💾 [Checkpoint Dispatch] '{eff_filename}'{step_str} | Host RSS: {rss_gb:.2f} GB")
+            d2h_note = f" | D2H: {d2h_sec:.1f}s" if d2h_sec >= 2.0 else ""
+            print(f"💾 [Checkpoint Dispatch] '{eff_filename}'{step_str} | Host RSS: {rss_gb:.2f} GB{d2h_note}")
             return True
 
     def flush(
@@ -1644,9 +1698,9 @@ class AsyncCheckpointManager:
         for p_c, b_c, f_name, m_d, o_c, _ in pending:
             self._worker(p_c, b_c, f_name, m_d, False, o_c)
 
-        params_cpu = jax.device_get(params) if HAS_JAX else params
-        buffers_cpu = jax.device_get(buffers) if HAS_JAX else buffers
-        opt_state_cpu = (jax.device_get(opt_state) if HAS_JAX else opt_state) if opt_state is not None else None
+        params_cpu = self._to_host_if_device(params)
+        buffers_cpu = self._to_host_if_device(buffers)
+        opt_state_cpu = self._to_host_if_device(opt_state) if opt_state is not None else None
         self._worker(params_cpu, buffers_cpu, eff_filename, meta_dict, True, opt_state_cpu)
         if self.cloud_sync:
             try:

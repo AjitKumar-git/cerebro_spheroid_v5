@@ -97,6 +97,13 @@ class ModelConfigV5:
     use_sensory_core_coupling: bool = True     # Per-token sensory-core coupling without recurrent h_t drift
     use_parallel_plan_scan: bool = True        # Parallel associative scan for plan recurrence
     preserve_shell_norm_clamp: bool = True     # Preserve per-shell radial norm hierarchy
+    # Engram N-Gram Conditional Memory (Single Packed TPU Table + Multiplicative-XOR Hashing)
+    use_engram: bool = False                   # Enable O(1) N-gram conditional memory lookup
+    engram_preset: str = "balanced"            # "balanced" (~1.50B) | "high_capacity" (~3.20B) | "test" | "custom"
+    engram_head_dim: int = 64                  # Per-head dim (16 heads * 64 = 1024 -> 1:1 with v5_small)
+    engram_gate_init: float = -4.0             # Sigmoid gate init (-4.0 => sigmoid ≈ 0.018 for SCMER stability)
+    engram_row_align: int = 64                 # Pad packed table rows to multiple of 64 for FSDP & MXU alignment
+    engram_primes_by_order: Optional[Tuple[Tuple[int, Tuple[int, ...]], ...]] = None  # Optional custom override
 
 
 PRESETS_V5: Dict[str, Dict[str, Any]] = {
@@ -247,6 +254,124 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "visual_dim": 128,
     },
 }
+
+
+# Verified strict-prime Engram N-gram table presets for TPU v5e-8 (16 heads: 4x2-gram + 6x3-gram + 6x4-gram)
+# Every table size below is strictly prime and distinct across all 16 heads so collision sets never mirror.
+# (Corrected composites from draft tables to nearest distinct primes: 600013->600043, 1400057->1400081, 4500071->4500103)
+ENGRAM_PRESETS_V5: Dict[str, Dict[str, Any]] = {
+    # Preset A: Balanced (~1.498B params | ~2.44 GiB/chip at 14 B/param on 8x TPU v5e-8) — Best for 1B-10B token runs
+    "balanced": {
+        "head_dim": 64,
+        "primes_by_order": (
+            (2, (599999, 600011, 600043, 600053)),
+            (3, (1399999, 1400017, 1400039, 1400051, 1400081, 1400093)),
+            (4, (2099963, 2100011, 2100031, 2100053, 2100079, 2100097)),
+        ),
+    },
+    # Preset B: High-Capacity (~3.200B params | ~5.22 GiB/chip at 14 B/param on 8x TPU v5e-8) — Scaling beyond 10B tokens
+    "high_capacity": {
+        "head_dim": 64,
+        "primes_by_order": (
+            (2, (1249999, 1250009, 1250023, 1250057)),
+            (3, (2999999, 3000017, 3000029, 3000047, 3000077, 3000089)),
+            (4, (4499969, 4500007, 4500029, 4500049, 4500061, 4500103)),
+        ),
+    },
+    # Lightweight verified-prime preset for fast CPU/unit-test verification (16 heads x 8 dim = 128)
+    "test": {
+        "head_dim": 8,
+        "primes_by_order": (
+            (2, (101, 103, 107, 109)),
+            (3, (197, 199, 211, 223, 227, 229)),
+            (4, (293, 307, 311, 313, 317, 331)),
+        ),
+    },
+}
+
+ENGRAM_PRESET_ALIASES: Dict[str, str] = {
+    "a": "balanced",
+    "preset_a": "balanced",
+    "1.5b": "balanced",
+    "balanced": "balanced",
+    "b": "high_capacity",
+    "preset_b": "high_capacity",
+    "3.2b": "high_capacity",
+    "high": "high_capacity",
+    "high_capacity": "high_capacity",
+    "test": "test",
+}
+
+
+def normalize_engram_preset_name(name: Optional[str]) -> str:
+    """Normalizes Engram preset aliases ('a'/'preset_a'->'balanced', 'b'/'preset_b'->'high_capacity')."""
+    if not name:
+        return "balanced"
+    key = str(name).strip().lower()
+    return ENGRAM_PRESET_ALIASES.get(key, key)
+
+
+def resolve_engram_layout(
+    config: Optional[Any] = None,
+    preset: Optional[str] = None,
+    head_dim: Optional[int] = None,
+    row_align: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Resolves the packed single-table Engram layout (orders, strict primes, static row offsets, padded rows)."""
+    raw_preset = preset if preset is not None else getattr(config, "engram_preset", "balanced")
+    eff_preset = normalize_engram_preset_name(raw_preset)
+    custom_spec = getattr(config, "engram_primes_by_order", None) if config is not None else None
+
+    if custom_spec:
+        primes_by_order = tuple((int(order), tuple(int(p) for p in ps)) for order, ps in custom_spec)
+        default_hd = int(getattr(config, "engram_head_dim", 64))
+    else:
+        spec = ENGRAM_PRESETS_V5.get(eff_preset, ENGRAM_PRESETS_V5["balanced"])
+        primes_by_order = spec["primes_by_order"]
+        default_hd = int(spec["head_dim"])
+
+    if head_dim is not None:
+        eff_head_dim = int(head_dim)
+    elif config is not None and getattr(config, "engram_head_dim", None) is not None and eff_preset != "test":
+        eff_head_dim = int(getattr(config, "engram_head_dim", default_hd))
+    else:
+        eff_head_dim = default_hd
+
+    eff_align = max(1, int(row_align if row_align is not None else (getattr(config, "engram_row_align", 64) if config is not None else 64)))
+
+    orders_list = []
+    primes_list = []
+    offsets_list = []
+    running_offset = 0
+    for order, prime_tuple in primes_by_order:
+        n_ord = int(order)
+        for p_val in prime_tuple:
+            p_int = int(p_val)
+            orders_list.append(n_ord)
+            primes_list.append(p_int)
+            offsets_list.append(running_offset)
+            running_offset += p_int
+
+    total_prime_rows = running_offset
+    padded_rows = ((total_prime_rows + eff_align - 1) // eff_align) * eff_align
+    num_heads = len(primes_list)
+    out_dim = num_heads * eff_head_dim
+    return {
+        "preset": eff_preset,
+        "head_dim": eff_head_dim,
+        "num_heads": num_heads,
+        "out_dim": out_dim,
+        "orders": tuple(orders_list),
+        "primes": tuple(primes_list),
+        "offsets": tuple(offsets_list),
+        "primes_by_order": primes_by_order,
+        "max_ngram_order": max(orders_list) if orders_list else 2,
+        "total_prime_rows": total_prime_rows,
+        "padded_rows": padded_rows,
+        "row_align": eff_align,
+        "total_params": padded_rows * eff_head_dim,
+    }
+
 
 
 def infer_v5_config_from_state_dict(
@@ -401,6 +526,15 @@ def infer_v5_config_from_state_dict(
         )
         if any(("shortcut_rev_gate" in k or "rev_tract_" in k or "outward_tract_" in k) for k in state_dict.keys()):
             cfg.use_bidirectional_tracts = True
+        engram_shape = _shape("engram.table.weight")
+        if engram_shape and len(engram_shape) == 2:
+            cfg.use_engram = True
+            cfg.engram_head_dim = engram_shape[1]
+            for p_name in ("balanced", "high_capacity", "test"):
+                lay = resolve_engram_layout(preset=p_name, head_dim=engram_shape[1])
+                if engram_shape[0] in (lay["padded_rows"], lay["total_prime_rows"]):
+                    cfg.engram_preset = p_name
+                    break
     return cfg
 
 

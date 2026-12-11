@@ -893,6 +893,30 @@ def push_checkpoint(
                 pass
 
 
+def is_upload_in_flight(
+    model: Optional[str] = None,
+    target_type: str = "latest",
+    step: Optional[int] = None,
+) -> bool:
+    """Returns True if a cloud upload for `(model, target_type)` is already active or in cooldown.
+
+    Allows callers like `AsyncCheckpointManager` to skip expensive 600MB+ BF16
+    DEFLATE bundle compression and temp-disk staging when `push_checkpoint` would
+    immediately skip the duplicate upload anyway.
+    """
+    norm_model = normalize_model_name(model)
+    slot_key = f"{norm_model}_{target_type}" if norm_model else target_type
+    with _UPLOAD_LOCK:
+        if slot_key in _IN_FLIGHT_UPLOADS:
+            return True
+        if target_type == "best":
+            last_slot_best = _LAST_BEST_UPLOAD_TIMES.get(slot_key, 0.0)
+            if last_slot_best > 0.0 and (time.time() - last_slot_best) < _BEST_COOLDOWN_SECONDS:
+                if step is None or _IN_FLIGHT_UPLOADS.get(slot_key) != step:
+                    return True
+    return False
+
+
 def push_checkpoint_async(
     file_path: str,
     step: int,

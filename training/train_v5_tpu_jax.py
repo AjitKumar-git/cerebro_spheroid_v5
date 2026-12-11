@@ -264,6 +264,29 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
         updated["top_k_resonance"] = 0
         changed = True
 
+    # Auto-enable Engram when resuming a checkpoint containing Engram weights (never disables an explicit --engram warm-start)
+    has_eg_tensor = isinstance(raw_state, dict) and ("engram.table.weight" in raw_state)
+    if has_eg_tensor or ckpt.get("use_engram") or saved_cfg.get("use_engram"):
+        if not updated.get("use_engram", False):
+            updated["use_engram"] = True
+            changed = True
+        eg_preset_ckpt = ckpt.get("engram_preset") or saved_cfg.get("engram_preset")
+        if has_eg_tensor and hasattr(raw_state["engram.table.weight"], "shape") and len(raw_state["engram.table.weight"].shape) == 2:
+            eg_rows, eg_hd = int(raw_state["engram.table.weight"].shape[0]), int(raw_state["engram.table.weight"].shape[1])
+            if updated.get("engram_head_dim", 64) != eg_hd:
+                updated["engram_head_dim"] = eg_hd
+                changed = True
+            if not eg_preset_ckpt:
+                from src.v5_config import resolve_engram_layout as _res_eg_chk
+                for p_cand in ("balanced", "high_capacity", "test"):
+                    lay_cand = _res_eg_chk(preset=p_cand, head_dim=eg_hd)
+                    if eg_rows in (lay_cand["padded_rows"], lay_cand["total_prime_rows"]):
+                        eg_preset_ckpt = p_cand
+                        break
+        if eg_preset_ckpt and updated.get("engram_preset") != eg_preset_ckpt:
+            updated["engram_preset"] = eg_preset_ckpt
+            changed = True
+
     return updated, changed
 
 
@@ -351,6 +374,14 @@ def parse_args(args_list=None):
     parser.add_argument("--z_loss_weight", "--z-loss-weight", dest="z_loss_weight", type=float, default=0.0, help="Logit Z-loss regularizer weight (e.g., 1e-4) to stabilize bf16 logits (default: 0.0)")
     parser.add_argument("--use_bidirectional_tracts", "--use-bidirectional-tracts", dest="use_bidirectional_tracts", action=argparse.BooleanOptionalAction, default=False, help="Enable bidirectional corticofugal small-world shortcut tracts (for new from-scratch runs; default: False)")
     parser.add_argument("--num_sensory_layers", "--num-sensory-layers", dest="num_sensory_layers", type=int, default=None, help="Causal sensory self-attention layers before KV projection (default: 4 on --from_scratch, 1 on resume)")
+    parser.add_argument(
+        "--engram",
+        type=str,
+        default="off",
+        choices=["off", "balanced", "high_capacity", "preset_a", "preset_b", "a", "b", "test"],
+        help="Enable fused TPU Engram N-gram conditional memory ('balanced'/preset_a ~1.50B, 'high_capacity'/preset_b ~3.20B, 'off' disabled)",
+    )
+    parser.add_argument("--engram_gate_init", "--engram-gate-init", dest="engram_gate_init", type=float, default=-4.0, help="Initial logit for Engram channel sigmoid gate (default: -4.0 -> sigmoid ≈ 0.018)")
 
     # Target Workload & Cognitive Steering Hyperparameters
     parser.add_argument("--num_mtp_heads", "--num-mtp-heads", dest="num_mtp_heads", type=int, default=1, choices=[1, 2, 3, 4], help="Multi-Token Prediction heads (1: standard single-token emission; 2 or 3: speculative decoding & future-token predictive training)")
@@ -889,22 +920,52 @@ def main(args=None):
     cfg_kwargs["selective_focal_gamma"] = float(getattr(args, "selective_focal_gamma", 0.5))
     cfg_kwargs["selective_noise_cap"] = float(getattr(args, "selective_noise_cap", 8.5))
     cfg_kwargs["z_loss_weight"] = float(getattr(args, "z_loss_weight", 0.0))
+    engram_flag = str(getattr(args, "engram", "off") or "off").strip().lower()
+    if engram_flag not in ("off", "none", "false", "0"):
+        from src.v5_config import normalize_engram_preset_name, resolve_engram_layout
+        cfg_kwargs["use_engram"] = True
+        cfg_kwargs["engram_preset"] = normalize_engram_preset_name(engram_flag)
+        cfg_kwargs["engram_gate_init"] = float(getattr(args, "engram_gate_init", -4.0))
     cfg_kwargs = apply_from_scratch_arch_upgrades(cfg_kwargs, args)
     config = JAXConfigV5(**cfg_kwargs)
-    params, buffers = init_params_v5(jax.random.PRNGKey(42), config)
-
-    # Convert parameter arrays to target precision
     from src.jax.spheroid_optimizer import is_manifold_operator, VOCAB_KEYS
-    params = {
-        k: (v.astype(target_dtype) if (is_manifold_operator(k, v) or k in VOCAB_KEYS) else v.astype(jnp.float32))
-        for k, v in params.items()
-    }
+
+    def _init_params_host_safe(cfg_obj):
+        # Allocate large packed Engram tables (1.5B–3.2B) on host CPU first so TPU 0 never OOMs
+        # before 2D FSDP sharding places 1/N of the table on each chip.
+        if getattr(cfg_obj, "use_engram", False) and backend.lower() != "cpu":
+            cpu_devs = jax.devices("cpu")
+            if cpu_devs:
+                with jax.default_device(cpu_devs[0]):
+                    p_raw, b_raw = init_params_v5(jax.random.PRNGKey(42), cfg_obj)
+                    p_cast = {
+                        k: (v.astype(target_dtype) if (is_manifold_operator(k, v) or k in VOCAB_KEYS) else v.astype(jnp.float32))
+                        for k, v in p_raw.items()
+                    }
+                    return p_cast, b_raw
+        p_raw, b_raw = init_params_v5(jax.random.PRNGKey(42), cfg_obj)
+        p_cast = {
+            k: (v.astype(target_dtype) if (is_manifold_operator(k, v) or k in VOCAB_KEYS) else v.astype(jnp.float32))
+            for k, v in p_raw.items()
+        }
+        return p_cast, b_raw
+
+    params, buffers = _init_params_host_safe(config)
 
     total_params = sum(p.size for p in params.values())
-    active_compute = sum(p.size for k, p in params.items() if "embedding" not in k)
+    engram_table_params = int(params["engram.table.weight"].size) if "engram.table.weight" in params else 0
+    active_compute = sum(p.size for k, p in params.items() if ("embedding" not in k and k != "engram.table.weight"))
     print(f"\nModel Config    : {args.preset} | Shells: {config.num_shells} | Surface Dim: {config.surface_dim} | Radial Dim: {config.radial_dim} | Thinking Cycles: {config.thinking_cycles}")
     print(f"Total Parameters: {total_params:,} (~{total_params/1e6:.1f}M)")
     print(f"Active Compute  : {active_compute:,} (~{active_compute/1e6:.1f}M) ({active_compute/total_params*100:.2f}%)")
+    if getattr(config, "use_engram", False) and engram_table_params > 0:
+        from src.v5_config import resolve_engram_layout as _res_eg_lay
+        _eg_lay = _res_eg_lay(config)
+        print(
+            f"Engram Memory   : {_eg_lay['preset']} | {_eg_lay['num_heads']} heads x {_eg_lay['head_dim']} dim = {_eg_lay['out_dim']} "
+            f"| {_eg_lay['total_prime_rows']:,} prime rows ({_eg_lay['padded_rows']:,} aligned) "
+            f"| {engram_table_params/1e9:.3f}B sparse params | GateInit={config.engram_gate_init:.1f}"
+        )
     opt_mem_mode = getattr(args, "opt_memory_mode", "compact")
     print(
         f"Optimizer       : {args.optimizer.upper()} ("
@@ -1232,7 +1293,7 @@ def main(args=None):
                     cfg_kwargs, arch_changed = resolve_checkpoint_arch_overrides(ckpt, cfg_kwargs)
                     if arch_changed:
                         config = JAXConfigV5(**cfg_kwargs)
-                        params, buffers = init_params_v5(jax.random.PRNGKey(42), config)
+                        params, buffers = _init_params_host_safe(config)
                 adapt_res = adapt_and_load_checkpoint_weights(
                     ckpt, params, target_dtype, config, buffers=buffers,
                     apply_net2net=False
@@ -1310,6 +1371,7 @@ def main(args=None):
     if args.auto_tune:
         _pre_multi_mode = getattr(args, "multi_tpu", "auto")
         _pre_total_params = sum(int(np.prod(v.shape)) for v in params.values())
+        _pre_engram_params = int(np.prod(params["engram.table.weight"].shape)) if "engram.table.weight" in params else 0
         _pre_hw_dev_gb = 16.0
         try:
             if devices and hasattr(devices[0], "memory_stats"):
@@ -1323,6 +1385,7 @@ def main(args=None):
             num_devices,
             device_hbm_gb=_pre_hw_dev_gb,
             backend=backend,
+            engram_params=_pre_engram_params,
         )
         _pre_use_spmd = (
             (num_devices > 1)
@@ -1442,6 +1505,7 @@ def main(args=None):
     # so effective batch size and grad_accum accurately account for FSDP data-parallel shard count.
     multi_mode = getattr(args, "multi_tpu", "auto")
     total_param_count_spmd = sum(int(np.prod(v.shape)) for v in params.values())
+    engram_param_count_spmd = int(np.prod(params["engram.table.weight"].shape)) if "engram.table.weight" in params else 0
     hw_dev_gb = 16.0
     try:
         if devices and hasattr(devices[0], "memory_stats"):
@@ -1455,6 +1519,7 @@ def main(args=None):
         num_devices,
         device_hbm_gb=hw_dev_gb,
         backend=backend,
+        engram_params=engram_param_count_spmd,
     )
     use_multi_tpu_spmd = (
         (num_devices > 1)
@@ -2041,6 +2106,11 @@ def main(args=None):
     save_latest = False
     tok_per_sec = 0.0
 
+    _streamer_prefetch_depth = (
+        max(64, int(spmd_fsdp_size) * max(1, int(grad_accum)) * 4)
+        if use_multi_tpu_spmd
+        else max(64, int(eff_num_devices) * max(1, int(eff_local_steps)) * 2)
+    )
     local_streamer, elastic_batcher = build_data_stream(
         dataset_source=args.dataset_source,
         tokenizer=tokenizer,
@@ -2050,7 +2120,7 @@ def main(args=None):
         total_window=args.total_window,
         use_elastic_window=args.elastic_window,
         vocab_size=config.vocab_size,
-        prefetch_queue_size=max(16, eff_num_devices * eff_local_steps * 2),
+        prefetch_queue_size=_streamer_prefetch_depth,
         step_getter=lambda: current_step_holder[0],
         total_steps=args.total_steps,
         tokens_getter=lambda: cumulative_tokens_holder[0],
@@ -2697,9 +2767,26 @@ def main(args=None):
             wt_arr = None
         return q_arr, r_arr, fb_arr, wt_arr
 
+    def _count_real_tokens(prompts: Any, targets: Any) -> Tuple[int, int, int, int]:
+        """Count non-padding input and loss-bearing target tokens separately.
+
+        Static TPU shapes are an implementation detail, not training-data
+        volume. Reporting valid prompt and loss-bearing tokens separately ensures
+        honest token accounting.
+        """
+        p = np.asarray(prompts)
+        t = np.asarray(targets)
+        valid_prompt = int(np.count_nonzero(p != pad_id))
+        valid_loss = int(np.count_nonzero(t >= 0))
+        total_slots = int(p.size + t.size)
+        real_tokens = valid_prompt + valid_loss
+        padded_slots = total_slots - real_tokens
+        return real_tokens, valid_prompt, valid_loss, padded_slots
+
     _multi_tpu_queue = None
     _multi_tpu_stop = None
     _multi_tpu_thread = None
+    _pmap_batch_sharding = None
     if use_multi_tpu_local_sgd:
         import queue as _py_queue
         import threading as _py_threading
@@ -2712,20 +2799,15 @@ def main(args=None):
         _multi_tpu_queue = _py_queue.Queue(maxsize=3)
         _multi_tpu_stop = _py_threading.Event()
 
-        _pmap_prefetch_device_put = ("TPU" in backend)
-
         def _multi_tpu_prefetch_worker():
+            # Keep background worker strictly host-side (NumPy assembly + token counting) so
+            # jax.device_put runs on the main thread with zero cross-thread PJRT lock contention
+            # and zero synchronous device-to-host token-counting copies on TPU.
             while not _multi_tpu_stop.is_set():
                 try:
                     q_a, r_a, fb_a, wt_a = _build_multi_tpu_round()
-                    if _pmap_prefetch_device_put and _pmap_batch_sharding is not None:
-                        q_a = jax.device_put(q_a, _pmap_batch_sharding)
-                        r_a = jax.device_put(r_a, _pmap_batch_sharding)
-                        if fb_a is not None:
-                            fb_a = jax.device_put(fb_a, _pmap_batch_sharding)
-                        if wt_a is not None:
-                            wt_a = jax.device_put(wt_a, _pmap_batch_sharding)
-                    item = (q_a, r_a, fb_a, wt_a)
+                    tok_counts = _count_real_tokens(q_a, r_a)
+                    item = (q_a, r_a, fb_a, wt_a, tok_counts)
                     while not _multi_tpu_stop.is_set():
                         try:
                             _multi_tpu_queue.put(item, timeout=0.2)
@@ -2744,100 +2826,228 @@ def main(args=None):
 
     def _next_multi_tpu_round():
         if _multi_tpu_queue is not None:
+            t_wait = time.perf_counter()
             item = _multi_tpu_queue.get()
+            wait_s = time.perf_counter() - t_wait
+            if wait_s >= 5.0:
+                print(f"⏱️ [Multi-TPU Stall Notice] Local-SGD data prefetch waited {wait_s:.1f}s for host round assembly.", flush=True)
             if isinstance(item, Exception):
                 raise item
-            q_a, r_a, fb_a, wt_a = item
-            if ("TPU" not in backend) and (_pmap_batch_sharding is not None):
+            q_a, r_a, fb_a, wt_a, tok_counts = item
+            if _pmap_batch_sharding is not None:
                 q_a = jax.device_put(q_a, _pmap_batch_sharding)
                 r_a = jax.device_put(r_a, _pmap_batch_sharding)
                 if fb_a is not None:
                     fb_a = jax.device_put(fb_a, _pmap_batch_sharding)
                 if wt_a is not None:
                     wt_a = jax.device_put(wt_a, _pmap_batch_sharding)
-            return q_a, r_a, fb_a, wt_a
-        return _build_multi_tpu_round()
+            return q_a, r_a, fb_a, wt_a, tok_counts
+        q_a, r_a, fb_a, wt_a = _build_multi_tpu_round()
+        tok_counts = _count_real_tokens(q_a, r_a)
+        if _pmap_batch_sharding is not None:
+            q_a = jax.device_put(q_a, _pmap_batch_sharding)
+            r_a = jax.device_put(r_a, _pmap_batch_sharding)
+            if fb_a is not None:
+                fb_a = jax.device_put(fb_a, _pmap_batch_sharding)
+            if wt_a is not None:
+                wt_a = jax.device_put(wt_a, _pmap_batch_sharding)
+        return q_a, r_a, fb_a, wt_a, tok_counts
+
+    import queue as _spmd_py_queue
+    import threading as _spmd_py_threading
+    _spmd_queue = None
+    _spmd_stop = None
+    _spmd_thread = None
+    _spmd_shape_gen = [0]
+    _spmd_build_lock = _spmd_py_threading.Lock()
+
+    def _build_spmd_batch():
+        """Assembles a host NumPy global batch [B*fsdp, L] (or [grad_accum, B*fsdp, L]) + precomputed token counts."""
+        with _spmd_build_lock:
+            cur_bs = int(args.batch_size)
+            cur_ga = int(grad_accum)
+            forced_bucket = None
+            if elastic_batcher is not None and hasattr(elastic_batcher, "sample_bucket"):
+                forced_bucket = elastic_batcher.sample_bucket()
+
+            def _fetch_one_global_micro():
+                q_parts, r_parts, fb_parts, wt_parts = [], [], [], []
+                for _ in range(spmd_fsdp_size):
+                    if forced_bucket is not None and elastic_batcher is not None and hasattr(elastic_batcher, "get_batch_for_bucket"):
+                        raw_b = elastic_batcher.get_batch_for_bucket(forced_bucket)
+                    else:
+                        raw_b = oom_handler.slicer.get_micro_batch(cur_bs, _next_batch)
+                    qb, rb, fbb, wtb = _unpack_batch(raw_b)
+                    q_parts.append(np.asarray(qb))
+                    r_parts.append(np.asarray(rb))
+                    if fbb is not None:
+                        fb_parts.append(np.asarray(fbb))
+                    if wtb is not None:
+                        wt_parts.append(np.asarray(wtb))
+                q_g = np.concatenate(q_parts, axis=0)
+                r_g = np.concatenate(r_parts, axis=0)
+                fb_g = np.concatenate(fb_parts, axis=0) if len(fb_parts) == spmd_fsdp_size else None
+                wt_g = np.concatenate(wt_parts, axis=0) if len(wt_parts) == spmd_fsdp_size else None
+                return q_g, r_g, fb_g, wt_g
+
+            if cur_ga <= 1:
+                q_out, r_out, fb_out, wt_out = _fetch_one_global_micro()
+            else:
+                qs, rs, fbs, wts = [], [], [], []
+                for _ in range(cur_ga):
+                    qg, rg, fbg, wtg = _fetch_one_global_micro()
+                    qs.append(qg)
+                    rs.append(rg)
+                    if fbg is not None:
+                        fbs.append(fbg)
+                    if wtg is not None:
+                        wts.append(wtg)
+                q_out = np.stack(qs, axis=0)
+                r_out = np.stack(rs, axis=0)
+                fb_out = np.stack(fbs, axis=0) if len(fbs) == cur_ga else None
+                wt_out = np.stack(wts, axis=0) if len(wts) == cur_ga else None
+            tok_counts = _count_real_tokens(q_out, r_out)
+            return q_out, r_out, fb_out, wt_out, tok_counts
+
+    def _flush_spmd_prefetch():
+        _spmd_shape_gen[0] += 1
+        if _spmd_queue is not None:
+            while True:
+                try:
+                    _spmd_queue.get_nowait()
+                except Exception:
+                    break
+
+    if use_multi_tpu_spmd:
+        _spmd_queue = _spmd_py_queue.Queue(maxsize=3)
+        _spmd_stop = _spmd_py_threading.Event()
+
+        def _spmd_prefetch_worker():
+            # Background host-only NumPy assembler for multi-TPU SPMD/FSDP steps so all 8 TPUs
+            # never stall synchronously waiting for up to fsdp_size * grad_accum micro-batches.
+            while not _spmd_stop.is_set():
+                try:
+                    gen_before = _spmd_shape_gen[0]
+                    q_out, r_out, fb_out, wt_out, tok_counts = _build_spmd_batch()
+                    if gen_before != _spmd_shape_gen[0]:
+                        continue
+                    item = (gen_before, q_out, r_out, fb_out, wt_out, tok_counts)
+                    while not _spmd_stop.is_set():
+                        if gen_before != _spmd_shape_gen[0]:
+                            break
+                        try:
+                            _spmd_queue.put(item, timeout=0.2)
+                            break
+                        except _spmd_py_queue.Full:
+                            continue
+                except Exception as exc:
+                    if not _spmd_stop.is_set():
+                        _spmd_queue.put(exc)
+                    break
+
+        _spmd_thread = _spmd_py_threading.Thread(
+            target=_spmd_prefetch_worker, name="SpmdBatchPrefetcher", daemon=True
+        )
+        _spmd_thread.start()
 
     def _next_spmd_batch():
-        """Assembles a global batch [B*fsdp, L] (or [grad_accum, B*fsdp, L]) with uniform elastic bucket shape."""
-        forced_bucket = None
-        if elastic_batcher is not None and hasattr(elastic_batcher, "sample_bucket"):
-            forced_bucket = elastic_batcher.sample_bucket()
-
-        def _fetch_one_global_micro():
-            q_parts, r_parts, fb_parts, wt_parts = [], [], [], []
-            for _ in range(spmd_fsdp_size):
-                if forced_bucket is not None and elastic_batcher is not None and hasattr(elastic_batcher, "get_batch_for_bucket"):
-                    raw_b = elastic_batcher.get_batch_for_bucket(forced_bucket)
+        if _spmd_queue is not None:
+            while True:
+                t_wait = time.perf_counter()
+                item = _spmd_queue.get()
+                wait_s = time.perf_counter() - t_wait
+                if wait_s >= 5.0:
+                    print(f"⏱️ [Multi-TPU Stall Notice] SPMD data prefetch waited {wait_s:.1f}s for host batch assembly.", flush=True)
+                if isinstance(item, Exception):
+                    raise item
+                gen_id, q_out, r_out, fb_out, wt_out, tok_counts = item
+                if gen_id != _spmd_shape_gen[0]:
+                    continue
+                exp_global_bs = int(args.batch_size) * int(spmd_fsdp_size)
+                if grad_accum > 1:
+                    if q_out.ndim != 3 or q_out.shape[0] != grad_accum or q_out.shape[1] != exp_global_bs:
+                        continue
                 else:
-                    raw_b = oom_handler.slicer.get_micro_batch(args.batch_size, _next_batch)
-                qb, rb, fbb, wtb = _unpack_batch(raw_b)
-                q_parts.append(np.asarray(qb))
-                r_parts.append(np.asarray(rb))
-                if fbb is not None:
-                    fb_parts.append(np.asarray(fbb))
-                if wtb is not None:
-                    wt_parts.append(np.asarray(wtb))
-            q_g = np.concatenate(q_parts, axis=0)
-            r_g = np.concatenate(r_parts, axis=0)
-            fb_g = np.concatenate(fb_parts, axis=0) if len(fb_parts) == spmd_fsdp_size else None
-            wt_g = np.concatenate(wt_parts, axis=0) if len(wt_parts) == spmd_fsdp_size else None
-            return q_g, r_g, fb_g, wt_g
-
-        if grad_accum <= 1:
-            return _fetch_one_global_micro()
-        qs, rs, fbs, wts = [], [], [], []
-        for _ in range(grad_accum):
-            qg, rg, fbg, wtg = _fetch_one_global_micro()
-            qs.append(qg)
-            rs.append(rg)
-            if fbg is not None:
-                fbs.append(fbg)
-            if wtg is not None:
-                wts.append(wtg)
-        return (
-            np.stack(qs, axis=0),
-            np.stack(rs, axis=0),
-            np.stack(fbs, axis=0) if len(fbs) == grad_accum else None,
-            np.stack(wts, axis=0) if len(wts) == grad_accum else None,
-        )
+                    if q_out.ndim != 2 or q_out.shape[0] != exp_global_bs:
+                        continue
+                return q_out, r_out, fb_out, wt_out, tok_counts
+        return _build_spmd_batch()
 
     def _get_host_params():
         if use_multi_tpu_local_sgd:
-            return jax.tree_util.tree_map(lambda x: jax.device_get(x[0]), rep_params)
+            return jax.device_get(jax.tree_util.tree_map(lambda x: x[0], rep_params))
         if use_multi_tpu_spmd:
             return unshard_to_host(params)
         return params
 
     def _get_host_opt_state():
         if use_multi_tpu_local_sgd and rep_opt_state is not None:
-            return jax.tree_util.tree_map(lambda x: jax.device_get(x[0]), rep_opt_state)
+            return jax.device_get(jax.tree_util.tree_map(lambda x: x[0], rep_opt_state))
         if use_multi_tpu_spmd and opt_state is not None:
             return unshard_to_host(opt_state)
         return opt_state
 
-    def _count_real_tokens(prompts: Any, targets: Any) -> Tuple[int, int, int, int]:
-        """Count non-padding input and loss-bearing target tokens separately.
-
-        Static TPU shapes are an implementation detail, not training-data
-        volume. Reporting valid prompt and loss-bearing tokens separately ensures
-        honest token accounting.
-        """
-        p = np.asarray(prompts)
-        t = np.asarray(targets)
-        valid_prompt = int(np.count_nonzero(p != pad_id))
-        valid_loss = int(np.count_nonzero(t >= 0))
-        total_slots = int(p.size + t.size)
-        real_tokens = valid_prompt + valid_loss
-        padded_slots = total_slots - real_tokens
-        return real_tokens, valid_prompt, valid_loss, padded_slots
-
     step = start_step
     t_start = time.time()
-    t_last_log = time.time()
-    last_cloud_save_time = time.time()
+    t_last_log = t_start
+    t_steady_start: Optional[float] = None
+    steady_start_tokens: int = 0
+    wall_avg_tok_per_sec: float = 0.0
+    last_cloud_save_time = t_start
+    last_latest_dispatch_time: float = 0.0
+    # Prevent continuous multi-GB disk writeback thrashing when step_stride >= save_interval
+    # (e.g. Local-SGD +512 steps/round vs save_interval=250 triggering every 33s).
+    min_latest_save_interval_sec: float = 120.0 if (step_stride >= max(1, args.save_interval)) else 30.0
     step_window_tokens = 0
     step_window_count = 0
+
+    # Non-blocking coalescing background writer for hardware_telemetry.json so main-thread
+    # training NEVER stalls on kernel dirty-page writeback / filesystem locks during logging.
+    import threading as _hw_threading
+    _hw_tel_lock = _hw_threading.Lock()
+    _hw_tel_event = _hw_threading.Event()
+    _hw_tel_pending: List[Optional[Tuple[str, Dict[str, Any]]]] = [None]
+    _hw_tel_last_submit: List[float] = [0.0]
+
+    def _hw_telemetry_worker():
+        while True:
+            _hw_tel_event.wait()
+            _hw_tel_event.clear()
+            with _hw_tel_lock:
+                item = _hw_tel_pending[0]
+                _hw_tel_pending[0] = None
+            if item is None:
+                continue
+            out_path, payload = item
+            try:
+                save_hardware_benchmark_report(out_path, payload)
+            except Exception:
+                pass
+
+    _hw_tel_thread = _hw_threading.Thread(
+        target=_hw_telemetry_worker, name="HardwareTelemetryWriter", daemon=True
+    )
+    _hw_tel_thread.start()
+
+    def _dispatch_hw_telemetry_async(out_path: str, payload: Dict[str, Any], min_interval_sec: float = 30.0) -> None:
+        now_tel = time.time()
+        with _hw_tel_lock:
+            if _hw_tel_last_submit[0] > 0.0 and (now_tel - _hw_tel_last_submit[0]) < min_interval_sec:
+                return
+            _hw_tel_last_submit[0] = now_tel
+            _hw_tel_pending[0] = (out_path, payload)
+        _hw_tel_event.set()
+
+    def _sanitize_rendezvous_for_json(rdv: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "ok": bool(rdv.get("ok", True)),
+            "mode": str(rdv.get("mode", "single")),
+            "attempts": int(rdv.get("attempts", 0)),
+            "barrier_ms": round(float(rdv.get("barrier_ms", 0.0)), 2),
+            "fallback_to_single": bool(rdv.get("fallback_to_single", False)),
+            "error": str(rdv["error"]) if rdv.get("error") is not None else None,
+        }
+
     ema_loss: Optional[float] = initial_ema_loss
     last_synced_loss_val: float = float(initial_ema_loss) if initial_ema_loss is not None else 3.0
     steps_since_shape_change: int = 0
@@ -2940,6 +3150,7 @@ def main(args=None):
                                 _multi_tpu_queue.get_nowait()
                             except Exception:
                                 break
+                    _flush_spmd_prefetch()
                     if local_streamer is not None and hasattr(local_streamer, "update_block_size"):
                         local_streamer.update_block_size(active_window)
                     b_target = elastic_batcher
@@ -2960,6 +3171,13 @@ def main(args=None):
                 if cur_target_len != args.seq_len:
                     old_len = args.seq_len
                     args.seq_len = cur_target_len
+                    if "_multi_tpu_queue" in locals() and _multi_tpu_queue is not None:
+                        while not _multi_tpu_queue.empty():
+                            try:
+                                _multi_tpu_queue.get_nowait()
+                            except Exception:
+                                break
+                    _flush_spmd_prefetch()
                     if is_pretrain_source:
                         args.total_window = cur_target_len
                         if local_streamer is not None and hasattr(local_streamer, "update_block_size"):
@@ -3032,12 +3250,19 @@ def main(args=None):
                 next_params, next_opt_state, next_loss = None, None, None
                 try:
                     if use_multi_tpu_spmd:
-                        # Before the very first donating step of a new (batch, seq, grad_accum) shape,
-                        # keep a clean host snapshot so an async GPU/TPU OOM can restore uncorrupted
-                        # weights/opt_state and cleanly retry at half micro-batch size.
-                        if steps_since_shape_change == 0 and _spmd_recovery_backup is None and params is not None:
+                        # On smaller GPU runs (without multi-GB Engram tables), keep a clean host
+                        # snapshot on step 0 of a new shape for async OOM retry. On TPU, AOT compile
+                        # already verified HBM layout and pulling multi-GB states to host stalls chips.
+                        if (
+                            steps_since_shape_change == 0
+                            and _spmd_recovery_backup is None
+                            and params is not None
+                            and ("TPU" not in backend)
+                            and (engram_param_count_spmd == 0)
+                            and (total_param_count_spmd <= 500_000_000)
+                        ):
                             _spmd_recovery_backup = (unshard_to_host(params), unshard_to_host(opt_state))
-                        q_spmd, r_spmd, fb_spmd, wt_spmd = _next_spmd_batch()
+                        q_spmd, r_spmd, fb_spmd, wt_spmd, (step_tokens, step_prompt, step_loss, step_pad) = _next_spmd_batch()
                         cur_spmd_step = spmd_train_step_anneal if (not is_frozen_active or is_anneal or param_masks is None) else (spmd_train_step_frozen or spmd_train_step_anneal)
                         next_params, next_opt_state, next_loss = cur_spmd_step(
                             params,
@@ -3050,7 +3275,6 @@ def main(args=None):
                             encephalization_alpha=enc_alpha,
                             target_weights=wt_spmd,
                         )
-                        step_tokens, step_prompt, step_loss, step_pad = _count_real_tokens(q_spmd, r_spmd)
                         if need_host_sync:
                             loss_val = float(next_loss)
                             last_synced_loss_val = loss_val
@@ -3061,7 +3285,7 @@ def main(args=None):
                         _spmd_recovery_backup = None
                         step_executed = True
                     elif use_multi_tpu_local_sgd:
-                        q_shard, r_shard, fb_shard, wt_shard = _next_multi_tpu_round()
+                        q_shard, r_shard, fb_shard, wt_shard, (step_tokens, step_prompt, step_loss, step_pad) = _next_multi_tpu_round()
                         rep_params, rep_opt_state, loss_rep = pmap_round_fn(
                             rep_params,
                             rep_opt_state,
@@ -3073,7 +3297,6 @@ def main(args=None):
                             target_weights_micro=wt_shard,
                         )
                         loss = loss_rep[0]
-                        step_tokens, step_prompt, step_loss, step_pad = _count_real_tokens(q_shard, r_shard)
                         step_executed = True
                     else:
                         consumed_micro_batches: List[Tuple[Any, ...]] = []
@@ -3143,13 +3366,15 @@ def main(args=None):
                     failed_batches_to_stash = consumed_micro_batches if consumed_micro_batches else (
                         [(prompt_b, target_b, feedback_b, weights_b)] if weights_b is not None else ([(prompt_b, target_b, feedback_b)] if prompt_b is not None else None)
                     )
-                    args.batch_size, grad_accum = oom_handler.handle_oom(
-                        e_step, step=step, failed_batch=failed_batches_to_stash, current_remat=remat_choice
-                    )
-                    remat_changed = (oom_handler.remat != remat_choice)
-                    remat_choice = oom_handler.remat
-                    steps_since_shape_change = 0
-                    oom_handler.update_streamer(elastic_batcher or local_streamer)
+                    with _spmd_build_lock:
+                        args.batch_size, grad_accum = oom_handler.handle_oom(
+                            e_step, step=step, failed_batch=failed_batches_to_stash, current_remat=remat_choice
+                        )
+                        remat_changed = (oom_handler.remat != remat_choice)
+                        remat_choice = oom_handler.remat
+                        steps_since_shape_change = 0
+                        oom_handler.update_streamer(elastic_batcher or local_streamer)
+                        _flush_spmd_prefetch()
                     if use_multi_tpu_spmd:
                         # Release failed donated buffers & old XLA executables before restoring clean state
                         if spmd_train_step_anneal is not None and hasattr(spmd_train_step_anneal, "clear_compiled"):
@@ -3331,9 +3556,28 @@ def main(args=None):
             # Console Progress Logging
             crossed_log = (prev_step == start_step) or ((step // max(1, args.log_every)) > (prev_step // max(1, args.log_every)))
             if crossed_log:
-                elapsed_log = time.time() - t_last_log
-                steps_per_sec = step_window_count / max(elapsed_log, 1e-6)
-                tok_per_sec = step_window_tokens / max(elapsed_log, 1e-6)
+                # Capture wall-clock timestamp ONCE and immediately advance `t_last_log = now_log`
+                # so ZERO seconds spent in logging, telemetry, eval, or checkpoint dispatch can
+                # ever fall into an unmeasured blind spot between consecutive log windows.
+                now_log = time.time()
+                elapsed_log = max(now_log - t_last_log, 1e-6)
+                t_last_log = now_log
+                steps_per_sec = step_window_count / elapsed_log
+                tok_per_sec = step_window_tokens / elapsed_log
+
+                # Track true steady-state cumulative wall-clock throughput (excluding one-time
+                # first-step XLA compilation) so ETA accurately reflects end-to-end wall time
+                # including periodic evals and checkpoint dispatches.
+                if t_steady_start is None:
+                    t_steady_start = now_log
+                    steady_start_tokens = cumulative_tokens
+                    wall_avg_tok_per_sec = 0.0
+                else:
+                    steady_elapsed = now_log - t_steady_start
+                    steady_tokens = cumulative_tokens - steady_start_tokens
+                    if steady_elapsed > 0.0 and steady_tokens > 0:
+                        wall_avg_tok_per_sec = steady_tokens / steady_elapsed
+                eta_tok_per_sec = wall_avg_tok_per_sec if wall_avg_tok_per_sec > 0.0 else tok_per_sec
 
                 # Dynamic Step Schedule Calibration: project remaining tokens across curriculum stages
                 # using empirical token density rather than extrapolating Stage-0 tokens/step linearly.
@@ -3364,7 +3608,7 @@ def main(args=None):
                 tgt_tok = getattr(args, "target_tokens", 200_000_000_000)
                 if tgt_tok and tgt_tok > 0:
                     pct = (cumulative_tokens / tgt_tok) * 100.0
-                    eta_sec = max(0.0, tgt_tok - cumulative_tokens) / max(tok_per_sec, 1e-6)
+                    eta_sec = max(0.0, tgt_tok - cumulative_tokens) / max(eta_tok_per_sec, 1e-6)
                     eta_h = eta_sec / 3600.0
                     tok_str = (
                         f"RealTok: {cumulative_tokens/1e9:5.3f}B/{tgt_tok/1e9:4.2f}B ({pct:5.2f}%) "
@@ -3396,9 +3640,14 @@ def main(args=None):
                         if eff_scmer_lambda > 0.0
                         else " | SCMER: OFF"
                     )
+                    wall_avg_str = (
+                        f" | WallAvg: {wall_avg_tok_per_sec:,.0f} tok/s"
+                        if wall_avg_tok_per_sec > 0.0
+                        else ""
+                    )
                     diag_info = (
                         f"\n       ↳ [Optimizer Diag] GradNorm: {gn:5.2f} (Clip: {clip_pct:4.1f}%) | "
-                        f"Skips: {cumulative_skips} | U/W [M: {u_m:.2e}, Vocab: {u_v:.2e}, 1D: {u_1d:.2e}]{drift_str}{scmer_str}"
+                        f"Skips: {cumulative_skips} | U/W [M: {u_m:.2e}, Vocab: {u_v:.2e}, 1D: {u_1d:.2e}]{drift_str}{scmer_str}{wall_avg_str}"
                     )
 
                 rss_gb = get_current_rss_gb()
@@ -3444,14 +3693,14 @@ def main(args=None):
                     )
                     hw_prof["step"] = int(step)
                     hw_prof["loss"] = float(loss_val)
-                    hw_prof["rendezvous"] = rendezvous_info
-                    save_hardware_benchmark_report(
+                    hw_prof["wall_avg_tok_per_sec"] = round(float(eta_tok_per_sec), 1)
+                    hw_prof["rendezvous"] = _sanitize_rendezvous_for_json(rendezvous_info)
+                    _dispatch_hw_telemetry_async(
                         os.path.join(args.checkpoint_dir, "hardware_telemetry.json"),
                         hw_prof,
                     )
                 except Exception:
                     pass
-                t_last_log = time.time()
                 step_window_tokens = 0
                 step_window_count = 0
                 window_step_count = 0
@@ -3485,7 +3734,8 @@ def main(args=None):
                                 [_slice_mb(mb) for mb in b] if isinstance(b, list) else _slice_mb(b)
                                 for b in eval_batches
                             ]
-                eval_p = jax.device_put(_get_host_params(), devices[0]) if use_multi_tpu_local_sgd else params
+                # Zero-copy slice of replica 0 directly on device 0 (avoids TPU->host->TPU round-trip)
+                eval_p = jax.tree_util.tree_map(lambda x: x[0], rep_params) if use_multi_tpu_local_sgd else params
                 val_losses = []
                 for b in eval_batches:
                     if isinstance(b, list):
@@ -3576,6 +3826,8 @@ def main(args=None):
                             )
                         consistent_target_count = 0
 
+                _step_host_params = None
+
                 if is_champion or converged_target_met:
                     best_eval_loss = eval_loss
                     best_fname = f"{args.preset}_best.safetensors"
@@ -3600,6 +3852,10 @@ def main(args=None):
                         "preserve_shell_norm_clamp": config.preserve_shell_norm_clamp,
                         "use_core_halting": config.use_core_halting,
                         "top_k_resonance": config.top_k_resonance,
+                        "use_engram": getattr(config, "use_engram", False),
+                        "engram_preset": getattr(config, "engram_preset", "balanced"),
+                        "engram_head_dim": getattr(config, "engram_head_dim", 64),
+                        "engram_gate_init": getattr(config, "engram_gate_init", -4.0),
                         "sync_model": sync_model_name,
                         "cumulative_tokens": cumulative_tokens,
                         "cumulative_prompt_tokens": cumulative_prompt_tokens,
@@ -3612,10 +3868,14 @@ def main(args=None):
                         "converged": bool(converged_target_met),
                         "timestamp": time.time(),
                     }
-                    ckpt_mgr.dispatch(_get_host_params(), buffers, best_fname, meta_dict=meta_best, block_if_busy=False, opt_state=_get_host_opt_state())
+                    # Weights-only champion snapshot (only `latest` carries multi-GB opt_state for resume),
+                    # and share one single host params snapshot across any dispatches on this step.
+                    if _step_host_params is None:
+                        _step_host_params = _get_host_params()
+                    ckpt_mgr.dispatch(_step_host_params, buffers, best_fname, meta_dict=meta_best, block_if_busy=False, opt_state=None)
                     if converged_target_met:
                         converged_fname = f"{args.preset}_converged_1.6.safetensors"
-                        ckpt_mgr.dispatch(_get_host_params(), buffers, converged_fname, meta_dict=meta_best, block_if_busy=False, opt_state=_get_host_opt_state())
+                        ckpt_mgr.dispatch(_step_host_params, buffers, converged_fname, meta_dict=meta_best, block_if_busy=False, opt_state=None)
 
                     if args.cloud_sync:
                         try:
@@ -3641,18 +3901,34 @@ def main(args=None):
                     if converged_target_met:
                         print("🏁 Gracefully completing training session as convergence target has been achieved!")
                         break
+            else:
+                _step_host_params = None
 
             # Asynchronous Checkpoint Saving
             save_latest = False
+            cloud_save_due = False
             if args.cloud_save_hours is not None:
                 if (time.time() - last_cloud_save_time) >= (args.cloud_save_hours * 3600.0):
                     save_latest = True
+                    cloud_save_due = True
                     last_cloud_save_time = time.time()
 
             if (step // max(1, args.save_interval)) > (prev_step // max(1, args.save_interval)):
                 save_latest = True
 
+            # Skip redundant routine `latest` dispatches when the background checkpoint worker is
+            # still flushing an earlier write or within the minimum disk cooldown, avoiding
+            # unnecessary multi-GB device-to-host copies and continuous disk writeback saturation.
+            if save_latest and not cloud_save_due:
+                now_save = time.time()
+                if ckpt_mgr.is_busy() or (
+                    last_latest_dispatch_time > 0.0
+                    and (now_save - last_latest_dispatch_time) < min_latest_save_interval_sec
+                ):
+                    save_latest = False
+
             if save_latest:
+                last_latest_dispatch_time = time.time()
                 latest_fname = f"{args.preset}_latest.safetensors"
                 meta_latest = {
                     "step": step,
@@ -3675,6 +3951,10 @@ def main(args=None):
                     "preserve_shell_norm_clamp": config.preserve_shell_norm_clamp,
                     "use_core_halting": config.use_core_halting,
                     "top_k_resonance": config.top_k_resonance,
+                    "use_engram": getattr(config, "use_engram", False),
+                    "engram_preset": getattr(config, "engram_preset", "balanced"),
+                    "engram_head_dim": getattr(config, "engram_head_dim", 64),
+                    "engram_gate_init": getattr(config, "engram_gate_init", -4.0),
                     "sync_model": sync_model_name,
                     "cumulative_tokens": cumulative_tokens,
                     "cumulative_prompt_tokens": cumulative_prompt_tokens,
@@ -3686,7 +3966,9 @@ def main(args=None):
                     "tokens_by_dataset": batcher.get_tokens_by_dataset() if hasattr(batcher, "get_tokens_by_dataset") else {},
                     "timestamp": time.time(),
                 }
-                ckpt_mgr.dispatch(_get_host_params(), buffers, latest_fname, meta_dict=meta_latest, opt_state=_get_host_opt_state())
+                if _step_host_params is None:
+                    _step_host_params = _get_host_params()
+                ckpt_mgr.dispatch(_step_host_params, buffers, latest_fname, meta_dict=meta_latest, block_if_busy=False, opt_state=_get_host_opt_state())
 
                 if args.cloud_sync:
                     try:
@@ -3713,6 +3995,7 @@ def main(args=None):
             if args.cloud_sync and crossed_sync:
                 try:
                     ds_stats = batcher.get_tokens_by_dataset() if hasattr(batcher, "get_tokens_by_dataset") else {}
+                    reported_tps = float(wall_avg_tok_per_sec) if wall_avg_tok_per_sec > 0.0 else (float(tok_per_sec) if 'tok_per_sec' in locals() else 0.0)
                     push_remote_token_tracker_async(
                         model=sync_model_name or args.preset,
                         cumulative_tokens=cumulative_tokens,
@@ -3721,7 +4004,7 @@ def main(args=None):
                         effective_batch_size=args.batch_size * (spmd_fsdp_size if use_multi_tpu_spmd else 1) * grad_accum,
                         step=step,
                         loss=float(loss_val),
-                        tok_per_sec=float(tok_per_sec) if 'tok_per_sec' in locals() else 0.0,
+                        tok_per_sec=reported_tps,
                         run_id=run_id,
                         url=args.cloud_url,
                         token=args.cloud_token,
@@ -3729,11 +4012,13 @@ def main(args=None):
                 except Exception:
                     pass
 
-            # Periodic Milestone Archive Saving
+            # Periodic Milestone Archive Saving (weights-only archive; reuses step host snapshot)
             if (step // max(1, args.periodic_every)) > (prev_step // max(1, args.periodic_every)):
                 periodic_fname = f"{args.preset}_step_{step}.safetensors"
+                if _step_host_params is None:
+                    _step_host_params = _get_host_params()
                 ckpt_mgr.dispatch(
-                    _get_host_params(),
+                    _step_host_params,
                     buffers,
                     periodic_fname,
                     meta_dict={
@@ -3743,7 +4028,8 @@ def main(args=None):
                         "eval_loss": last_eval_loss if math.isfinite(last_eval_loss) else float(loss),
                         "sync_model": sync_model_name,
                     },
-                    opt_state=_get_host_opt_state(),
+                    block_if_busy=False,
+                    opt_state=None,
                 )
 
             # Sentinel file pause check
@@ -3789,6 +4075,10 @@ def main(args=None):
             "preset": args.preset,
             "use_rope": config.use_rope,
             "max_phase_steps": config.max_phase_steps,
+            "use_engram": getattr(config, "use_engram", False),
+            "engram_preset": getattr(config, "engram_preset", "balanced"),
+            "engram_head_dim": getattr(config, "engram_head_dim", 64),
+            "engram_gate_init": getattr(config, "engram_gate_init", -4.0),
             "sync_model": sync_model_name if "sync_model_name" in locals() else args.preset,
             "cumulative_tokens": cumulative_tokens if "cumulative_tokens" in locals() else 0,
             "cumulative_prompt_tokens": cumulative_prompt_tokens if "cumulative_prompt_tokens" in locals() else 0,
@@ -3825,7 +4115,11 @@ def main(args=None):
                     effective_batch_size=args.batch_size * (spmd_fsdp_size if ("use_multi_tpu_spmd" in locals() and use_multi_tpu_spmd) else 1) * (grad_accum if "grad_accum" in locals() else 1),
                     step=step_val,
                     loss=safe_final_loss,
-                    tok_per_sec=float(tok_per_sec) if 'tok_per_sec' in locals() else 0.0,
+                    tok_per_sec=(
+                        float(wall_avg_tok_per_sec)
+                        if ('wall_avg_tok_per_sec' in locals() and wall_avg_tok_per_sec > 0.0)
+                        else (float(tok_per_sec) if 'tok_per_sec' in locals() else 0.0)
+                    ),
                     run_id=run_id if "run_id" in locals() else None,
                     url=args.cloud_url,
                     token=args.cloud_token,
@@ -3834,8 +4128,19 @@ def main(args=None):
                 pass
         if "_multi_tpu_stop" in locals() and _multi_tpu_stop is not None:
             _multi_tpu_stop.set()
+            if "_multi_tpu_queue" in locals() and _multi_tpu_queue is not None:
+                while True:
+                    try:
+                        _multi_tpu_queue.get_nowait()
+                    except Exception:
+                        break
             if "_multi_tpu_thread" in locals() and _multi_tpu_thread is not None:
                 _multi_tpu_thread.join(timeout=2.0)
+        if "_spmd_stop" in locals() and _spmd_stop is not None:
+            _spmd_stop.set()
+            _flush_spmd_prefetch()
+            if "_spmd_thread" in locals() and _spmd_thread is not None:
+                _spmd_thread.join(timeout=2.0)
         if "local_streamer" in locals() and local_streamer is not None:
             local_streamer.stop()
         if b_ref is not None:

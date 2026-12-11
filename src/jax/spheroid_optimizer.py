@@ -21,6 +21,7 @@ from typing import Dict, Tuple, Set, Optional, Callable, Any
 import math
 import zlib
 
+import numpy as np
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -57,6 +58,7 @@ VOCAB_KEYS: Set[str] = {
     "motor.head.weight", "motor_decoder.head.weight",
     "motor.phase_embed.weight", "motor_decoder.phase_embed.weight",
     "motor.persona_embeddings", "motor_decoder.persona_embeddings",
+    "engram.table.weight",
 }
 NORM_KEYS: Set[str] = {
     "core.intra_norms.weight",
@@ -1266,6 +1268,14 @@ def build_spmd_train_step_spheroid(
             compiled_variants[ckey] = jitted
         return jitted
 
+    def _place_batch(arr):
+        if getattr(arr, "sharding", None) == batch_shard:
+            return arr
+        return jax.device_put(arr, batch_shard)
+
+    def _place_scalar_f32(val):
+        return jax.device_put(np.asarray(val, dtype=np.float32), replicated)
+
     def _build_args_and_key(
         p,
         opt_s,
@@ -1284,15 +1294,15 @@ def build_spmd_train_step_spheroid(
         vkey = (pure_tf, has_fb, has_w)
         allow_don = (donate if use_donation is None else bool(use_donation)) and (vkey not in donation_disabled_variants)
         opt_jit, stripped_mp_keys = _strip_redundant_f32_master_p(p, opt_s)
-        q_dev = jax.device_put(q_batch, batch_shard)
-        r_dev = jax.device_put(r_batch, batch_shard)
-        args_list = [p, opt_jit, q_dev, r_dev, jnp.asarray(base_lr, dtype=jnp.float32)]
+        q_dev = _place_batch(q_batch)
+        r_dev = _place_batch(r_batch)
+        args_list = [p, opt_jit, q_dev, r_dev, _place_scalar_f32(base_lr)]
         if has_fb:
-            args_list.append(jax.device_put(feedback_tokens, batch_shard))
-        args_list.append(jnp.asarray(sampling_p, dtype=jnp.float32))
-        args_list.append(jnp.asarray(encephalization_alpha, dtype=jnp.float32))
+            args_list.append(_place_batch(feedback_tokens))
+        args_list.append(_place_scalar_f32(sampling_p))
+        args_list.append(_place_scalar_f32(encephalization_alpha))
         if has_w:
-            args_list.append(jax.device_put(target_weights, batch_shard))
+            args_list.append(_place_batch(target_weights))
         akey = (
             pure_tf,
             has_fb,
@@ -1440,18 +1450,22 @@ def build_spmd_eval_step(
     def eval_fn(p, q_b, r_b, fb_b=None, enc_alpha: float = 1.0):
         has_fb = fb_b is not None
         fn = _get_fn(has_fb)
-        # Ensure batch size is divisible by fsdp_size for sharding (fall back to padding/replicated if needed)
+        # Ensure batch size is divisible by fsdp_size for sharding using host NumPy padding
+        # (avoids staging arrays on device 0 before resharding across all TPU chips).
         fsdp_size = int(mesh.shape.get("fsdp", 1))
         if fsdp_size > 1 and (q_b.shape[0] % fsdp_size != 0):
             # Pad batch up to a multiple of fsdp_size with masked targets (-100) so loss is mathematically exact
             pad_b = fsdp_size - (q_b.shape[0] % fsdp_size)
-            q_b = jnp.concatenate([q_b, jnp.full((pad_b, q_b.shape[1]), pad_id, dtype=q_b.dtype)], axis=0)
-            r_b = jnp.concatenate([r_b, jnp.full((pad_b, r_b.shape[1]), -100, dtype=r_b.dtype)], axis=0)
+            q_np = np.asarray(q_b)
+            r_np = np.asarray(r_b)
+            q_b = np.concatenate([q_np, np.full((pad_b, q_np.shape[1]), pad_id, dtype=q_np.dtype)], axis=0)
+            r_b = np.concatenate([r_np, np.full((pad_b, r_np.shape[1]), -100, dtype=r_np.dtype)], axis=0)
             if has_fb:
-                fb_b = jnp.concatenate([fb_b, jnp.full((pad_b, fb_b.shape[1]), -100, dtype=fb_b.dtype)], axis=0)
+                fb_np = np.asarray(fb_b)
+                fb_b = np.concatenate([fb_np, np.full((pad_b, fb_np.shape[1]), -100, dtype=fb_np.dtype)], axis=0)
         q_dev = jax.device_put(q_b, b_shard)
         r_dev = jax.device_put(r_b, b_shard)
-        enc_arr = jnp.asarray(enc_alpha, dtype=jnp.float32)
+        enc_arr = jax.device_put(np.asarray(enc_alpha, dtype=np.float32), replicated)
         if has_fb:
             return fn(p, q_dev, r_dev, jax.device_put(fb_b, b_shard), enc_arr)
         return fn(p, q_dev, r_dev, enc_arr)

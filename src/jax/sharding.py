@@ -207,6 +207,18 @@ def get_param_partition_tuple(
         raw = ("mp", "fsdp") if mp_size > 1 else ("fsdp", None)
         return _fit_pspec_to_shape(raw, shape, fsdp_size, mp_size)
 
+    # 1b. Packed Engram N-Gram Conditional Memory table [Total_Rows, head_dim]:
+    #     Shard rows across "fsdp" (and head_dim across "mp" in 2D hybrid SPMD, or rows across "mp"
+    #     in pure-MP inference) so every chip owns 1/N of the 1.5B-3.2B table with zero duplication.
+    if key == "engram.table.weight" and ndim == 2:
+        if fsdp_size > 1 and mp_size > 1:
+            raw = ("fsdp", "mp") if (shape[1] % mp_size == 0) else ("fsdp", None)
+        elif fsdp_size > 1:
+            raw = ("fsdp", None)
+        else:
+            raw = ("mp", None)
+        return _fit_pspec_to_shape(raw, shape, fsdp_size, mp_size)
+
     # 2. Concentric Shell 3D SwiGLU tensors:
     #    Keep shell axis 0 unsharded (None) when D is FSDP-divisible so lax.scan streams 1 shell's
     #    FSDP slice at a time (matching sync_inward_phi and MaxText/Llama scanned layers), avoiding
@@ -428,10 +440,10 @@ def get_batch_sharding(mesh: Optional[Any], ndim: int = 2) -> Optional[Any]:
 
 
 def unshard_to_host(tree: Any) -> Any:
-    """Gathers any sharded JAX pytree cleanly to host NumPy/JAX arrays for checkpoint saving."""
-    if not HAS_JAX:
+    """Gathers any sharded JAX pytree cleanly to host NumPy arrays via a single pipelined transfer."""
+    if not HAS_JAX or tree is None:
         return tree
-    return jax.tree_util.tree_map(lambda x: jax.device_get(x), tree)
+    return jax.device_get(tree)
 
 
 def constrain_sharding(
@@ -497,6 +509,7 @@ def estimate_sharded_memory_summary(
                 "sensory.pos_embed.weight",
                 "motor.phase_embed.weight",
                 "motor.persona_embeddings",
+                "engram.table.weight",
             )
         )
         if is_non_manifold:
@@ -545,6 +558,7 @@ def should_auto_use_spmd(
     num_devices: int,
     device_hbm_gb: float = 16.0,
     backend: str = "tpu",
+    engram_params: int = 0,
 ) -> Tuple[bool, int]:
     """
     Decides whether `--multi_tpu auto` should automatically switch from replicated Local-SGD
@@ -555,22 +569,27 @@ def should_auto_use_spmd(
     is preferred over multi-thread `jax.pmap` Local-SGD so weights/optimizer states are sharded
     across GPUs and per-device NCCL host-thread clique rendezvous stalls are avoided.
 
+    When `engram_params > 0`, always enables sharded SPMD on multi-device setups while sizing
+    tensor-parallel `mp_size` from the dense backbone (`total_params - engram_params`), since
+    the packed Engram table already shards 100% cleanly across `fsdp` alone (`("fsdp", None)`).
+
     Returns:
         (use_spmd: bool, recommended_mp_size: int)
     """
     if num_devices <= 1:
         return False, 1
+    eff_engram = max(0, int(engram_params))
+    backbone_params = max(0, int(total_params) - eff_engram)
     # Weight (2B bf16) + master_p (4B) + m/v (~6B) + workspace (~4B) ≈ 16 bytes/param replicated
-    est_replicated_gb = (float(total_params) * 16.0) / (1024.0 ** 3)
+    est_replicated_gb = (float(backbone_params) * 16.0) / (1024.0 ** 3)
     if str(backend or "").lower() in ("gpu", "cuda", "rocm"):
         mp = 2 if (est_replicated_gb > 0.90 * float(device_hbm_gb) and num_devices >= 4) else 1
         if est_replicated_gb > 1.80 * float(device_hbm_gb) and num_devices >= 8:
             mp = 4
         return True, mp
-    if est_replicated_gb > 0.20 * float(device_hbm_gb):
-        # Medium & large models (e.g. v5_small 324M+ on 16GB TPU v5e): shard across FSDP SPMD
-        # (single-controller jax.jit with buffer donation & zero replica drift, avoiding pmap scan
-        # + 250-op pmean compile stalls); add MP when single-layer activations/vocab are huge.
+    if eff_engram > 0 or est_replicated_gb > 0.20 * float(device_hbm_gb):
+        # Medium & large models (e.g. v5_small 324M+ or Engram 1.5B-3.2B on 16GB TPU v5e): shard
+        # across FSDP SPMD (single-controller jax.jit with buffer donation & zero replica drift).
         mp = 2 if (est_replicated_gb > 0.90 * float(device_hbm_gb) and num_devices >= 4) else 1
         if est_replicated_gb > 1.80 * float(device_hbm_gb) and num_devices >= 8:
             mp = 4

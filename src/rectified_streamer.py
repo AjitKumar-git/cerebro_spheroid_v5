@@ -95,20 +95,27 @@ class TokenQuotaManager:
         with self.lock:
             self.counts[domain] += int(num_tokens)
 
-    def get_next_domain(self) -> str:
-        """Returns the domain that is currently furthest below its target token allocation."""
+    def get_domains_by_deficit(self) -> List[str]:
+        """Returns active domains ordered from largest token deficit to smallest."""
         with self.lock:
+            active = [d for d, w in self.target_shares.items() if w > 0.0]
+            if not active:
+                active = list(self.target_shares.keys())
             total_tokens = sum(self.counts.values())
             if total_tokens == 0:
-                # Pick domain with largest target share
-                return max(self.target_shares.items(), key=lambda x: x[1])[0]
+                return sorted(active, key=lambda d: self.target_shares.get(d, 0.0), reverse=True)
 
             def deficit(domain: str) -> float:
                 target_tokens = total_tokens * self.target_shares.get(domain, 0.0)
                 actual_tokens = self.counts.get(domain, 0)
                 return target_tokens - actual_tokens
 
-            return max(self.target_shares.keys(), key=deficit)
+            return sorted(active, key=deficit, reverse=True)
+
+    def get_next_domain(self) -> str:
+        """Returns the domain that is currently furthest below its target token allocation."""
+        ranked = self.get_domains_by_deficit()
+        return ranked[0]
 
     def get_snapshot(self) -> Dict[str, Any]:
         with self.lock:
@@ -247,11 +254,21 @@ class RectifiedContiguousPretrainStreamer:
         self.quota_mgr = TokenQuotaManager(self.shares)
         self.batch_queue: queue.Queue = queue.Queue(maxsize=queue_size)
 
-        # Token buffers per domain
+        # Token buffers and parallel per-domain ready-block prefetch queues so a slow
+        # HuggingFace Parquet shard download on one domain NEVER starves all TPUs.
         self.buffers: Dict[str, List[int]] = {d: [] for d in self.shares.keys()}
+        self._domain_queues: Dict[str, queue.Queue] = {}
+        self._domain_threads: Dict[str, threading.Thread] = {}
+        self._domain_stops: Dict[str, threading.Event] = {}
+        self._domain_phase_cfgs: Dict[str, Optional[str]] = {}
+        self._domain_errors: Dict[str, Exception] = {}
+        self._domain_lock = threading.Lock()
+        self._tok_lock = threading.Lock()
+        self._stream_gen: int = 0
+        self._domain_block_queue_size: int = max(64, int(queue_size) * 2)
 
-        # Launch background worker
-        self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
+        # Launch background packer worker (which manages per-domain producer threads)
+        self.worker_thread = threading.Thread(target=self._worker_loop, name="StreamerBatchPacker", daemon=True)
         self.worker_thread.start()
 
     @staticmethod
@@ -548,8 +565,230 @@ class RectifiedContiguousPretrainStreamer:
             doc_id += 1
             yield doc
 
+    def _tokenize_doc_into_buffer(self, doc_text: str, buf: List[int], cur_block_size: int) -> None:
+        """Filters and tokenizes a single document into `buf` with bounded chunking."""
+        if self.filter_model_leaks:
+            is_bad, _ = is_identity_contaminated(doc_text)
+            if is_bad:
+                return
+        if self.exclude_eval_holdout and is_eval_holdout(doc_text):
+            return
+
+        CHUNK_CHAR_SIZE = 16384
+        if len(doc_text) <= CHUNK_CHAR_SIZE:
+            text_chunks = [doc_text]
+        else:
+            text_chunks = [doc_text[ci : ci + CHUNK_CHAR_SIZE] for ci in range(0, len(doc_text), CHUNK_CHAR_SIZE)]
+
+        truncated_doc = False
+        with self._tok_lock:
+            if hasattr(self.tokenizer, "encode"):
+                if len(text_chunks) > 1 and callable(self.tokenizer):
+                    try:
+                        encoded_chunks = self.tokenizer(text_chunks, add_special_tokens=False)["input_ids"]
+                    except Exception:
+                        encoded_chunks = [self.tokenizer.encode(c_text, add_special_tokens=False) for c_text in text_chunks]
+                else:
+                    encoded_chunks = [self.tokenizer.encode(c_text, add_special_tokens=False) for c_text in text_chunks]
+            else:
+                encoded_chunks = [[ord(c) % self.vocab_size for c in c_text] for c_text in text_chunks]
+
+        for toks in encoded_chunks:
+            if toks and hasattr(self.tokenizer, "encode"):
+                min_t, max_t = min(toks), max(toks)
+                if min_t < 0 or max_t >= self.vocab_size:
+                    bad_t = min_t if min_t < 0 else max_t
+                    raise ValueError(
+                        f"Tokenizer emitted out-of-range token ID {bad_t} for vocab_size={self.vocab_size}."
+                    )
+            buf.extend(toks)
+            if len(buf) >= cur_block_size * 2:
+                truncated_doc = True
+                break
+        if not truncated_doc:
+            buf.append(self.eos_token_id)
+
+    @staticmethod
+    def _drain_queue_nowait(q: queue.Queue) -> None:
+        while True:
+            try:
+                q.get_nowait()
+            except (queue.Empty, Exception):
+                break
+
+    def _stop_all_domain_producers(self) -> None:
+        with self._domain_lock:
+            stops = list(self._domain_stops.values())
+            queues = list(self._domain_queues.values())
+            self._domain_stops.clear()
+            self._domain_threads.clear()
+            self._domain_queues.clear()
+            self._domain_phase_cfgs.clear()
+            self._domain_errors.clear()
+        for ev in stops:
+            ev.set()
+        for q in queues:
+            self._drain_queue_nowait(q)
+
+    def _domain_producer_loop(
+        self,
+        domain: str,
+        opener: Any,
+        stop_ev: threading.Event,
+        dom_q: queue.Queue,
+    ) -> None:
+        """Independent per-domain streaming & tokenization producer thread."""
+        buf: List[int] = []
+        try:
+            stream_it = opener()
+            while self.running and not stop_ev.is_set():
+                with self._config_lock:
+                    cur_block_size = int(self.block_size)
+                    cur_gen = int(self._stream_gen)
+
+                while len(buf) < cur_block_size:
+                    if not self.running or stop_ev.is_set():
+                        return
+                    try:
+                        doc_text = next(stream_it)
+                    except StopIteration:
+                        raise RuntimeError(f"❌ [Streamer Fatal] Online stream for domain '{domain}' exhausted unexpectedly.")
+                    self._tokenize_doc_into_buffer(doc_text, buf, cur_block_size)
+
+                chunk = buf[:cur_block_size]
+                buf = buf[cur_block_size:]
+                item = (cur_gen, chunk)
+                while self.running and not stop_ev.is_set():
+                    with self._config_lock:
+                        if self._stream_gen != cur_gen:
+                            # Block size or phase changed while waiting; drop stale chunk
+                            break
+                    try:
+                        dom_q.put(item, block=True, timeout=0.25)
+                        break
+                    except queue.Full:
+                        continue
+        except Exception as exc:
+            if self.running and not stop_ev.is_set():
+                with self._domain_lock:
+                    self._domain_errors[domain] = exc
+                print(f"⚠️ [Streamer Domain '{domain}'] Producer error: {exc}", flush=True)
+
+    def _ensure_domain_producer(
+        self,
+        domain: str,
+        phase_cfg: Optional[str],
+        stream_openers: Dict[str, Any],
+    ) -> queue.Queue:
+        with self._domain_lock:
+            existing_q = self._domain_queues.get(domain)
+            existing_t = self._domain_threads.get(domain)
+            existing_cfg = self._domain_phase_cfgs.get(domain)
+            if (
+                existing_q is not None
+                and existing_cfg == phase_cfg
+                and existing_t is not None
+                and existing_t.is_alive()
+            ):
+                return existing_q
+            if existing_q is not None and existing_cfg == phase_cfg and domain in self._domain_errors:
+                return existing_q
+
+            if domain not in stream_openers:
+                raise RuntimeError(f"❌ [Streamer Fatal] Domain '{domain}' has no configured stream opener.")
+
+            old_stop = self._domain_stops.pop(domain, None)
+            if old_stop is not None:
+                old_stop.set()
+            old_q = self._domain_queues.pop(domain, None)
+            if old_q is not None:
+                self._drain_queue_nowait(old_q)
+            self._domain_errors.pop(domain, None)
+
+            stop_ev = threading.Event()
+            dom_q: queue.Queue = queue.Queue(maxsize=self._domain_block_queue_size)
+            t = threading.Thread(
+                target=self._domain_producer_loop,
+                args=(domain, stream_openers[domain], stop_ev, dom_q),
+                name=f"DomainStreamer-{domain}",
+                daemon=True,
+            )
+            self._domain_stops[domain] = stop_ev
+            self._domain_queues[domain] = dom_q
+            self._domain_threads[domain] = t
+            self._domain_phase_cfgs[domain] = phase_cfg
+            t.start()
+            return dom_q
+
+    def _pop_ready_block(
+        self,
+        ranked_domains: List[str],
+        active_phase_cfg: Optional[str],
+        stream_openers: Dict[str, Any],
+        cur_block_size: int,
+    ) -> Tuple[str, List[int]]:
+        """
+        Pulls one `cur_block_size`-token block prioritizing the highest-deficit domain,
+        but falls back seamlessly to any buffered ready domain if the top domain is
+        momentarily blocked on a HuggingFace Parquet shard download.
+        """
+        dom_queues = {
+            d: self._ensure_domain_producer(d, active_phase_cfg, stream_openers)
+            for d in ranked_domains
+        }
+        primary = ranked_domains[0]
+
+        while self.running:
+            # 1. Fast path: immediate non-blocking pop from highest-deficit domain
+            try:
+                _, chunk = dom_queues[primary].get_nowait()
+                if len(chunk) == cur_block_size:
+                    return primary, chunk
+                continue
+            except queue.Empty:
+                pass
+
+            # 2. If another active domain already has pre-tokenized blocks ready while `primary`
+            #    is fetching a slow remote shard, yield from the highest-deficit ready domain
+            #    so multi-TPU compute never stalls (TokenQuotaManager self-corrects afterward).
+            if len(ranked_domains) > 1:
+                # Brief 10ms wait for primary before falling back, keeping exact ratios when healthy
+                try:
+                    _, chunk = dom_queues[primary].get(block=True, timeout=0.01)
+                    if len(chunk) == cur_block_size:
+                        return primary, chunk
+                    continue
+                except queue.Empty:
+                    pass
+
+                for alt_d in ranked_domains[1:]:
+                    try:
+                        _, chunk = dom_queues[alt_d].get_nowait()
+                        if len(chunk) == cur_block_size:
+                            return alt_d, chunk
+                    except queue.Empty:
+                        continue
+
+            # 3. Check if all active producers have fatally errored
+            with self._domain_lock:
+                if ranked_domains and all(d in self._domain_errors for d in ranked_domains):
+                    first_err = self._domain_errors[ranked_domains[0]]
+                    raise RuntimeError(
+                        f"❌ [Streamer Fatal] All active domain producers failed (e.g. '{ranked_domains[0]}': {first_err})."
+                    ) from first_err
+
+            # 4. All queues currently empty (e.g. cold startup): brief bounded wait on primary
+            try:
+                _, chunk = dom_queues[primary].get(block=True, timeout=0.1)
+                if len(chunk) == cur_block_size:
+                    return primary, chunk
+            except queue.Empty:
+                continue
+
+        raise StopIteration
+
     def _worker_loop(self):
-        """Background prefetch loop that fills domain buffers and packages 4096-token batches."""
+        """Background batch-packer loop consuming from parallel per-domain producer threads."""
         stream_openers = {
             "broad_web": self._open_fineweb_stream,
             "code": self._open_code_stream,
@@ -559,93 +798,42 @@ class RectifiedContiguousPretrainStreamer:
             "retrieval": self._open_retrieval_stream,
         }
         try:
-            streams = {}
             self._refresh_curriculum_shares()
-            for d in self.shares.keys():
-                if d in stream_openers:
-                    streams[d] = stream_openers[d]()
-                else:
-                    raise RuntimeError(f"❌ [Streamer Fatal] Domain '{d}' has no configured stream opener.")
-
             active_phase_cfg = self._get_active_phase_config()
+            for d in self.shares.keys():
+                self._ensure_domain_producer(d, active_phase_cfg, stream_openers)
+
             while self.running:
                 self._refresh_curriculum_shares()
                 new_phase_cfg = self._get_active_phase_config()
                 if new_phase_cfg != active_phase_cfg:
                     print(f"\n📚 [Dataset Phase Transition] Switching Deep phase config: {active_phase_cfg} -> {new_phase_cfg}", flush=True)
                     active_phase_cfg = new_phase_cfg
-                    streams.clear()
+                    with self._config_lock:
+                        self._stream_gen += 1
+                    self._stop_all_domain_producers()
+                    for d in self.shares.keys():
+                        self._ensure_domain_producer(d, active_phase_cfg, stream_openers)
+
                 with self._config_lock:
                     cur_block_size = int(self.block_size)
                     cur_batch_size = int(self.batch_size)
-                # Assemble one batch of cur_batch_size blocks
+
                 batch_prompts = []
                 batch_targets = []
                 batch_weights = []
 
                 for _ in range(cur_batch_size):
-                    # Choose domain by token deficit
-                    chosen_domain = self.quota_mgr.get_next_domain()
-                    if chosen_domain not in streams:
-                        if chosen_domain not in stream_openers:
-                            raise RuntimeError(f"❌ [Streamer Fatal] Domain '{chosen_domain}' has no configured stream opener.")
-                        streams[chosen_domain] = stream_openers[chosen_domain]()
-                    buf = self.buffers[chosen_domain]
+                    if not self.running:
+                        break
+                    ranked_domains = self.quota_mgr.get_domains_by_deficit()
+                    try:
+                        chosen_domain, chunk = self._pop_ready_block(
+                            ranked_domains, active_phase_cfg, stream_openers, cur_block_size
+                        )
+                    except StopIteration:
+                        break
 
-                    # Top up buffer until we have cur_block_size tokens
-                    stream_it = streams[chosen_domain]
-                    while len(buf) < cur_block_size:
-                        try:
-                            doc_text = next(stream_it)
-                        except StopIteration:
-                            raise RuntimeError(f"❌ [Streamer Fatal] Online stream for domain '{chosen_domain}' exhausted unexpectedly.")
-
-                        # Online Third-Party Model Leak Sanitization & Deterministic Eval Holdout Exclusion
-                        if self.filter_model_leaks:
-                            is_bad, _ = is_identity_contaminated(doc_text)
-                            if is_bad:
-                                continue
-                        if self.exclude_eval_holdout and is_eval_holdout(doc_text):
-                            continue
-
-                        # Tokenize in bounded character chunks (<= 16k chars) to prevent HF >100k sequence length warnings
-                        CHUNK_CHAR_SIZE = 16384
-                        if len(doc_text) <= CHUNK_CHAR_SIZE:
-                            text_chunks = [doc_text]
-                        else:
-                            text_chunks = [doc_text[ci : ci + CHUNK_CHAR_SIZE] for ci in range(0, len(doc_text), CHUNK_CHAR_SIZE)]
-
-                        truncated_doc = False
-                        if hasattr(self.tokenizer, "encode"):
-                            # Use fast Rust batch encoding when multiple chunks exist
-                            if len(text_chunks) > 1 and callable(self.tokenizer):
-                                try:
-                                    encoded_chunks = self.tokenizer(text_chunks, add_special_tokens=False)["input_ids"]
-                                except Exception:
-                                    encoded_chunks = [self.tokenizer.encode(c_text, add_special_tokens=False) for c_text in text_chunks]
-                            else:
-                                encoded_chunks = [self.tokenizer.encode(c_text, add_special_tokens=False) for c_text in text_chunks]
-                        else:
-                            encoded_chunks = [[ord(c) % self.vocab_size for c in c_text] for c_text in text_chunks]
-
-                        for toks in encoded_chunks:
-                            if toks and hasattr(self.tokenizer, "encode"):
-                                min_t, max_t = min(toks), max(toks)
-                                if min_t < 0 or max_t >= self.vocab_size:
-                                    bad_t = min_t if min_t < 0 else max_t
-                                    raise ValueError(
-                                        f"Tokenizer emitted out-of-range token ID {bad_t} for vocab_size={self.vocab_size}."
-                                    )
-                            buf.extend(toks)
-                            if len(buf) >= cur_block_size * 2:
-                                truncated_doc = True
-                                break
-                        if not truncated_doc:
-                            buf.append(self.eos_token_id)
-
-                    # Extract exactly cur_block_size tokens
-                    chunk = buf[:cur_block_size]
-                    self.buffers[chosen_domain] = buf[cur_block_size:]
                     self.quota_mgr.record_tokens(chosen_domain, len(chunk))
 
                     # Build full-sequence pretraining pair:
@@ -655,17 +843,17 @@ class RectifiedContiguousPretrainStreamer:
                     batch_targets.append(chunk)
 
                     # Loss weight construction:
-                    # 1. Base domain weight (per-block loss multiplier)
                     domain_w = float(self.domain_loss_weights.get(chosen_domain, 1.0))
                     seq_weights = np.full(len(chunk), domain_w, dtype=np.float32)
 
-                    # 2. Per-token reasoning/anchor weighting if configured (> 1.0)
                     if self.reasoning_weight > 1.0:
-                        # Scale reasoning or code tokens if applicable
                         if chosen_domain in ("math", "code", "edu_academic"):
                             seq_weights *= float(self.reasoning_weight)
 
                     batch_weights.append(seq_weights)
+
+                if not self.running or len(batch_targets) < cur_batch_size:
+                    break
 
                 # Convert to arrays
                 p_arr = np.asarray(batch_prompts, dtype=np.int32)
@@ -683,6 +871,7 @@ class RectifiedContiguousPretrainStreamer:
         except Exception as e:
             self.fatal_error = e
             self.running = False
+            self._stop_all_domain_producers()
             print(f"❌ [Streamer Fatal] Background prefetch loop encountered error: {e}")
             try:
                 self.batch_queue.put({"error": e}, block=False)
@@ -735,13 +924,10 @@ class RectifiedContiguousPretrainStreamer:
         return batch["prompt"], batch["target"], None
 
     def stop(self):
-        """Stops background worker thread cleanly without deadlocking on a full queue."""
+        """Stops background packer and per-domain producer threads cleanly without deadlocking."""
         self.running = False
-        while True:
-            try:
-                self.batch_queue.get_nowait()
-            except (queue.Empty, Exception):
-                break
+        self._stop_all_domain_producers()
+        self._drain_queue_nowait(self.batch_queue)
 
     def update_block_size(self, new_block_size: int, new_batch_size: Optional[int] = None):
         """Dynamically updates block size and batch size for curriculum transitions."""
@@ -749,12 +935,13 @@ class RectifiedContiguousPretrainStreamer:
             self.block_size = int(new_block_size)
             if new_batch_size is not None:
                 self.batch_size = int(new_batch_size)
-        # Drain any buffered old-sized batches so trainer immediately receives new-sized batches
-        while True:
-            try:
-                self.batch_queue.get_nowait()
-            except (queue.Empty, Exception):
-                break
+            self._stream_gen += 1
+        # Drain any buffered old-sized blocks/batches so trainer immediately receives new-sized batches
+        with self._domain_lock:
+            dom_qs = list(self._domain_queues.values())
+        for dq in dom_qs:
+            self._drain_queue_nowait(dq)
+        self._drain_queue_nowait(self.batch_queue)
 
     def get_token_mix_status(self) -> str:
         """Returns concise single-line breakdown of actual token percentages."""

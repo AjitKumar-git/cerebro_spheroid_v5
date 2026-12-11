@@ -83,6 +83,19 @@ def extract_model_shape_hash(
             val = getattr(model_config, k, None) or (model_config.get(k) if isinstance(model_config, dict) else None)
             if val is not None:
                 d_shape[k] = val
+        use_eg = getattr(model_config, "use_engram", False) or (
+            bool(model_config.get("use_engram", False)) if isinstance(model_config, dict) else False
+        )
+        if use_eg:
+            d_shape["use_engram"] = True
+            eg_p = getattr(model_config, "engram_preset", None) or (
+                model_config.get("engram_preset") if isinstance(model_config, dict) else "balanced"
+            )
+            eg_hd = getattr(model_config, "engram_head_dim", None) or (
+                model_config.get("engram_head_dim") if isinstance(model_config, dict) else 64
+            )
+            d_shape["engram_preset"] = str(eg_p)
+            d_shape["engram_head_dim"] = int(eg_hd)
     if config_overrides:
         d_shape.update({k: v for k, v in config_overrides.items() if isinstance(v, (int, float, str, bool))})
     if d_shape:

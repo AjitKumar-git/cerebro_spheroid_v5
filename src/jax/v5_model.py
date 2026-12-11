@@ -47,6 +47,23 @@ except ImportError:
         shard_buffers,
     )
 
+try:
+    from .engram import (
+        compute_engram_residual_jax,
+        compute_engram_step_jax,
+        init_engram_context_jax,
+        init_engram_params_jax,
+        roll_engram_context_jax,
+    )
+except ImportError:
+    from src.jax.engram import (
+        compute_engram_residual_jax,
+        compute_engram_step_jax,
+        init_engram_context_jax,
+        init_engram_params_jax,
+        roll_engram_context_jax,
+    )
+
 _DPA_SUPPORTS_MASK: bool = (
     hasattr(jax.nn, "dot_product_attention")
     and "mask" in inspect.signature(jax.nn.dot_product_attention).parameters
@@ -381,6 +398,11 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
         params["core.laminar_in_gate"] = jnp.zeros(K - 1, dtype=jnp.float32)
         params["core.laminar_out_gate"] = jnp.zeros(K - 1, dtype=jnp.float32)
 
+    # 7. Optional Engram N-Gram Conditional Memory (Single Packed TPU Table + RMSNorm + -4.0 Sigmoid Gate)
+    if getattr(config, "use_engram", False):
+        engram_key = jax.random.fold_in(key, 2026)
+        params.update(init_engram_params_jax(engram_key, config))
+
     use_bi = bool(getattr(config, "use_bidirectional_tracts", False))
     src_idx, dst_idx = generate_small_world_indices(K, T, bidirectional=use_bi)
     buffers = (src_idx, dst_idx)
@@ -560,6 +582,8 @@ def encode_sensory(
     use_remat: bool = False,
     mesh: Optional[Any] = None,
     return_layer_kv: bool = False,
+    prefix_tokens: Optional[jnp.ndarray] = None,
+    engram_token_ids: Optional[jnp.ndarray] = None,
 ):
     """Encodes sensory input tokens into Arcuate KV pairs and position-aware representations.
 
@@ -648,6 +672,24 @@ def encode_sensory(
         z_kv = jnp.zeros((B, num_heads, L, head_dim), dtype=flux.dtype)
         layer_ks.append(z_kv)
         layer_vs.append(z_kv)
+
+    # Engram N-Gram Conditional Memory: single fused TPU gather ONCE per sequence step
+    # (never re-queried across thinking cycles or concentric shells -> zero 4x AllToAll overhead).
+    if "engram.table.weight" in params and (config is None or getattr(config, "use_engram", True)):
+        eg_toks = (
+            engram_token_ids
+            if engram_token_ids is not None
+            else (input_tokens_or_emb if input_tokens_or_emb.dtype in (jnp.int32, jnp.int64) else None)
+        )
+        if eg_toks is not None:
+            eg_res = compute_engram_residual_jax(
+                params,
+                eg_toks,
+                config=config,
+                prefix_tokens=prefix_tokens,
+                mesh=mesh,
+            )
+            flux = constrain_sharding(flux + eg_res.astype(flux.dtype), ("fsdp", None, None), mesh)
 
     # Stacked extra sensory layers (if num_sensory_layers > 1)
     num_sens_layers = getattr(config, "num_sensory_layers", 1) if config is not None else 1
@@ -1874,6 +1916,11 @@ def training_rollout(
         safe_feed = jnp.maximum(prev_tokens, 0)
         valid_feed = (prev_tokens >= 0)[:, :, None].astype(target_dtype)
         target_valid = (prev_tokens >= 0)[:, None, None, :]  # [B, 1, 1, target_len]
+        eg_prefix_toks = (
+            prompts[:, -3:]
+            if (prompts is not None and prompts.ndim == 2 and prompts.dtype in (jnp.int32, jnp.int64))
+            else None
+        )
         if feedback_tokens is None or (not feedback_is_shifted):
             # Slot 0 is statically -100 (silence). Encoding safe_feed[:, 1:] with attn_mask=None
             # prevents slot-0 contamination while preserving fused zero-HBM TPU dot_product_attention.
@@ -1887,6 +1934,7 @@ def training_rollout(
                     attn_mask=None,
                     use_remat=use_remat,
                     mesh=mesh,
+                    prefix_tokens=eg_prefix_toks,
                 )
                 tf_flux = jnp.concatenate([jnp.zeros((B, 1, surface_dim), dtype=tf_flux_tail.dtype), tf_flux_tail], axis=1)
                 tf_k = jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=tf_k_tail.dtype), tf_k_tail], axis=2)
@@ -1908,6 +1956,7 @@ def training_rollout(
                     attn_mask=target_valid[:, :, :, 1:].at[:, :, :, 0].set(True),
                     use_remat=use_remat,
                     mesh=mesh,
+                    prefix_tokens=eg_prefix_toks,
                 )
                 tf_flux = jnp.concatenate([jnp.zeros((B, 1, surface_dim), dtype=tf_flux_tail.dtype), tf_flux_tail], axis=1)
                 tf_k = jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=tf_k_tail.dtype), tf_k_tail], axis=2)
@@ -2045,8 +2094,14 @@ def training_rollout(
         gen_valid = jnp.concatenate([prompt_valid, target_gen_valid], axis=-1)
         pos_kv_all = jnp.arange(total_kv_len, dtype=jnp.int32)
 
+        init_engram_ctx_gen = init_engram_context_jax(
+            B,
+            config=config,
+            prompt_ids=(prompts if (prompts is not None and prompts.ndim == 2 and prompts.dtype in (jnp.int32, jnp.int64)) else None),
+        )
+
         def _emit_gen(carry, step_idx):
-            cur_state, cur_trace, cur_plan, prev_thought, full_k_buf, full_v_buf, sens_k_buf, sens_v_buf, sens_valid, mode_th, mode_ac = carry
+            cur_state, cur_trace, cur_plan, prev_thought, full_k_buf, full_v_buf, sens_k_buf, sens_v_buf, sens_valid, mode_th, mode_ac, eg_ctx = carry
             internal_feed = jnp.where(step_idx == 0, 0.0, prev_thought)
             step_mask = gen_valid & (pos_kv_all <= (total_prompt_L + step_idx))[None, None, None, :]
 
@@ -2126,7 +2181,9 @@ def training_rollout(
                 sens_mask,
                 config=config,
                 cache_slot=update_slot,
+                engram_ctx_tokens=eg_ctx,
             )
+            nxt_eg_ctx = roll_engram_context_jax(eg_ctx, tok_idx)
             nxt_thought = lax.stop_gradient(tok_flux[:, 0, :]).astype(target_dtype)
             kv_write_pos = total_prompt_L + update_slot
             new_k_rot = apply_rope(new_k, kv_write_pos, theta=rope_theta_gen) if use_rope_gen else new_k
@@ -2153,6 +2210,7 @@ def training_rollout(
                 nxt_sens_valid,
                 nxt_mode_th,
                 nxt_mode_ac,
+                nxt_eg_ctx,
             ), (logits, tok_idx)
 
         _, (all_logits, all_toks) = lax.scan(
@@ -2169,6 +2227,7 @@ def training_rollout(
                 init_sens_valid,
                 prompt_th_unclosed,
                 prompt_ac_unclosed,
+                init_engram_ctx_gen,
             ),
             jnp.arange(target_len, dtype=jnp.int32),
         )
@@ -3113,6 +3172,7 @@ def _encode_sensory_cached_step(
     valid_mask: jnp.ndarray,
     config: Optional[ModelConfigV5] = None,
     cache_slot: Optional[Union[int, jnp.ndarray]] = None,
+    engram_ctx_tokens: Optional[jnp.ndarray] = None,
 ) -> Tuple[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray, jnp.ndarray]:
     """Single-token sensory forward pass with causal KV cache over prior sensory tokens."""
     w_emb = params["sensory.embedding.weight"]
@@ -3171,6 +3231,10 @@ def _encode_sensory_cached_step(
         attn_w = jax.nn.softmax(scores.astype(jnp.float32), axis=-1).astype(flux.dtype)
         ctx = jnp.swapaxes(jnp.matmul(attn_w, vb0), 1, 2).reshape(B, 1, D)
         flux = flux + jnp.matmul(ctx, params["sensory.out_self.weight"].T)
+
+    if "engram.table.weight" in params and (config is None or getattr(config, "use_engram", True)):
+        eg_step = compute_engram_step_jax(params, tok_ids, engram_ctx_tokens, config=config)
+        flux = flux + eg_step.astype(flux.dtype)
 
     num_sens_layers = getattr(config, "num_sensory_layers", 1) if config is not None else 1
     if num_sens_layers > 1:
@@ -3453,8 +3517,10 @@ def generate_causal_prefill_jax(
         return []
 
     # 5. Pre-allocated decode loop (ONLY max_new_tokens steps)
+    init_eg_ctx_prefill = init_engram_context_jax(B, config=config, prompt_ids=prompt_ids)
+
     def _decode_step(carry, step_idx):
-        st, tr, pl, th, kb, vb, valb, skb, svb, svalb, m_th, m_ac = carry
+        st, tr, pl, th, kb, vb, valb, skb, svb, svalb, m_th, m_ac, eg_ctx = carry
         if full_prompt_deliberation:
             t = step_idx
             feed = jnp.where(t == 0, jnp.zeros_like(th), th)
@@ -3508,7 +3574,9 @@ def generate_causal_prefill_jax(
             sens_mask,
             config=config,
             cache_slot=s_slot,
+            engram_ctx_tokens=eg_ctx,
         )
+        n_eg_ctx = roll_engram_context_jax(eg_ctx, pred)
         tk_rot = apply_rope(tk, kv_slot, theta=rope_theta_gen) if use_rope_gen else tk
         n_kb = lax.dynamic_update_slice(kb, tk_rot.astype(dtype), (0, 0, kv_slot, 0))
         n_vb = lax.dynamic_update_slice(vb, tv.astype(dtype), (0, 0, kv_slot, 0))
@@ -3528,6 +3596,7 @@ def generate_causal_prefill_jax(
             n_svalb,
             n_m_th,
             n_m_ac,
+            n_eg_ctx,
         ), pred
 
     _, preds = jax.lax.scan(
@@ -3545,6 +3614,7 @@ def generate_causal_prefill_jax(
             sens_valid_buf,
             mode_th,
             mode_ac,
+            init_eg_ctx_prefill,
         ),
         jnp.arange(max_new_tokens, dtype=jnp.int32),
     )

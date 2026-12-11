@@ -1320,9 +1320,560 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("if (elastic_batcher is not None)", pmap_warm_slice)
         self.assertNotIn("if (elastic_batcher is not None or is_pretrain_source)", pmap_warm_slice)
 
+    def test_wall_clock_throughput_telemetry_async_and_checkpoint_dedup(self):
+        """Regression tests for wall-clock Tok/s blind-spot, main-thread telemetry disk stalls,
+        throwaway ZIP compressions during in-flight uploads, and continuous checkpoint thrashing."""
+        import threading
+        import time
+        from unittest.mock import patch
+        from src import cloud_sync
+        from src.jax import checkpoint as ckpt_mod
+
+        # 1. cloud_sync.is_upload_in_flight tracks active uploads & best cooldown cleanly
+        test_model = "v5_small_unit_test_slot"
+        slot_latest = f"{cloud_sync.normalize_model_name(test_model)}_latest"
+        slot_best = f"{cloud_sync.normalize_model_name(test_model)}_best"
+        try:
+            self.assertFalse(cloud_sync.is_upload_in_flight(model=test_model, target_type="latest", step=100))
+            with cloud_sync._UPLOAD_LOCK:
+                cloud_sync._IN_FLIGHT_UPLOADS[slot_latest] = 100
+            self.assertTrue(cloud_sync.is_upload_in_flight(model=test_model, target_type="latest", step=200))
+            self.assertFalse(cloud_sync.is_upload_in_flight(model=test_model, target_type="best", step=200))
+            with cloud_sync._UPLOAD_LOCK:
+                cloud_sync._LAST_BEST_UPLOAD_TIMES[slot_best] = time.time()
+            self.assertTrue(cloud_sync.is_upload_in_flight(model=test_model, target_type="best", step=200))
+        finally:
+            with cloud_sync._UPLOAD_LOCK:
+                cloud_sync._IN_FLIGHT_UPLOADS.pop(slot_latest, None)
+                cloud_sync._LAST_BEST_UPLOAD_TIMES.pop(slot_best, None)
+
+        # 2. AsyncCheckpointManager skips save_jax_cloud_bundle when upload is in flight,
+        #    honors force_cloud=True on flush, and reports is_busy() accurately.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            started_evt = threading.Event()
+            release_evt = threading.Event()
+            local_saves = []
+            bundle_calls = []
+            push_calls = []
+
+            def _fake_save_local(params, buffers, path, meta=None, opt_state=None):
+                started_evt.set()
+                release_evt.wait(timeout=5.0)
+                local_saves.append((path, meta))
+                return path
+
+            def _fake_save_bundle(params, buffers, path, meta=None, **kwargs):
+                bundle_calls.append((path, meta))
+                return path, 1000, 600
+
+            def _fake_push_async(file_path, **kwargs):
+                push_calls.append((file_path, kwargs))
+
+            mgr = ckpt_mod.AsyncCheckpointManager(
+                local_dir=tmpdir,
+                target_dir=tmpdir,
+                cloud_sync=True,
+                cloud_url="https://example.invalid/sync.php",
+                cloud_token="tok",
+                min_cloud_upload_interval_sec=0.0,
+            )
+            try:
+                self.assertFalse(mgr.is_busy())
+                dummy_params = {"w": [[0.0, 0.0], [0.0, 0.0]]}
+                dummy_bufs = (None, None)
+                with (
+                    patch.object(ckpt_mod, "save_jax_safetensors", side_effect=_fake_save_local),
+                    patch.object(ckpt_mod, "save_jax_cloud_bundle", side_effect=_fake_save_bundle),
+                    patch.object(cloud_sync, "is_upload_in_flight", return_value=True),
+                    patch.object(cloud_sync, "push_checkpoint_async", side_effect=_fake_push_async),
+                ):
+                    mgr.dispatch(
+                        dummy_params,
+                        dummy_bufs,
+                        "v5_small_latest.safetensors",
+                        meta_dict={"step": 512, "loss": 5.0, "sync_model": test_model},
+                        block_if_busy=False,
+                    )
+                    self.assertTrue(started_evt.wait(timeout=5.0))
+                    self.assertTrue(mgr.is_busy())
+                    release_evt.set()
+                    # Wait for worker completion
+                    deadline = time.time() + 5.0
+                    while mgr.is_busy() and time.time() < deadline:
+                        time.sleep(0.01)
+                    self.assertFalse(mgr.is_busy())
+                    # Local save completed, but expensive cloud ZIP bundle was skipped
+                    self.assertEqual(len(local_saves), 1)
+                    self.assertEqual(len(bundle_calls), 0)
+                    self.assertEqual(len(push_calls), 0)
+
+                    # Final flush (force_cloud=True) must still bundle and push
+                    mgr.flush(
+                        dummy_params,
+                        dummy_bufs,
+                        "v5_small_latest.safetensors",
+                        meta_dict={"step": 1024, "loss": 4.5, "sync_model": test_model},
+                    )
+                    self.assertEqual(len(local_saves), 2)
+                    self.assertEqual(len(bundle_calls), 1)
+                    self.assertEqual(len(push_calls), 1)
+            finally:
+                release_evt.set()
+                mgr.shutdown(wait=True)
+
+        # 3. Source invariants in train_v5_tpu_jax.py and train_v5_sft.py
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            trainer_src = f.read()
+
+        # Zero-blind-spot wall-clock capture & steady-state wall-clock ETA
+        self.assertIn("now_log = time.time()\n                elapsed_log = max(now_log - t_last_log, 1e-6)\n                t_last_log = now_log", trainer_src)
+        self.assertNotIn("                t_last_log = time.time()\n                step_window_tokens = 0", trainer_src)
+        self.assertIn("eta_tok_per_sec = wall_avg_tok_per_sec if wall_avg_tok_per_sec > 0.0 else tok_per_sec", trainer_src)
+        self.assertIn("WallAvg: {wall_avg_tok_per_sec:,.0f} tok/s", trainer_src)
+
+        # Non-blocking async hardware telemetry + JSON-safe rendezvous sanitization
+        self.assertIn("def _sanitize_rendezvous_for_json(", trainer_src)
+        self.assertIn("def _dispatch_hw_telemetry_async(", trainer_src)
+        self.assertIn('_dispatch_hw_telemetry_async(\n                        os.path.join(args.checkpoint_dir, "hardware_telemetry.json"),', trainer_src)
+
+        # Routine save_latest throttled before device-to-host copies when worker is busy or in cooldown
+        self.assertIn("if save_latest and not cloud_save_due:", trainer_src)
+        self.assertIn("if ckpt_mgr.is_busy() or (", trainer_src)
+        self.assertIn("min_latest_save_interval_sec", trainer_src)
+
+        with open(os.path.join(repo_root, "training", "train_v5_sft.py"), "r", encoding="utf-8") as f:
+            sft_src = f.read()
+        self.assertIn("now_log = time.time()\n                elapsed_log = now_log - t_last_log\n                t_last_log = now_log", sft_src)
+        self.assertNotIn("                t_last_log = time.time()\n                step_window_tokens = 0", sft_src)
+
+    def test_engram_ngram_presets_hashing_sharding_and_memory(self):
+        """Verify Fused TPU Engram strict-prime presets, causal hashing parity, FSDP sharding, HBM math, and wiring."""
+        from src.v5_config import (
+            ENGRAM_PRESETS_V5,
+            ModelConfigV5,
+            PRESETS_V5,
+            infer_v5_config_from_state_dict,
+            normalize_engram_preset_name,
+            resolve_engram_layout,
+        )
+        from src.jax.engram import build_engram_hash_constants, compute_engram_indices_py
+        from src.jax.sharding import (
+            estimate_sharded_memory_summary,
+            get_param_partition_tuple,
+            should_auto_use_spmd,
+        )
+        from autotune.memory import estimate_v5_param_count, estimate_v5_peak_hbm
+        from autotune.engine import extract_model_shape_hash
+
+        def _is_prime(n: int) -> bool:
+            if n < 2:
+                return False
+            if n % 2 == 0:
+                return n == 2
+            d = 3
+            while d * d <= n:
+                if n % d == 0:
+                    return False
+                d += 2
+            return True
+
+        # 1. Every table size across all presets is strictly prime and all 16 primes per preset are distinct
+        for preset_name, spec in ENGRAM_PRESETS_V5.items():
+            flat_primes = [p for _ord, ps in spec["primes_by_order"] for p in ps]
+            self.assertEqual(len(flat_primes), 16, f"{preset_name} must have 16 hash heads")
+            self.assertEqual(len(set(flat_primes)), 16, f"{preset_name} primes must be distinct")
+            for p in flat_primes:
+                self.assertTrue(_is_prime(p), f"{preset_name} table size {p} is not prime")
+
+        # Alias normalization
+        self.assertEqual(normalize_engram_preset_name("preset_a"), "balanced")
+        self.assertEqual(normalize_engram_preset_name("1.5b"), "balanced")
+        self.assertEqual(normalize_engram_preset_name("preset_b"), "high_capacity")
+        self.assertEqual(normalize_engram_preset_name("3.2b"), "high_capacity")
+
+        # 2. Layout checks for Preset A (balanced ~1.50B) & Preset B (high_capacity ~3.20B)
+        cfg_a = ModelConfigV5(**PRESETS_V5["v5_small"], use_engram=True, engram_preset="balanced")
+        cfg_b = ModelConfigV5(**PRESETS_V5["v5_small"], use_engram=True, engram_preset="high_capacity")
+        lay_a = resolve_engram_layout(cfg_a)
+        lay_b = resolve_engram_layout(cfg_b)
+
+        for lay, lo_p, hi_p in (
+            (lay_a, 1_490_000_000, 1_510_000_000),
+            (lay_b, 3_190_000_000, 3_210_000_000),
+        ):
+            self.assertEqual(lay["num_heads"], 16)
+            self.assertEqual(lay["head_dim"], 64)
+            self.assertEqual(lay["out_dim"], 1024)
+            self.assertEqual(lay["out_dim"], cfg_a.surface_dim)
+            self.assertEqual(lay["orders"].count(2), 4)
+            self.assertEqual(lay["orders"].count(3), 6)
+            self.assertEqual(lay["orders"].count(4), 6)
+            self.assertEqual(lay["padded_rows"] % 64, 0)
+            self.assertGreaterEqual(lay["padded_rows"], lay["total_prime_rows"])
+            self.assertGreater(lay["total_params"], lo_p)
+            self.assertLess(lay["total_params"], hi_p)
+            # Offsets must be strictly monotonic and non-overlapping
+            running = 0
+            for off, pr in zip(lay["offsets"], lay["primes"]):
+                self.assertEqual(off, running)
+                running += pr
+            self.assertEqual(running, lay["total_prime_rows"])
+
+        # 3. Hash constants: all strictly odd 32-bit integers and distinct across heads
+        consts = build_engram_hash_constants(16, 4)
+        self.assertEqual(len(set(consts["head_seeds"])), 16)
+        self.assertEqual(len(set(consts["head_mults"])), 16)
+        for s, m, row in zip(consts["head_seeds"], consts["head_mults"], consts["pos_coeffs"]):
+            self.assertEqual(s & 1, 1)
+            self.assertEqual(m & 1, 1)
+            for c in row:
+                self.assertEqual(c & 1, 1)
+
+        # 4. Multiplicative-XOR hashing: bounds, strict causality, prefix/step bit-exact parity, head diversity
+        seq = [42, 1337, 7, 9001, 255, 8192, 19]
+        idx_full, val_full = compute_engram_indices_py(seq, lay_a)
+        self.assertEqual(len(idx_full), len(seq))
+
+        # Position 0 has no 2/3/4-grams valid; pos 1 has 4 valid (2-grams); pos 2 has 10 valid (2+3); pos >=3 has all 16 valid
+        self.assertEqual(sum(val_full[0]), 0)
+        self.assertEqual(sum(val_full[1]), 4)
+        self.assertEqual(sum(val_full[2]), 10)
+        for t in range(3, len(seq)):
+            self.assertEqual(sum(val_full[t]), 16)
+
+        # Every packed index stays inside its head's exact [offset[h], offset[h] + prime[h] - 1] range
+        for t in range(len(seq)):
+            for h in range(16):
+                lo = lay_a["offsets"][h]
+                hi = lo + lay_a["primes"][h] - 1
+                self.assertGreaterEqual(idx_full[t][h], lo)
+                self.assertLessEqual(idx_full[t][h], hi)
+        # All 16 heads at t=4 produce distinct packed indices
+        self.assertEqual(len(set(idx_full[4])), 16)
+
+        # Strict causality: mutating future tokens never alters earlier positions
+        seq_mut = list(seq)
+        seq_mut[4] = 31999
+        seq_mut[5] = 12345
+        idx_mut, val_mut = compute_engram_indices_py(seq_mut, lay_a)
+        for t in range(4):
+            self.assertEqual(idx_mut[t], idx_full[t])
+            self.assertEqual(val_mut[t], val_full[t])
+        self.assertNotEqual(idx_mut[4], idx_full[4])
+
+        # Bit-exact sequence-vs-autoregressive-step parity with rolling 3-token prefix
+        for t in range(len(seq)):
+            prefix = seq[max(0, t - 3) : t]
+            step_idx, step_val = compute_engram_indices_py([seq[t]], lay_a, prefix_tokens=prefix)
+            self.assertEqual(step_idx[0], idx_full[t])
+            self.assertEqual(step_val[0], val_full[t])
+
+        # 5. Sharding & SPMD auto-routing on 8x TPU v5e-8
+        self.assertEqual(
+            get_param_partition_tuple("engram.table.weight", (lay_a["padded_rows"], 64), 8, 1),
+            ("fsdp", None),
+        )
+        self.assertEqual(
+            get_param_partition_tuple("engram.table.weight", (lay_a["padded_rows"], 64), 4, 2),
+            ("fsdp", "mp"),
+        )
+        self.assertEqual(
+            get_param_partition_tuple("engram.table.weight", (lay_a["padded_rows"], 64), 1, 8),
+            ("mp", None),
+        )
+        # Backbone ~324M + Engram ~1.50B on 8x TPU v5e-8 must force SPMD and keep mp=1 (8-way Pure FSDP)
+        use_spmd, mp_sz = should_auto_use_spmd(
+            324_103_844 + lay_a["total_params"],
+            8,
+            15.7,
+            "TPU",
+            engram_params=lay_a["total_params"],
+        )
+        self.assertTrue(use_spmd)
+        self.assertEqual(mp_sz, 1)
+
+        # Sharded memory summary uses exact 14 B/param for engram.table.weight (~2.44 GiB/chip for Preset A)
+        class _FakeTensor:
+            def __init__(self, shape):
+                self.shape = shape
+
+        class _FakeMesh:
+            shape = {"fsdp": 8, "mp": 1}
+
+        mem_a = estimate_sharded_memory_summary(
+            {"engram.table.weight": (lay_a["padded_rows"], 64)},
+            mesh=_FakeMesh(),
+            opt_memory_mode="compact",
+        )
+        engram_gib_per_chip_a = mem_a["per_device_mb"] / 1024.0
+        self.assertGreater(engram_gib_per_chip_a, 2.35)
+        self.assertLess(engram_gib_per_chip_a, 2.55)
+
+        # 6. Autotuner HBM estimation & cache signature separation
+        cfg_base = ModelConfigV5(**PRESETS_V5["v5_small"], use_engram=False)
+        base_params = estimate_v5_param_count(cfg_base)
+        a_params = estimate_v5_param_count(cfg_a)
+        b_params = estimate_v5_param_count(cfg_b)
+        self.assertEqual(a_params - base_params, lay_a["total_params"])
+        self.assertEqual(b_params - base_params, lay_b["total_params"])
+
+        tpu_v5e_bytes = int(15.7 * (1024**3))
+        hbm_base = estimate_v5_peak_hbm(
+            cfg_base, batch_size=2, seq_len=1024, prompt_len=512, num_devices=8,
+            total_memory_bytes=tpu_v5e_bytes, remat=True, split_by="shells",
+        )
+        hbm_a = estimate_v5_peak_hbm(
+            cfg_a, batch_size=2, seq_len=1024, prompt_len=512, num_devices=8,
+            total_memory_bytes=tpu_v5e_bytes, remat=True, split_by="shells",
+        )
+        hbm_b = estimate_v5_peak_hbm(
+            cfg_b, batch_size=2, seq_len=1024, prompt_len=512, num_devices=8,
+            total_memory_bytes=tpu_v5e_bytes, remat=True, split_by="shells",
+        )
+        self.assertFalse(hbm_a.predicted_oom)
+        self.assertFalse(hbm_b.predicted_oom)
+        # Delta in (static + opt) per chip matches ~2.44 GiB (Preset A) and ~5.22 GiB (Preset B)
+        delta_a_gb = (hbm_a.static_weights_gb + hbm_a.opt_state_gb) - (hbm_base.static_weights_gb + hbm_base.opt_state_gb)
+        delta_b_gb = (hbm_b.static_weights_gb + hbm_b.opt_state_gb) - (hbm_base.static_weights_gb + hbm_base.opt_state_gb)
+        self.assertAlmostEqual(delta_a_gb, 2.44, delta=0.08)
+        self.assertAlmostEqual(delta_b_gb, 5.22, delta=0.10)
+
+        sig_base = extract_model_shape_hash(cfg_base)
+        sig_a = extract_model_shape_hash(cfg_a)
+        sig_b = extract_model_shape_hash(cfg_b)
+        self.assertIsInstance(sig_base, str)
+        self.assertEqual(len({sig_base, sig_a, sig_b}), 3)
+
+        # 7. Checkpoint state-dict auto-inference
+        inferred_a = infer_v5_config_from_state_dict(
+            {
+                "sensory.embedding.weight": _FakeTensor((32000, 1024)),
+                "engram.table.weight": _FakeTensor((lay_a["padded_rows"], 64)),
+            },
+            default_preset="v5_small",
+        )
+        self.assertTrue(inferred_a.use_engram)
+        self.assertEqual(inferred_a.engram_preset, "balanced")
+        self.assertEqual(inferred_a.engram_head_dim, 64)
+
+        inferred_b = infer_v5_config_from_state_dict(
+            {
+                "sensory.embedding.weight": _FakeTensor((32000, 1024)),
+                "engram.table.weight": _FakeTensor((lay_b["padded_rows"], 64)),
+            },
+            default_preset="v5_small",
+        )
+        self.assertTrue(inferred_b.use_engram)
+        self.assertEqual(inferred_b.engram_preset, "high_capacity")
+
+        # 8. Source invariants across optimizer, model, and trainer
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as f:
+            opt_src = f.read()
+        self.assertIn('"engram.table.weight"', opt_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            model_src = f.read()
+        self.assertIn("init_engram_params_jax", model_src)
+        self.assertIn("compute_engram_residual_jax", model_src)
+        self.assertIn("compute_engram_step_jax", model_src)
+        self.assertIn("roll_engram_context_jax", model_src)
+
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            trainer_src = f.read()
+        self.assertIn('"--engram"', trainer_src)
+        self.assertIn("def _init_params_host_safe(", trainer_src)
+        self.assertIn("engram_params=_pre_engram_params", trainer_src)
+        self.assertIn("engram_params=engram_param_count_spmd", trainer_src)
+
+    def test_multi_tpu_anti_stalling_pipeline_and_parallel_streaming(self):
+        """Regression tests verifying all multi-TPU stalling fixes:
+        1) unshard_to_host performs a single batched jax.device_get(tree) call.
+        2) AsyncCheckpointManager.dispatch pulls device arrays OUTSIDE _active_lock
+           and skips device_get when inputs are already host arrays.
+        3) RectifiedContiguousPretrainStreamer uses parallel per-domain producers so
+           a stalled domain never blocks batch delivery when another domain has data.
+        4) Source invariants across train_v5_tpu_jax.py and spheroid_optimizer.py.
+        """
+        import queue as py_queue
+        import sys
+        import threading
+        import time
+        import types
+        from unittest.mock import patch
+        from src.jax import sharding as shard_mod
+        from src.jax import checkpoint as ckpt_mod
+
+        # 1. unshard_to_host calls jax.device_get ONCE on the full pytree (not leaf-by-leaf)
+        get_calls = []
+
+        class _FakeJax:
+            class tree_util:
+                @staticmethod
+                def tree_leaves(tree):
+                    if isinstance(tree, dict):
+                        out = []
+                        for v in tree.values():
+                            out.extend(_FakeJax.tree_util.tree_leaves(v))
+                        return out
+                    if isinstance(tree, (list, tuple)):
+                        out = []
+                        for v in tree:
+                            out.extend(_FakeJax.tree_util.tree_leaves(v))
+                        return out
+                    return [tree]
+
+            @staticmethod
+            def device_get(tree):
+                get_calls.append(tree)
+                return tree
+
+        sample_tree = {"a": object(), "b": object(), "nested": {"c": object()}}
+        with patch.object(shard_mod, "HAS_JAX", True), patch.object(shard_mod, "jax", _FakeJax, create=True):
+            res = shard_mod.unshard_to_host(sample_tree)
+        self.assertIs(res, sample_tree)
+        self.assertEqual(len(get_calls), 1, "unshard_to_host must issue ONE batched jax.device_get(tree)")
+
+        # 2. AsyncCheckpointManager.dispatch runs device_get OUTSIDE _active_lock and skips host leaves
+        class _FakeDeviceLeaf:
+            def block_until_ready(self):
+                return self
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = ckpt_mod.AsyncCheckpointManager(local_dir=tmpdir, target_dir=tmpdir, cloud_sync=False)
+            lock_states_during_d2h = []
+            d2h_count = [0]
+
+            class _LockCheckingJax(_FakeJax):
+                @staticmethod
+                def device_get(tree):
+                    d2h_count[0] += 1
+                    lock_states_during_d2h.append(mgr._active_lock.locked())
+                    return tree
+
+            with (
+                patch.object(ckpt_mod, "HAS_JAX", True),
+                patch.object(ckpt_mod, "jax", _LockCheckingJax),
+                patch.object(ckpt_mod, "save_jax_safetensors", return_value=os.path.join(tmpdir, "x.safetensors")),
+            ):
+                try:
+                    # Device leaf -> device_get called outside _active_lock
+                    mgr.dispatch({"w": _FakeDeviceLeaf()}, (None, None), "v5_small_latest.safetensors", meta_dict={"step": 10})
+                    self.assertEqual(d2h_count[0], 1)
+                    self.assertEqual(lock_states_during_d2h, [False])
+
+                    # Pure host leaves (scalars/lists) -> zero device_get calls
+                    mgr.dispatch({"w": [1.0, 2.0]}, (None, None), "v5_small_best.safetensors", meta_dict={"step": 10})
+                    self.assertEqual(d2h_count[0], 1, "dispatch must skip jax.device_get on already-host inputs")
+                finally:
+                    mgr.shutdown(wait=True)
+
+        # 3. Parallel per-domain streamer falls back to ready domain when primary domain stalls
+        orig_np = sys.modules.get("numpy")
+        if orig_np is None:
+            fake_np = types.ModuleType("numpy")
+            fake_np.int32 = int
+            fake_np.float32 = float
+            fake_np.asarray = lambda x, dtype=None: x
+            fake_np.full = lambda n, val, dtype=None: [val] * n
+            sys.modules["numpy"] = fake_np
+        try:
+            sys.modules.pop("src.rectified_streamer", None)
+            from src.rectified_streamer import RectifiedContiguousPretrainStreamer, TokenQuotaManager
+
+            qm = TokenQuotaManager({"edu_academic": 0.9, "code": 0.1})
+            self.assertEqual(qm.get_domains_by_deficit(), ["edu_academic", "code"])
+            qm.record_tokens("edu_academic", 900)
+            self.assertEqual(qm.get_domains_by_deficit()[0], "code")
+
+            # Construct streamer without launching real HF streams; inject 1 stalled domain + 1 fast domain
+            s = object.__new__(RectifiedContiguousPretrainStreamer)
+            s.running = True
+            s.block_size = 8
+            s.batch_size = 2
+            s.vocab_size = 1000
+            s.eos_token_id = 1
+            s.bos_token_id = 0
+            s.filter_model_leaks = False
+            s.exclude_eval_holdout = False
+            s.tokenizer = None
+            s._config_lock = threading.Lock()
+            s._domain_lock = threading.Lock()
+            s._tok_lock = threading.Lock()
+            s._stream_gen = 0
+            s._domain_block_queue_size = 16
+            s._domain_queues = {}
+            s._domain_threads = {}
+            s._domain_stops = {}
+            s._domain_phase_cfgs = {}
+            s._domain_errors = {}
+            s.quota_mgr = TokenQuotaManager({"edu_academic": 0.9, "code": 0.1})
+            s.batch_queue = py_queue.Queue(maxsize=4)
+
+            stall_release = threading.Event()
+
+            def _stalled_opener():
+                stall_release.wait(timeout=5.0)
+                while s.running:
+                    yield "educational prose text " * 10
+
+            def _fast_opener():
+                while s.running:
+                    yield "def fast_code_func(): return 42 " * 10
+
+            openers = {"edu_academic": _stalled_opener, "code": _fast_opener}
+            try:
+                t0 = time.perf_counter()
+                dom, blk = s._pop_ready_block(["edu_academic", "code"], "stage1_fundamental", openers, 8)
+                elapsed = time.perf_counter() - t0
+                self.assertEqual(dom, "code", "Must fall back to ready domain when primary is stalled on HF download")
+                self.assertEqual(len(blk), 8)
+                self.assertLess(elapsed, 1.0, "Fallback must not stall waiting on blocked primary stream")
+            finally:
+                stall_release.set()
+                s.stop()
+        finally:
+            if orig_np is None:
+                sys.modules.pop("numpy", None)
+                sys.modules.pop("src.rectified_streamer", None)
+
+        # 4. Source invariants in train_v5_tpu_jax.py and spheroid_optimizer.py
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            trainer_src = f.read()
+
+        # Scaled SPMD prefetch queue + dedicated SpmdBatchPrefetcher thread
+        self.assertIn("_streamer_prefetch_depth =", trainer_src)
+        self.assertIn('name="SpmdBatchPrefetcher"', trainer_src)
+        self.assertIn("def _flush_spmd_prefetch():", trainer_src)
+        # Zero synchronous D2H token counting on device arrays in Local-SGD / SPMD
+        self.assertNotIn("_count_real_tokens(q_shard, r_shard)", trainer_src)
+        self.assertNotIn("_pmap_prefetch_device_put", trainer_src)
+        # Single pipelined device_get for Local-SGD host snapshots
+        self.assertIn("jax.device_get(jax.tree_util.tree_map(lambda x: x[0], rep_params))", trainer_src)
+        self.assertIn("jax.device_get(jax.tree_util.tree_map(lambda x: x[0], rep_opt_state))", trainer_src)
+        # Zero-copy Local-SGD eval on device 0 (no TPU->host->TPU round-trip)
+        self.assertIn("eval_p = jax.tree_util.tree_map(lambda x: x[0], rep_params) if use_multi_tpu_local_sgd else params", trainer_src)
+        self.assertNotIn("eval_p = jax.device_put(_get_host_params(), devices[0])", trainer_src)
+        # Single per-step host params snapshot + weights-only best/periodic archives
+        self.assertIn("ckpt_mgr.dispatch(_step_host_params, buffers, best_fname, meta_dict=meta_best, block_if_busy=False, opt_state=None)", trainer_src)
+        self.assertIn("opt_state=None,\n                )", trainer_src)
+        # TPU guard on multi-GB _spmd_recovery_backup
+        self.assertIn('and ("TPU" not in backend)', trainer_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as f:
+            opt_src = f.read()
+        self.assertIn("def _place_batch(arr):", opt_src)
+        self.assertIn("def _place_scalar_f32(val):", opt_src)
+        self.assertIn("jax.device_put(np.asarray(val, dtype=np.float32), replicated)", opt_src)
+        self.assertIn("q_b = np.concatenate([q_np, np.full((pad_b, q_np.shape[1]), pad_id, dtype=q_np.dtype)], axis=0)", opt_src)
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
 
 
 

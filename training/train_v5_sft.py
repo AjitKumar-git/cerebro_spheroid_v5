@@ -879,7 +879,9 @@ def main(args=None):
 
             # Console Progress
             if (prev_step == start_step) or (step % 10 == 0):
-                elapsed_log = time.time() - t_last_log
+                now_log = time.time()
+                elapsed_log = now_log - t_last_log
+                t_last_log = now_log
                 steps_per_sec = step_window_count / max(elapsed_log, 1e-6)
                 tok_per_sec = step_window_tokens / max(elapsed_log, 1e-6)
                 gov_str = f" | Gov: {alpha_gov:.2f}" if alpha_gov > 0.01 else ""
@@ -890,9 +892,8 @@ def main(args=None):
                     f"Steps/s: {steps_per_sec:5.2f} | "
                     f"Tok/s: {tok_per_sec:7,.0f} | "
                     f"LR: {cur_lr:.2e}{gov_str} | "
-                    f"Elapsed: {time.time() - t_start:5.1f}s"
+                    f"Elapsed: {now_log - t_start:5.1f}s"
                 )
-                t_last_log = time.time()
                 step_window_tokens = 0
                 step_window_count = 0
 
