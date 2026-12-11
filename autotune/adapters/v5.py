@@ -310,6 +310,7 @@ def benchmark_v5_model(
                     pad_id=0,
                     weight_decay=1e-4,
                     remat=remat,
+                    donate=True,
                 )
             _V5_TRAIN_STEP_CACHE[step_fn_key] = train_step_fn
 
@@ -360,10 +361,10 @@ def benchmark_v5_model(
             }
 
         # 3. Ahead-Of-Time XLA Compilation & Warmup.
-        # Release the template cache reference before donated SPMD steps, GPU probes, or medium+
-        # memory utilization so buffers are donated/freed in-place without pinning duplicate weights+opt.
-        if use_spmd or is_gpu or theo_mem.hbm_utilization_pct >= 35.0:
-            _V5_PARAM_TEMPLATE_CACHE.pop(cache_key, None)
+        # Both SPMD and single-device train_step_fn use donate=True; always release the template
+        # cache reference before calling train_step_fn so donated buffers are freed in-place
+        # without pinning duplicate weights+opt (live returned buffers are re-cached below).
+        _V5_PARAM_TEMPLATE_CACHE.pop(cache_key, None)
 
         key = jax.random.PRNGKey(101)
         key, prompt_key, target_key = jax.random.split(key, 3)

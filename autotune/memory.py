@@ -180,12 +180,22 @@ def estimate_peak_hbm(
         effective_opt_multiplier = fp32_floor if opt_multiplier is None else max(float(opt_multiplier), fp32_floor)
     opt_bytes = int(opt_base_bytes * effective_opt_multiplier)
 
-    # 1b. Optional Engram packed table: always row-sharded across all devices under SPMD
-    #     with bf16 weights (2B) + fp32 AdamW states (master_p 4B + m 4B + v 4B = 12B -> 14B/param total).
+    # 1b. Optional Engram packed table: always row-sharded across all devices under SPMD.
+    #     BF16 compact: weights (2B) + BF16 m (2B) + BF16 v (2B) = 6B/param (2.0x opt mult).
+    #     BF16 exact:   weights (2B) + BF16 m (2B) + BF16 v (2B) + uint16 low16 (2B) = 8B/param (3.0x opt mult).
+    #     FP16 / FP32-opt: weights (2B) + FP32 master_p + m + v (12B) = 14B/param (6.0x opt mult).
     if engram_param_bytes > 0:
         eg_shard_div = max(1, int(num_devices)) if (eff_shell_splits > 1 or (eff_split_mode == "dp" and num_devices > 1)) else 1
         eg_static_per_dev = max(1, int(engram_param_bytes) // eg_shard_div)
-        eg_opt_mult = 6.0 if bytes_per_tok <= 2 else 2.0  # 12B/2B=6x for bf16/fp16; 8B/4B=2x for fp32
+        if bytes_per_tok <= 2:
+            if dtype_is_fp16 or eff_opt_mode == "fp32":
+                eg_opt_mult = 6.0  # 12B/2B
+            elif eff_opt_mode == "exact":
+                eg_opt_mult = 3.0  # 6B/2B
+            else:
+                eg_opt_mult = 2.0  # 4B/2B (compact BF16)
+        else:
+            eg_opt_mult = 2.0  # 8B/4B for fp32 weights
         eg_opt_per_dev = int(eg_static_per_dev * eg_opt_mult)
         static_bytes += eg_static_per_dev
         opt_bytes += eg_opt_per_dev

@@ -376,10 +376,11 @@ def init_spheroid_opt_state(
 ) -> Dict[str, Any]:
     """Initializes single-moment buffers for matrices, AdamW buffers for vocab/1D, and power vectors.
 
-    memory_mode (applies to bfloat16 manifold operators; vocab/norms/1D & FP32 params always keep FP32 states):
-      - "compact" (default): bfloat16 momentum `m` + unbiased BF16 stochastic rounding (no manifold master_p; ~70% smaller).
-      - "exact" (backup):    bfloat16 momentum `m` + uint16 lower-16-bit `master_low16` (bit-exact FP32; ~47% smaller).
-      - "fp32" (legacy):     full float32 `master_p` + float32 `m` for all parameters.
+    memory_mode (applies to bfloat16 manifold operators and the large sparse bfloat16 `engram.table.weight`;
+    dense vocab/norms/1D & FP32/FP16 params always keep FP32 states):
+      - "compact" (default): bfloat16 momentum `m` (and BF16 `v` for `engram.table.weight`) + unbiased BF16 stochastic rounding (no master_p; ~60-70% smaller).
+      - "exact" (backup):    bfloat16 momentum `m` (and BF16 `v` for `engram.table.weight`) + uint16 lower-16-bit `master_low16` (bit-exact FP32; ~43-47% smaller).
+      - "fp32" (legacy):     full float32 `master_p` + float32 `m` (+ float32 `v`) for all parameters.
     """
     if key is None:
         key = jax.random.PRNGKey(42)
@@ -395,20 +396,28 @@ def init_spheroid_opt_state(
         if not jnp.issubdtype(p.dtype, jnp.inexact):
             continue
         is_man = is_manifold_operator(k, p)
+        is_engram_table = (k == "engram.table.weight")
         is_bf16 = (p.dtype == jnp.bfloat16)
-        if is_man and is_bf16 and mode == "compact":
-            # Option 2 (default): BF16 momentum + stochastic rounding on BF16 manifold weights (0B master_p)
+        if (is_man or is_engram_table) and is_bf16 and mode == "compact":
+            # Option 2 (default): BF16 moments + stochastic rounding on BF16 weights (0B master_p).
+            # For `engram.table.weight` (246M-3.2B sparse rows, cols=64), BF16 m + BF16 v avoids
+            # FP32 2x TPU tile-padding inflation (~6.0 GB -> ~1.98 GB on 1x TPU v5e) while keeping
+            # the full FP32 8-bit exponent range (1e-38..3e38) so AdamW second moments never underflow.
             opt_m[k] = jnp.zeros(p.shape, dtype=jnp.bfloat16)
-        elif is_man and is_bf16 and mode == "exact":
-            # Option 1 (backup): BF16 momentum + uint16 lower-mantissa residual (bit-exact FP32 master weights)
+            if is_engram_table:
+                opt_v[k] = jnp.zeros(p.shape, dtype=jnp.bfloat16)
+        elif (is_man or is_engram_table) and is_bf16 and mode == "exact":
+            # Option 1 (backup): BF16 moments + uint16 lower-mantissa residual (bit-exact FP32 master weights)
             opt_m[k] = jnp.zeros(p.shape, dtype=jnp.bfloat16)
             master_low16[k] = jnp.zeros(p.shape, dtype=jnp.uint16)
+            if is_engram_table:
+                opt_v[k] = jnp.zeros(p.shape, dtype=jnp.bfloat16)
         else:
             # Store float32 master weights only as an independent buffer copy (never alias float32 `p`,
             # which would fail XLA `donate_argnums=(0, 1)` with duplicate buffer donation).
             master_p[k] = jnp.copy(p.astype(jnp.float32))
             opt_m[k] = jnp.zeros(p.shape, dtype=jnp.float32)
-        if not is_man:
+        if not is_man and k not in opt_v:
             opt_v[k] = jnp.zeros(p.shape, dtype=jnp.float32)
         if k in RECURRENT_KEYS:
             key, subkey = jax.random.split(key)
@@ -616,7 +625,12 @@ def _apply_spheroid_grads(
     )
     is_finite = jnp.isfinite(grad_norm)
     clip_scale = jnp.where(is_finite, jnp.minimum(1.0, grad_clip_norm / (grad_norm + 1e-6)), 0.0)
-    clipped_grads = jax.tree_util.tree_map(lambda g: g * clip_scale if jnp.issubdtype(g.dtype, jnp.inexact) else g, grads)
+    # Keep clipped gradients in each parameter's native dtype (e.g., BF16 for large Engram tables)
+    # so we do not materialize full FP32 gradient buffers across the lax.cond boundary.
+    clipped_grads = jax.tree_util.tree_map(
+        lambda g: (g * clip_scale.astype(g.dtype)) if jnp.issubdtype(g.dtype, jnp.inexact) else g,
+        grads,
+    )
 
     scmer_token_ids, scmer_grad_rows, scmer_loss = _scmer_grad(
         p,
@@ -735,7 +749,16 @@ def _apply_spheroid_grads(
 
                 if has_k_master:
                     new_master_p[k] = p_updated.astype(jnp.float32)
-                new_params[k] = p_updated.astype(param.dtype)
+                    new_params[k] = p_updated.astype(param.dtype)
+                elif has_k_low16:
+                    p_bf16, p_lo16 = _split_fp32_to_bf16_and_low16(p_updated)
+                    new_params[k] = p_bf16
+                    new_master_low16[k] = p_lo16
+                elif param.dtype == jnp.bfloat16:
+                    k_rng = jax.random.fold_in(sr_base_key, zlib.crc32(k.encode("utf-8")) & 0xFFFFFFFF)
+                    new_params[k] = _stochastic_round_bf16(p_updated, k_rng)
+                else:
+                    new_params[k] = p_updated.astype(param.dtype)
 
             else:
                 v_prev = opt_s["v"][k].astype(jnp.float32)
@@ -857,6 +880,16 @@ def _is_pure_teacher_forcing(sampling_p: Any, deliberation_mode: str = "teacher_
     return deliberation_mode in ("teacher_forcing", "pure_tf")
 
 
+def _is_donation_conflict_error_global(exc: BaseException) -> bool:
+    msg = str(exc or "").lower()
+    return (
+        "donate the same buffer twice" in msg
+        or "attempt to donate" in msg
+        or "buffer is already donated" in msg
+        or "aliased by another" in msg
+    )
+
+
 def build_spheroid_train_engine(
     config: ModelConfigV5,
     buffers: Tuple[jnp.ndarray, jnp.ndarray],
@@ -879,10 +912,13 @@ def build_spheroid_train_engine(
     neg_cov_pair_samples: Optional[int] = None,
     grad_clip_norm: float = 1.0,
     lr_1d_scale: float = 0.2,
+    donate: bool = False,
 ) -> Tuple[Callable, Callable]:
     """
     Builds decoupled JIT-compiled gradient computation and optimizer application functions.
     Enables gradient accumulation across batches with zero intermediate Python overhead.
+    When `donate=True`, `apply_opt_step` donates `(params, opt_state, grads)` in-place to
+    avoid keeping duplicate copies of weights, optimizer moments, and large Engram tables in HBM.
     """
     eff_lambda = neg_cov_lambda if neg_cov_lambda is not None else scmer_lambda
     eff_subsample = neg_cov_subsample if neg_cov_subsample is not None else scmer_subsample
@@ -899,8 +935,7 @@ def build_spheroid_train_engine(
     def compute_grad_step(p, q_batch, r_batch, feedback_tokens=None, sampling_p=1.0, deliberation_mode=deliberation_mode, encephalization_alpha=1.0, target_weights=None, memory_ids=None):
         return _compute_grad_jit(p, q_batch, r_batch, feedback_tokens, sampling_p, _is_pure_teacher_forcing(sampling_p, deliberation_mode), deliberation_mode, encephalization_alpha, target_weights, memory_ids)
 
-    @jax.jit
-    def apply_opt_step(p, opt_s, grads, base_lr):
+    def _apply_core(p, opt_s, grads, base_lr):
         return _apply_spheroid_grads(
             p, opt_s, grads, base_lr, weight_decay, param_masks=param_masks,
             scmer_lambda=eff_lambda, scmer_subsample=eff_subsample,
@@ -909,6 +944,30 @@ def build_spheroid_train_engine(
             grad_clip_norm=grad_clip_norm, lr_1d_scale=lr_1d_scale,
         )
 
+    _apply_variants: Dict[bool, Callable] = {}
+    _donation_disabled = [False]
+
+    def _get_apply_fn(allow_don: bool) -> Callable:
+        if allow_don not in _apply_variants:
+            if allow_don:
+                _apply_variants[allow_don] = jax.jit(_apply_core, donate_argnums=(0, 1, 2))
+            else:
+                _apply_variants[allow_don] = jax.jit(_apply_core)
+        return _apply_variants[allow_don]
+
+    def apply_opt_step(p, opt_s, grads, base_lr):
+        lr_arr = jnp.asarray(base_lr, dtype=jnp.float32)
+        allow_don = bool(donate) and (not _donation_disabled[0])
+        fn = _get_apply_fn(allow_don)
+        try:
+            return fn(p, opt_s, grads, lr_arr)
+        except Exception as exc:
+            if allow_don and _is_donation_conflict_error_global(exc):
+                _donation_disabled[0] = True
+                return _get_apply_fn(False)(p, opt_s, grads, lr_arr)
+            raise
+
+    apply_opt_step.clear_compiled = lambda: _apply_variants.clear()
     return compute_grad_step, apply_opt_step
 
 
@@ -934,33 +993,103 @@ def build_train_step_spheroid(
     neg_cov_pair_samples: Optional[int] = None,
     grad_clip_norm: float = 1.0,
     lr_1d_scale: float = 0.2,
+    donate: bool = False,
 ) -> Callable:
-    """Builds a single fused JIT-compiled train_step combining forward, backward, and SpheroidOptimizer."""
+    """Builds a single fused JIT-compiled train_step combining forward, backward, and SpheroidOptimizer.
+
+    When `donate=True`, `(params, opt_state)` are donated in-place (`donate_argnums=(0, 1)`),
+    halving peak HBM/VRAM on single-device TPUs and GPUs (especially with 246M+ Engram tables).
+    Exposes `.aot_compile(...)` and `.clear_compiled()` for zero-mutation AOT warmup.
+    """
     eff_lambda = neg_cov_lambda if neg_cov_lambda is not None else scmer_lambda
     eff_subsample = neg_cov_subsample if neg_cov_subsample is not None else scmer_subsample
     eff_interval = neg_cov_interval if neg_cov_interval is not None else scmer_interval
     eff_margin = neg_cov_margin if neg_cov_margin is not None else scmer_margin
     eff_pairs = neg_cov_pair_samples if neg_cov_pair_samples is not None else scmer_pair_samples
 
-    @partial(jax.jit, static_argnames=("pure_tf", "deliberation_mode"))
-    def _fused_train_step_jit(p, opt_s, q_batch, r_batch, base_lr, feedback_tokens, sampling_p, pure_tf: bool, deliberation_mode: str, encephalization_alpha: float = 1.0, target_weights: Optional[jnp.ndarray] = None):
-        loss_val, grads = _compute_loss_and_grads(
-            p, q_batch, r_batch, buffers, config, pad_id, repetition_penalty, remat, feedback_tokens, sampling_p, pure_tf, deliberation_mode=deliberation_mode, encephalization_alpha=encephalization_alpha, target_weights=target_weights
+    compiled_variants: Dict[Tuple[bool, str, bool], Callable] = {}
+    aot_compiled: Dict[Tuple[Any, ...], Any] = {}
+    donation_disabled: set = set()
+
+    def _get_variant(pure_tf: bool, d_mode: str, allow_don: bool) -> Callable:
+        key = (pure_tf, d_mode, allow_don)
+        if key in compiled_variants:
+            return compiled_variants[key]
+
+        def _fused_core(p, opt_s, q_batch, r_batch, base_lr, feedback_tokens, sampling_p, encephalization_alpha, target_weights):
+            loss_val, grads = _compute_loss_and_grads(
+                p, q_batch, r_batch, buffers, config, pad_id, repetition_penalty, remat, feedback_tokens, sampling_p, pure_tf, deliberation_mode=d_mode, encephalization_alpha=encephalization_alpha, target_weights=target_weights
+            )
+            new_params, new_opt_s = _apply_spheroid_grads(
+                p, opt_s, grads, base_lr, weight_decay, param_masks=param_masks,
+                scmer_lambda=eff_lambda, scmer_subsample=eff_subsample,
+                scmer_interval=eff_interval, scmer_margin=eff_margin,
+                scmer_pair_samples=eff_pairs,
+                grad_clip_norm=grad_clip_norm, lr_1d_scale=lr_1d_scale,
+            )
+            return new_params, new_opt_s, loss_val
+
+        jit_fn = jax.jit(_fused_core, donate_argnums=(0, 1)) if allow_don else jax.jit(_fused_core)
+        compiled_variants[key] = jit_fn
+        return jit_fn
+
+    def _prepare_call(p, opt_s, q_batch, r_batch, base_lr, feedback_tokens, sampling_p, d_mode, encephalization_alpha, target_weights):
+        pure_tf = _is_pure_teacher_forcing(sampling_p, d_mode)
+        vkey = (pure_tf, d_mode)
+        allow_don = bool(donate) and (vkey not in donation_disabled)
+        lr_arr = jnp.asarray(base_lr, dtype=jnp.float32)
+        sp_arr = jnp.asarray(sampling_p, dtype=jnp.float32)
+        ea_arr = jnp.asarray(encephalization_alpha, dtype=jnp.float32)
+        args_tuple = (p, opt_s, q_batch, r_batch, lr_arr, feedback_tokens, sp_arr, ea_arr, target_weights)
+        akey = (
+            pure_tf,
+            d_mode,
+            allow_don,
+            tuple(q_batch.shape),
+            tuple(r_batch.shape),
+            None if feedback_tokens is None else tuple(feedback_tokens.shape),
+            None if target_weights is None else tuple(target_weights.shape),
         )
-        new_params, new_opt_s = _apply_spheroid_grads(
-            p, opt_s, grads, base_lr, weight_decay, param_masks=param_masks,
-            scmer_lambda=eff_lambda, scmer_subsample=eff_subsample,
-            scmer_interval=eff_interval, scmer_margin=eff_margin,
-            scmer_pair_samples=eff_pairs,
-            grad_clip_norm=grad_clip_norm, lr_1d_scale=lr_1d_scale,
+        return pure_tf, d_mode, vkey, allow_don, args_tuple, akey
+
+    def aot_compile(p, opt_s, q_batch, r_batch, base_lr, feedback_tokens=None, sampling_p=1.0, deliberation_mode=deliberation_mode, encephalization_alpha=1.0, target_weights=None):
+        """AOT-compiles the exact single-device donating executable without mutating or invalidating weights."""
+        pure_tf, d_mode, vkey, allow_don, args_tuple, akey = _prepare_call(
+            p, opt_s, q_batch, r_batch, base_lr, feedback_tokens, sampling_p, deliberation_mode, encephalization_alpha, target_weights
         )
-        return new_params, new_opt_s, loss_val
+        if akey in aot_compiled:
+            return aot_compiled[akey]
+        fn = _get_variant(pure_tf, d_mode, allow_don)
+        try:
+            compiled = fn.lower(*args_tuple).compile()
+        except Exception as exc:
+            if allow_don and _is_donation_conflict_error_global(exc):
+                donation_disabled.add(vkey)
+                safe_fn = _get_variant(pure_tf, d_mode, False)
+                compiled = safe_fn.lower(*args_tuple).compile()
+                akey = (akey[0], akey[1], False, akey[3], akey[4], akey[5], akey[6])
+            else:
+                raise
+        aot_compiled[akey] = compiled
+        return compiled
 
     def train_step(p, opt_s, q_batch, r_batch, base_lr, feedback_tokens=None, sampling_p=1.0, deliberation_mode=deliberation_mode, encephalization_alpha=1.0, target_weights=None):
-        return _fused_train_step_jit(
-            p, opt_s, q_batch, r_batch, base_lr, feedback_tokens, sampling_p, _is_pure_teacher_forcing(sampling_p, deliberation_mode), deliberation_mode, encephalization_alpha, target_weights
+        pure_tf, d_mode, vkey, allow_don, args_tuple, akey = _prepare_call(
+            p, opt_s, q_batch, r_batch, base_lr, feedback_tokens, sampling_p, deliberation_mode, encephalization_alpha, target_weights
         )
+        compiled_exec = aot_compiled.get(akey)
+        fn = compiled_exec if compiled_exec is not None else _get_variant(pure_tf, d_mode, allow_don)
+        try:
+            return fn(*args_tuple)
+        except Exception as exc:
+            if allow_don and _is_donation_conflict_error_global(exc):
+                donation_disabled.add(vkey)
+                aot_compiled.pop(akey, None)
+                return _get_variant(pure_tf, d_mode, False)(*args_tuple)
+            raise
 
+    train_step.aot_compile = aot_compile
+    train_step.clear_compiled = lambda: (compiled_variants.clear(), aot_compiled.clear())
     return train_step
 
 

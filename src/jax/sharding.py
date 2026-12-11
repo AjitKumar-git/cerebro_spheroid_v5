@@ -514,7 +514,13 @@ def estimate_sharded_memory_summary(
                 "engram.table.weight",
             )
         )
-        if is_non_manifold:
+        if k == "engram.table.weight" and itemsize <= 2 and (not is_fp16) and eff_mode == "compact":
+            # BF16 compact Engram: BF16 m (2B) + BF16 v (2B) + stochastic rounding (0B master_p) = 4B
+            opt_bytes = numel * 4
+        elif k == "engram.table.weight" and itemsize <= 2 and (not is_fp16) and eff_mode == "exact":
+            # BF16 exact Engram: BF16 m (2B) + BF16 v (2B) + uint16 master_low16 (2B) = 6B
+            opt_bytes = numel * 6
+        elif is_non_manifold:
             # FP32 master_p (4B) + m (4B) + v (4B) = 12B (or 8B if param already FP32)
             opt_bytes = numel * (12 if itemsize <= 2 else 8)
         elif is_fp16:

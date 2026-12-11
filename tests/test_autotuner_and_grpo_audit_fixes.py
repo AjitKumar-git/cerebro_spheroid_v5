@@ -1605,7 +1605,8 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertTrue(use_spmd)
         self.assertEqual(mp_sz, 1)
 
-        # Sharded memory summary uses exact 14 B/param for engram.table.weight (~2.44 GiB/chip for Preset A)
+        # Sharded memory summary uses mode-aware bytes/param for BF16 engram.table.weight:
+        # compact = 6 B/param (~1.05 GiB/chip), exact = 8 B/param (~1.40 GiB/chip), fp32 = 14 B/param (~2.44 GiB/chip)
         class _FakeTensor:
             def __init__(self, shape):
                 self.shape = shape
@@ -1613,14 +1614,24 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         class _FakeMesh:
             shape = {"fsdp": 8, "mp": 1}
 
-        mem_a = estimate_sharded_memory_summary(
+        mem_a_compact = estimate_sharded_memory_summary(
             {"engram.table.weight": (lay_a["padded_rows"], 64)},
             mesh=_FakeMesh(),
             opt_memory_mode="compact",
         )
-        engram_gib_per_chip_a = mem_a["per_device_mb"] / 1024.0
-        self.assertGreater(engram_gib_per_chip_a, 2.35)
-        self.assertLess(engram_gib_per_chip_a, 2.55)
+        mem_a_exact = estimate_sharded_memory_summary(
+            {"engram.table.weight": (lay_a["padded_rows"], 64)},
+            mesh=_FakeMesh(),
+            opt_memory_mode="exact",
+        )
+        mem_a_fp32 = estimate_sharded_memory_summary(
+            {"engram.table.weight": (lay_a["padded_rows"], 64)},
+            mesh=_FakeMesh(),
+            opt_memory_mode="fp32",
+        )
+        self.assertAlmostEqual(mem_a_compact["per_device_mb"] / 1024.0, 1.05, delta=0.06)
+        self.assertAlmostEqual(mem_a_exact["per_device_mb"] / 1024.0, 1.40, delta=0.06)
+        self.assertAlmostEqual(mem_a_fp32["per_device_mb"] / 1024.0, 2.44, delta=0.08)
 
         # 6. Autotuner HBM estimation & cache signature separation
         cfg_base = ModelConfigV5(**PRESETS_V5["v5_small"], use_engram=False)
@@ -1645,11 +1656,22 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         )
         self.assertFalse(hbm_a.predicted_oom)
         self.assertFalse(hbm_b.predicted_oom)
-        # Delta in (static + opt) per chip matches ~2.44 GiB (Preset A) and ~5.22 GiB (Preset B)
+        # Delta in (static + opt) per chip matches ~1.05 GiB (Preset A compact) and ~2.24 GiB (Preset B compact)
         delta_a_gb = (hbm_a.static_weights_gb + hbm_a.opt_state_gb) - (hbm_base.static_weights_gb + hbm_base.opt_state_gb)
         delta_b_gb = (hbm_b.static_weights_gb + hbm_b.opt_state_gb) - (hbm_base.static_weights_gb + hbm_base.opt_state_gb)
-        self.assertAlmostEqual(delta_a_gb, 2.44, delta=0.08)
-        self.assertAlmostEqual(delta_b_gb, 5.22, delta=0.10)
+        self.assertAlmostEqual(delta_a_gb, 1.05, delta=0.06)
+        self.assertAlmostEqual(delta_b_gb, 2.24, delta=0.08)
+        # Legacy fp32 mode preserves exact 14 B/param (~2.44 GiB / ~5.22 GiB)
+        hbm_base_f32 = estimate_v5_peak_hbm(
+            cfg_base, batch_size=2, seq_len=1024, prompt_len=512, num_devices=8,
+            total_memory_bytes=tpu_v5e_bytes, remat=True, split_by="shells", opt_memory_mode="fp32",
+        )
+        hbm_a_f32 = estimate_v5_peak_hbm(
+            cfg_a, batch_size=2, seq_len=1024, prompt_len=512, num_devices=8,
+            total_memory_bytes=tpu_v5e_bytes, remat=True, split_by="shells", opt_memory_mode="fp32",
+        )
+        delta_a_f32_gb = (hbm_a_f32.static_weights_gb + hbm_a_f32.opt_state_gb) - (hbm_base_f32.static_weights_gb + hbm_base_f32.opt_state_gb)
+        self.assertAlmostEqual(delta_a_f32_gb, 2.44, delta=0.08)
 
         sig_base = extract_model_shape_hash(cfg_base)
         sig_a = extract_model_shape_hash(cfg_a)
@@ -2280,6 +2302,105 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             er_src = f.read()
         self.assertIn("engram_cartridge: Optional[str] = None", er_src)
         self.assertIn("attach_engram_cartridge_to_params", er_src)
+
+    def test_engram_compact_bf16_optimizer_and_single_device_donation(self):
+        """Regression test for 1x TPU v5e-1 (15.7GB HBM) OOM on v5_micro + 246M compact Engram:
+        1) BF16 engram.table.weight uses compact (4B/param: BF16 m + BF16 v + stochastic rounding)
+           and exact (6B/param: BF16 m + BF16 v + uint16 master_low16) optimizer states, while
+           preserving 12B/param FP32 states for FP16/fp32-mode.
+        2) Single-device build_train_step_spheroid & build_spheroid_train_engine support buffer
+           donation (`donate=True`) and zero-mutation `.aot_compile(...)`.
+        3) AutoTuner and train_v5_tpu_jax wire `donate=True`, matching pretrain `target_weights`
+           warmup, and donated in-place gradient accumulation.
+        """
+        from src.v5_config import ModelConfigV5, PRESETS_V5, resolve_engram_layout
+        from src.jax.sharding import estimate_sharded_memory_summary
+        from autotune.memory import estimate_v5_peak_hbm
+
+        cfg_micro_eg = ModelConfigV5(**PRESETS_V5["v5_micro"], use_engram=True, engram_preset="compact")
+        lay_c = resolve_engram_layout(cfg_micro_eg)
+
+        # 1. Single-device memory summary for 246M engram.table.weight: compact < exact < fp32
+        class _FakeDtype:
+            def __init__(self, name, itemsize):
+                self._name = name
+                self.itemsize = itemsize
+
+            def __str__(self):
+                return self._name
+
+        class _FakeArr:
+            def __init__(self, shape, dtype):
+                self.shape = shape
+                self.dtype = dtype
+
+        eg_shape = (lay_c["padded_rows"], 64)
+        mem_bf16_compact = estimate_sharded_memory_summary(
+            {"engram.table.weight": _FakeArr(eg_shape, _FakeDtype("bfloat16", 2))},
+            mesh=None,
+            opt_memory_mode="compact",
+        )
+        mem_bf16_exact = estimate_sharded_memory_summary(
+            {"engram.table.weight": _FakeArr(eg_shape, _FakeDtype("bfloat16", 2))},
+            mesh=None,
+            opt_memory_mode="exact",
+        )
+        mem_bf16_fp32 = estimate_sharded_memory_summary(
+            {"engram.table.weight": _FakeArr(eg_shape, _FakeDtype("bfloat16", 2))},
+            mesh=None,
+            opt_memory_mode="fp32",
+        )
+        mem_fp16_compact = estimate_sharded_memory_summary(
+            {"engram.table.weight": _FakeArr(eg_shape, _FakeDtype("float16", 2))},
+            mesh=None,
+            opt_memory_mode="compact",
+        )
+        self.assertLess(mem_bf16_compact["per_device_opt_mb"], mem_bf16_exact["per_device_opt_mb"])
+        self.assertLess(mem_bf16_exact["per_device_opt_mb"], mem_bf16_fp32["per_device_opt_mb"])
+        # FP16 (e.g. Tesla T4) retains full 12B/param FP32 optimizer states for numerical stability
+        self.assertAlmostEqual(mem_fp16_compact["per_device_opt_mb"], mem_bf16_fp32["per_device_opt_mb"], places=2)
+        # Compact BF16 246M Engram static + opt is ~1.38 GiB (down from ~3.21 GiB)
+        self.assertLess(mem_bf16_compact["per_device_mb"] / 1024.0, 1.50)
+
+        # 2. Single 15.7GB TPU v5e-1 fits v5_micro + 246M compact Engram cleanly at Batch 8 / Seq 2048
+        tpu_16g = int(15.7 * (1024**3))
+        hbm_single = estimate_v5_peak_hbm(
+            cfg_micro_eg,
+            batch_size=8,
+            prompt_len=1,
+            seq_len=2048,
+            remat=True,
+            dtype="bfloat16",
+            total_memory_bytes=tpu_16g,
+            num_devices=1,
+            split_by="none",
+            opt_memory_mode="compact",
+        )
+        self.assertFalse(hbm_single.predicted_oom)
+        self.assertLess(hbm_single.peak_hbm_gb, 4.0)
+
+        # 3. Structural invariants across optimizer, AutoTuner adapter, and trainer
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as f:
+            opt_src = f.read()
+        self.assertIn('is_engram_table = (k == "engram.table.weight")', opt_src)
+        self.assertIn("opt_v[k] = jnp.zeros(p.shape, dtype=jnp.bfloat16)", opt_src)
+        self.assertIn("g * clip_scale.astype(g.dtype)", opt_src)
+        self.assertIn("jax.jit(_apply_core, donate_argnums=(0, 1, 2))", opt_src)
+        self.assertIn("jax.jit(_fused_core, donate_argnums=(0, 1))", opt_src)
+        self.assertIn("train_step.aot_compile = aot_compile", opt_src)
+
+        with open(os.path.join(repo_root, "autotune", "adapters", "v5.py"), "r", encoding="utf-8") as f:
+            adapter_src = f.read()
+        self.assertIn("remat=remat,\n                    donate=True,", adapter_src)
+        self.assertIn("_V5_PARAM_TEMPLATE_CACHE.pop(cache_key, None)", adapter_src)
+
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            tpu_src = f.read()
+        self.assertIn("_aot_single_step.aot_compile(", tpu_src)
+        self.assertIn("target_weights=dummy_weights,", tpu_src)
+        self.assertIn("def _accum_grads_in_place(", tpu_src)
+        self.assertIn("def _scale_grads_in_place(", tpu_src)
 
 
 if __name__ == "__main__":

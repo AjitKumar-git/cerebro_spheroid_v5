@@ -2091,6 +2091,7 @@ def main(args=None):
                 scmer_interval=eff_scmer_interval,
                 scmer_margin=eff_scmer_margin,
                 scmer_pair_samples=eff_scmer_pairs,
+                donate=True,
             )
             train_step_fn_frozen = build_train_step_spheroid(
                 config,
@@ -2106,6 +2107,7 @@ def main(args=None):
                 scmer_interval=eff_scmer_interval,
                 scmer_margin=eff_scmer_margin,
                 scmer_pair_samples=eff_scmer_pairs,
+                donate=True,
             ) if param_masks is not None else train_step_fn_anneal
             train_step_fn = train_step_fn_anneal
             compute_grad_step, apply_opt_step = None, None
@@ -2124,6 +2126,7 @@ def main(args=None):
                 scmer_interval=eff_scmer_interval,
                 scmer_margin=eff_scmer_margin,
                 scmer_pair_samples=eff_scmer_pairs,
+                donate=True,
             )
             _, apply_opt_step_frozen = build_spheroid_train_engine(
                 config,
@@ -2139,6 +2142,7 @@ def main(args=None):
                 scmer_interval=eff_scmer_interval,
                 scmer_margin=eff_scmer_margin,
                 scmer_pair_samples=eff_scmer_pairs,
+                donate=True,
             ) if param_masks is not None else (None, apply_opt_step_anneal)
             apply_opt_step = apply_opt_step_anneal
 
@@ -2504,6 +2508,7 @@ def main(args=None):
                         scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                         scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                         scmer_pair_samples=eff_scmer_pairs,
+                        donate=True,
                     )
                     train_step_fn_frozen = train_step_fn_anneal
                     train_step_fn = train_step_fn_anneal
@@ -2515,6 +2520,7 @@ def main(args=None):
                             scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                             scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                             scmer_pair_samples=eff_scmer_pairs,
+                            donate=True,
                         )
                         apply_opt_step_frozen = apply_opt_step_anneal
                         apply_opt_step = apply_opt_step_anneal
@@ -2522,13 +2528,20 @@ def main(args=None):
                         compute_grad_step, apply_opt_step = None, None
                     _w_q = jnp.zeros((args.batch_size, dummy_prompt_len), dtype=jnp.int32)
                     _w_r = jnp.zeros((args.batch_size, dummy_target_len), dtype=jnp.int32)
-                    _w_fb = jnp.full((args.batch_size, dummy_target_len), dummy_fb_fill, dtype=jnp.int32) if (elastic_batcher is not None or is_pretrain_source) else None
-                    _warm_p, _warm_opt, initial_loss = train_step_fn(
-                        params, opt_state, _w_q, _w_r, args.lr, feedback_tokens=_w_fb,
-                    )
-                    jax.block_until_ready(initial_loss)
-                    init_loss_val = float(initial_loss)
-                    del _warm_p, _warm_opt
+                    _w_fb = jnp.full((args.batch_size, dummy_target_len), dummy_fb_fill, dtype=jnp.int32) if (elastic_batcher is not None) else None
+                    _w_wt = jnp.ones((args.batch_size, dummy_target_len), dtype=jnp.float32) if is_pretrain_source else None
+                    if hasattr(train_step_fn, "aot_compile"):
+                        train_step_fn.aot_compile(
+                            params, opt_state, _w_q, _w_r, args.lr, feedback_tokens=_w_fb, sampling_p=args.min_sampling_p, target_weights=_w_wt,
+                        )
+                        init_loss_val = float(best_eval_loss) if (start_step > 0 and math.isfinite(best_eval_loss)) else 0.0
+                    else:
+                        _warm_p, _warm_opt, initial_loss = train_step_fn(
+                            params, opt_state, _w_q, _w_r, args.lr, feedback_tokens=_w_fb, target_weights=_w_wt,
+                        )
+                        jax.block_until_ready(initial_loss)
+                        init_loss_val = float(initial_loss)
+                        del _warm_p, _warm_opt
                     break
                 if not is_oom_error(e_warm_spmd) or (args.batch_size <= 1 and remat_choice):
                     raise
@@ -2631,25 +2644,38 @@ def main(args=None):
                 scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                 scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                 scmer_pair_samples=eff_scmer_pairs,
+                donate=True,
             )
             train_step_fn_frozen = train_step_fn_anneal
             train_step_fn = train_step_fn_anneal
             _w_q = jnp.zeros((args.batch_size, dummy_prompt_len), dtype=jnp.int32)
             _w_r = jnp.zeros((args.batch_size, dummy_target_len), dtype=jnp.int32)
-            _w_fb = jnp.full((args.batch_size, dummy_target_len), dummy_fb_fill, dtype=jnp.int32) if (elastic_batcher is not None or is_pretrain_source) else None
-            _warm_p, _warm_opt, initial_loss = train_step_fn(
-                params, opt_state, _w_q, _w_r, args.lr, feedback_tokens=_w_fb,
-            )
-            jax.block_until_ready(initial_loss)
-            init_loss_val = float(initial_loss)
-            del _warm_p, _warm_opt
+            _w_fb = jnp.full((args.batch_size, dummy_target_len), dummy_fb_fill, dtype=jnp.int32) if (elastic_batcher is not None) else None
+            _w_wt = jnp.ones((args.batch_size, dummy_target_len), dtype=jnp.float32) if is_pretrain_source else None
+            if hasattr(train_step_fn, "aot_compile"):
+                train_step_fn.aot_compile(
+                    params, opt_state, _w_q, _w_r, args.lr, feedback_tokens=_w_fb, sampling_p=args.min_sampling_p, target_weights=_w_wt,
+                )
+                init_loss_val = float(best_eval_loss) if (start_step > 0 and math.isfinite(best_eval_loss)) else 0.0
+            else:
+                _warm_p, _warm_opt, initial_loss = train_step_fn(
+                    params, opt_state, _w_q, _w_r, args.lr, feedback_tokens=_w_fb, target_weights=_w_wt,
+                )
+                jax.block_until_ready(initial_loss)
+                init_loss_val = float(initial_loss)
+                del _warm_p, _warm_opt
     else:
         while True:
             dummy_prompts = jnp.zeros((args.batch_size, dummy_prompt_len), dtype=jnp.int32)
             dummy_targets = jnp.zeros((args.batch_size, dummy_target_len), dtype=jnp.int32)
             dummy_feedback = (
                 jnp.full((args.batch_size, dummy_target_len), dummy_fb_fill, dtype=jnp.int32)
-                if (elastic_batcher is not None or is_pretrain_source)
+                if (elastic_batcher is not None)
+                else None
+            )
+            dummy_weights = (
+                jnp.ones((args.batch_size, dummy_target_len), dtype=jnp.float32)
+                if is_pretrain_source
                 else None
             )
             try:
@@ -2660,22 +2686,44 @@ def main(args=None):
                         dummy_targets,
                         feedback_tokens=dummy_feedback,
                         sampling_p=args.min_sampling_p,
+                        target_weights=dummy_weights,
                     )
                     jax.block_until_ready(_warm_loss)
                     init_loss_val = float(_warm_loss)
                     del _warm_loss, _warm_grads
                 else:
-                    _warm_p, _warm_opt, initial_loss = train_step_fn(
-                        params,
-                        opt_state,
-                        dummy_prompts,
-                        dummy_targets,
-                        args.lr,
-                        feedback_tokens=dummy_feedback,
+                    _aot_single_step = (
+                        train_step_fn_frozen
+                        if (param_masks is not None and engram_freeze_steps > 0 and start_step < engram_freeze_steps and train_step_fn_frozen is not None)
+                        else train_step_fn
                     )
-                    jax.block_until_ready(initial_loss)
-                    init_loss_val = float(initial_loss)
-                    del _warm_p, _warm_opt
+                    if hasattr(_aot_single_step, "aot_compile"):
+                        # AOT-compile the exact single-device donating executable without mutating weights
+                        _aot_single_step.aot_compile(
+                            params,
+                            opt_state,
+                            dummy_prompts,
+                            dummy_targets,
+                            args.lr,
+                            feedback_tokens=dummy_feedback,
+                            sampling_p=args.min_sampling_p,
+                            target_weights=dummy_weights,
+                        )
+                        init_loss_val = float(best_eval_loss) if (start_step > 0 and math.isfinite(best_eval_loss)) else 0.0
+                    else:
+                        _warm_p, _warm_opt, initial_loss = _aot_single_step(
+                            params,
+                            opt_state,
+                            dummy_prompts,
+                            dummy_targets,
+                            args.lr,
+                            feedback_tokens=dummy_feedback,
+                            sampling_p=args.min_sampling_p,
+                            target_weights=dummy_weights,
+                        )
+                        jax.block_until_ready(initial_loss)
+                        init_loss_val = float(initial_loss)
+                        del _warm_p, _warm_opt
                 break
             except Exception as e_warm:
                 if not is_oom_error(e_warm) or args.batch_size <= 1:
@@ -2692,6 +2740,7 @@ def main(args=None):
                         scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                         scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                         scmer_pair_samples=eff_scmer_pairs,
+                        donate=True,
                     )
                     _, apply_opt_step_frozen = build_spheroid_train_engine(
                         config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
@@ -2700,6 +2749,7 @@ def main(args=None):
                         scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                         scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                         scmer_pair_samples=eff_scmer_pairs,
+                        donate=True,
                     ) if param_masks is not None else (None, apply_opt_step_anneal)
     if start_step > 0 and math.isfinite(best_eval_loss):
         print(f"✓ XLA Compilation complete in {time.time() - t0_compile:.2f}s! Baseline Restored Loss: {best_eval_loss:.4f} (Tracer init: {init_loss_val:.2f})")
@@ -3599,6 +3649,17 @@ def main(args=None):
                     else:
                         consumed_micro_batches: List[Tuple[Any, ...]] = []
                         if compute_grad_step is not None and grad_accum > 1:
+                            if "_accum_grads_in_place" not in locals():
+                                @partial(jax.jit, donate_argnums=(0, 1))
+                                def _accum_grads_in_place(acc_g, micro_g):
+                                    return jax.tree_util.tree_map(lambda a, b: a + b, acc_g, micro_g)
+
+                                @partial(jax.jit, donate_argnums=(0,))
+                                def _scale_grads_in_place(acc_g, scale_f32):
+                                    return jax.tree_util.tree_map(
+                                        lambda a: (a * scale_f32.astype(a.dtype)) if jnp.issubdtype(a.dtype, jnp.inexact) else a,
+                                        acc_g,
+                                    )
                             acc_grads = None
                             loss_acc = 0.0
                             step_tokens, step_prompt, step_loss, step_pad = 0, 0, 0, 0
@@ -3614,21 +3675,22 @@ def main(args=None):
                                 g_loss, micro_grads = compute_grad_step(
                                     params, prompt_b, target_b, feedback_tokens=feedback_b, sampling_p=cur_sampling_p, deliberation_mode=args.deliberation_mode, encephalization_alpha=enc_alpha, target_weights=weights_b
                                 )
-                                acc_grads = (
-                                    micro_grads
-                                    if acc_grads is None
-                                    else jax.tree_util.tree_map(lambda a, b: a + b, acc_grads, micro_grads)
-                                )
+                                if acc_grads is None:
+                                    acc_grads = micro_grads
+                                else:
+                                    acc_grads = _accum_grads_in_place(acc_grads, micro_grads)
+                                del micro_grads
                                 loss_acc = loss_acc + g_loss
                                 m_tok, m_p, m_l, m_pad = _count_real_tokens(prompt_b, target_b)
                                 step_tokens += m_tok
                                 step_prompt += m_p
                                 step_loss += m_l
                                 step_pad += m_pad
-                            acc_grads = jax.tree_util.tree_map(lambda a, _inv=inv_accum: a * _inv, acc_grads)
+                            acc_grads = _scale_grads_in_place(acc_grads, jnp.asarray(inv_accum, dtype=jnp.float32))
                             loss = loss_acc * inv_accum
                             cur_apply_opt = apply_opt_step_anneal if (not is_frozen_active or is_anneal or param_masks is None) else (apply_opt_step_frozen or apply_opt_step_anneal)
                             params, opt_state = cur_apply_opt(params, opt_state, acc_grads, cur_lr)
+                            del acc_grads
                         else:
                             batch_data = oom_handler.slicer.get_micro_batch(args.batch_size, _next_batch)
                             consumed_micro_batches.append(batch_data)
@@ -3779,6 +3841,11 @@ def main(args=None):
                         if host_opt is not None:
                             rep_opt_state = replicate_for_pmap(host_opt, devices)
                     elif compute_grad_step is None or remat_changed:
+                        for _old_fn in (train_step_fn_anneal, train_step_fn_frozen, apply_opt_step_anneal, apply_opt_step_frozen):
+                            if _old_fn is not None and hasattr(_old_fn, "clear_compiled"):
+                                _old_fn.clear_compiled()
+                        jax.clear_caches()
+                        gc.collect()
                         compute_grad_step, apply_opt_step_anneal = build_spheroid_train_engine(
                             config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
                             repetition_penalty=args.repetition_penalty, remat=remat_choice,
@@ -3786,6 +3853,7 @@ def main(args=None):
                             scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                             scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                             scmer_pair_samples=eff_scmer_pairs,
+                            donate=True,
                         )
                         _, apply_opt_step_frozen = build_spheroid_train_engine(
                             config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
@@ -3794,6 +3862,7 @@ def main(args=None):
                             scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                             scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                             scmer_pair_samples=eff_scmer_pairs,
+                            donate=True,
                         ) if param_masks is not None else (None, apply_opt_step_anneal)
                         train_step_fn_anneal = build_train_step_spheroid(
                             config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
@@ -3802,6 +3871,7 @@ def main(args=None):
                             scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                             scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                             scmer_pair_samples=eff_scmer_pairs,
+                            donate=True,
                         )
                         train_step_fn_frozen = build_train_step_spheroid(
                             config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
@@ -3810,6 +3880,7 @@ def main(args=None):
                             scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                             scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                             scmer_pair_samples=eff_scmer_pairs,
+                            donate=True,
                         ) if param_masks is not None else train_step_fn_anneal
 
             steps_since_shape_change += 1
