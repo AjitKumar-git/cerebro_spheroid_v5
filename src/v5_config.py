@@ -67,9 +67,14 @@ class ModelConfigV5:
     use_laminar_transport: bool = True         # Learned depth-dependent inter-shell laminar transport gates
     # Frontier 2026 Architectural Upgrades
     use_adaptive_thinking: bool = True         # Dynamic halting gate during subconscious deliberation
+    min_thinking_cycles: int = 1               # Minimum deliberation cycles before confidence early-exit
     max_thinking_cycles: int = 8               # Upper bound for adaptive deliberation
     thinking_halt_threshold: float = 0.75      # Halting confidence threshold
-    thinking_cost_weight: float = 0.001        # Mild ACT ponder regularization
+    thinking_cost_weight: float = 0.001        # Mild ACT / PonderNet geometric prior regularization
+    use_confidence_thinking: bool = False      # SFT calibrated confidence-gated deliberation & dynamic inference early-exit
+    thinking_confidence_loss_weight: float = 0.15  # BCE calibration weight supervising core.halting_gate
+    thinking_confidence_target_ce: float = 2.0 # Per-sample CE pivot for calibrated confidence targets
+    thinking_target_avg_cycles: float = 2.5    # PonderNet geometric prior mean cycle target (prevents halting collapse)
     num_mtp_heads: int = 1                     # Multi-Token Prediction heads
     use_sparse_mot: bool = True                # Mixture-of-Tracts sparse axonal routing
     top_k_tracts: int = 24                     # Active shortcut tracts routed per step

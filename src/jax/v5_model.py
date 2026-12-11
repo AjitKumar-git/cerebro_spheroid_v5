@@ -389,7 +389,7 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
             params[f"{pfx}swiglu.fc_down.weight"] = jax.random.normal(extra_keys[k_base + 5], (s_dim, s_dim * 2)) * (1.0 / math.sqrt(s_dim * 2))
 
     # 5. Dynamic Halting Gate for Adaptive Deliberation (System-2 Reasoning)
-    if getattr(config, "use_adaptive_thinking", False):
+    if getattr(config, "use_adaptive_thinking", False) or getattr(config, "use_confidence_thinking", False):
         params["core.halting_gate.weight"] = jnp.zeros((1, s_dim), dtype=jnp.float32)
         params["core.halting_gate.bias"] = jnp.array([-1.5], dtype=jnp.float32)
 
@@ -1015,27 +1015,49 @@ def deliberate_cycles_jax(
     return_energy: bool = False,
     mesh: Optional[Any] = None,
     keys_pre_rotated: bool = False,
-) -> Union[Tuple[jnp.ndarray, jnp.ndarray], Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]]:
+    return_halt_logits: bool = False,
+) -> Union[
+    Tuple[jnp.ndarray, jnp.ndarray],
+    Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray],
+    Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, Optional[jnp.ndarray]],
+]:
     """
-    Executes subconscious deliberation cycles across concentric laminae with static-iteration
-    lax.scan Adaptive Computation Time (ACT) for TPU/XLA compilation efficiency.
+    Executes subconscious deliberation cycles across concentric laminae with:
+      1. Fixed static cycles (pretraining / non-adaptive mode).
+      2. Static-iteration ACT / PonderNet deliberation during training (TPU/XLA friendly).
+      3. True confidence-gated dynamic early-exit (`jax.lax.while_loop`) during inference
+         when `use_confidence_thinking=True`, allowing easy prompts to exit at 1-2 cycles
+         while uncertain/reasoning prompts deliberate up to `max_thinking_cycles`.
 
     Returns:
-        (final_state, ponder_cost) or (final_state, ponder_cost, energy_loss)
+        (final_state, ponder_cost)
+        or (final_state, ponder_cost, energy_loss) when return_energy=True
+        or (final_state, ponder_cost, energy_loss, halt_logits_bc) when return_halt_logits=True
     """
     B, K, D = state.shape
-    init_scale = jnp.sqrt(jnp.sum(jnp.square(state.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(state.dtype)
+    st_dtype = state.dtype
+    init_scale = jnp.sqrt(jnp.sum(jnp.square(state.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(st_dtype)
     preserve_shell_clamp = bool(getattr(config, "preserve_shell_norm_clamp", True)) if config is not None else True
     target_scale = init_scale if preserve_shell_clamp else jnp.mean(init_scale, axis=1, keepdims=True)
     use_sync_cascade = bool(getattr(config, "use_sync_inward_cascade", False)) if config is not None else False
     use_contract = (not use_sync_cascade) and (bool(getattr(config, "use_contractive_deliberation", True)) if config is not None else False)
     delib_decay = float(getattr(config, "contractive_delib_decay", 0.75)) if config is not None else 0.75
     if config is None:
+        use_conf_think = False
         use_adapt = False
         cycles = 4
+        min_cycles = 1
     else:
-        use_adapt = (not use_sync_cascade) and bool(getattr(config, "use_adaptive_thinking", False)) and ("core.halting_gate.weight" in params)
-        cycles = int(getattr(config, "max_thinking_cycles", getattr(config, "thinking_cycles", 4))) if use_adapt else int(getattr(config, "thinking_cycles", 4))
+        has_gate = ("core.halting_gate.weight" in params) and ("core.halting_gate.bias" in params)
+        use_conf_think = bool(getattr(config, "use_confidence_thinking", False)) and has_gate
+        use_adapt = (bool(getattr(config, "use_adaptive_thinking", False)) or use_conf_think) and has_gate
+        cycles = max(
+            1,
+            int(getattr(config, "max_thinking_cycles", getattr(config, "thinking_cycles", 4)))
+            if use_adapt
+            else int(getattr(config, "thinking_cycles", 4)),
+        )
+        min_cycles = max(1, min(cycles, int(getattr(config, "min_thinking_cycles", 1))))
 
     def _apply_probe(curr_s, step_idx):
         if sensory_kv is not None and "core.deliberation_probe.weight" in params and getattr(config, "use_deliberation_probe", False):
@@ -1077,86 +1099,193 @@ def deliberate_cycles_jax(
                 return jnp.concatenate([curr_s[:, :-1, :], state_mantle], axis=1)
         return curr_s
 
-    if not use_adapt:
-        def step_fn(carry, step_idx):
-            curr_state, cum_energy = carry
-            probed_state = _apply_probe(curr_state, step_idx)
-            raw_next = deliberate_step(params, probed_state, buffers, config=config, mesh=mesh)
-            step_energy = jnp.mean((raw_next.astype(jnp.float32) - probed_state.astype(jnp.float32)) ** 2)
-            if use_contract:
-                alpha = (delib_decay ** step_idx).astype(curr_state.dtype)
-                updated = probed_state + alpha * (raw_next - probed_state)
-                norm_up = jnp.sqrt(jnp.sum(jnp.square(updated.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(curr_state.dtype)
-                next_state = (updated / norm_up) * target_scale
-            else:
-                next_state = raw_next
-            return (next_state, cum_energy + step_energy), None
-
-        (final_state, total_energy), _ = lax.scan(step_fn, (state, jnp.array(0.0, dtype=jnp.float32)), jnp.arange(cycles))
-        if return_energy:
-            return final_state, jnp.array(0.0, dtype=jnp.float32), total_energy
-        return final_state, jnp.array(0.0, dtype=jnp.float32)
-
-    # Static ACT formulation for TPU/XLA:
-    threshold = float(getattr(config, "thinking_halt_threshold", 0.75))
-    w_gate = params["core.halting_gate.weight"]  # [1, D]
-    b_gate = params["core.halting_gate.bias"]    # [1]
-
-    # Carry: (curr_state, accum_state, cum_p, cum_ponder, cum_energy)
-    init_accum = jnp.zeros_like(state)
-    init_cum_p = jnp.zeros((B,), dtype=jnp.float32)
-    init_ponder = jnp.zeros((B,), dtype=jnp.float32)
-
-    def scan_body(carry, step_idx):
-        curr_state, accum_state, cum_p, cum_ponder, cum_energy = carry
-        probed_state = _apply_probe(curr_state, step_idx)
+    def _single_cycle(curr_s, step_idx):
+        probed_state = _apply_probe(curr_s, step_idx)
         raw_next = deliberate_step(params, probed_state, buffers, config=config, mesh=mesh)
         step_energy = jnp.mean((raw_next.astype(jnp.float32) - probed_state.astype(jnp.float32)) ** 2)
         if use_contract:
-            alpha = (delib_decay ** step_idx).astype(curr_state.dtype)
+            alpha = (delib_decay ** step_idx).astype(st_dtype)
             updated = probed_state + alpha * (raw_next - probed_state)
-            norm_up = jnp.sqrt(jnp.sum(jnp.square(updated.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(curr_state.dtype)
-            next_state = (updated / norm_up) * target_scale
+            norm_up = jnp.sqrt(jnp.sum(jnp.square(updated.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(st_dtype)
+            next_state = ((updated / norm_up) * target_scale).astype(st_dtype)
         else:
-            next_state = raw_next
+            next_state = raw_next.astype(st_dtype)
+        return next_state, step_energy
 
-        # Centralized Core S_0 halting gate
-        if getattr(config, "use_core_halting", True):
+    def _format_return(final_s, p_cost, tot_energy, h_logits=None):
+        if return_halt_logits:
+            return final_s, p_cost, tot_energy, h_logits
+        if return_energy:
+            return final_s, p_cost, tot_energy
+        return final_s, p_cost
+
+    if not use_adapt:
+        def step_fn(carry, step_idx):
+            curr_state, cum_energy = carry
+            next_state, step_energy = _single_cycle(curr_state, step_idx)
+            return (next_state, cum_energy + step_energy), None
+
+        (final_state, total_energy), _ = lax.scan(
+            step_fn,
+            (state, jnp.array(0.0, dtype=jnp.float32)),
+            jnp.arange(cycles, dtype=jnp.int32),
+        )
+        return _format_return(final_state, jnp.array(0.0, dtype=jnp.float32), total_energy, None)
+
+    threshold = float(getattr(config, "thinking_halt_threshold", 0.75))
+    w_gate = params["core.halting_gate.weight"].astype(jnp.float32)
+    b_gate = params["core.halting_gate.bias"].astype(jnp.float32)
+    use_core_halt = bool(getattr(config, "use_core_halting", True))
+
+    def _compute_halt_logit(next_state):
+        if use_core_halt:
             core_state = next_state[:, 0, :].astype(jnp.float32)
         else:
-            core_state = jnp.mean(next_state.astype(jnp.float32), axis=1)  # [B, D]
-        halt_logit = jnp.squeeze(jnp.matmul(core_state, w_gate.T), axis=-1) + b_gate[0]
-        halt_prob = jax.nn.sigmoid(halt_logit)  # [B]
+            core_state = jnp.mean(next_state.astype(jnp.float32), axis=1)
+        return jnp.squeeze(jnp.matmul(core_state, w_gate.T), axis=-1) + b_gate[0]
 
-        # Differentiable Graves ACT ponder cost
+    if use_conf_think and (not is_training) and (not return_halt_logits):
+        def _cond_fn(carry):
+            step_idx, _, _, halted_mask, _, _ = carry
+            return (step_idx < cycles) & (~jnp.all(halted_mask))
+
+        def _body_fn(carry):
+            step_idx, curr_state, latched_state, halted_mask, cycles_used, cum_energy = carry
+            next_state, step_energy = _single_cycle(curr_state, step_idx)
+            halt_logit = _compute_halt_logit(next_state)
+            conf_prob = jax.nn.sigmoid(halt_logit)
+            can_halt = (step_idx + 1) >= min_cycles
+            newly_halted = (~halted_mask) & ((can_halt & (conf_prob >= threshold)) | (step_idx == cycles - 1))
+            next_latched = jnp.where(newly_halted[:, None, None], next_state, latched_state).astype(st_dtype)
+            next_halted = halted_mask | newly_halted
+            next_cycles_used = cycles_used + (~halted_mask).astype(jnp.float32)
+            return (
+                step_idx + jnp.int32(1),
+                next_state,
+                next_latched,
+                next_halted,
+                next_cycles_used,
+                cum_energy + step_energy,
+            )
+
+        init_carry = (
+            jnp.int32(0),
+            state,
+            state,
+            jnp.zeros((B,), dtype=jnp.bool_),
+            jnp.zeros((B,), dtype=jnp.float32),
+            jnp.array(0.0, dtype=jnp.float32),
+        )
+        _, _, final_state, _, cycles_used, total_energy = lax.while_loop(_cond_fn, _body_fn, init_carry)
+        avg_cycles_executed = jnp.mean(cycles_used)
+        return _format_return(final_state, avg_cycles_executed, total_energy, None)
+
+    init_accum = jnp.zeros_like(state)
+    init_cum_p = jnp.zeros((B,), dtype=jnp.float32)
+    init_ponder = jnp.zeros((B,), dtype=jnp.float32)
+    init_survive = jnp.ones((B,), dtype=jnp.float32)
+
+    if use_conf_think:
+        def conf_scan_body(carry, step_idx):
+            curr_state, accum_state, survive_p, cum_energy = carry
+            next_state, step_energy = _single_cycle(curr_state, step_idx)
+            halt_logit = _compute_halt_logit(next_state)
+            halt_prob = jax.nn.sigmoid(halt_logit)
+            is_last = (step_idx == cycles - 1)
+            can_halt = (step_idx + 1) >= min_cycles
+            eff_halt_p = jnp.where(can_halt, halt_prob, jnp.zeros_like(halt_prob))
+            step_weight = jnp.where(is_last, survive_p, survive_p * eff_halt_p)
+            next_survive_p = jnp.where(is_last, jnp.zeros_like(survive_p), survive_p * (1.0 - eff_halt_p))
+            accum_state = (accum_state + step_weight[:, None, None].astype(st_dtype) * next_state).astype(st_dtype)
+            return (next_state, accum_state, next_survive_p, cum_energy + step_energy), (halt_logit, step_weight)
+
+        (_, final_state, _, total_energy), (halt_logits_cb, exit_probs_cb) = lax.scan(
+            conf_scan_body,
+            (state, init_accum, init_survive, jnp.array(0.0, dtype=jnp.float32)),
+            jnp.arange(cycles, dtype=jnp.int32),
+        )
+        if use_contract:
+            norm_final = jnp.sqrt(jnp.sum(jnp.square(final_state.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(st_dtype)
+            final_state = ((final_state / norm_final) * target_scale).astype(st_dtype)
+
+        halt_logits_bc = jnp.swapaxes(halt_logits_cb, 0, 1)
+        exit_probs_bc = jnp.swapaxes(exit_probs_cb, 0, 1)
+        target_avg = max(float(min_cycles), float(getattr(config, "thinking_target_avg_cycles", 2.5)))
+        lam_prior = min(0.95, max(0.05, 1.0 / max(1.0, target_avg - float(min_cycles - 1))))
+        idx_c = jnp.arange(cycles, dtype=jnp.float32)
+        shifted_idx = jnp.maximum(0.0, idx_c - float(min_cycles - 1))
+        q_raw = jnp.where(
+            idx_c >= float(min_cycles - 1),
+            jnp.power(1.0 - lam_prior, shifted_idx) * lam_prior,
+            0.0,
+        )
+        q_tail = jnp.maximum(0.0, 1.0 - jnp.sum(q_raw))
+        q_prior = q_raw.at[cycles - 1].add(q_tail)
+        active_mask = (idx_c >= float(min_cycles - 1)).astype(jnp.float32)[None, :]
+        p_safe = jnp.clip(exit_probs_bc, 1e-7, 1.0)
+        q_safe = jnp.clip(q_prior[None, :], 1e-7, 1.0)
+        kl_per_sample = jnp.sum(active_mask * exit_probs_bc * (jnp.log(p_safe) - jnp.log(q_safe)), axis=-1)
+        ponder_kl = jnp.mean(jnp.maximum(0.0, kl_per_sample))
+        return _format_return(final_state, ponder_kl, total_energy, halt_logits_bc)
+
+    def scan_body(carry, step_idx):
+        curr_state, accum_state, cum_p, cum_ponder, cum_energy = carry
+        next_state, step_energy = _single_cycle(curr_state, step_idx)
+        halt_logit = _compute_halt_logit(next_state)
+        halt_prob = jax.nn.sigmoid(halt_logit)
         is_last = (step_idx == cycles - 1)
         rem_p = jnp.maximum(0.0, 1.0 - cum_p)
         step_weight = jnp.where(is_last, rem_p, jnp.minimum(halt_prob, rem_p))
-
-        # Update cumulative probability and accumulated convex state
         new_cum_p = cum_p + step_weight
-        accum_state = accum_state + step_weight[:, None, None].astype(state.dtype) * next_state
+        accum_state = (accum_state + step_weight[:, None, None].astype(st_dtype) * next_state).astype(st_dtype)
         cum_ponder = cum_ponder + rem_p
+        return (next_state, accum_state, new_cum_p, cum_ponder, cum_energy + step_energy), halt_logit
 
-        return (next_state, accum_state, new_cum_p, cum_ponder, cum_energy + step_energy), None
-
-    (_, final_accum, final_cum_p, cum_ponder, total_energy), _ = lax.scan(
+    (_, final_accum, final_cum_p, cum_ponder, total_energy), halt_logits_cb = lax.scan(
         scan_body,
         (state, init_accum, init_cum_p, init_ponder, jnp.array(0.0, dtype=jnp.float32)),
-        jnp.arange(cycles),
+        jnp.arange(cycles, dtype=jnp.int32),
     )
 
     norm_factor = jnp.maximum(final_cum_p[:, None, None], 1e-6)
-    final_state = (final_accum / norm_factor).astype(state.dtype)
+    final_state = (final_accum / norm_factor).astype(st_dtype)
     if use_contract:
-        norm_final = jnp.sqrt(jnp.sum(jnp.square(final_state.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(state.dtype)
-        final_state = (final_state / norm_final) * target_scale
+        norm_final = jnp.sqrt(jnp.sum(jnp.square(final_state.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(st_dtype)
+        final_state = ((final_state / norm_final) * target_scale).astype(st_dtype)
+
     ponder_cost = jnp.mean(cum_ponder)
+    halt_logits_bc = jnp.swapaxes(halt_logits_cb, 0, 1)
+    return _format_return(final_state, ponder_cost, total_energy, halt_logits_bc)
 
-    if return_energy:
-        return final_state, ponder_cost, total_energy
-    return final_state, ponder_cost
 
+def _compute_calibrated_thinking_confidence_loss(
+    halt_logits_bc: jnp.ndarray,
+    per_sample_ce: jnp.ndarray,
+    targets: jnp.ndarray,
+    config: Optional[ModelConfigV5],
+) -> jnp.ndarray:
+    """Calibrated BCE supervision for `core.halting_gate` during SFT."""
+    B, C = halt_logits_bc.shape
+    target_ce_pivot = float(getattr(config, "thinking_confidence_target_ce", 2.0)) if config is not None else 2.0
+    ease = lax.stop_gradient(jax.nn.sigmoid((target_ce_pivot - per_sample_ce.astype(jnp.float32))))
+    th_id = int(getattr(config, "think_token_id", None) or 29) if config is not None else 29
+    act_id = int((getattr(config, "tool_token_id", None) or getattr(config, "act_token_id", None) or 31)) if config is not None else 31
+    is_reasoning = lax.stop_gradient(
+        (jnp.any(targets == th_id, axis=-1) | jnp.any(targets == act_id, axis=-1)).astype(jnp.float32)
+    )
+    cycle_frac = jnp.linspace(0.0, 1.0, C, dtype=jnp.float32)[None, :] if C > 1 else jnp.ones((1, 1), dtype=jnp.float32)
+    ramp_chat = 0.75 + 0.25 * cycle_frac
+    ramp_reason = 0.25 + 0.75 * cycle_frac
+    ramp = is_reasoning[:, None] * ramp_reason + (1.0 - is_reasoning[:, None]) * ramp_chat
+    target_conf = jnp.clip(ease[:, None] * ramp, 0.02, 0.98)
+    logits_f32 = halt_logits_bc.astype(jnp.float32)
+    bce = jnp.maximum(logits_f32, 0.0) - logits_f32 * target_conf + jnp.log1p(jnp.exp(-jnp.abs(logits_f32)))
+
+    min_c = max(1, min(C, int(getattr(config, "min_thinking_cycles", 1)))) if config is not None else 1
+    if min_c > 1 and min_c <= C:
+        c_mask = (jnp.arange(C, dtype=jnp.int32) >= (min_c - 1)).astype(jnp.float32)[None, :]
+        return jnp.sum(bce * c_mask) / jnp.maximum(jnp.sum(c_mask) * float(B), 1.0)
+    return jnp.mean(bce)
 
 def _compute_radial_profile_jax(
     num_shells: int,
@@ -1802,18 +1931,34 @@ def training_rollout(
     radial_profile = _compute_radial_profile_jax(num_shells, config=config, dtype=jnp.float32)
     state = (jnp.broadcast_to(prompt_flux[:, None, :], (B, num_shells, surface_dim)).astype(jnp.float32) * radial_profile).astype(target_dtype)
 
-    # Subconscious deliberation cycles with Adaptive Computation Time (ACT)
-    state, ponder_cost, energy_loss = deliberate_cycles_jax(
-        params,
-        state,
-        buffers,
-        config=config,
-        is_training=(targets is not None),
-        sensory_kv=sensory_kv,
-        return_energy=True,
-        mesh=mesh,
-        keys_pre_rotated=delib_keys_pre_rotated,
-    )
+    # Subconscious deliberation cycles with ACT / Calibrated Confidence-Gated PonderNet
+    _want_conf_logits = bool(targets is not None and config is not None and getattr(config, "use_confidence_thinking", False))
+    if _want_conf_logits:
+        state, ponder_cost, energy_loss, delib_halt_logits = deliberate_cycles_jax(
+            params,
+            state,
+            buffers,
+            config=config,
+            is_training=True,
+            sensory_kv=sensory_kv,
+            return_energy=True,
+            mesh=mesh,
+            keys_pre_rotated=delib_keys_pre_rotated,
+            return_halt_logits=True,
+        )
+    else:
+        delib_halt_logits = None
+        state, ponder_cost, energy_loss = deliberate_cycles_jax(
+            params,
+            state,
+            buffers,
+            config=config,
+            is_training=(targets is not None),
+            sensory_kv=sensory_kv,
+            return_energy=True,
+            mesh=mesh,
+            keys_pre_rotated=delib_keys_pre_rotated,
+        )
 
     # Initial executive plan and refractory trace
     init_plan = jnp.zeros((B, surface_dim), dtype=target_dtype)
@@ -2992,27 +3137,41 @@ def training_rollout(
             mask_c = (t_c >= 0).astype(jnp.float32)
             eff_w = mask_c * w_c
             loss_c, _ = _compute_token_ce_and_z_loss(ce_c, lse, mask_c, eff_w, config)
-            return jnp.sum(loss_c), jnp.sum(eff_w), jnp.sum(ce_c * eff_w)
+            return (
+                jnp.sum(loss_c),
+                jnp.sum(eff_w),
+                jnp.sum(ce_c * eff_w),
+                jnp.sum(ce_c * eff_w, axis=-1),
+                jnp.sum(eff_w, axis=-1),
+            )
 
         if num_chunks == 1:
-            loss_sum, mask_sum, raw_ce_sum = _ce_loss_chunk(h_scaled_btd, targets_bt, weights_bt)
+            loss_sum, mask_sum, raw_ce_sum, sample_ce_num, sample_ce_den = _ce_loss_chunk(h_scaled_btd, targets_bt, weights_bt)
         else:
             ce_fn = lambda _, inp: (None, _ce_loss_chunk(inp[0], inp[1], inp[2]))
             ce_scan = jax.checkpoint(ce_fn) if (use_remat or num_chunks > 2) else ce_fn
             h_chunks = jnp.swapaxes(h_scaled_btd.reshape(B, num_chunks, chunk_t, surface_dim), 0, 1)
             t_chunks = jnp.swapaxes(targets_bt.reshape(B, num_chunks, chunk_t), 0, 1)
             w_chunks = jnp.swapaxes(weights_bt.reshape(B, num_chunks, chunk_t), 0, 1)
-            _, (chunk_losses, chunk_masks, chunk_raw_ces) = lax.scan(ce_scan, None, (h_chunks, t_chunks, w_chunks))
+            _, (chunk_losses, chunk_masks, chunk_raw_ces, chunk_s_ce, chunk_s_w) = lax.scan(ce_scan, None, (h_chunks, t_chunks, w_chunks))
             loss_sum = jnp.sum(chunk_losses)
             mask_sum = jnp.sum(chunk_masks)
             raw_ce_sum = jnp.sum(chunk_raw_ces)
+            sample_ce_num = jnp.sum(chunk_s_ce, axis=0)
+            sample_ce_den = jnp.sum(chunk_s_w, axis=0)
 
         mask_denom = jnp.maximum(mask_sum, 1.0)
         opt_loss = loss_sum / mask_denom
         raw_ce = raw_ce_sum / mask_denom
         base_loss = opt_loss + lax.stop_gradient(raw_ce - opt_loss)
-        if ponder_cost is not None and getattr(config, "use_adaptive_thinking", False):
+        if ponder_cost is not None and (getattr(config, "use_adaptive_thinking", False) or getattr(config, "use_confidence_thinking", False)):
             base_loss = base_loss + float(getattr(config, "thinking_cost_weight", 0.001)) * ponder_cost
+        if delib_halt_logits is not None and getattr(config, "use_confidence_thinking", False):
+            conf_w = float(getattr(config, "thinking_confidence_loss_weight", 0.15))
+            if conf_w > 0.0:
+                per_sample_ce = sample_ce_num / jnp.maximum(sample_ce_den, 1.0)
+                conf_loss = _compute_calibrated_thinking_confidence_loss(delib_halt_logits, per_sample_ce, targets_bt, config)
+                base_loss = base_loss + conf_w * conf_loss
 
         # Multi-Token Prediction (MTP) auxiliary cross-entropy (chunked along T preserving FSDP axis 0)
         if getattr(config, "num_mtp_heads", 1) > 1:
@@ -3109,8 +3268,14 @@ def training_rollout(
         opt_ce = jnp.sum(all_loss) / mask_denom
         raw_ce = jnp.sum(all_raw_ce) / mask_denom
         base_ce = opt_ce + lax.stop_gradient(raw_ce - opt_ce)
-        if ponder_cost is not None and getattr(config, "use_adaptive_thinking", False):
+        if ponder_cost is not None and (getattr(config, "use_adaptive_thinking", False) or getattr(config, "use_confidence_thinking", False)):
             base_ce = base_ce + float(getattr(config, "thinking_cost_weight", 0.001)) * ponder_cost
+        if delib_halt_logits is not None and getattr(config, "use_confidence_thinking", False):
+            conf_w = float(getattr(config, "thinking_confidence_loss_weight", 0.15))
+            if conf_w > 0.0:
+                per_sample_ce = jnp.sum(all_raw_ce, axis=0) / jnp.maximum(jnp.sum(all_mask, axis=0), 1.0)
+                conf_loss = _compute_calibrated_thinking_confidence_loss(delib_halt_logits, per_sample_ce, targets, config)
+                base_ce = base_ce + conf_w * conf_loss
         if energy_loss is not None and getattr(config, "use_energy_regularization", False):
             base_ce = base_ce + float(getattr(config, "energy_reg_weight", 0.01)) * (energy_loss / max(thinking_cycles, 1))
         router_weight = float(getattr(config, "router_loss_weight", 0.0))

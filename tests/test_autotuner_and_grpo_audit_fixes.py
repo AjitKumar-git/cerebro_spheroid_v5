@@ -2666,6 +2666,57 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, f"test_agentic_harness.py failed:\n{res.stdout}\n{res.stderr}")
 
+    def test_54_sft_confidence_gated_thinking_wiring(self):
+        """Verifies SFT calibrated confidence-gated thinking flags, config, checkpoint, and early-exit wiring."""
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+        from src.v5_config import ModelConfigV5
+        pre_cfg = ModelConfigV5()
+        self.assertFalse(pre_cfg.use_confidence_thinking)
+        self.assertEqual(pre_cfg.min_thinking_cycles, 1)
+        self.assertAlmostEqual(pre_cfg.thinking_confidence_loss_weight, 0.15)
+        self.assertAlmostEqual(pre_cfg.thinking_target_avg_cycles, 2.5)
+
+        for rel in (
+            os.path.join("training", "train_v5_sft.py"),
+            os.path.join("scripts", "run_sft_training.py"),
+            os.path.join("scripts", "train_v5_micro_sft_jax.py"),
+        ):
+            with open(os.path.join(repo_root, rel), "r", encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertIn("--confidence-thinking", src, f"Missing --confidence-thinking in {rel}")
+            self.assertIn("--max-thinking-cycles", src, f"Missing --max-thinking-cycles in {rel}")
+            self.assertIn("--thinking-halt-threshold", src, f"Missing --thinking-halt-threshold in {rel}")
+            self.assertIn("confidence_thinking", src, f"Missing confidence_thinking wiring in {rel}")
+            if "run_sft_training.py" not in rel:
+                self.assertIn("use_confidence_thinking", src, f"Missing use_confidence_thinking wiring in {rel}")
+
+        with open(os.path.join(repo_root, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as fh:
+            ckpt_src = fh.read()
+        for k in (
+            "min_thinking_cycles",
+            "max_thinking_cycles",
+            "thinking_halt_threshold",
+            "thinking_cost_weight",
+            "use_confidence_thinking",
+            "thinking_confidence_loss_weight",
+            "thinking_confidence_target_ce",
+            "thinking_target_avg_cycles",
+        ):
+            self.assertGreaterEqual(ckpt_src.count(f'"{k}"'), 2, f"{k} missing from checkpoint save/restore")
+
+        with open(os.path.join(repo_root, "src", "jax", "eval_runtime.py"), "r", encoding="utf-8") as fh:
+            eval_src = fh.read()
+        self.assertIn('"use_adaptive_thinking": False', eval_src)
+        self.assertIn('"use_confidence_thinking": False', eval_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as fh:
+            m_src = fh.read()
+        self.assertIn("lax.while_loop", m_src)
+        self.assertIn("def _compute_calibrated_thinking_confidence_loss(", m_src)
+        self.assertIn("return_halt_logits", m_src)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -142,6 +142,13 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--sampling_p", "--sampling-p", dest="sampling_p", type=float, default=1.0, help="Sampling probability for deliberation (1.0 for teacher forcing, 0.5 for scheduled deliberation)")
     parser.add_argument("--deliberation_mode", dest="deliberation_mode", type=str, default="teacher_forcing", choices=["teacher_forcing", "scheduled", "pitfall_recovery", "internal"], help="Deliberation mode")
+    parser.add_argument("--confidence_thinking", "--confidence-thinking", dest="confidence_thinking", action=argparse.BooleanOptionalAction, default=True, help="Enable calibrated confidence-gated adaptive thinking cycles for SFT & dynamic early-exit inference (default: True)")
+    parser.add_argument("--min_thinking_cycles", "--min-thinking-cycles", dest="min_thinking_cycles", type=int, default=1, help="Minimum deliberation cycles before confidence early-exit can trigger (default: 1)")
+    parser.add_argument("--max_thinking_cycles", "--max-thinking-cycles", dest="max_thinking_cycles", type=int, default=6, help="Maximum deliberation cycles for confidence-gated SFT thinking (default: 6; raise to 8 for deep reasoning)")
+    parser.add_argument("--thinking_halt_threshold", "--thinking-halt-threshold", dest="thinking_halt_threshold", type=float, default=0.80, help="Confidence threshold for dynamic early exit during inference (default: 0.80)")
+    parser.add_argument("--thinking_confidence_weight", "--thinking-confidence-weight", dest="thinking_confidence_weight", type=float, default=0.15, help="Calibrated BCE supervision weight for core.halting_gate during SFT (default: 0.15)")
+    parser.add_argument("--thinking_target_cycles", "--thinking-target-cycles", dest="thinking_target_cycles", type=float, default=2.5, help="PonderNet geometric prior mean cycle budget to prevent halting collapse (default: 2.5)")
+    parser.add_argument("--thinking_cost_weight", "--thinking-cost-weight", dest="thinking_cost_weight", type=float, default=0.005, help="PonderNet geometric KL regularization weight during SFT (default: 0.005)")
     parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="Matrix compute dtype")
     parser.add_argument("--remat", type=str, default="false", choices=["true", "false", "auto"], help="Activation rematerialization (default: false for peak throughput)")
     parser.add_argument("--auto_tune", "--auto-tune", dest="auto_tune", action=argparse.BooleanOptionalAction, default=True, help="Verify hardware config with AutoTuner or reuse cached optimal config")
@@ -397,6 +404,14 @@ def main(args=None):
     print(f"  Context Budget      : Prompt={args.prompt_len} tok | Target={args.seq_len} tok")
     print(f"  Deliberation Policy : Mode={args.deliberation_mode} | Sampling P={args.sampling_p:.2f}")
     print(f"  Speculative MTP     : num_mtp_heads={max(1, int(args.num_mtp_heads))} (loss_weight={args.mtp_loss_weight:g})")
+    if getattr(args, "confidence_thinking", True):
+        print(
+            f"  Confidence Thinking : ENABLED | Cycles={args.min_thinking_cycles}..{args.max_thinking_cycles} "
+            f"(target_avg={args.thinking_target_cycles:g}, halt_thresh={args.thinking_halt_threshold:.2f}, "
+            f"conf_w={args.thinking_confidence_weight:g}, kl_w={args.thinking_cost_weight:g})"
+        )
+    else:
+        print("  Confidence Thinking : DISABLED (fixed preset thinking_cycles)")
     print(f"  Learning Rate Decay : {args.lr:g} -> {args.min_lr:g} ({args.warmup_steps} step warmup)")
     print(f"  Convergence Target  : Held-out Loss <= {args.target_eval_loss:.4f} (Consecutive threshold: {args.consistent_eval_threshold})")
     print(f"  Weight Decay        : {args.weight_decay:g}")
@@ -408,6 +423,17 @@ def main(args=None):
     config_dict = PRESETS_V5.get(base_preset, PRESETS_V5["v5_small"]).copy()
     config_dict["num_mtp_heads"] = max(1, int(args.num_mtp_heads))
     config_dict["mtp_loss_weight"] = float(args.mtp_loss_weight)
+    if getattr(args, "confidence_thinking", True):
+        min_c = max(1, int(getattr(args, "min_thinking_cycles", 1)))
+        max_c = max(min_c, int(getattr(args, "max_thinking_cycles", 6)))
+        config_dict["use_adaptive_thinking"] = True
+        config_dict["use_confidence_thinking"] = True
+        config_dict["min_thinking_cycles"] = min_c
+        config_dict["max_thinking_cycles"] = max_c
+        config_dict["thinking_halt_threshold"] = float(getattr(args, "thinking_halt_threshold", 0.80))
+        config_dict["thinking_confidence_loss_weight"] = float(getattr(args, "thinking_confidence_weight", 0.15))
+        config_dict["thinking_target_avg_cycles"] = float(getattr(args, "thinking_target_cycles", 2.5))
+        config_dict["thinking_cost_weight"] = float(getattr(args, "thinking_cost_weight", 0.005))
     config = ModelConfigV5(**config_dict)
     target_dtype, dtype_str = resolve_jax_compute_dtype(args.dtype)
 
@@ -940,6 +966,12 @@ def main(args=None):
                         "effective_batch_size": eff_batch_size,
                         "tokens_by_dataset": batcher.get_tokens_by_dataset() if hasattr(batcher, "get_tokens_by_dataset") else {},
                         "converged": bool(converged_target_met),
+                        "use_adaptive_thinking": bool(getattr(config, "use_adaptive_thinking", False)),
+                        "use_confidence_thinking": bool(getattr(config, "use_confidence_thinking", False)),
+                        "min_thinking_cycles": int(getattr(config, "min_thinking_cycles", 1)),
+                        "max_thinking_cycles": int(getattr(config, "max_thinking_cycles", 6)),
+                        "thinking_halt_threshold": float(getattr(config, "thinking_halt_threshold", 0.80)),
+                        "thinking_target_avg_cycles": float(getattr(config, "thinking_target_avg_cycles", 2.5)),
                         "timestamp": time.time(),
                     }
                     ckpt_mgr.dispatch(params, buffers, best_fname, meta_dict=meta_best, block_if_busy=False)
@@ -994,6 +1026,12 @@ def main(args=None):
                     "effective_batch_size": eff_batch_size,
                     "tokens_by_dataset": batcher.get_tokens_by_dataset() if hasattr(batcher, "get_tokens_by_dataset") else {},
                     "converged": bool(converged_target_met),
+                    "use_adaptive_thinking": bool(getattr(config, "use_adaptive_thinking", False)),
+                    "use_confidence_thinking": bool(getattr(config, "use_confidence_thinking", False)),
+                    "min_thinking_cycles": int(getattr(config, "min_thinking_cycles", 1)),
+                    "max_thinking_cycles": int(getattr(config, "max_thinking_cycles", 6)),
+                    "thinking_halt_threshold": float(getattr(config, "thinking_halt_threshold", 0.80)),
+                    "thinking_target_avg_cycles": float(getattr(config, "thinking_target_avg_cycles", 2.5)),
                     "timestamp": time.time(),
                 }
                 ckpt_mgr.dispatch(params, buffers, latest_fname, meta_dict=meta_latest)
@@ -1050,6 +1088,12 @@ def main(args=None):
             "cumulative_tokens": cumulative_tokens if "cumulative_tokens" in locals() else 0,
             "effective_batch_size": eff_batch_size if "eff_batch_size" in locals() else 256,
             "tokens_by_dataset": batcher.get_tokens_by_dataset() if "batcher" in locals() and hasattr(batcher, "get_tokens_by_dataset") else {},
+            "use_adaptive_thinking": bool(getattr(config, "use_adaptive_thinking", False)),
+            "use_confidence_thinking": bool(getattr(config, "use_confidence_thinking", False)),
+            "min_thinking_cycles": int(getattr(config, "min_thinking_cycles", 1)),
+            "max_thinking_cycles": int(getattr(config, "max_thinking_cycles", 6)),
+            "thinking_halt_threshold": float(getattr(config, "thinking_halt_threshold", 0.80)),
+            "thinking_target_avg_cycles": float(getattr(config, "thinking_target_avg_cycles", 2.5)),
             "timestamp": time.time(),
         }
         ckpt_mgr.flush(params, buffers, final_fname, meta_dict=final_meta)

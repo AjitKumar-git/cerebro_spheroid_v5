@@ -234,6 +234,62 @@ def parse_args():
         help="Deliberation mode (default: teacher_forcing)",
     )
     parser.add_argument(
+        "--confidence-thinking",
+        "--confidence_thinking",
+        dest="confidence_thinking",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable calibrated confidence-gated adaptive thinking cycles for SFT (default: True)",
+    )
+    parser.add_argument(
+        "--min-thinking-cycles",
+        "--min_thinking_cycles",
+        dest="min_thinking_cycles",
+        type=int,
+        default=1,
+        help="Minimum thinking cycles before confidence early-exit (default: 1)",
+    )
+    parser.add_argument(
+        "--max-thinking-cycles",
+        "--max_thinking_cycles",
+        dest="max_thinking_cycles",
+        type=int,
+        default=6,
+        help="Maximum thinking cycles for confidence-gated SFT (default: 6; up to 8 for deep reasoning)",
+    )
+    parser.add_argument(
+        "--thinking-halt-threshold",
+        "--thinking_halt_threshold",
+        dest="thinking_halt_threshold",
+        type=float,
+        default=0.80,
+        help="Inference confidence early-exit threshold (default: 0.80)",
+    )
+    parser.add_argument(
+        "--thinking-confidence-weight",
+        "--thinking_confidence_weight",
+        dest="thinking_confidence_weight",
+        type=float,
+        default=0.15,
+        help="Calibrated BCE supervision weight for core.halting_gate (default: 0.15)",
+    )
+    parser.add_argument(
+        "--thinking-target-cycles",
+        "--thinking_target_cycles",
+        dest="thinking_target_cycles",
+        type=float,
+        default=2.5,
+        help="PonderNet geometric prior target average cycles (default: 2.5)",
+    )
+    parser.add_argument(
+        "--thinking-cost-weight",
+        "--thinking_cost_weight",
+        dest="thinking_cost_weight",
+        type=float,
+        default=0.005,
+        help="PonderNet geometric KL regularization weight (default: 0.005)",
+    )
+    parser.add_argument(
         "--cloud-sync",
         dest="cloud_sync",
         action=argparse.BooleanOptionalAction,
@@ -362,6 +418,13 @@ def main():
         warmup_steps=args.warmup_steps,
         sampling_p=args.sampling_p,
         deliberation_mode=args.deliberation_mode,
+        confidence_thinking=args.confidence_thinking,
+        min_thinking_cycles=args.min_thinking_cycles,
+        max_thinking_cycles=args.max_thinking_cycles,
+        thinking_halt_threshold=args.thinking_halt_threshold,
+        thinking_confidence_weight=args.thinking_confidence_weight,
+        thinking_target_cycles=args.thinking_target_cycles,
+        thinking_cost_weight=args.thinking_cost_weight,
         auto_tune=args.auto_tune,
         force_tune=args.force_tune,
         save_interval=args.save_interval,

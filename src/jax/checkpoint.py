@@ -565,7 +565,11 @@ def save_jax_cloud_bundle(
         for mk in (
             "model", "sync_model", "preset", "stage", "config", "best_eval_loss", "ema_loss",
             "use_rope", "rope_theta", "max_seq_len", "max_phase_steps", "num_sensory_layers",
-            "thinking_cycles", "num_mtp_heads", "use_tied_embeddings",
+            "thinking_cycles", "min_thinking_cycles", "max_thinking_cycles",
+            "thinking_halt_threshold", "thinking_cost_weight",
+            "use_confidence_thinking", "thinking_confidence_loss_weight",
+            "thinking_confidence_target_ce", "thinking_target_avg_cycles",
+            "num_mtp_heads", "use_tied_embeddings",
             "use_centralized_readout", "use_shell_tap", "use_bidirectional_tracts",
             "use_sparse_mot", "top_k_tracts", "use_laminar_transport",
             "use_spectral_core_readout", "use_deliberation_probe", "use_adaptive_thinking",
@@ -715,7 +719,11 @@ def infer_v5_config_from_checkpoint(
 
     for meta_k in (
         "use_rope", "rope_theta", "max_seq_len", "max_phase_steps", "num_sensory_layers",
-        "thinking_cycles", "num_mtp_heads", "use_tied_embeddings",
+        "thinking_cycles", "min_thinking_cycles", "max_thinking_cycles",
+        "thinking_halt_threshold", "thinking_cost_weight",
+        "use_confidence_thinking", "thinking_confidence_loss_weight",
+        "thinking_confidence_target_ce", "thinking_target_avg_cycles",
+        "num_mtp_heads", "use_tied_embeddings",
         "use_centralized_readout", "use_shell_tap", "use_bidirectional_tracts",
         "use_sparse_mot", "top_k_tracts", "use_laminar_transport",
         "use_spectral_core_readout", "use_deliberation_probe", "use_adaptive_thinking",

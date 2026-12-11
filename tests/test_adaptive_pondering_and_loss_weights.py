@@ -147,6 +147,59 @@ class TestAdaptivePonderingAndLossWeights(unittest.TestCase):
         self.assertEqual(w2.shape[0], 2)
         self.assertFalse(slicer.has_remainder())
 
+    def test_sft_confidence_gated_thinking_train_and_dynamic_early_exit(self):
+        """Verifies SFT PonderNet confidence gating gradients and jax.lax.while_loop early exit at inference."""
+        config = ModelConfigV5(
+            vocab_size=256,
+            surface_dim=64,
+            radial_dim=32,
+            num_shells=4,
+            num_shortcut_tracts=8,
+            num_heads=2,
+            thinking_cycles=4,
+            min_thinking_cycles=1,
+            max_thinking_cycles=6,
+            thinking_halt_threshold=0.80,
+            use_adaptive_thinking=True,
+            use_confidence_thinking=True,
+            thinking_confidence_loss_weight=0.15,
+            thinking_target_avg_cycles=2.5,
+            thinking_cost_weight=0.005,
+        )
+        params, buffers = init_params_v5(self.key, config)
+        B = 2
+        init_state = jax.random.normal(self.key, (B, 4, 64))
+
+        tr_state, ponder_kl, energy, halt_logits = deliberate_cycles_jax(
+            params, init_state, buffers, config, is_training=True, return_energy=True, return_halt_logits=True
+        )
+        self.assertEqual(tr_state.shape, init_state.shape)
+        self.assertEqual(halt_logits.shape, (B, 6))
+        self.assertTrue(float(ponder_kl) >= 0.0)
+
+        prompts = jnp.ones((B, 4), dtype=jnp.int32)
+        targets = jnp.array([[10, 29, 30, 12], [11, 12, 13, 14]], dtype=jnp.int32)
+        loss_val, grads = jax.value_and_grad(
+            lambda p: training_rollout(p, prompts, target_len=4, buffers=buffers, config=config, targets=targets, pure_teacher_forcing=True)
+        )(params)
+        self.assertTrue(math.isfinite(float(loss_val)))
+        self.assertIn("core.halting_gate.weight", grads)
+        self.assertIn("core.halting_gate.bias", grads)
+
+        high_conf_params = dict(params)
+        high_conf_params["core.halting_gate.weight"] = jnp.zeros_like(params["core.halting_gate.weight"])
+        high_conf_params["core.halting_gate.bias"] = jnp.array([5.0], dtype=jnp.float32)
+        low_conf_params = dict(params)
+        low_conf_params["core.halting_gate.weight"] = jnp.zeros_like(params["core.halting_gate.weight"])
+        low_conf_params["core.halting_gate.bias"] = jnp.array([-5.0], dtype=jnp.float32)
+
+        s_fast, cycles_fast = deliberate_cycles_jax(high_conf_params, init_state, buffers, config, is_training=False)
+        s_deep, cycles_deep = deliberate_cycles_jax(low_conf_params, init_state, buffers, config, is_training=False)
+        self.assertEqual(s_fast.shape, init_state.shape)
+        self.assertEqual(s_deep.shape, init_state.shape)
+        self.assertAlmostEqual(float(cycles_fast), 1.0, places=4)
+        self.assertAlmostEqual(float(cycles_deep), 6.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

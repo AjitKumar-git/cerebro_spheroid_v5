@@ -101,6 +101,8 @@ class JAXCerebroEngine:
             "use_energy_regularization": False,
             "energy_reg_weight": 0.0,
             "use_adaptive_thinking": False,
+            "use_confidence_thinking": False,
+            "thinking_confidence_loss_weight": 0.0,
             "thinking_cost_weight": 0.0,
             "router_loss_weight": 0.0,
             "num_mtp_heads": 1,

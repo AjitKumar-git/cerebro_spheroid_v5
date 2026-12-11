@@ -195,16 +195,37 @@ def main() -> None:
     parser.add_argument("--val_jsonl", type=str, default=None, help="Optional held-out JSONL validation dataset")
     parser.add_argument("--probe_prompt", type=str, default=None, help="Optional custom user prompt for post-SFT probe")
     parser.add_argument("--bucket_prompts", type=str, default=None, help="Comma-separated prompt length buckets (e.g. '48,72,104') to minimize pad_id offset")
+    parser.add_argument("--confidence_thinking", "--confidence-thinking", dest="confidence_thinking", action=argparse.BooleanOptionalAction, default=True, help="Enable calibrated confidence-gated adaptive thinking cycles for SFT (default: True)")
+    parser.add_argument("--min_thinking_cycles", "--min-thinking-cycles", dest="min_thinking_cycles", type=int, default=1, help="Minimum deliberation cycles before confidence early-exit (default: 1)")
+    parser.add_argument("--max_thinking_cycles", "--max-thinking-cycles", dest="max_thinking_cycles", type=int, default=6, help="Maximum deliberation cycles for confidence-gated SFT (default: 6)")
+    parser.add_argument("--thinking_halt_threshold", "--thinking-halt-threshold", dest="thinking_halt_threshold", type=float, default=0.80, help="Confidence threshold for early exit during inference (default: 0.80)")
+    parser.add_argument("--thinking_confidence_weight", "--thinking-confidence-weight", dest="thinking_confidence_weight", type=float, default=0.15, help="Calibrated BCE weight for core.halting_gate (default: 0.15)")
+    parser.add_argument("--thinking_target_cycles", "--thinking-target-cycles", dest="thinking_target_cycles", type=float, default=2.5, help="PonderNet geometric prior mean cycle target (default: 2.5)")
+    parser.add_argument("--thinking_cost_weight", "--thinking-cost-weight", dest="thinking_cost_weight", type=float, default=0.005, help="PonderNet geometric KL weight (default: 0.005)")
     args = parser.parse_args()
 
     tok_dir = os.path.join(WORKSPACE_ROOT, "data", "tokenizer")
     tokenizer = build_tokenizer(tok_dir if os.path.exists(tok_dir) else "llama")
     pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
 
-    cfg = ModelConfigV5(**{
+    cfg_kwargs = {
         **PRESETS_V5["v5_micro"],
         "num_mtp_heads": max(1, int(args.num_mtp_heads)),
-    })
+    }
+    if getattr(args, "confidence_thinking", True):
+        min_c = max(1, int(args.min_thinking_cycles))
+        max_c = max(min_c, int(args.max_thinking_cycles))
+        cfg_kwargs.update({
+            "use_adaptive_thinking": True,
+            "use_confidence_thinking": True,
+            "min_thinking_cycles": min_c,
+            "max_thinking_cycles": max_c,
+            "thinking_halt_threshold": float(args.thinking_halt_threshold),
+            "thinking_confidence_loss_weight": float(args.thinking_confidence_weight),
+            "thinking_target_avg_cycles": float(args.thinking_target_cycles),
+            "thinking_cost_weight": float(args.thinking_cost_weight),
+        })
+    cfg = ModelConfigV5(**cfg_kwargs)
 
     print(f"⏳ Loading {args.base_ckpt} into JAX ({jax.default_backend().upper()}, num_mtp_heads={args.num_mtp_heads})...")
     ckpt = load_raw_checkpoint_dict(args.base_ckpt)
