@@ -562,17 +562,33 @@ def zero_shot_lm_curvature_features_jax(
     token_ids: Any,
     attention_mask: Any,
     config: ModelConfigV5,
+    buffers: Optional[Tuple[Any, Any]] = None,
 ) -> Tuple[Any, Any, Any]:
-    """Computes per-document zero-shot neural LM features from a base `v5_micro` checkpoint:
+    """Computes per-document zero-shot neural LM features through the full causal
+    `v5_micro` Spheroid pipeline (sensory encoder -> 8-shell deliberation -> motor `emit_step`):
       - `mean_nll`: average causal token negative log-likelihood
       - `nll_cv`: coefficient of variation of token-level NLL (burstiness)
       - `mean_entropy`: average next-token predictive entropy
+
     AI-generated text typically shows low `mean_nll`, low `nll_cv` (flat surprisal),
     and low `mean_entropy` compared to human writing.
     """
-    from .v5_model import encode_sensory
+    from .v5_model import (
+        apply_rope,
+        deliberate_cycles_jax,
+        emit_step,
+        encode_sensory,
+        generate_small_world_indices,
+    )
 
-    flux, _ = encode_sensory(
+    if buffers is None:
+        buffers = generate_small_world_indices(
+            int(config.num_shells),
+            int(config.num_tracts),
+            bidirectional=bool(getattr(config, "use_bidirectional_tracts", True)),
+        )
+
+    flux, (k_sens, v_sens) = encode_sensory(
         params,
         token_ids,
         config=config,
@@ -581,19 +597,79 @@ def zero_shot_lm_curvature_features_jax(
         attn_mask=None,
         use_remat=False,
     )
-    # Project causal sensory representations onto tied vocabulary embeddings
-    w_emb = params["sensory.embedding.weight"].astype(jnp.float32)
-    logits = jnp.matmul(flux[:, :-1, :].astype(jnp.float32), w_emb.T)  # [B, L-1, V]
-    log_probs = jax.nn.log_softmax(logits, axis=-1)
-    probs = jnp.exp(log_probs)
+    B, L, D = flux.shape
+    st_dtype = flux.dtype
+    pos_all = jnp.arange(L, dtype=jnp.int32)
+    valid_bool = (attention_mask > 0.5)[:, None, None, :]
 
-    targets = token_ids[:, 1:]
+    if getattr(config, "use_rope", True):
+        k_rot = apply_rope(k_sens, pos_all, theta=config.rope_theta)
+    else:
+        k_rot = k_sens
+
+    # Seed initial spheroid state strictly from causal prefix token 0 (zero future leakage)
+    K = int(config.num_shells)
+    init_state = jnp.zeros((B, K, D), dtype=st_dtype)
+    prefix0 = flux[:, 0, :]
+    init_state = init_state.at[:, K - 1, :].set(prefix0)
+    if K > 1:
+        init_state = init_state.at[:, 0, :].set((0.25 * prefix0.astype(jnp.float32)).astype(st_dtype))
+
+    delib_out = deliberate_cycles_jax(
+        params,
+        init_state,
+        buffers,
+        config=config,
+        is_training=False,
+        sensory_kv=None,
+        return_energy=False,
+    )
+    init_core_state = delib_out[0].astype(st_dtype)
+    init_plan = jnp.zeros((B, D), dtype=st_dtype)
+    keep_base_state = bool(getattr(config, "use_sensory_core_coupling", False)) and (
+        not bool(getattr(config, "use_per_token_efference", False))
+    )
+
+    # Stream causal motor emission step-by-step via lax.scan so peak logit memory stays O(B*V)
+    def _causal_lm_step(carry, t):
+        st, pl = carry
+        feed = jnp.where(t == 0, jnp.zeros((B, D), dtype=st_dtype), flux[:, t, :])
+        step_mask = valid_bool & (pos_all[None, None, None, :] <= t)
+        q_pos = jnp.maximum(t, 1)
+        step_logits, n_st, _, n_pl = emit_step(
+            params,
+            st,
+            (k_rot, v_sens),
+            pl,
+            None,
+            t,
+            buffers,
+            config=config,
+            auditory_feedback=feed,
+            repetition_penalty=1.0,
+            attn_mask=step_mask,
+            query_position=q_pos,
+            keys_pre_rotated=True,
+        )
+        lp = jax.nn.log_softmax(step_logits.astype(jnp.float32), axis=-1)
+        pr = jnp.exp(lp)
+        tgt = token_ids[:, t + 1]
+        tgt_lp = jnp.take_along_axis(lp, tgt[:, None], axis=-1).squeeze(-1)
+        tok_nll_t = -tgt_lp
+        tok_ent_t = -jnp.sum(pr * lp, axis=-1)
+        next_st = st if keep_base_state else n_st.astype(st_dtype)
+        return (next_st, n_pl.astype(st_dtype)), (tok_nll_t, tok_ent_t)
+
+    _, (tok_nll_seq, tok_ent_seq) = jax.lax.scan(
+        _causal_lm_step,
+        (init_core_state, init_plan),
+        jnp.arange(max(L - 1, 0), dtype=jnp.int32),
+    )
+    tok_nll = jnp.swapaxes(tok_nll_seq, 0, 1)  # [B, L-1]
+    tok_ent = jnp.swapaxes(tok_ent_seq, 0, 1)  # [B, L-1]
+
     valid = (attention_mask[:, 1:] > 0.5).astype(jnp.float32)
     denom = jnp.maximum(jnp.sum(valid, axis=1), 1.0)
-
-    target_lp = jnp.take_along_axis(log_probs, targets[:, :, None], axis=-1).squeeze(-1)
-    tok_nll = -target_lp  # [B, L-1]
-    tok_ent = -jnp.sum(probs * log_probs, axis=-1)
 
     mean_nll = jnp.sum(tok_nll * valid, axis=1) / denom
     var_nll = jnp.sum(jnp.square(tok_nll - mean_nll[:, None]) * valid, axis=1) / denom
@@ -838,8 +914,8 @@ class V5MicroAiDetector:
             cfg_ref = self.config
 
             @jax.jit
-            def _predict_lm(p, ids, mask):
-                return zero_shot_lm_curvature_features_jax(p, ids, mask, cfg_ref)
+            def _predict_lm(p, b, ids, mask):
+                return zero_shot_lm_curvature_features_jax(p, ids, mask, cfg_ref, buffers=b)
 
             self._jit_lm_fn = _predict_lm
 
@@ -894,7 +970,7 @@ class V5MicroAiDetector:
                         )
                     )
             else:
-                mean_nll, nll_cv, mean_ent = self._jit_lm_fn(self.params, ids_j, mask_j)
+                mean_nll, nll_cv, mean_ent = self._jit_lm_fn(self.params, self.buffers, ids_j, mask_j)
                 mean_nll_np = np.asarray(mean_nll, dtype=np.float32)
                 nll_cv_np = np.asarray(nll_cv, dtype=np.float32)
                 mean_ent_np = np.asarray(mean_ent, dtype=np.float32)

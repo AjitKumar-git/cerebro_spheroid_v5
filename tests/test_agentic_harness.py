@@ -52,11 +52,15 @@ def test_sandboxed_executor():
 
 def test_execute_agentic_tool_dispatch():
     with tempfile.TemporaryDirectory() as tmpdir:
-        executor = SandboxedToolExecutor(workspace_root=tmpdir)
-        out = execute_agentic_tool(executor, ActionType.CALCULATOR, "12 * 12")
+        out = execute_agentic_tool("calc(12 * 12)", workspace_root=tmpdir)
         assert out == "144", f"Expected '144', got '{out}'"
-        py_out = execute_agentic_tool(executor, ActionType.CODE_EXEC, "print(21 + 21)")
+        py_out = execute_agentic_tool("python(print(21 + 21))", workspace_root=tmpdir)
         assert py_out == "42", f"Expected '42', got '{py_out}'"
+        json_out = execute_agentic_tool(
+            '{"name": "calculator", "arguments": {"expression": "12 * 12"}}',
+            workspace_root=tmpdir,
+        )
+        assert json_out == "144", f"Expected '144', got '{json_out}'"
 
 
 if __name__ == "__main__":

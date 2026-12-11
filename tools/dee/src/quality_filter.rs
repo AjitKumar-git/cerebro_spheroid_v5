@@ -4,7 +4,81 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write as IoWrite};
 use std::path::Path;
 
-use crate::ai_origin_classifier::{AiOriginConfig, V5MicroAiOriginClassifier};
+use crate::ai_origin_classifier::{AiOriginConfig, V5MicroAiOriginSession};
+
+/// Maximum documents buffered in host RAM before streaming through the persistent `v5_micro` worker.
+const AI_ORIGIN_STREAM_CHUNK_SIZE: usize = 2048;
+
+fn flush_jsonl_ai_chunk(
+    pending: &mut Vec<(String, String)>,
+    session: &mut V5MicroAiOriginSession,
+    cfg: &AiOriginConfig,
+    out_file: &mut File,
+    kept_docs: &mut usize,
+    purged_docs: &mut usize,
+    reason_counts: &mut HashMap<String, usize>,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let text_refs: Vec<&str> = pending.iter().map(|(t, _)| t.as_str()).collect();
+    let reports = session.classify_chunk(&text_refs)?;
+    if reports.len() != pending.len() {
+        return Err(format!(
+            "v5_micro AI origin classifier returned {} reports for {} buffered JSONL documents",
+            reports.len(),
+            pending.len()
+        ));
+    }
+    for ((_, raw_line), rep) in pending.drain(..).zip(reports.into_iter()) {
+        if rep.ai_probability >= cfg.ai_threshold {
+            *purged_docs += 1;
+            *reason_counts
+                .entry(PurgeReason::AiGeneratedModelCollapseRisk.as_str().to_string())
+                .or_insert(0) += 1;
+        } else {
+            *kept_docs += 1;
+            writeln!(out_file, "{}", raw_line).map_err(|e| format!("Write error: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn flush_csv_ai_chunk(
+    pending: &mut Vec<(String, csv::StringRecord)>,
+    session: &mut V5MicroAiOriginSession,
+    cfg: &AiOriginConfig,
+    wtr: &mut csv::Writer<File>,
+    kept_docs: &mut usize,
+    purged_docs: &mut usize,
+    reason_counts: &mut HashMap<String, usize>,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let text_refs: Vec<&str> = pending.iter().map(|(t, _)| t.as_str()).collect();
+    let reports = session.classify_chunk(&text_refs)?;
+    if reports.len() != pending.len() {
+        return Err(format!(
+            "v5_micro AI origin classifier returned {} reports for {} buffered CSV documents",
+            reports.len(),
+            pending.len()
+        ));
+    }
+    for ((_, rec), rep) in pending.drain(..).zip(reports.into_iter()) {
+        if rep.ai_probability >= cfg.ai_threshold {
+            *purged_docs += 1;
+            *reason_counts
+                .entry(PurgeReason::AiGeneratedModelCollapseRisk.as_str().to_string())
+                .or_insert(0) += 1;
+        } else {
+            *kept_docs += 1;
+            wtr.write_record(&rec)
+                .map_err(|e| format!("CSV record write error: {e}"))?;
+        }
+    }
+    Ok(())
+}
 use crate::code_validator::CodeValidator;
 use crate::epistemic_markov::EpistemicMarkovEngine;
 use crate::factual_verifier::FactualVerifier;
@@ -786,14 +860,19 @@ pub fn filter_dataset(
         .ai_origin_config
         .as_ref()
         .filter(|c| c.purge_ai_generated);
+    let mut ai_session = ai_filter_cfg.map(|cfg| V5MicroAiOriginSession::new(cfg.clone()));
 
     if is_jsonl {
         let in_file = File::open(input_path).map_err(|e| format!("JSONL read error: {e}"))?;
         let reader = BufReader::new(in_file);
-        let mut out_file = File::create(output_path).map_err(|e| format!("Output JSONL write error: {e}"))?;
-
+        let mut out_file =
+            File::create(output_path).map_err(|e| format!("Output JSONL write error: {e}"))?;
         let mut determined_col: Option<String> = text_column_name.map(|s| s.to_string());
-        let mut pending_ai_candidates: Vec<(String, String)> = Vec::new();
+        let mut pending_ai_candidates: Vec<(String, String)> = if ai_filter_cfg.is_some() {
+            Vec::with_capacity(AI_ORIGIN_STREAM_CHUNK_SIZE)
+        } else {
+            Vec::new()
+        };
 
         for (idx, line_res) in reader.lines().enumerate() {
             let line = line_res.map_err(|e| format!("JSONL line error at {idx}: {e}"))?;
@@ -827,11 +906,23 @@ pub fn filter_dataset(
 
             let score = filter.evaluate_document(&text_val);
             if score.is_clean {
-                if ai_filter_cfg.is_some() {
+                if let (Some(cfg), Some(session)) = (ai_filter_cfg, ai_session.as_mut()) {
                     pending_ai_candidates.push((text_val, trimmed.to_string()));
+                    if pending_ai_candidates.len() >= AI_ORIGIN_STREAM_CHUNK_SIZE {
+                        flush_jsonl_ai_chunk(
+                            &mut pending_ai_candidates,
+                            session,
+                            cfg,
+                            &mut out_file,
+                            &mut kept_docs,
+                            &mut purged_docs,
+                            &mut reason_counts,
+                        )?;
+                    }
                 } else {
                     kept_docs += 1;
-                    writeln!(out_file, "{}", trimmed).map_err(|e| format!("Write error: {e}"))?;
+                    writeln!(out_file, "{}", trimmed)
+                        .map_err(|e| format!("Write error: {e}"))?;
                 }
             } else {
                 purged_docs += 1;
@@ -841,31 +932,24 @@ pub fn filter_dataset(
             }
         }
 
-        if let Some(cfg) = ai_filter_cfg {
-            if !pending_ai_candidates.is_empty() {
-                let classifier = V5MicroAiOriginClassifier::new(cfg.clone());
-                let text_refs: Vec<&str> = pending_ai_candidates
-                    .iter()
-                    .map(|(t, _)| t.as_str())
-                    .collect();
-                let reports = classifier.classify_batch(&text_refs)?;
-                for ((_, raw_line), rep) in pending_ai_candidates.into_iter().zip(reports.into_iter()) {
-                    if rep.ai_probability >= cfg.ai_threshold {
-                        purged_docs += 1;
-                        *reason_counts
-                            .entry(PurgeReason::AiGeneratedModelCollapseRisk.as_str().to_string())
-                            .or_insert(0) += 1;
-                    } else {
-                        kept_docs += 1;
-                        writeln!(out_file, "{}", raw_line).map_err(|e| format!("Write error: {e}"))?;
-                    }
-                }
-            }
+        if let (Some(cfg), Some(session)) = (ai_filter_cfg, ai_session.as_mut()) {
+            flush_jsonl_ai_chunk(
+                &mut pending_ai_candidates,
+                session,
+                cfg,
+                &mut out_file,
+                &mut kept_docs,
+                &mut purged_docs,
+                &mut reason_counts,
+            )?;
         }
     } else {
-        let mut rdr = csv::Reader::from_path(input_path).map_err(|e| format!("CSV read error: {e}"))?;
-        let headers = rdr.headers().map_err(|e| format!("CSV header error: {e}"))?.clone();
-
+        let mut rdr =
+            csv::Reader::from_path(input_path).map_err(|e| format!("CSV read error: {e}"))?;
+        let headers = rdr
+            .headers()
+            .map_err(|e| format!("CSV header error: {e}"))?
+            .clone();
         let text_col_idx = if let Some(name) = text_column_name {
             headers
                 .iter()
@@ -883,23 +967,41 @@ pub fn filter_dataset(
             found.ok_or_else(|| "No text column found in CSV".to_string())?
         };
 
-        let out_file = File::create(output_path).map_err(|e| format!("Output CSV write error: {e}"))?;
+        let out_file =
+            File::create(output_path).map_err(|e| format!("Output CSV write error: {e}"))?;
         let mut wtr = csv::Writer::from_writer(out_file);
-        wtr.write_record(&headers).map_err(|e| format!("CSV header write error: {e}"))?;
-        let mut pending_ai_candidates: Vec<(String, csv::StringRecord)> = Vec::new();
+        wtr.write_record(&headers)
+            .map_err(|e| format!("CSV header write error: {e}"))?;
+        let mut pending_ai_candidates: Vec<(String, csv::StringRecord)> =
+            if ai_filter_cfg.is_some() {
+                Vec::with_capacity(AI_ORIGIN_STREAM_CHUNK_SIZE)
+            } else {
+                Vec::new()
+            };
 
         for record in rdr.records() {
             let record = record.map_err(|e| format!("CSV record error: {e}"))?;
             total_docs += 1;
             let text = record.get(text_col_idx).unwrap_or("");
             let score = filter.evaluate_document(text);
-
             if score.is_clean {
-                if ai_filter_cfg.is_some() {
+                if let (Some(cfg), Some(session)) = (ai_filter_cfg, ai_session.as_mut()) {
                     pending_ai_candidates.push((text.to_string(), record));
+                    if pending_ai_candidates.len() >= AI_ORIGIN_STREAM_CHUNK_SIZE {
+                        flush_csv_ai_chunk(
+                            &mut pending_ai_candidates,
+                            session,
+                            cfg,
+                            &mut wtr,
+                            &mut kept_docs,
+                            &mut purged_docs,
+                            &mut reason_counts,
+                        )?;
+                    }
                 } else {
                     kept_docs += 1;
-                    wtr.write_record(&record).map_err(|e| format!("CSV record write error: {e}"))?;
+                    wtr.write_record(&record)
+                        .map_err(|e| format!("CSV record write error: {e}"))?;
                 }
             } else {
                 purged_docs += 1;
@@ -909,28 +1011,27 @@ pub fn filter_dataset(
             }
         }
 
-        if let Some(cfg) = ai_filter_cfg {
-            if !pending_ai_candidates.is_empty() {
-                let classifier = V5MicroAiOriginClassifier::new(cfg.clone());
-                let text_refs: Vec<&str> = pending_ai_candidates
-                    .iter()
-                    .map(|(t, _)| t.as_str())
-                    .collect();
-                let reports = classifier.classify_batch(&text_refs)?;
-                for ((_, rec), rep) in pending_ai_candidates.into_iter().zip(reports.into_iter()) {
-                    if rep.ai_probability >= cfg.ai_threshold {
-                        purged_docs += 1;
-                        *reason_counts
-                            .entry(PurgeReason::AiGeneratedModelCollapseRisk.as_str().to_string())
-                            .or_insert(0) += 1;
-                    } else {
-                        kept_docs += 1;
-                        wtr.write_record(&rec).map_err(|e| format!("CSV record write error: {e}"))?;
-                    }
-                }
-            }
+        if let (Some(cfg), Some(session)) = (ai_filter_cfg, ai_session.as_mut()) {
+            flush_csv_ai_chunk(
+                &mut pending_ai_candidates,
+                session,
+                cfg,
+                &mut wtr,
+                &mut kept_docs,
+                &mut purged_docs,
+                &mut reason_counts,
+            )?;
         }
         wtr.flush().map_err(|e| format!("CSV flush error: {e}"))?;
+    }
+
+    if let Some(session) = ai_session {
+        if let Err(err) = session.finish() {
+            if ai_filter_cfg.map(|c| c.strict_neural).unwrap_or(false) {
+                return Err(err);
+            }
+            eprintln!("Warning: {err}");
+        }
     }
 
     let retention = if total_docs > 0 {

@@ -3384,6 +3384,7 @@ def main(args=None):
     steps_since_shape_change: int = 0
     consistent_target_count = 0
     _spmd_recovery_backup: Optional[Tuple[Any, Any]] = None
+    _single_recovery_backup: Optional[Tuple[Any, Any]] = None
 
     # Diagnostic Tracking for Optimizer Health & Stability
     cumulative_skips = 0
@@ -3647,6 +3648,14 @@ def main(args=None):
                         loss = loss_rep[0]
                         step_executed = True
                     else:
+                        if (
+                            steps_since_shape_change == 0
+                            and _single_recovery_backup is None
+                            and params is not None
+                            and ("TPU" not in backend)
+                            and (total_param_count_spmd <= 500_000_000)
+                        ):
+                            _single_recovery_backup = (jax.device_get(params), jax.device_get(opt_state))
                         consumed_micro_batches: List[Tuple[Any, ...]] = []
                         if compute_grad_step is not None and grad_accum > 1:
                             if "_accum_grads_in_place" not in locals():
@@ -3719,6 +3728,7 @@ def main(args=None):
                             last_synced_loss_val = loss_val
                         else:
                             loss_val = last_synced_loss_val
+                        _single_recovery_backup = None
                         step_executed = True
                 except Exception as e_step:
                     if not is_oom_error(e_step) or (args.batch_size <= 1 and remat_choice):
@@ -3840,48 +3850,70 @@ def main(args=None):
                         rep_params = replicate_for_pmap(host_p, devices)
                         if host_opt is not None:
                             rep_opt_state = replicate_for_pmap(host_opt, devices)
-                    elif compute_grad_step is None or remat_changed:
-                        for _old_fn in (train_step_fn_anneal, train_step_fn_frozen, apply_opt_step_anneal, apply_opt_step_frozen):
-                            if _old_fn is not None and hasattr(_old_fn, "clear_compiled"):
-                                _old_fn.clear_compiled()
-                        jax.clear_caches()
-                        gc.collect()
-                        compute_grad_step, apply_opt_step_anneal = build_spheroid_train_engine(
-                            config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
-                            repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                            deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
-                            scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
-                            scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
-                            scmer_pair_samples=eff_scmer_pairs,
-                            donate=True,
-                        )
-                        _, apply_opt_step_frozen = build_spheroid_train_engine(
-                            config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
-                            repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                            deliberation_mode=args.deliberation_mode, param_masks=param_masks,
-                            scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
-                            scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
-                            scmer_pair_samples=eff_scmer_pairs,
-                            donate=True,
-                        ) if param_masks is not None else (None, apply_opt_step_anneal)
-                        train_step_fn_anneal = build_train_step_spheroid(
-                            config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
-                            repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                            deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
-                            scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
-                            scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
-                            scmer_pair_samples=eff_scmer_pairs,
-                            donate=True,
-                        )
-                        train_step_fn_frozen = build_train_step_spheroid(
-                            config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
-                            repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                            deliberation_mode=args.deliberation_mode, param_masks=param_masks,
-                            scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
-                            scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
-                            scmer_pair_samples=eff_scmer_pairs,
-                            donate=True,
-                        ) if param_masks is not None else train_step_fn_anneal
+                    else:
+                        if _single_recovery_backup is not None:
+                            params = None
+                            opt_state = None
+                            jax.clear_caches()
+                            gc.collect()
+                            _bk_p, _bk_opt = _single_recovery_backup
+                            params = jax.tree_util.tree_map(lambda x: jax.device_put(x, devices[0]), _bk_p)
+                            opt_state = jax.tree_util.tree_map(lambda x: jax.device_put(x, devices[0]), _bk_opt)
+                        else:
+                            jax.clear_caches()
+                            gc.collect()
+                            _has_deleted_single_buf = any(
+                                bool(getattr(x, "is_deleted", lambda: False)())
+                                for x in jax.tree_util.tree_leaves((params, opt_state))
+                            )
+                            if _has_deleted_single_buf:
+                                raise RuntimeError(
+                                    f"Single-device OOM occurred after donated input buffers were deleted and no host "
+                                    f"recovery backup was captured (total_params={total_param_count_spmd:,}). Reduce "
+                                    f"--batch_size or pass --remat True. Original OOM: {e_step}"
+                                ) from e_step
+                        if compute_grad_step is None or remat_changed:
+                            for _old_fn in (train_step_fn_anneal, train_step_fn_frozen, apply_opt_step_anneal, apply_opt_step_frozen):
+                                if _old_fn is not None and hasattr(_old_fn, "clear_compiled"):
+                                    _old_fn.clear_compiled()
+                            jax.clear_caches()
+                            gc.collect()
+                            compute_grad_step, apply_opt_step_anneal = build_spheroid_train_engine(
+                                config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
+                                repetition_penalty=args.repetition_penalty, remat=remat_choice,
+                                deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
+                                scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
+                                scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
+                                scmer_pair_samples=eff_scmer_pairs,
+                                donate=True,
+                            )
+                            _, apply_opt_step_frozen = build_spheroid_train_engine(
+                                config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
+                                repetition_penalty=args.repetition_penalty, remat=remat_choice,
+                                deliberation_mode=args.deliberation_mode, param_masks=param_masks,
+                                scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
+                                scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
+                                scmer_pair_samples=eff_scmer_pairs,
+                                donate=True,
+                            ) if param_masks is not None else (None, apply_opt_step_anneal)
+                            train_step_fn_anneal = build_train_step_spheroid(
+                                config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
+                                repetition_penalty=args.repetition_penalty, remat=remat_choice,
+                                deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
+                                scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
+                                scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
+                                scmer_pair_samples=eff_scmer_pairs,
+                                donate=True,
+                            )
+                            train_step_fn_frozen = build_train_step_spheroid(
+                                config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
+                                repetition_penalty=args.repetition_penalty, remat=remat_choice,
+                                deliberation_mode=args.deliberation_mode, param_masks=param_masks,
+                                scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
+                                scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
+                                scmer_pair_samples=eff_scmer_pairs,
+                                donate=True,
+                            ) if param_masks is not None else train_step_fn_anneal
 
             steps_since_shape_change += 1
             if need_host_sync:
@@ -4481,8 +4513,13 @@ def main(args=None):
                 if "training_error" in locals() and training_error is not None and step_val <= start_step:
                     print(f"ℹ️ [Checkpoint Guard] Skipping final flush because no new step completed past Step {start_step:,}.")
                 else:
-                    _final_p = _spmd_recovery_backup[0] if ("_spmd_recovery_backup" in locals() and _spmd_recovery_backup is not None and "training_error" in locals() and training_error is not None) else _get_host_params()
-                    _final_opt = _spmd_recovery_backup[1] if ("_spmd_recovery_backup" in locals() and _spmd_recovery_backup is not None and "training_error" in locals() and training_error is not None) else _get_host_opt_state()
+                    _active_backup = (
+                        _spmd_recovery_backup
+                        if ("_spmd_recovery_backup" in locals() and _spmd_recovery_backup is not None)
+                        else (_single_recovery_backup if ("_single_recovery_backup" in locals() and _single_recovery_backup is not None) else None)
+                    )
+                    _final_p = _active_backup[0] if (_active_backup is not None and "training_error" in locals() and training_error is not None) else _get_host_params()
+                    _final_opt = _active_backup[1] if (_active_backup is not None and "training_error" in locals() and training_error is not None) else _get_host_opt_state()
                     ckpt_mgr.flush(_final_p, buffers, final_fname, meta_dict=final_meta, opt_state=_final_opt)
                     _exp_cart = getattr(args, "export_engram_cartridge", None)
                     if _exp_cart and isinstance(_final_p, dict) and "engram.table.weight" in _final_p:

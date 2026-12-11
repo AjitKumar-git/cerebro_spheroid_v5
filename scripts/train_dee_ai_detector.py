@@ -363,14 +363,15 @@ def train_v5_micro_ai_detector(args: argparse.Namespace) -> Dict[str, Any]:
 
     tokenizer = load_v5_tokenizer(vocab_size=int(cfg.vocab_size))
 
-    # 3. Pure-JAX AdamW state (FP32 master moments for stability)
+    # 3. Pure-JAX AdamW state (FP32 master weights + FP32 moments prevent BF16 ULP underflow)
+    master_p = {k: v.astype(jnp.float32) for k, v in params.items()}
     m_state = {k: jnp.zeros_like(v, dtype=jnp.float32) for k, v in params.items()}
     v_state = {k: jnp.zeros_like(v, dtype=jnp.float32) for k, v in params.items()}
     head_keys = set(AI_DETECTOR_HEAD_KEYS)
 
     def _build_train_step(train_backbone: bool):
         @jax.jit
-        def _step(p, b, m, v, step_idx, lr_val, ids, mask, labels):
+        def _step(p, mp, b, m, v, step_idx, lr_val, ids, mask, labels):
             def loss_fn(curr_p):
                 return compute_ai_detector_loss_jax(
                     curr_p,
@@ -394,16 +395,19 @@ def train_v5_micro_ai_detector(args: argparse.Namespace) -> Dict[str, Any]:
             wd = float(args.weight_decay)
 
             new_p = {}
+            new_mp = {}
             new_m = {}
             new_v = {}
             for k, val in p.items():
                 if (not train_backbone) and (k not in head_keys):
                     new_p[k] = val
+                    new_mp[k] = mp[k]
                     new_m[k] = m[k]
                     new_v[k] = v[k]
                     continue
                 if k == "classifier.temperature":
                     new_p[k] = val
+                    new_mp[k] = mp[k]
                     new_m[k] = m[k]
                     new_v[k] = v[k]
                     continue
@@ -412,13 +416,14 @@ def train_v5_micro_ai_detector(args: argparse.Namespace) -> Dict[str, Any]:
                 vk = b2 * v[k] + (1.0 - b2) * jnp.square(g)
                 m_hat = mk / bc1
                 v_hat = vk / bc2
-                val_f32 = val.astype(jnp.float32)
+                val_f32 = mp[k]
                 decay = wd if val.ndim >= 2 else 0.0
                 updated = val_f32 - lr_val * (m_hat / (jnp.sqrt(v_hat) + eps) + decay * val_f32)
+                new_mp[k] = updated
                 new_p[k] = updated.astype(val.dtype)
                 new_m[k] = mk
                 new_v[k] = vk
-            return new_p, new_m, new_v, metrics
+            return new_p, new_mp, new_m, new_v, metrics
 
         return _step
 
@@ -467,16 +472,16 @@ def train_v5_micro_ai_detector(args: argparse.Namespace) -> Dict[str, Any]:
         in_phase1 = step < int(args.head_warmup_steps)
         if in_phase1:
             lr_val = _cosine_lr(step, max(1, args.head_warmup_steps), min(50, args.head_warmup_steps // 4), args.head_lr, args.head_lr * 0.2)
-            params, m_state, v_state, mtr = step_head_only(
-                params, buffers, m_state, v_state, jnp.asarray(step, dtype=jnp.float32), jnp.asarray(lr_val, dtype=jnp.float32),
+            params, master_p, m_state, v_state, mtr = step_head_only(
+                params, master_p, buffers, m_state, v_state, jnp.asarray(step, dtype=jnp.float32), jnp.asarray(lr_val, dtype=jnp.float32),
                 jnp.asarray(ids_np), jnp.asarray(mask_np), jnp.asarray(labels_np),
             )
         else:
             p2_step = step - int(args.head_warmup_steps)
             p2_total = max(1, int(args.total_steps) - int(args.head_warmup_steps))
             lr_val = _cosine_lr(p2_step, p2_total, min(100, p2_total // 10), args.lr, args.min_lr)
-            params, m_state, v_state, mtr = step_full(
-                params, buffers, m_state, v_state, jnp.asarray(step, dtype=jnp.float32), jnp.asarray(lr_val, dtype=jnp.float32),
+            params, master_p, m_state, v_state, mtr = step_full(
+                params, master_p, buffers, m_state, v_state, jnp.asarray(step, dtype=jnp.float32), jnp.asarray(lr_val, dtype=jnp.float32),
                 jnp.asarray(ids_np), jnp.asarray(mask_np), jnp.asarray(labels_np),
             )
 
@@ -507,6 +512,7 @@ def train_v5_micro_ai_detector(args: argparse.Namespace) -> Dict[str, Any]:
                         best_nll = nll
                         best_t = t_cand
                 params["classifier.temperature"] = jnp.asarray([best_t], dtype=jnp.float32)
+                master_p["classifier.temperature"] = params["classifier.temperature"]
                 best_metrics = {**val_metrics, "temperature": best_t, "val_nll": round(best_nll, 6)}
                 save_ai_detector_checkpoint(out_path, params, buffers, cfg, metrics=best_metrics, force_bf16=True)
                 print(f"💾 Saved new best DEE v5_micro AI detector -> {out_path} (AUC={best_auc:.4f}, T={best_t:.2f})")

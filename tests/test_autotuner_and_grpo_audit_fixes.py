@@ -2555,6 +2555,117 @@ class TestEndToEndAuditFixes(unittest.TestCase):
                 self.assertIn(flag, b_src, f"Missing {flag} in {rel}")
 
 
+
+    def test_53_e2e_audit_fixes_551949f(self):
+        """Regression tests for the 6 verified E2E audit fixes on commit 551949f:
+        DEE-01, TRN-04, DEE-02, DEE-03, TST-04, and DEE-04.
+        """
+        import io
+        import importlib.util
+        import json
+        import os
+        import subprocess
+        import sys
+        from unittest import mock
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+        # --- DEE-01 (Python): stdout isolation during --jsonl-stdio ---
+        worker_path = os.path.join(repo_root, "tools", "dee", "v5_micro_classifier.py")
+        with open(worker_path, "r", encoding="utf-8") as fh:
+            worker_src = fh.read()
+        self.assertIn("sys.stdout = sys.stderr", worker_src)
+        self.assertIn("run_jsonl_stdio_worker(detector, out_stream=ipc_out)", worker_src)
+        self.assertLess(
+            worker_src.index("sys.stdout = sys.stderr"),
+            worker_src.index("detector = V5MicroAiDetector("),
+            "sys.stdout must be redirected to sys.stderr BEFORE V5MicroAiDetector loads checkpoints",
+        )
+
+        # Live runtime test: noisy print() during V5MicroAiDetector init must go to stderr, NOT ipc stdout
+        spec = importlib.util.spec_from_file_location("v5_micro_classifier_mod", worker_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        class _NoisyDetector:
+            mode = "stylometric_only"
+            def __init__(self, **kwargs):
+                print("Loading JAX checkpoint banner that would break Rust JSONL IPC!")
+            def classify_batch(self, texts):
+                class _P:
+                    def to_dict(self):
+                        return {"ai_probability": 0.1, "human_probability": 0.9, "label": "human", "confidence": 0.8, "model_variant": "v5_micro", "mode": "stylometric_only", "stylometric_ai_score": 0.1, "explanation": "ok"}
+                return [_P() for _ in texts]
+
+        fake_stdin = io.StringIO(json.dumps({"texts": ["hello world"]}) + "\n")
+        fake_stdout = io.StringIO()
+        fake_stderr = io.StringIO()
+        with mock.patch.object(mod, "V5MicroAiDetector", _NoisyDetector), \
+             mock.patch.object(sys, "stdin", fake_stdin), \
+             mock.patch.object(sys, "stdout", fake_stdout), \
+             mock.patch.object(sys, "stderr", fake_stderr):
+            rc = mod.main(["--jsonl-stdio"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Loading JAX checkpoint banner", fake_stderr.getvalue())
+        out_lines = [ln for ln in fake_stdout.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(out_lines), 1)
+        parsed = json.loads(out_lines[0])
+        self.assertEqual(len(parsed["results"]), 1)
+
+        # --- DEE-01 & DEE-04 (Rust): ChildGuard RAII, result-length check, bounded streaming chunks ---
+        with open(os.path.join(repo_root, "tools", "dee", "src", "ai_origin_classifier.rs"), "r", encoding="utf-8") as fh:
+            rs_ai = fh.read()
+        self.assertNotIn("unsafe {", rs_ai)
+        self.assertIn("struct ChildGuard", rs_ai)
+        self.assertIn("impl Drop for ChildGuard", rs_ai)
+        self.assertIn("child.kill()", rs_ai)
+        self.assertIn("pub struct V5MicroAiOriginSession", rs_ai)
+        self.assertIn("parsed.results.len() != chunk.len()", rs_ai)
+
+        with open(os.path.join(repo_root, "tools", "dee", "src", "quality_filter.rs"), "r", encoding="utf-8") as fh:
+            rs_qf = fh.read()
+        self.assertNotIn("unsafe {", rs_qf)
+        self.assertIn("AI_ORIGIN_STREAM_CHUNK_SIZE", rs_qf)
+        self.assertIn("V5MicroAiOriginSession", rs_qf)
+        self.assertIn("flush_jsonl_ai_chunk", rs_qf)
+        self.assertIn("flush_csv_ai_chunk", rs_qf)
+
+        # --- TRN-04: Single-device donated-buffer OOM backup + is_deleted() guard ---
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as fh:
+            trn_src = fh.read()
+        self.assertIn("_single_recovery_backup: Optional[Tuple[Any, Any]] = None", trn_src)
+        self.assertIn("_single_recovery_backup = (jax.device_get(params), jax.device_get(opt_state))", trn_src)
+        self.assertIn("_has_deleted_single_buf", trn_src)
+        self.assertIn("Single-device OOM occurred after donated input buffers were deleted", trn_src)
+
+        # --- DEE-02: FP32 master weights alongside BF16 active params in detector trainer ---
+        with open(os.path.join(repo_root, "scripts", "train_dee_ai_detector.py"), "r", encoding="utf-8") as fh:
+            det_trn = fh.read()
+        self.assertIn("master_p = {k: v.astype(jnp.float32) for k, v in params.items()}", det_trn)
+        self.assertIn("val_f32 = mp[k]", det_trn)
+        self.assertIn("new_mp[k] = updated", det_trn)
+        self.assertIn('master_p["classifier.temperature"]', det_trn)
+
+        # --- DEE-03: Zero-shot LM curvature uses full Spheroid core + motor emit_step ---
+        with open(os.path.join(repo_root, "src", "jax", "ai_detector.py"), "r", encoding="utf-8") as fh:
+            det_src = fh.read()
+        zs_body = det_src.split("def zero_shot_lm_curvature_features_jax(")[1].split("def load_v5_tokenizer(")[0]
+        self.assertIn("deliberate_cycles_jax", zs_body)
+        self.assertIn("emit_step", zs_body)
+        self.assertIn("jax.lax.scan", zs_body)
+        self.assertIn("self._jit_lm_fn(self.params, self.buffers, ids_j, mask_j)", det_src)
+
+        # --- TST-04: Agentic harness test passes end-to-end ---
+        harness_test = os.path.join(repo_root, "tests", "test_agentic_harness.py")
+        res = subprocess.run(
+            [sys.executable, harness_test],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(res.returncode, 0, f"test_agentic_harness.py failed:\n{res.stdout}\n{res.stderr}")
+
 if __name__ == "__main__":
     unittest.main()
 

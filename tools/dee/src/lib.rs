@@ -21,7 +21,7 @@ pub mod toxicity_auditor;
 // Re-exports for convenience
 pub use ai_origin_classifier::{
     AiOriginConfig, AiOriginReport, AiOriginVerdict, StylometricAiAnalyzer,
-    V5MicroAiOriginClassifier,
+    V5MicroAiOriginClassifier, V5MicroAiOriginSession,
 };
 pub use code_validator::{CodeIntegrityReport, CodeValidator};
 pub use epistemic_markov::{

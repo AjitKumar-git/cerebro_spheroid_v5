@@ -40,8 +40,13 @@ from src.jax.ai_detector import (
 )
 
 
-def run_jsonl_stdio_worker(detector: V5MicroAiDetector) -> int:
-    """Persistent stdin->stdout JSONL batch loop for Rust DEE IPC."""
+def run_jsonl_stdio_worker(detector: V5MicroAiDetector, out_stream: Optional[Any] = None) -> int:
+    """Persistent stdin->stdout JSONL batch loop for Rust DEE IPC.
+
+    Writes strictly to ``out_stream`` (the original stdout saved prior to redirecting
+    ``sys.stdout`` to ``sys.stderr``) so library/checkpoint banners cannot corrupt JSONL IPC.
+    """
+    ipc_out = out_stream if out_stream is not None else sys.stdout
     for raw_line in sys.stdin:
         line = raw_line.strip()
         if not line:
@@ -49,8 +54,8 @@ def run_jsonl_stdio_worker(detector: V5MicroAiDetector) -> int:
         try:
             payload = json.loads(line)
         except Exception as exc:
-            sys.stdout.write(json.dumps({"error": f"Invalid JSON request: {exc}"}) + "\n")
-            sys.stdout.flush()
+            ipc_out.write(json.dumps({"error": f"Invalid JSON request: {exc}"}) + "\n")
+            ipc_out.flush()
             continue
 
         if isinstance(payload, dict) and isinstance(payload.get("texts"), list):
@@ -61,18 +66,18 @@ def run_jsonl_stdio_worker(detector: V5MicroAiDetector) -> int:
                 "mode": detector.mode,
                 "results": [p.to_dict() for p in preds],
             }
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+            ipc_out.write(json.dumps(resp) + "\n")
+            ipc_out.flush()
         elif isinstance(payload, dict) and "text" in payload:
             pred = detector.classify_text(str(payload.get("text") or ""))
             out = pred.to_dict()
             if "id" in payload:
                 out["id"] = payload["id"]
-            sys.stdout.write(json.dumps(out) + "\n")
-            sys.stdout.flush()
+            ipc_out.write(json.dumps(out) + "\n")
+            ipc_out.flush()
         else:
-            sys.stdout.write(json.dumps({"error": "Expected JSON object with 'texts' list or 'text' field"}) + "\n")
-            sys.stdout.flush()
+            ipc_out.write(json.dumps({"error": "Expected JSON object with 'texts' list or 'text' field"}) + "\n")
+            ipc_out.flush()
     return 0
 
 
@@ -199,6 +204,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    ipc_out = sys.stdout
+    if args.jsonl_stdio:
+        # Redirect sys.stdout -> sys.stderr before initializing the detector so
+        # checkpoint loader / cloud sync status banners never pollute the Rust JSONL pipe.
+        sys.stdout = sys.stderr
+
     detector = V5MicroAiDetector(
         checkpoint_path=args.model,
         tokenizer_path=args.tokenizer,
@@ -211,7 +222,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     if args.jsonl_stdio:
-        return run_jsonl_stdio_worker(detector)
+        return run_jsonl_stdio_worker(detector, out_stream=ipc_out)
 
     if not args.input:
         print("Provide --input <text-or-file> or --jsonl-stdio.", file=sys.stderr)

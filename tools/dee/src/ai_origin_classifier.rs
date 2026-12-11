@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write as IoWrite};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 
 /// Model architecture identifier used by DEE for anti-model-collapse filtering.
 pub const V5_MICRO_MODEL_VARIANT: &str = "v5_micro";
@@ -417,6 +417,286 @@ struct WorkerSinglePrediction {
     explanation: String,
 }
 
+/// RAII guard ensuring the Python/JAX `v5_micro` subprocess is always killed and reaped
+/// on early error returns or drop, preventing leaked zombie workers holding GPU/TPU VRAM.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn wait_clean(mut self) -> std::io::Result<ExitStatus> {
+        if let Some(mut child) = self.0.take() {
+            child.wait()
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "v5_micro worker child handle already consumed",
+            ))
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Active persistent `--jsonl-stdio` Python worker session.
+/// Field order ensures `stdin` closes before `guard` drops.
+struct ActiveV5MicroWorker {
+    stdin: ChildStdin,
+    reader: BufReader<ChildStdout>,
+    guard: ChildGuard,
+}
+
+impl ActiveV5MicroWorker {
+    fn close_and_wait(self) -> std::io::Result<ExitStatus> {
+        let ActiveV5MicroWorker {
+            stdin,
+            reader,
+            guard,
+        } = self;
+        drop(stdin);
+        drop(reader);
+        guard.wait_clean()
+    }
+}
+
+/// Persistent streaming session for classifying bounded chunks of documents using a
+/// single `v5_micro` worker process (O(1) host RAM across multi-million-row datasets).
+pub struct V5MicroAiOriginSession {
+    pub config: AiOriginConfig,
+    worker: Option<ActiveV5MicroWorker>,
+    worker_failed_permanently: bool,
+}
+
+impl V5MicroAiOriginSession {
+    pub fn new(config: AiOriginConfig) -> Self {
+        Self {
+            config,
+            worker: None,
+            worker_failed_permanently: false,
+        }
+    }
+
+    fn spawn_worker(&self, ckpt_path: &PathBuf) -> Result<ActiveV5MicroWorker, String> {
+        let classifier = V5MicroAiOriginClassifier::new(self.config.clone());
+        let script = classifier.resolve_classifier_script().ok_or_else(|| {
+            "Could not locate tools/dee/v5_micro_classifier.py worker script".to_string()
+        })?;
+
+        let mut cmd = Command::new(&self.config.python_bin);
+        cmd.arg(&script)
+            .arg("--jsonl-stdio")
+            .arg("--model")
+            .arg(ckpt_path)
+            .arg("--threshold")
+            .arg(format!("{:.4}", self.config.ai_threshold))
+            .arg("--batch-size")
+            .arg(self.config.batch_size.max(1).to_string())
+            .arg("--max-seq-len")
+            .arg(self.config.max_seq_len.max(64).to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        if self.config.strict_neural {
+            cmd.arg("--strict-neural");
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "Failed spawning v5_micro classifier worker ({} {}): {e}",
+                self.config.python_bin,
+                script.display()
+            )
+        })?;
+
+        let stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                let _guard = ChildGuard::new(child);
+                return Err("Failed opening stdin pipe to v5_micro classifier worker".to_string());
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                drop(stdin);
+                let _guard = ChildGuard::new(child);
+                return Err(
+                    "Failed opening stdout pipe from v5_micro classifier worker".to_string(),
+                );
+            }
+        };
+
+        Ok(ActiveV5MicroWorker {
+            stdin,
+            reader: BufReader::new(stdout),
+            guard: ChildGuard::new(child),
+        })
+    }
+
+    fn classify_chunk_via_worker(
+        &mut self,
+        ckpt_path: &PathBuf,
+        texts: &[&str],
+    ) -> Result<Vec<AiOriginReport>, String> {
+        if self.worker.is_none() {
+            self.worker = Some(self.spawn_worker(ckpt_path)?);
+        }
+
+        let batch_sz = self.config.batch_size.max(1);
+        let threshold = self.config.ai_threshold;
+        let mut all_reports: Vec<AiOriginReport> = Vec::with_capacity(texts.len());
+
+        let result: Result<(), String> = (|| {
+            let worker = self
+                .worker
+                .as_mut()
+                .ok_or_else(|| "v5_micro worker session not initialized".to_string())?;
+
+            for chunk in texts.chunks(batch_sz) {
+                let req = serde_json::json!({ "texts": chunk });
+                let req_line =
+                    serde_json::to_string(&req).map_err(|e| format!("JSON encode error: {e}"))?;
+                writeln!(worker.stdin, "{req_line}")
+                    .and_then(|_| worker.stdin.flush())
+                    .map_err(|e| format!("Failed writing batch to v5_micro worker: {e}"))?;
+
+                let mut resp_line = String::new();
+                let bytes = worker
+                    .reader
+                    .read_line(&mut resp_line)
+                    .map_err(|e| format!("Failed reading response from v5_micro worker: {e}"))?;
+                if bytes == 0 {
+                    return Err("v5_micro classifier worker terminated unexpectedly".to_string());
+                }
+
+                let parsed: WorkerBatchResponse = serde_json::from_str(resp_line.trim())
+                    .map_err(|e| format!("Invalid JSON from v5_micro worker: {e}"))?;
+                if let Some(err_msg) = parsed.error {
+                    return Err(format!("v5_micro worker error: {err_msg}"));
+                }
+                if parsed.results.len() != chunk.len() {
+                    return Err(format!(
+                        "v5_micro worker returned {} results for sub-batch of {} documents",
+                        parsed.results.len(),
+                        chunk.len()
+                    ));
+                }
+
+                for item in parsed.results {
+                    let verdict = match item.label.as_str() {
+                        "ai" => AiOriginVerdict::AiGenerated,
+                        "human" => AiOriginVerdict::Human,
+                        "uncertain" => AiOriginVerdict::Uncertain,
+                        _ => {
+                            if item.ai_probability >= threshold {
+                                AiOriginVerdict::AiGenerated
+                            } else {
+                                AiOriginVerdict::Human
+                            }
+                        }
+                    };
+                    let used_neural = item.mode.starts_with("v5_micro");
+                    all_reports.push(AiOriginReport {
+                        ai_probability: item.ai_probability,
+                        human_probability: item.human_probability,
+                        verdict,
+                        confidence: item.confidence,
+                        model_variant: if item.model_variant.is_empty() {
+                            V5_MICRO_MODEL_VARIANT.to_string()
+                        } else {
+                            item.model_variant
+                        },
+                        mode: item.mode,
+                        used_neural_model: used_neural,
+                        stylometric_ai_score: item.stylometric_ai_score,
+                        explanation: item.explanation,
+                    });
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = result {
+            // Drop worker immediately so ChildGuard kills & reaps the broken process.
+            self.worker = None;
+            return Err(err);
+        }
+
+        Ok(all_reports)
+    }
+
+    /// Classifies a bounded chunk of documents, reusing the persistent `v5_micro` worker.
+    pub fn classify_chunk(&mut self, texts: &[&str]) -> Result<Vec<AiOriginReport>, String> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.worker_failed_permanently {
+            if let Some(ckpt_path) = self.config.model_checkpoint.clone() {
+                match self.classify_chunk_via_worker(&ckpt_path, texts) {
+                    Ok(reports) if reports.len() == texts.len() => return Ok(reports),
+                    Ok(reports) => {
+                        self.worker = None;
+                        self.worker_failed_permanently = true;
+                        let msg = format!(
+                            "v5_micro worker returned {} results for {} documents",
+                            reports.len(),
+                            texts.len()
+                        );
+                        if self.config.strict_neural {
+                            return Err(msg);
+                        }
+                        eprintln!(
+                            "Warning: {msg}; falling back to deterministic stylometric analyzer."
+                        );
+                    }
+                    Err(err) => {
+                        self.worker = None;
+                        self.worker_failed_permanently = true;
+                        if self.config.strict_neural {
+                            return Err(err);
+                        }
+                        eprintln!(
+                            "Warning: v5_micro neural classifier unavailable ({err}); falling back to deterministic stylometric analyzer."
+                        );
+                    }
+                }
+            } else if self.config.strict_neural {
+                return Err(
+                    "strict_neural enabled but no --ai-model v5_micro checkpoint was provided"
+                        .to_string(),
+                );
+            }
+        }
+
+        Ok(texts
+            .iter()
+            .map(|t| StylometricAiAnalyzer::score_text(t, self.config.ai_threshold))
+            .collect())
+    }
+
+    /// Cleanly closes stdin and waits for the persistent `v5_micro` worker process to exit.
+    pub fn finish(mut self) -> Result<(), String> {
+        if let Some(worker) = self.worker.take() {
+            let status = worker
+                .close_and_wait()
+                .map_err(|e| format!("Failed waiting for v5_micro worker exit: {e}"))?;
+            if !status.success() {
+                return Err(format!("v5_micro worker exited with status {status}"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Batched Human-vs-AI Origin Classifier bridging Rust DEE to CerebroSpheroid `v5_micro`.
 pub struct V5MicroAiOriginClassifier {
     pub config: AiOriginConfig,
@@ -449,7 +729,6 @@ impl V5MicroAiOriginClassifier {
         candidates.push(PathBuf::from("tools/dee/v5_micro_classifier.py"));
         candidates.push(PathBuf::from("v5_micro_classifier.py"));
         candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("v5_micro_classifier.py"));
-
         candidates.into_iter().find(|p| p.exists())
     }
 
@@ -466,154 +745,15 @@ impl V5MicroAiOriginClassifier {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-
-        if let Some(ref ckpt_path) = self.config.model_checkpoint {
-            match self.classify_batch_via_v5_micro_worker(ckpt_path, texts) {
-                Ok(reports) if reports.len() == texts.len() => return Ok(reports),
-                Ok(reports) => {
-                    let msg = format!(
-                        "v5_micro worker returned {} results for {} documents",
-                        reports.len(),
-                        texts.len()
-                    );
-                    if self.config.strict_neural {
-                        return Err(msg);
-                    }
-                    eprintln!("Warning: {msg}; falling back to deterministic stylometric analyzer.");
-                }
-                Err(err) => {
-                    if self.config.strict_neural {
-                        return Err(err);
-                    }
-                    eprintln!(
-                        "Warning: v5_micro neural classifier unavailable ({err}); falling back to deterministic stylometric analyzer."
-                    );
-                }
+        let mut session = V5MicroAiOriginSession::new(self.config.clone());
+        let reports = session.classify_chunk(texts)?;
+        if let Err(err) = session.finish() {
+            if self.config.strict_neural {
+                return Err(err);
             }
-        } else if self.config.strict_neural {
-            return Err(
-                "strict_neural enabled but no --ai-model v5_micro checkpoint was provided".to_string(),
-            );
+            eprintln!("Warning: {err}");
         }
-
-        Ok(texts
-            .iter()
-            .map(|t| StylometricAiAnalyzer::score_text(t, self.config.ai_threshold))
-            .collect())
-    }
-
-    fn classify_batch_via_v5_micro_worker(
-        &self,
-        ckpt_path: &PathBuf,
-        texts: &[&str],
-    ) -> Result<Vec<AiOriginReport>, String> {
-        let script = self.resolve_classifier_script().ok_or_else(|| {
-            "Could not locate tools/dee/v5_micro_classifier.py worker script".to_string()
-        })?;
-
-        let mut cmd = Command::new(&self.config.python_bin);
-        cmd.arg(&script)
-            .arg("--jsonl-stdio")
-            .arg("--model")
-            .arg(ckpt_path)
-            .arg("--threshold")
-            .arg(format!("{:.4}", self.config.ai_threshold))
-            .arg("--batch-size")
-            .arg(self.config.batch_size.max(1).to_string())
-            .arg("--max-seq-len")
-            .arg(self.config.max_seq_len.max(64).to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-
-        if self.config.strict_neural {
-            cmd.arg("--strict-neural");
-        }
-
-        let mut child = cmd.spawn().map_err(|e| {
-            format!(
-                "Failed spawning v5_micro classifier worker ({} {}): {e}",
-                self.config.python_bin,
-                script.display()
-            )
-        })?;
-
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "Failed opening stdin pipe to v5_micro classifier worker".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "Failed opening stdout pipe from v5_micro classifier worker".to_string())?;
-        let mut reader = BufReader::new(stdout);
-
-        let batch_sz = self.config.batch_size.max(1);
-        let mut all_reports: Vec<AiOriginReport> = Vec::with_capacity(texts.len());
-
-        for chunk in texts.chunks(batch_sz) {
-            let req = serde_json::json!({ "texts": chunk });
-            let req_line =
-                serde_json::to_string(&req).map_err(|e| format!("JSON encode error: {e}"))?;
-            writeln!(stdin, "{req_line}")
-                .and_then(|_| stdin.flush())
-                .map_err(|e| format!("Failed writing batch to v5_micro worker: {e}"))?;
-
-            let mut resp_line = String::new();
-            let bytes = reader
-                .read_line(&mut resp_line)
-                .map_err(|e| format!("Failed reading response from v5_micro worker: {e}"))?;
-            if bytes == 0 {
-                return Err("v5_micro classifier worker terminated unexpectedly".to_string());
-            }
-
-            let parsed: WorkerBatchResponse = serde_json::from_str(resp_line.trim())
-                .map_err(|e| format!("Invalid JSON from v5_micro worker: {e}"))?;
-            if let Some(err_msg) = parsed.error {
-                return Err(format!("v5_micro worker error: {err_msg}"));
-            }
-
-            for item in parsed.results {
-                let verdict = match item.label.as_str() {
-                    "ai" => AiOriginVerdict::AiGenerated,
-                    "human" => AiOriginVerdict::Human,
-                    "uncertain" => AiOriginVerdict::Uncertain,
-                    _ => {
-                        if item.ai_probability >= self.config.ai_threshold {
-                            AiOriginVerdict::AiGenerated
-                        } else {
-                            AiOriginVerdict::Human
-                        }
-                    }
-                };
-                let used_neural = item.mode.starts_with("v5_micro");
-                all_reports.push(AiOriginReport {
-                    ai_probability: item.ai_probability,
-                    human_probability: item.human_probability,
-                    verdict,
-                    confidence: item.confidence,
-                    model_variant: if item.model_variant.is_empty() {
-                        V5_MICRO_MODEL_VARIANT.to_string()
-                    } else {
-                        item.model_variant
-                    },
-                    mode: item.mode,
-                    used_neural_model: used_neural,
-                    stylometric_ai_score: item.stylometric_ai_score,
-                    explanation: item.explanation,
-                });
-            }
-        }
-
-        drop(stdin);
-        let status = child
-            .wait()
-            .map_err(|e| format!("Failed waiting for v5_micro worker exit: {e}"))?;
-        if !status.success() && all_reports.len() != texts.len() {
-            return Err(format!("v5_micro worker exited with status {status}"));
-        }
-
-        Ok(all_reports)
+        Ok(reports)
     }
 }
 
