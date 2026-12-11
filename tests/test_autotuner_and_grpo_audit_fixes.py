@@ -1493,18 +1493,24 @@ class TestEndToEndAuditFixes(unittest.TestCase):
                 self.assertTrue(_is_prime(p), f"{preset_name} table size {p} is not prime")
 
         # Alias normalization
+        self.assertEqual(normalize_engram_preset_name("t4"), "compact")
+        self.assertEqual(normalize_engram_preset_name("250m"), "compact")
+        self.assertEqual(normalize_engram_preset_name("preset_c"), "compact")
         self.assertEqual(normalize_engram_preset_name("preset_a"), "balanced")
         self.assertEqual(normalize_engram_preset_name("1.5b"), "balanced")
         self.assertEqual(normalize_engram_preset_name("preset_b"), "high_capacity")
         self.assertEqual(normalize_engram_preset_name("3.2b"), "high_capacity")
 
-        # 2. Layout checks for Preset A (balanced ~1.50B) & Preset B (high_capacity ~3.20B)
+        # 2. Layout checks for Compact (~246M for 2x T4), Preset A (balanced ~1.50B) & Preset B (high_capacity ~3.20B)
+        cfg_c = ModelConfigV5(**PRESETS_V5["v5_small"], use_engram=True, engram_preset="compact")
         cfg_a = ModelConfigV5(**PRESETS_V5["v5_small"], use_engram=True, engram_preset="balanced")
         cfg_b = ModelConfigV5(**PRESETS_V5["v5_small"], use_engram=True, engram_preset="high_capacity")
+        lay_c = resolve_engram_layout(cfg_c)
         lay_a = resolve_engram_layout(cfg_a)
         lay_b = resolve_engram_layout(cfg_b)
 
         for lay, lo_p, hi_p in (
+            (lay_c, 240_000_000, 255_000_000),
             (lay_a, 1_490_000_000, 1_510_000_000),
             (lay_b, 3_190_000_000, 3_210_000_000),
         ):

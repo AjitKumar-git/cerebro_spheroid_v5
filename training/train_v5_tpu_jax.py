@@ -278,8 +278,8 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
                 updated["engram_head_dim"] = eg_hd
                 changed = True
             if not eg_preset_ckpt:
-                from src.v5_config import resolve_engram_layout as _res_eg_chk
-                for p_cand in ("balanced", "high_capacity", "test"):
+                from src.v5_config import ENGRAM_PRESETS_V5 as _EG_PRESETS_CHK, resolve_engram_layout as _res_eg_chk
+                for p_cand in tuple(_EG_PRESETS_CHK.keys()):
                     lay_cand = _res_eg_chk(preset=p_cand, head_dim=eg_hd)
                     if eg_rows in (lay_cand["padded_rows"], lay_cand["total_prime_rows"]):
                         eg_preset_ckpt = p_cand
@@ -379,8 +379,8 @@ def parse_args(args_list=None):
         "--engram",
         type=str,
         default="off",
-        choices=["off", "balanced", "high_capacity", "preset_a", "preset_b", "a", "b", "test"],
-        help="Enable fused TPU Engram N-gram conditional memory ('balanced'/preset_a ~1.50B, 'high_capacity'/preset_b ~3.20B, 'off' disabled)",
+        choices=["off", "compact", "t4", "small", "micro", "250m", "preset_c", "c", "balanced", "high_capacity", "preset_a", "preset_b", "a", "b", "test"],
+        help="Enable fused Engram N-gram conditional memory ('compact'/t4 ~246M for 2x T4 GPU, 'balanced'/preset_a ~1.50B, 'high_capacity'/preset_b ~3.20B, 'off' disabled)",
     )
     parser.add_argument("--engram_gate_init", "--engram-gate-init", dest="engram_gate_init", type=float, default=-4.0, help="Initial logit for Engram channel sigmoid gate (default: -4.0 -> sigmoid ≈ 0.018)")
 

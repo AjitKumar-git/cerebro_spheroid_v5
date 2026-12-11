@@ -260,6 +260,15 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
 # Every table size below is strictly prime and distinct across all 16 heads so collision sets never mirror.
 # (Corrected composites from draft tables to nearest distinct primes: 600013->600043, 1400057->1400081, 4500071->4500103)
 ENGRAM_PRESETS_V5: Dict[str, Dict[str, Any]] = {
+    # Preset Compact / T4: (~246.4M params | ~1.61 GiB/GPU at 14 B/param on 2x Tesla T4 15 GiB) — Best for 2x T4 / single-chip 16GB runs
+    "compact": {
+        "head_dim": 64,
+        "primes_by_order": (
+            (2, (99989, 99991, 100003, 100019)),
+            (3, (224969, 224977, 224993, 225023, 225037, 225061)),
+            (4, (349963, 349967, 349981, 350003, 350029, 350033)),
+        ),
+    },
     # Preset A: Balanced (~1.498B params | ~2.44 GiB/chip at 14 B/param on 8x TPU v5e-8) — Best for 1B-10B token runs
     "balanced": {
         "head_dim": 64,
@@ -290,6 +299,13 @@ ENGRAM_PRESETS_V5: Dict[str, Dict[str, Any]] = {
 }
 
 ENGRAM_PRESET_ALIASES: Dict[str, str] = {
+    "c": "compact",
+    "preset_c": "compact",
+    "t4": "compact",
+    "small": "compact",
+    "micro": "compact",
+    "250m": "compact",
+    "compact": "compact",
     "a": "balanced",
     "preset_a": "balanced",
     "1.5b": "balanced",
@@ -304,7 +320,7 @@ ENGRAM_PRESET_ALIASES: Dict[str, str] = {
 
 
 def normalize_engram_preset_name(name: Optional[str]) -> str:
-    """Normalizes Engram preset aliases ('a'/'preset_a'->'balanced', 'b'/'preset_b'->'high_capacity')."""
+    """Normalizes Engram preset aliases ('c'/'t4'->'compact', 'a'/'preset_a'->'balanced', 'b'/'preset_b'->'high_capacity')."""
     if not name:
         return "balanced"
     key = str(name).strip().lower()
@@ -530,7 +546,7 @@ def infer_v5_config_from_state_dict(
         if engram_shape and len(engram_shape) == 2:
             cfg.use_engram = True
             cfg.engram_head_dim = engram_shape[1]
-            for p_name in ("balanced", "high_capacity", "test"):
+            for p_name in tuple(ENGRAM_PRESETS_V5.keys()):
                 lay = resolve_engram_layout(preset=p_name, head_dim=engram_shape[1])
                 if engram_shape[0] in (lay["padded_rows"], lay["total_prime_rows"]):
                     cfg.engram_preset = p_name

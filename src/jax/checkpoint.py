@@ -741,8 +741,8 @@ def infer_v5_config_from_checkpoint(
             base_kwargs["use_engram"] = True
             base_kwargs["engram_head_dim"] = eg_hd
             if "engram_preset" not in base_kwargs:
-                from src.v5_config import resolve_engram_layout
-                for p_name in ("balanced", "high_capacity", "test"):
+                from src.v5_config import ENGRAM_PRESETS_V5, resolve_engram_layout
+                for p_name in tuple(ENGRAM_PRESETS_V5.keys()):
                     lay = resolve_engram_layout(preset=p_name, head_dim=eg_hd)
                     if eg_rows in (lay["padded_rows"], lay["total_prime_rows"]):
                         base_kwargs["engram_preset"] = p_name
