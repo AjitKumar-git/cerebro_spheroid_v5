@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use crate::ai_origin_classifier::{AiOriginConfig, V5MicroAiOriginClassifier};
 use crate::minhash_lsh::{MinHashLshConfig, MinHashLshEngine, PersistentLshState};
 use crate::pedagogical_scorer::{CurriculumStage, PedagogicalScorer};
 use crate::quality_filter::SystematicQualityFilter;
@@ -19,6 +20,8 @@ pub struct PipelineSummary {
     pub duplicates_purged: usize,
     pub quality_clean_documents: usize,
     pub quality_defects_purged: usize,
+    #[serde(default)]
+    pub ai_generated_purged: usize,
     pub stage1_count: usize,
     pub stage2_count: usize,
     pub stage3_count: usize,
@@ -33,6 +36,7 @@ pub struct ParallelPipeline {
     pub dedup_engine: MinHashLshEngine,
     pub pedagogical_scorer: PedagogicalScorer,
     pub temporal_verifier: TemporalVerifier,
+    pub ai_origin_config: Option<AiOriginConfig>,
 }
 
 impl Default for ParallelPipeline {
@@ -42,6 +46,7 @@ impl Default for ParallelPipeline {
             dedup_engine: MinHashLshEngine::new(MinHashLshConfig::default()),
             pedagogical_scorer: PedagogicalScorer::default(),
             temporal_verifier: TemporalVerifier::default(),
+            ai_origin_config: None,
         }
     }
 }
@@ -178,12 +183,7 @@ impl ParallelPipeline {
         };
 
         // 3. Parallel Quality, Pedagogical & Verification Pipeline
-        let stage1_docs = Mutex::new(Vec::new());
-        let stage2_docs = Mutex::new(Vec::new());
-        let stage3_docs = Mutex::new(Vec::new());
-        let stage4_docs = Mutex::new(Vec::new());
-
-        let kept_count = AtomicUsize::new(0);
+        let clean_survivors: Mutex<Vec<(usize, CurriculumStage)>> = Mutex::new(Vec::new());
         let quality_purged_count = AtomicUsize::new(0);
 
         (0..total_docs).into_par_iter().for_each(|idx| {
@@ -204,31 +204,53 @@ impl ParallelPipeline {
 
             // B. Pedagogical Readability & Curriculum Tier Routing
             let pedagogical = self.pedagogical_scorer.score_document(text);
-            kept_count.fetch_add(1, Ordering::Relaxed);
-
-            let row_payload = &raw_rows[idx];
-
-            match pedagogical.recommended_stage {
-                CurriculumStage::Stage1Fundamental => {
-                    stage1_docs.lock().unwrap_or_else(|e| e.into_inner()).push(row_payload.clone());
-                }
-                CurriculumStage::Stage2Intermediate => {
-                    stage2_docs.lock().unwrap_or_else(|e| e.into_inner()).push(row_payload.clone());
-                }
-                CurriculumStage::Stage3Advanced => {
-                    stage3_docs.lock().unwrap_or_else(|e| e.into_inner()).push(row_payload.clone());
-                }
-                CurriculumStage::Stage4Research => {
-                    stage4_docs.lock().unwrap_or_else(|e| e.into_inner()).push(row_payload.clone());
-                }
-            }
+            clean_survivors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((idx, pedagogical.recommended_stage));
         });
 
+        let mut survivors = clean_survivors
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        survivors.sort_unstable_by_key(|&(idx, _)| idx);
+
+        // 3b. Optional Anti-Model-Collapse Human-vs-AI Origin Filtering (`v5_micro`)
+        let mut ai_generated_purged = 0usize;
+        if let Some(ref ai_cfg) = self.ai_origin_config {
+            if ai_cfg.purge_ai_generated && !survivors.is_empty() {
+                let classifier = V5MicroAiOriginClassifier::new(ai_cfg.clone());
+                let survivor_texts: Vec<&str> = survivors
+                    .iter()
+                    .map(|&(idx, _)| documents[idx].as_str())
+                    .collect();
+                let reports = classifier.classify_batch(&survivor_texts)?;
+                let mut human_only = Vec::with_capacity(survivors.len());
+                for ((idx, stage), rep) in survivors.into_iter().zip(reports.into_iter()) {
+                    if rep.ai_probability >= ai_cfg.ai_threshold {
+                        ai_generated_purged += 1;
+                    } else {
+                        human_only.push((idx, stage));
+                    }
+                }
+                survivors = human_only;
+            }
+        }
+
         // 4. Flush Clean Documents to Stage Partitions (truncate on re-run + emit CSV header)
-        let s1 = stage1_docs.into_inner().unwrap_or_else(|e| e.into_inner());
-        let s2 = stage2_docs.into_inner().unwrap_or_else(|e| e.into_inner());
-        let s3 = stage3_docs.into_inner().unwrap_or_else(|e| e.into_inner());
-        let s4 = stage4_docs.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut s1 = Vec::new();
+        let mut s2 = Vec::new();
+        let mut s3 = Vec::new();
+        let mut s4 = Vec::new();
+        for (idx, stage) in survivors {
+            let row_payload = raw_rows[idx].clone();
+            match stage {
+                CurriculumStage::Stage1Fundamental => s1.push(row_payload),
+                CurriculumStage::Stage2Intermediate => s2.push(row_payload),
+                CurriculumStage::Stage3Advanced => s3.push(row_payload),
+                CurriculumStage::Stage4Research => s4.push(row_payload),
+            }
+        }
 
         let ext = if is_jsonl { "jsonl" } else { "csv" };
         let write_stage = |stage_name: &str, rows: &[String]| -> Result<(), String> {
@@ -271,7 +293,7 @@ impl ParallelPipeline {
             0.0
         };
 
-        let final_kept = kept_count.load(Ordering::Relaxed);
+        let final_kept = s1.len() + s2.len() + s3.len() + s4.len();
         let final_purged = quality_purged_count.load(Ordering::Relaxed);
 
         Ok(PipelineSummary {
@@ -280,6 +302,7 @@ impl ParallelPipeline {
             duplicates_purged: dedup_summary.duplicate_documents_purged,
             quality_clean_documents: final_kept,
             quality_defects_purged: final_purged,
+            ai_generated_purged,
             stage1_count: s1.len(),
             stage2_count: s2.len(),
             stage3_count: s3.len(),

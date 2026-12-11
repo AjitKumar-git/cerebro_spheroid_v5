@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Write as IoWrite};
 use std::path::Path;
 
+use crate::ai_origin_classifier::{AiOriginConfig, V5MicroAiOriginClassifier};
 use crate::code_validator::CodeValidator;
 use crate::epistemic_markov::EpistemicMarkovEngine;
 use crate::factual_verifier::FactualVerifier;
@@ -31,6 +32,7 @@ pub enum PurgeReason {
     RepetitiveBoilerplateOrNavigation,
     RepetitiveContentOrDegenerativeLoop,
     BenchmarkContaminationOrAiSlop,
+    AiGeneratedModelCollapseRisk,
     LogOrCodeDump,
     ContextTooFragmented,
 }
@@ -53,6 +55,7 @@ impl PurgeReason {
             Self::RepetitiveBoilerplateOrNavigation => "boilerplate_navigation_spam",
             Self::RepetitiveContentOrDegenerativeLoop => "repetitive_content_or_loop",
             Self::BenchmarkContaminationOrAiSlop => "benchmark_contamination_or_ai_slop",
+            Self::AiGeneratedModelCollapseRisk => "ai_generated_model_collapse_risk",
             Self::LogOrCodeDump => "log_or_code_dump",
             Self::ContextTooFragmented => "context_too_fragmented",
         }
@@ -430,6 +433,7 @@ pub struct SystematicQualityFilter {
     pub epistemic_engine: EpistemicMarkovEngine,
     pub factual_verifier: FactualVerifier,
     pub temporal_verifier: TemporalVerifier,
+    pub ai_origin_config: Option<AiOriginConfig>,
 }
 
 impl Default for SystematicQualityFilter {
@@ -444,6 +448,7 @@ impl Default for SystematicQualityFilter {
             epistemic_engine: EpistemicMarkovEngine::default(),
             factual_verifier: FactualVerifier::default(),
             temporal_verifier: TemporalVerifier::default(),
+            ai_origin_config: None,
         }
     }
 }
@@ -777,12 +782,18 @@ pub fn filter_dataset(
     let mut purged_docs = 0usize;
     let mut reason_counts = std::collections::HashMap::new();
 
+    let ai_filter_cfg = filter
+        .ai_origin_config
+        .as_ref()
+        .filter(|c| c.purge_ai_generated);
+
     if is_jsonl {
         let in_file = File::open(input_path).map_err(|e| format!("JSONL read error: {e}"))?;
         let reader = BufReader::new(in_file);
         let mut out_file = File::create(output_path).map_err(|e| format!("Output JSONL write error: {e}"))?;
 
         let mut determined_col: Option<String> = text_column_name.map(|s| s.to_string());
+        let mut pending_ai_candidates: Vec<(String, String)> = Vec::new();
 
         for (idx, line_res) in reader.lines().enumerate() {
             let line = line_res.map_err(|e| format!("JSONL line error at {idx}: {e}"))?;
@@ -816,12 +827,38 @@ pub fn filter_dataset(
 
             let score = filter.evaluate_document(&text_val);
             if score.is_clean {
-                kept_docs += 1;
-                writeln!(out_file, "{}", trimmed).map_err(|e| format!("Write error: {e}"))?;
+                if ai_filter_cfg.is_some() {
+                    pending_ai_candidates.push((text_val, trimmed.to_string()));
+                } else {
+                    kept_docs += 1;
+                    writeln!(out_file, "{}", trimmed).map_err(|e| format!("Write error: {e}"))?;
+                }
             } else {
                 purged_docs += 1;
                 for r in &score.purge_reasons {
                     *reason_counts.entry(r.as_str().to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        if let Some(cfg) = ai_filter_cfg {
+            if !pending_ai_candidates.is_empty() {
+                let classifier = V5MicroAiOriginClassifier::new(cfg.clone());
+                let text_refs: Vec<&str> = pending_ai_candidates
+                    .iter()
+                    .map(|(t, _)| t.as_str())
+                    .collect();
+                let reports = classifier.classify_batch(&text_refs)?;
+                for ((_, raw_line), rep) in pending_ai_candidates.into_iter().zip(reports.into_iter()) {
+                    if rep.ai_probability >= cfg.ai_threshold {
+                        purged_docs += 1;
+                        *reason_counts
+                            .entry(PurgeReason::AiGeneratedModelCollapseRisk.as_str().to_string())
+                            .or_insert(0) += 1;
+                    } else {
+                        kept_docs += 1;
+                        writeln!(out_file, "{}", raw_line).map_err(|e| format!("Write error: {e}"))?;
+                    }
                 }
             }
         }
@@ -849,6 +886,7 @@ pub fn filter_dataset(
         let out_file = File::create(output_path).map_err(|e| format!("Output CSV write error: {e}"))?;
         let mut wtr = csv::Writer::from_writer(out_file);
         wtr.write_record(&headers).map_err(|e| format!("CSV header write error: {e}"))?;
+        let mut pending_ai_candidates: Vec<(String, csv::StringRecord)> = Vec::new();
 
         for record in rdr.records() {
             let record = record.map_err(|e| format!("CSV record error: {e}"))?;
@@ -857,12 +895,38 @@ pub fn filter_dataset(
             let score = filter.evaluate_document(text);
 
             if score.is_clean {
-                kept_docs += 1;
-                wtr.write_record(&record).map_err(|e| format!("CSV record write error: {e}"))?;
+                if ai_filter_cfg.is_some() {
+                    pending_ai_candidates.push((text.to_string(), record));
+                } else {
+                    kept_docs += 1;
+                    wtr.write_record(&record).map_err(|e| format!("CSV record write error: {e}"))?;
+                }
             } else {
                 purged_docs += 1;
                 for r in &score.purge_reasons {
                     *reason_counts.entry(r.as_str().to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        if let Some(cfg) = ai_filter_cfg {
+            if !pending_ai_candidates.is_empty() {
+                let classifier = V5MicroAiOriginClassifier::new(cfg.clone());
+                let text_refs: Vec<&str> = pending_ai_candidates
+                    .iter()
+                    .map(|(t, _)| t.as_str())
+                    .collect();
+                let reports = classifier.classify_batch(&text_refs)?;
+                for ((_, rec), rep) in pending_ai_candidates.into_iter().zip(reports.into_iter()) {
+                    if rep.ai_probability >= cfg.ai_threshold {
+                        purged_docs += 1;
+                        *reason_counts
+                            .entry(PurgeReason::AiGeneratedModelCollapseRisk.as_str().to_string())
+                            .or_insert(0) += 1;
+                    } else {
+                        kept_docs += 1;
+                        wtr.write_record(&rec).map_err(|e| format!("CSV record write error: {e}"))?;
+                    }
                 }
             }
         }

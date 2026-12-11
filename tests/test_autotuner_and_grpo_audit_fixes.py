@@ -2402,6 +2402,158 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("def _accum_grads_in_place(", tpu_src)
         self.assertIn("def _scale_grads_in_place(", tpu_src)
 
+    def test_dee_v5_micro_ai_origin_classifier_stack(self):
+        """Verifies the DEE v5_micro Human-vs-AI classifier (anti-model-collapse):
+        JAX architecture config, stylometric fallback, JSONL-stdio worker IPC,
+        2-phase trainer helpers, Rust DEE integration (zero unsafe), and Kaggle builders."""
+        import json
+        import subprocess
+        import sys
+
+        from src.jax.ai_detector import (
+            AI_DETECTOR_HEAD_KEYS,
+            AI_DETECTOR_PRESET,
+            V5MicroAiDetector,
+            compute_stylometric_ai_score,
+            get_v5_micro_detector_config,
+            has_trained_classifier_head,
+        )
+        from scripts.train_dee_ai_detector import (
+            build_arg_parser as build_train_parser,
+            compute_binary_classification_metrics,
+            length_match_human_ai_pairs,
+        )
+
+        # 1. Exact v5_micro architecture geometry & head contract
+        self.assertEqual(AI_DETECTOR_PRESET, "v5_micro")
+        cfg = get_v5_micro_detector_config(max_seq_len=512)
+        self.assertEqual(
+            (cfg.surface_dim, cfg.radial_dim, cfg.num_shells, cfg.num_heads, cfg.num_sensory_layers),
+            (384, 192, 8, 6, 4),
+        )
+        self.assertIn("classifier.head.weight", AI_DETECTOR_HEAD_KEYS)
+        self.assertIn("classifier.fc1.weight", AI_DETECTOR_HEAD_KEYS)
+        self.assertFalse(has_trained_classifier_head({"sensory.embedding.weight": None}))
+        self.assertTrue(
+            has_trained_classifier_head(
+                {"classifier.head.weight": None, "classifier.fc1.weight": None}
+            )
+        )
+
+        # 2. Stylometric classifier catches heavy AI slop while preserving authentic human prose & code
+        ai_text = (
+            "In today's fast-paced world, it is important to note that artificial intelligence "
+            "plays a crucial role in navigating the complexities of modern research. "
+            "Furthermore, let's delve into the rich tapestry of neural architectures that stands "
+            "as a testament to human ingenuity. Moreover, harnessing the power of scalable compute "
+            "unlocks the full potential of scientific discovery. In conclusion, this ever-evolving "
+            "landscape continues to pave the way for remarkable breakthroughs."
+        )
+        human_text = (
+            "We measured the voltage drift on the bench oscilloscope around 11 PM after swapping "
+            "the leaky tantalum capacitor on rail B. Still noisy. Dropping the buck regulator "
+            "frequency from 1.2 MHz down to 640 kHz cut ripple roughly in half, though the "
+            "inductor ran warm enough that I wouldn't seal it without a solid copper pour."
+        )
+        code_text = (
+            "def prefix_sums(values):\n"
+            "    total = 0\n"
+            "    out = []\n"
+            "    for v in values:\n"
+            "        total += v\n"
+            "        out.append(total)\n"
+            "    return out\n\n"
+            "class RingBuffer:\n"
+            "    def __init__(self, cap):\n"
+            "        self.cap = cap\n"
+            "        self.items = []\n"
+        )
+        ai_pred = compute_stylometric_ai_score(ai_text, threshold=0.70)
+        human_pred = compute_stylometric_ai_score(human_text, threshold=0.70)
+        code_pred = compute_stylometric_ai_score(code_text, threshold=0.70)
+        self.assertGreaterEqual(ai_pred.ai_probability, 0.70)
+        self.assertEqual(ai_pred.label, "ai")
+        self.assertLess(human_pred.ai_probability, 0.45)
+        self.assertEqual(human_pred.label, "human")
+        self.assertLess(code_pred.ai_probability, 0.45)
+
+        det = V5MicroAiDetector(checkpoint_path=None, threshold=0.70)
+        batch_preds = det.classify_batch([human_text, ai_text])
+        self.assertEqual(len(batch_preds), 2)
+        self.assertLess(batch_preds[0].ai_probability, batch_preds[1].ai_probability)
+
+        # 3. Training helpers: metrics & length matching
+        metrics = compute_binary_classification_metrics(
+            labels=[0, 0, 1, 1],
+            ai_probs=[0.10, 0.25, 0.85, 0.95],
+            threshold=0.70,
+        )
+        self.assertAlmostEqual(metrics["accuracy"], 1.0)
+        self.assertAlmostEqual(metrics["roc_auc"], 1.0)
+        self.assertAlmostEqual(metrics["human_fpr"], 0.0)
+        pairs = length_match_human_ai_pairs([human_text * 3], [ai_text * 2], min_chars=100, seed=7)
+        self.assertEqual(len(pairs), 2)
+        self.assertEqual(sorted(lbl for _, lbl in pairs), [0, 1])
+        train_args = build_train_parser().parse_args(["--total-steps", "500", "--head-warmup-steps", "100"])
+        self.assertEqual(train_args.total_steps, 500)
+        self.assertEqual(train_args.head_warmup_steps, 100)
+
+        # 4. End-to-end JSONL-stdio worker IPC test (the exact protocol Rust DEE speaks)
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        worker_script = os.path.join(repo_root, "tools", "dee", "v5_micro_classifier.py")
+        payload = json.dumps({"texts": [human_text, ai_text, code_text]}) + "\n"
+        proc = subprocess.run(
+            [sys.executable, worker_script, "--jsonl-stdio", "--threshold", "0.70"],
+            input=payload,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        )
+        resp_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+        self.assertEqual(len(resp_lines), 1)
+        resp = json.loads(resp_lines[0])
+        self.assertEqual(resp["model_variant"], "v5_micro")
+        self.assertEqual(len(resp["results"]), 3)
+        self.assertLess(resp["results"][0]["ai_probability"], 0.45)
+        self.assertGreaterEqual(resp["results"][1]["ai_probability"], 0.70)
+        self.assertLess(resp["results"][2]["ai_probability"], 0.45)
+
+        # 5. Rust DEE source invariants (zero unsafe, wired into DetectAi, Filter, and Pipeline)
+        dee_src_dir = os.path.join(repo_root, "tools", "dee", "src")
+        for fname in ("ai_origin_classifier.rs", "lib.rs", "quality_filter.rs", "parallel_pipeline.rs", "main.rs"):
+            with open(os.path.join(dee_src_dir, fname), "r", encoding="utf-8") as fh:
+                rs_src = fh.read()
+            self.assertNotIn("unsafe {", rs_src, f"unsafe block forbidden in {fname}")
+        with open(os.path.join(dee_src_dir, "lib.rs"), "r", encoding="utf-8") as fh:
+            lib_rs = fh.read()
+        self.assertIn("#![forbid(unsafe_code)]", lib_rs)
+        self.assertIn("pub mod ai_origin_classifier;", lib_rs)
+        self.assertIn("V5MicroAiOriginClassifier", lib_rs)
+        with open(os.path.join(dee_src_dir, "quality_filter.rs"), "r", encoding="utf-8") as fh:
+            qf_rs = fh.read()
+        self.assertIn("AiGeneratedModelCollapseRisk", qf_rs)
+        self.assertIn("ai_generated_model_collapse_risk", qf_rs)
+        with open(os.path.join(dee_src_dir, "parallel_pipeline.rs"), "r", encoding="utf-8") as fh:
+            pp_rs = fh.read()
+        self.assertIn("pub ai_generated_purged: usize", pp_rs)
+        self.assertIn("V5MicroAiOriginClassifier", pp_rs)
+        with open(os.path.join(dee_src_dir, "main.rs"), "r", encoding="utf-8") as fh:
+            main_rs = fh.read()
+        for sym in ("DetectAi", "ai_model:", "max_ai_prob:", "purge_ai_generated:"):
+            self.assertIn(sym, main_rs)
+
+        # 6. Kaggle builders expose optional anti-collapse forwarding flags
+        for rel in (
+            os.path.join("deploy", "kaggle", "deepweb_builder", "deepweb_builder.py"),
+            os.path.join("deploy", "kaggle", "deepcode_builder", "deepcode_builder.py"),
+            os.path.join("deploy", "kaggle", "deepmath_builder", "deepmath_builder.py"),
+        ):
+            with open(os.path.join(repo_root, rel), "r", encoding="utf-8") as fh:
+                b_src = fh.read()
+            for flag in ("--ai-detector-model", "--max-ai-prob", "--purge-ai-generated", "--ai-model"):
+                self.assertIn(flag, b_src, f"Missing {flag} in {rel}")
+
 
 if __name__ == "__main__":
     unittest.main()

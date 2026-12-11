@@ -3,10 +3,10 @@
 use clap::{Parser, Subcommand};
 use dee::{
     evaluate_text_column, filter_dataset, generate_evidence_ledger, infer_schema_from_csv,
-    inspect_csv, investigate_csv, validate_csv, CodeValidator, GeopoliticalBalancer,
-    MathValidator, MinHashLshConfig, MinHashLshEngine, ParallelPipeline,
+    inspect_csv, investigate_csv, validate_csv, AiOriginConfig, CodeValidator,
+    GeopoliticalBalancer, MathValidator, MinHashLshConfig, MinHashLshEngine, ParallelPipeline,
     PedagogicalScorer, PseudoscienceFilter, SchemaContract, SystematicQualityFilter,
-    TemporalVerifier, ToxicityAuditor,
+    TemporalVerifier, ToxicityAuditor, V5MicroAiOriginClassifier,
 };
 use std::path::PathBuf;
 
@@ -104,6 +104,15 @@ enum Commands {
         /// Disable purging unscientific conspiracies and flat earth claims.
         #[arg(long)]
         allow_conspiracies: bool,
+        /// Optional path to CerebroSpheroid v5_micro AI-origin detector checkpoint to prevent model collapse.
+        #[arg(long)]
+        ai_model: Option<PathBuf>,
+        /// Maximum allowed P(AI-generated) before purging when --purge-ai-generated is enabled. Default: 0.70.
+        #[arg(long, default_value_t = 0.70)]
+        max_ai_prob: f64,
+        /// Enable Human-vs-AI origin filtering (uses v5_micro checkpoint if provided, else stylometric screener).
+        #[arg(long)]
+        purge_ai_generated: bool,
     },
     /// Deterministically verify factual integrity of text (relational manifold energy, Harary spectral frustration, MDL complexity).
     VerifyFacts {
@@ -182,6 +191,29 @@ enum Commands {
         #[arg(long)]
         json: Option<PathBuf>,
     },
+    /// Classify human-authored vs. AI-generated text using CerebroSpheroid v5_micro to prevent model collapse.
+    DetectAi {
+        /// Text string to evaluate directly or path to a text, CSV, or JSONL file.
+        input: String,
+        /// Optional path to fine-tuned v5_micro_ai_detector.safetensors or base v5_micro checkpoint.
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// Optional text column name when input is CSV or JSONL.
+        #[arg(short, long)]
+        column: Option<String>,
+        /// AI-origin probability threshold in [0.0, 1.0]. Default: 0.70.
+        #[arg(long, default_value_t = 0.70)]
+        threshold: f64,
+        /// Batch size for v5_micro neural inference. Default: 32.
+        #[arg(long, default_value_t = 32)]
+        batch_size: usize,
+        /// Maximum sequence length for v5_micro tokenization. Default: 512.
+        #[arg(long, default_value_t = 512)]
+        max_seq_len: usize,
+        /// Optional JSON report output path.
+        #[arg(long)]
+        json: Option<PathBuf>,
+    },
     /// Run the full multi-threaded pipeline: Rayon ingestion, LSH dedup, quality filter, and SmolLM2 curriculum partitioning.
     Pipeline {
         input: PathBuf,
@@ -194,6 +226,15 @@ enum Commands {
         /// Optional path to persistent cross-batch MinHash LSH state JSON file.
         #[arg(long)]
         lsh_state: Option<PathBuf>,
+        /// Optional path to CerebroSpheroid v5_micro AI-origin detector checkpoint to prevent model collapse.
+        #[arg(long)]
+        ai_model: Option<PathBuf>,
+        /// Maximum allowed P(AI-generated) before purging when --purge-ai-generated is enabled. Default: 0.70.
+        #[arg(long, default_value_t = 0.70)]
+        max_ai_prob: f64,
+        /// Enable Human-vs-AI origin filtering (uses v5_micro checkpoint if provided, else stylometric screener).
+        #[arg(long)]
+        purge_ai_generated: bool,
     },
 }
 
@@ -357,7 +398,16 @@ fn main() {
             max_words,
             min_grammar,
             allow_conspiracies,
+            ai_model,
+            max_ai_prob,
+            purge_ai_generated,
         } => {
+            let enable_ai_filter = purge_ai_generated || ai_model.is_some();
+            let ai_origin_config = if enable_ai_filter {
+                Some(AiOriginConfig::with_v5_micro(ai_model, max_ai_prob, true))
+            } else {
+                None
+            };
             let filter = SystematicQualityFilter {
                 min_words,
                 max_words,
@@ -368,6 +418,7 @@ fn main() {
                 epistemic_engine: dee::EpistemicMarkovEngine::default(),
                 factual_verifier: dee::FactualVerifier::default(),
                 temporal_verifier: dee::TemporalVerifier::default(),
+                ai_origin_config,
             };
             println!("Applying DEE Systematic Quality Filter to {}...", input.display());
             match filter_dataset(&input, &output, column.as_deref(), &filter) {
@@ -772,14 +823,148 @@ fn main() {
             println!("================================================================================");
             Ok(())
         })(),
+        Commands::DetectAi {
+            input,
+            model,
+            column,
+            threshold,
+            batch_size,
+            max_seq_len,
+            json,
+        } => (|| -> Result<(), String> {
+            let mut cfg = AiOriginConfig::with_v5_micro(model, threshold, false);
+            cfg.batch_size = batch_size.max(1);
+            cfg.max_seq_len = max_seq_len.max(64);
+            let classifier = V5MicroAiOriginClassifier::new(cfg);
+
+            let input_path = std::path::Path::new(&input);
+            let texts: Vec<String> = if input_path.exists() && input_path.is_file() {
+                let ext = input_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_lowercase())
+                    .unwrap_or_default();
+                if ext == "jsonl" {
+                    let f = std::fs::File::open(input_path)
+                        .map_err(|e| format!("Failed opening {}: {e}", input_path.display()))?;
+                    let reader = std::io::BufReader::new(f);
+                    let mut docs = Vec::new();
+                    let candidates = ["text", "content", "response", "output", "document", "body"];
+                    for line_res in std::io::BufRead::lines(reader) {
+                        let line = line_res.map_err(|e| format!("JSONL read error: {e}"))?;
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) {
+                            let extracted = if let Some(ref col) = column {
+                                dee::text_evaluator::extract_text_from_json_value(&val, col)
+                            } else {
+                                candidates
+                                    .iter()
+                                    .find_map(|c| dee::text_evaluator::extract_text_from_json_value(&val, c))
+                            };
+                            if let Some(t) = extracted {
+                                docs.push(t);
+                            }
+                        }
+                    }
+                    docs
+                } else if ext == "csv" {
+                    let mut rdr = csv::ReaderBuilder::new()
+                        .has_headers(true)
+                        .flexible(true)
+                        .from_path(input_path)
+                        .map_err(|e| format!("CSV read error: {e}"))?;
+                    let headers = rdr
+                        .headers()
+                        .map_err(|e| format!("CSV header error: {e}"))?
+                        .clone();
+                    let col_idx = if let Some(ref target) = column {
+                        headers
+                            .iter()
+                            .position(|h| h.eq_ignore_ascii_case(target))
+                            .ok_or_else(|| format!("Column '{target}' not found in CSV"))?
+                    } else {
+                        headers
+                            .iter()
+                            .position(|h| {
+                                let l = h.to_lowercase();
+                                l == "text" || l == "content" || l == "body" || l == "document"
+                            })
+                            .unwrap_or(0)
+                    };
+                    let mut docs = Vec::new();
+                    for rec in rdr.records().flatten() {
+                        if let Some(val) = rec.get(col_idx) {
+                            docs.push(val.to_string());
+                        }
+                    }
+                    docs
+                } else {
+                    vec![std::fs::read_to_string(input_path)
+                        .map_err(|e| format!("Read file {}: {e}", input_path.display()))?]
+                }
+            } else {
+                vec![input]
+            };
+
+            let refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
+            let reports = classifier.classify_batch(&refs)?;
+            let total = reports.len();
+            let ai_flagged = reports
+                .iter()
+                .filter(|r| r.ai_probability >= threshold)
+                .count();
+            let human_kept = total.saturating_sub(ai_flagged);
+
+            if let Some(path) = json {
+                let payload = serde_json::json!({
+                    "model_variant": "v5_micro",
+                    "threshold": threshold,
+                    "total_documents": total,
+                    "human_documents": human_kept,
+                    "ai_documents": ai_flagged,
+                    "results": reports,
+                });
+                let json_str = serde_json::to_string_pretty(&payload)
+                    .map_err(|e| format!("JSON serialization error: {e}"))?;
+                std::fs::write(&path, json_str)
+                    .map_err(|e| format!("Failed writing {}: {e}", path.display()))?;
+                println!("JSON AI-origin report written: {}", path.display());
+            }
+
+            println!("================================================================================");
+            println!("DEE HUMAN-VS-AI ORIGIN CLASSIFICATION REPORT (CerebroSpheroid v5_micro)");
+            println!("Documents Evaluated:   {total}");
+            println!("Human-Authored Kept:   {human_kept}");
+            println!("AI-Generated Flagged:  {ai_flagged} (threshold >= {threshold:.2})");
+            if let Some(first) = reports.first() {
+                println!("Execution Mode:        {} (Neural: {})", first.mode, first.used_neural_model);
+                if total == 1 {
+                    println!("Verdict:               {}", first.verdict.as_str().to_uppercase());
+                    println!("P(AI-Generated):       {:.4}", first.ai_probability);
+                    println!("P(Human-Authored):     {:.4}", first.human_probability);
+                    println!("Summary:               {}", first.explanation);
+                }
+            }
+            println!("================================================================================");
+            Ok(())
+        })(),
         Commands::Pipeline {
             input,
             output_dir,
             column,
             lsh_state,
+            ai_model,
+            max_ai_prob,
+            purge_ai_generated,
         } => {
             println!("Initializing DEE Multi-Threaded Parallel Pipeline...");
-            let pipeline = ParallelPipeline::default();
+            let mut pipeline = ParallelPipeline::default();
+            if purge_ai_generated || ai_model.is_some() {
+                pipeline.ai_origin_config =
+                    Some(AiOriginConfig::with_v5_micro(ai_model, max_ai_prob, true));
+            }
             match pipeline.process_dataset_with_lsh_state(
                 &input,
                 &output_dir,
@@ -804,6 +989,12 @@ fn main() {
                     println!("Quality & Epistemic Filter:");
                     println!("  - Clean Kept:        {} docs", summary.quality_clean_documents);
                     println!("  - Defects Purged:    {} docs", summary.quality_defects_purged);
+                    if summary.ai_generated_purged > 0 || pipeline.ai_origin_config.is_some() {
+                        println!(
+                            "  - AI-Origin Purged:  {} docs (v5_micro anti-collapse)",
+                            summary.ai_generated_purged
+                        );
+                    }
                     println!("SmolLM2 Curriculum Partitioning:");
                     println!("  - Stage 1 (Fundamental):   {} docs -> stage1_fundamental", summary.stage1_count);
                     println!("  - Stage 2 (Intermediate):  {} docs -> stage2_intermediate", summary.stage2_count);

@@ -80,16 +80,31 @@ def fetch_hf_token_from_website() -> str:
     return ""
 
 
-def run_dee_pipeline(dee_bin: Path, input_csv: Path, output_dir: Path, lsh_state_path: Path | None = None) -> dict:
-    """Executes multi-threaded DEE pipeline on a chunk CSV with optional persistent LSH state."""
+def run_dee_pipeline(
+    dee_bin: Path,
+    input_csv: Path,
+    output_dir: Path,
+    lsh_state_path: Path | None = None,
+    ai_detector_model: Path | None = None,
+    max_ai_prob: float = 0.70,
+    purge_ai_generated: bool = False,
+) -> dict:
+    """Executes multi-threaded DEE pipeline on a chunk CSV with optional persistent LSH state and v5_micro AI-origin filtering."""
     cmd = [str(dee_bin), "pipeline", str(input_csv), "-o", str(output_dir)]
     if lsh_state_path is not None:
         cmd.extend(["--lsh-state", str(lsh_state_path)])
+    if purge_ai_generated or ai_detector_model is not None:
+        cmd.append("--purge-ai-generated")
+        cmd.extend(["--max-ai-prob", f"{float(max_ai_prob):.4f}"])
+        if ai_detector_model is not None:
+            cmd.extend(["--ai-model", str(ai_detector_model)])
     start = time.time()
     res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0 and lsh_state_path is not None and "--lsh-state" in (res.stderr or ""):
-        cmd = [str(dee_bin), "pipeline", str(input_csv), "-o", str(output_dir)]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 and any(flag in (res.stderr or "") for flag in ("--lsh-state", "--ai-model", "--purge-ai-generated", "--max-ai-prob")):
+        fallback_cmd = [str(dee_bin), "pipeline", str(input_csv), "-o", str(output_dir)]
+        if lsh_state_path is not None and "--lsh-state" not in (res.stderr or ""):
+            fallback_cmd.extend(["--lsh-state", str(lsh_state_path)])
+        res = subprocess.run(fallback_cmd, capture_output=True, text=True)
     elapsed = time.time() - start
     if res.returncode != 0:
         print(f"DEE Pipeline error: {res.stderr}")
@@ -514,6 +529,9 @@ def main():
     parser.add_argument("--disk-limit-gb", type=float, default=18.5, help="Maximum used disk space in GB before graceful halt (0 = disable)")
     parser.add_argument("--min-free-gb", type=float, default=1.5, help="Minimum free disk space in GB before graceful halt")
     parser.add_argument("--dee-binary", type=Path, default=Path("./dee"), help="Path to compiled DEE binary")
+    parser.add_argument("--ai-detector-model", type=Path, default=None, help="Optional v5_micro AI-origin detector checkpoint to purge AI-generated text")
+    parser.add_argument("--max-ai-prob", type=float, default=0.70, help="Maximum allowed P(AI-generated) before purging (default: 0.70)")
+    parser.add_argument("--purge-ai-generated", action="store_true", help="Enable DEE Human-vs-AI anti-collapse filtering")
     args = parser.parse_args()
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -700,7 +718,15 @@ def main():
                 wtr.writerow([cid, ctext])
 
         lsh_state_file = args.output_dir / "lsh_state.json"
-        run_dee_pipeline(dee_bin, chunk_csv, chunk_out_dir, lsh_state_file)
+        run_dee_pipeline(
+            dee_bin,
+            chunk_csv,
+            chunk_out_dir,
+            lsh_state_file,
+            ai_detector_model=args.ai_detector_model,
+            max_ai_prob=args.max_ai_prob,
+            purge_ai_generated=args.purge_ai_generated,
+        )
 
         chunk_clean = 0
         for stage_key in stage_dirs:

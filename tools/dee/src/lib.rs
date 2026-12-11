@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod ai_origin_classifier;
 pub mod code_validator;
 pub mod epistemic_markov;
 pub mod factual_verifier;
@@ -18,6 +19,10 @@ pub mod text_evaluator;
 pub mod toxicity_auditor;
 
 // Re-exports for convenience
+pub use ai_origin_classifier::{
+    AiOriginConfig, AiOriginReport, AiOriginVerdict, StylometricAiAnalyzer,
+    V5MicroAiOriginClassifier,
+};
 pub use code_validator::{CodeIntegrityReport, CodeValidator};
 pub use epistemic_markov::{
     EpistemicEvaluation, EpistemicGraph, EpistemicMarkovEngine, MarkovState,
