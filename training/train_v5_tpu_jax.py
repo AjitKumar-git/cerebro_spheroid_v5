@@ -1311,14 +1311,19 @@ def main(args=None):
                 # If explicit foundation checkpoint not found locally, pull it from bioflo.in
                 if not discovered_ckpt and args.cloud_sync:
                     c_str = str(candidate_init).lower()
-                    pull_model = "v5_small" if ("v5_small" in c_str or "step920" in c_str or "step900" in c_str or "foundation" in c_str) else None
-                    dest_file = candidate_init if candidate_init.endswith(".pt") else f"{candidate_init}.pt"
+                    if "v5_micro" in c_str or "micro" in c_str:
+                        pull_model = "v5_micro"
+                    elif "v5_small" in c_str or "step920" in c_str or "step900" in c_str or "foundation" in c_str:
+                        pull_model = "v5_small"
+                    else:
+                        pull_model = "v5_small" if args.preset in ("tpu_v5e_1", "tpu_v6e_1", "tpu_v6e") else args.preset
+                    dest_file = candidate_init if candidate_init.endswith((".pt", ".safetensors")) else f"{candidate_init}.pt"
                     dest_path = os.path.join(args.checkpoint_dir, dest_file)
-                    print(f"🔄 [cloud_sync] Explicit foundation checkpoint '{candidate_init}' requested. Pulling model='{pull_model or 'v5_small'}' from bioflo.in...")
+                    print(f"🔄 [cloud_sync] Explicit foundation checkpoint '{candidate_init}' requested. Pulling model='{pull_model}' from bioflo.in...")
                     pulled_ok = pull_checkpoint(
                         dest_path,
-                        target_type="latest",
-                        model=pull_model or "v5_small",
+                        target_type="best" if "best" in c_str else "latest",
+                        model=pull_model,
                         url=args.cloud_url,
                         token=args.cloud_token,
                     )
