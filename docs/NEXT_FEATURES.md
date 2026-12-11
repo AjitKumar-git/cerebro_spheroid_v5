@@ -79,3 +79,42 @@ Planned improvements tracked for future development cycles and scaling phases.
   3. **Composable Edge + Server Split**:
      - Edge runs compact `v5_small` locally for private, low-latency reasoning (with optional Option 1 local/remote lookup); Server pairs `v5_small` with Option 2 ($O(1)$ RAM table) + Option 1 (indexed search / `<act>` tool calls).
 
+
+---
+
+## 7. Multimodal Vision & Audio Ingestion, Datasets, and Training Roadmap
+
+- **Current State**:
+  - `src/jax/v5_model.py` already initializes multimodal stems (`enable_multimodal=True`, `visual_dim=512`, `audio_dim=512`) and fuses `[vis_flux / audio_flux, txt_emb]` ahead of `encode_sensory`:
+    - **Image Stem (`encode_image_stem`)**: Single `16×16` raw-pixel Conv2D (`[512, 3, 16, 16]`) + `RMSNorm`, flattening `(H/16, W/16)` patches directly into 1D RoPE (no 2D spatial embeddings yet).
+    - **Audio Stem (`encode_audio_stem`)**: Single 1D Conv (`[512, 1, 400]`, `kernel_size=400`, `stride=160` -> 25 ms window / 10 ms hop at 16 kHz = **100 tokens/sec**).
+    - **Pre-Encoded Hook (`perceptual_inputs`)**: `v5_model.py` already accepts `[B, P, 512]` continuous embeddings directly into `project_perceptual`, bypassing raw stems with zero checkpoint key changes.
+  - `training/train_v5_tpu_jax.py` currently streams text-only batches (`images=None`, `audio=None`).
+
+- **Planned Vision Upgrades & Dataset Mix (`v5_micro` / `v5_small`)**:
+  1. **Input Contract & Resolution Discipline**:
+     - Use fixed square letterbox-padded RGB tensors (`[B, 3, H, W]`, `fp16`/`bf16` normalized to `[-1, 1]`) at **`224×224` (196 tokens)** on 2× T4 or **`256×256` (256 tokens) / `384×384` (576 tokens)** on TPU v5e-8 until 2D RoPE / learned 2D patch embeddings are added.
+     - **Efficiency Fast-Path (`perceptual_inputs`)**: Pre-extract frozen **SigLIP-SO400M / SigLIP-Base** patch embeddings offline into Parquet/WebDataset shards and project into `visual_dim=512`, reducing required visual training data and compute by 10–50× compared to training a single raw-pixel conv stem from scratch.
+  2. **Two-Stage Vision Dataset Mix**:
+     - **Stage 1 — Visual Alignment (500K–3M pairs, backbone frozen warmup)**: **PixMo-Cap**, **ShareGPT4V / Recap-DataComp-1B (subset)**, and **LLaVA-Pretrain (LCS-558K)** to align `image_stem.*` + `perceptual.*` before unfreezing shells.
+     - **Stage 2 — Multimodal Instruction, OCR & Reasoning SFT (200K–1M examples)**: **SynthDoG**, **TextVQA**, **DocVQA**, **ChartQA**, **InfoVQA** (OCR/tables/charts), **PixMo-AskModelAnything**, **PixMo-Count**, **Cauldron / LLaVA-OneVision subset**, plus **AI2D / ScienceQA / Geometry3K** (diagrams & visual math), blended with **20–30% pure text SFT** to prevent text regression.
+
+- **Planned Audio Input Architecture & Dataset Mix (`v5_micro` / `v5_small`)**:
+  1. **Audio Input Decision & Token-Rate Compression**:
+     - **Canonical Waveform Spec**: **16 kHz mono PCM** normalized to `[-1, 1]` (matching `kernel_size=400` / `stride=160` = 25 ms / 10 ms already in `encode_audio_stem`), clipped/chunked to 2–15 s (Stage 1) and up to 30 s (Stage 2).
+     - **Temporal Downsampling Requirement**: Raw `stride=160` emits **100 Hz (1,000 tokens per 10 s; 3,000 tokens per 30 s)**, exceeding `v5_micro`'s `total_window=2048`. Compress audio tokens down to **12.5 Hz (80 ms/token -> 125 tokens / 10 s, 375 tokens / 30 s)** or **6.25 Hz** using fixed padded buckets (`128 / 256 / 384` tokens) for static XLA/TPU compilation.
+     - **Recommended Execution Paths**:
+       - **Path A (Immediate / Highest Data Efficiency via `perceptual_inputs`)**: Pre-extract frozen **Whisper-Large-v3-Turbo / Whisper-Small** encoder features (speech) and **BEATs / AST** features (general environmental audio), apply 4×–8× temporal pooling + linear projection to `audio_dim=512`, and feed straight into `perceptual_inputs` with zero backbone parameter bloat.
+       - **Path B (Native End-to-End `audio_stem` Upgrade)**: Upgrade `encode_audio_stem` to accept **80/128-bin log-Mel spectrograms** (25 ms window, 10 ms hop) followed by 2×–3× strided Conv1d downsampling (`100 Hz -> 12.5 Hz`) before `project_perceptual`.
+  2. **Two-Stage Audio Dataset Mix**:
+     - **Stage 1 — Acoustic & Speech Alignment (1K–5K hours, backbone frozen warmup)**:
+       - *Speech ASR*: **LibriSpeech (960h)**, **Mozilla Common Voice**, and **GigaSpeech (S/M subset)** for clean speech-to-text alignment.
+       - *General Audio & Events*: **AudioCaps**, **Clotho**, and **WavCaps** for environmental sounds, music, emotion, and acoustic scenes.
+     - **Stage 2 — Spoken Instruction & Audio Reasoning SFT (150K–500K examples)**:
+       - *Audio QA*: **OpenAQA**, **AudioSet-QA**, and **Clotho-AQA** (multi-step reasoning over speech + ambient sound).
+       - *Spoken Prompts*: **VoiceAssistant-400K** plus synthetic multi-speaker TTS renders (e.g., Kokoro / Piper) of existing clean Cerebro text SFT prompts so the model handles spoken questions directly into `<think>` + answer, blended with **20–30% pure text SFT**.
+
+- **Training Pipeline Integration (`training/train_v5_tpu_jax.py`)**:
+  1. **Unified Shard Format**: Store JPEG images, 16 kHz mono FLAC/Opus audio (or pre-extracted `fp16` SigLIP/Whisper pooled embeddings), and prompt/target JSON in sequential **WebDataset `.tar` or Parquet shards** with deterministic perceptual/audio deduplication.
+  2. **2-Phase Multimodal Freeze Warmup**: Reuse the existing `--freeze_backbone` / phase-1 warmup pattern (already implemented for Engram) to warm up `image_stem.*`, `audio_stem.*`, and `perceptual.*` before full-model joint SFT.
+  3. **Fixed Modality Padding Buckets**: Pad visual tokens (`196 / 256 / 576`) and audio tokens (`128 / 256 / 384`) to static bucket shapes so JAX/XLA caches a single compiled SPMD graph on both 2× T4 and TPU v5e-8.
