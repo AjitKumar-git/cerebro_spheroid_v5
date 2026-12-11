@@ -134,8 +134,11 @@ def resolve_base_v5_micro_checkpoint(
 
 
 def run_v5_micro_engram(
-    engram: str = "auto",
+    engram: str = "t4",
     base_ckpt: Optional[str] = None,
+    engram_cartridge: Optional[str] = None,
+    freeze_engram_table: bool = False,
+    export_cartridge: Optional[str] = "auto",
     target_tokens: int = 15_000_000_000,
     freeze_backbone_steps: int = 1500,
     lr: float = 6e-4,
@@ -154,7 +157,9 @@ def run_v5_micro_engram(
     dataset_source: str = "pretrain",
     **extra_kwargs: Any,
 ):
-    """Launches the 2-phase Engram upgrade on top of your 10B-trained v5_micro checkpoint."""
+    """Launches the 2-phase Engram upgrade on top of your 10B-trained v5_micro checkpoint
+    and exports a portable cross-lineup Engram cartridge (.safetensors) reusable across
+    v5_micro, v5_small, v5_compact, v5_base, and v5_large."""
     from src.cloud_sync import get_sync_token
     from training.train_v5_tpu_jax import run_training
 
@@ -173,6 +178,11 @@ def run_v5_micro_engram(
     )
     eff_ckpt_dir = checkpoint_dir or os.path.join(base_work_dir, eff_sync_model)
     os.makedirs(eff_ckpt_dir, exist_ok=True)
+    eff_export_cartridge = (
+        os.path.join(eff_ckpt_dir, f"engram_{'compact_246m' if eff_engram in ('t4', 'compact', 'c', 'preset_c', '250m', 'small', 'micro') else eff_engram}.safetensors")
+        if str(export_cartridge).strip().lower() == "auto"
+        else export_cartridge
+    )
 
     eff_token = get_sync_token(cloud_token)
     if eff_token:
@@ -188,19 +198,25 @@ def run_v5_micro_engram(
     )
 
     print("=" * 80)
-    print("🧠 CEREBROSPHEROID V5 MICRO -> ENGRAM INTELLIGENCE UPGRADE")
+    print("🧠 CEREBROSPHEROID V5 MICRO -> MODULAR ENGRAM INTELLIGENCE UPGRADE")
     print("=" * 80)
     print(f"Hardware Detected     : {hw['num_devices']}x {hw['device_kind']} ({hw['backend']})")
     print(f"Engram Memory Preset  : {eff_engram} (GateInit={engram_gate_init:.1f})")
     print(f"Base 10B Checkpoint   : {resolved_base or 'v5_micro_best (auto-pull)'}")
     print(f"Phase 1 Freeze Warmup : {freeze_backbone_steps:,} steps (engram.* only, 10B backbone locked)")
     print(f"Phase 2 Co-Adaptation : LR {lr:.1e} -> {min_lr:.1e} over {target_tokens / 1e9:.1f}B new tokens")
+    if eff_export_cartridge:
+        print(f"Cartridge Auto-Export : {eff_export_cartridge} (reusable across v5_micro..v5_large)")
     print(f"Sync Namespace        : {eff_sync_model} | Dir: {eff_ckpt_dir}")
     print("=" * 80)
 
     train_kwargs: Dict[str, Any] = dict(
         preset="v5_micro",
         engram=eff_engram,
+        engram_cartridge=engram_cartridge,
+        freeze_engram_table=bool(freeze_engram_table),
+        engram_always_project=True,
+        export_engram_cartridge=eff_export_cartridge,
         engram_gate_init=engram_gate_init,
         engram_freeze_backbone_steps=freeze_backbone_steps,
         dtype=eff_dtype,
@@ -260,11 +276,14 @@ def parse_args(argv=None):
     parser.add_argument(
         "--engram",
         type=str,
-        default="auto",
+        default="t4",
         choices=["auto", "t4", "compact", "balanced", "high_capacity", "preset_a", "preset_b", "preset_c"],
-        help="Engram table size: 'auto' (1.50B balanced on TPU v5e-8, 246M compact on 2x T4), 't4'/'compact', 'balanced', or 'high_capacity'",
+        help="Engram table size (default: 't4'/'compact' 246.4M modular cartridge reusable across v5_micro..v5_large)",
     )
     parser.add_argument("--base-ckpt", "--base_ckpt", dest="base_ckpt", type=str, default=None, help="Local path to 10B-trained v5_micro checkpoint (auto-pulls from bioflo.in if omitted)")
+    parser.add_argument("--engram-cartridge", "--engram_cartridge", dest="engram_cartridge", type=str, default=None, help="Optional existing modular Engram cartridge (.safetensors) to mount")
+    parser.add_argument("--freeze-engram-table", "--freeze_engram_table", dest="freeze_engram_table", action="store_true", default=False, help="Keep mounted Engram cartridge table frozen while training only adapter + backbone")
+    parser.add_argument("--export-cartridge", "--export_cartridge", dest="export_cartridge", type=str, default="auto", help="Destination path to export portable engram.table.weight cartridge at end of training (default: auto)")
     parser.add_argument("--target-tokens", "--target_tokens", dest="target_tokens", type=int, default=15_000_000_000, help="Additional tokens to absorb into Engram + v5_micro (default: 15B)")
     parser.add_argument("--freeze-backbone-steps", "--freeze_backbone_steps", dest="freeze_backbone_steps", type=int, default=1500, help="Phase-1 steps freezing 10B backbone while warming up Engram memory (default: 1500)")
     parser.add_argument("--lr", type=float, default=6e-4, help="Gentle continuation peak LR for co-adaptation (default: 6e-4)")
@@ -285,6 +304,9 @@ def main(argv=None):
     return run_v5_micro_engram(
         engram=args.engram,
         base_ckpt=args.base_ckpt,
+        engram_cartridge=args.engram_cartridge,
+        freeze_engram_table=args.freeze_engram_table,
+        export_cartridge=args.export_cartridge,
         target_tokens=args.target_tokens,
         freeze_backbone_steps=args.freeze_backbone_steps,
         lr=args.lr,

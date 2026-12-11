@@ -182,7 +182,8 @@ def init_engram_params_jax(
         "engram.norm.weight": jnp.ones((s_dim,), dtype=jnp.float32),
         "engram.gate": jnp.full((s_dim,), gate_init, dtype=jnp.float32),
     }
-    if out_dim != s_dim:
+    always_proj = bool(getattr(config, "engram_always_project", False))
+    if out_dim != s_dim or always_proj:
         engram_params["engram.proj.weight"] = (
             jax.random.normal(k_proj, (s_dim, out_dim), dtype=jnp.float32) * (1.0 / math.sqrt(out_dim))
         )

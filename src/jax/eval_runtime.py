@@ -147,6 +147,7 @@ class JAXCerebroEngine:
         dtype: str = "auto",
         use_rope: Optional[bool] = None,
         mp_size: int = 1,
+        engram_cartridge: Optional[str] = None,
     ) -> "JAXCerebroEngine":
         target_dtype = _resolve_eval_dtype(dtype)
         cfg = infer_v5_config_from_checkpoint(ckpt_path, default_preset=default_preset)
@@ -158,6 +159,17 @@ class JAXCerebroEngine:
             target_dtype=target_dtype,
             default_preset=default_preset,
         )
+        if engram_cartridge:
+            from .engram_cartridge import attach_engram_cartridge_to_params
+            params, cart_meta = attach_engram_cartridge_to_params(
+                params,
+                cartridge_path=engram_cartridge,
+                config=cfg,
+                target_dtype=target_dtype,
+                ensure_adapter_proj=True,
+                reset_adapter_if_missing_only=True,
+            )
+            meta = {**(meta or {}), "engram_cartridge": cart_meta}
         mesh = None
         devices = jax.devices()
         if len(devices) > 1 and mp_size > 1:

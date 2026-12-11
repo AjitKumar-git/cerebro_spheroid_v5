@@ -103,6 +103,7 @@ class ModelConfigV5:
     engram_head_dim: int = 64                  # Per-head dim (16 heads * 64 = 1024 -> 1:1 with v5_small)
     engram_gate_init: float = -4.0             # Sigmoid gate init (-4.0 => sigmoid ≈ 0.018 for SCMER stability)
     engram_row_align: int = 64                 # Pad packed table rows to multiple of 64 for FSDP & MXU alignment
+    engram_always_project: bool = False        # Always attach [surface_dim, out_dim] linear adapter (required for cross-model modular Engram cartridges even when surface_dim == 1024)
     engram_primes_by_order: Optional[Tuple[Tuple[int, Tuple[int, ...]], ...]] = None  # Optional custom override
 
 
@@ -551,6 +552,8 @@ def infer_v5_config_from_state_dict(
                 if engram_shape[0] in (lay["padded_rows"], lay["total_prime_rows"]):
                     cfg.engram_preset = p_name
                     break
+        if "engram.proj.weight" in state_dict:
+            cfg.engram_always_project = True
     return cfg
 
 

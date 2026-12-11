@@ -287,6 +287,10 @@ def resolve_checkpoint_arch_overrides(ckpt: Dict[str, Any], cfg_kwargs: Dict[str
         if eg_preset_ckpt and updated.get("engram_preset") != eg_preset_ckpt:
             updated["engram_preset"] = eg_preset_ckpt
             changed = True
+        if (isinstance(raw_state, dict) and "engram.proj.weight" in raw_state) or ckpt.get("engram_always_project") or saved_cfg.get("engram_always_project"):
+            if not updated.get("engram_always_project", False):
+                updated["engram_always_project"] = True
+                changed = True
 
     return updated, changed
 
@@ -390,6 +394,38 @@ def parse_args(args_list=None):
         type=int,
         default=0,
         help="Optional Phase-1 Engram graft warmup steps keeping pretrained backbone weights frozen while training only engram.* parameters (default: 0 = all trainable)",
+    )
+    parser.add_argument(
+        "--engram_cartridge",
+        "--engram-cartridge",
+        dest="engram_cartridge",
+        type=str,
+        default=None,
+        help="Path to a reusable modular Engram cartridge (.safetensors) OR any trained V5 Engram checkpoint to share engram.table.weight across models (v5_micro -> v5_small -> v5_compact -> v5_base -> v5_large)",
+    )
+    parser.add_argument(
+        "--freeze_engram_table",
+        "--freeze-engram-table",
+        dest="freeze_engram_table",
+        action="store_true",
+        default=False,
+        help="Keep engram.table.weight 100% frozen across all steps so one shared modular Engram cartridge serves the entire V5 lineup while each model trains only its lightweight adapter + backbone",
+    )
+    parser.add_argument(
+        "--engram_always_project",
+        "--engram-always-project",
+        dest="engram_always_project",
+        action="store_true",
+        default=False,
+        help="Always attach [surface_dim, out_dim] engram.proj.weight adapter even when surface_dim == 1024 (auto-enabled by --engram_cartridge)",
+    )
+    parser.add_argument(
+        "--export_engram_cartridge",
+        "--export-engram-cartridge",
+        dest="export_engram_cartridge",
+        type=str,
+        default=None,
+        help="Optional destination .safetensors path to export ONLY engram.table.weight as a reusable modular cartridge at the end of training",
     )
 
     # Target Workload & Cognitive Steering Hyperparameters
@@ -1026,11 +1062,26 @@ def main(args=None):
     cfg_kwargs["selective_noise_cap"] = float(getattr(args, "selective_noise_cap", 8.5))
     cfg_kwargs["z_loss_weight"] = float(getattr(args, "z_loss_weight", 0.0))
     engram_flag = str(getattr(args, "engram", "off") or "off").strip().lower()
-    if engram_flag not in ("off", "none", "false", "0"):
+    engram_cartridge_path = getattr(args, "engram_cartridge", None)
+    if engram_cartridge_path:
+        from src.jax.engram_cartridge import inspect_engram_cartridge
+        _cart_info = inspect_engram_cartridge(engram_cartridge_path)
+        cfg_kwargs["use_engram"] = True
+        if _cart_info.get("engram_preset") and _cart_info["engram_preset"] != "custom":
+            cfg_kwargs["engram_preset"] = _cart_info["engram_preset"]
+        elif engram_flag not in ("off", "none", "false", "0"):
+            from src.v5_config import normalize_engram_preset_name
+            cfg_kwargs["engram_preset"] = normalize_engram_preset_name(engram_flag)
+        cfg_kwargs["engram_head_dim"] = int(_cart_info.get("engram_head_dim", 64))
+        cfg_kwargs["engram_gate_init"] = float(getattr(args, "engram_gate_init", -4.0))
+        cfg_kwargs["engram_always_project"] = True
+    elif engram_flag not in ("off", "none", "false", "0"):
         from src.v5_config import normalize_engram_preset_name, resolve_engram_layout
         cfg_kwargs["use_engram"] = True
         cfg_kwargs["engram_preset"] = normalize_engram_preset_name(engram_flag)
         cfg_kwargs["engram_gate_init"] = float(getattr(args, "engram_gate_init", -4.0))
+        if bool(getattr(args, "engram_always_project", False)):
+            cfg_kwargs["engram_always_project"] = True
     cfg_kwargs = apply_from_scratch_arch_upgrades(cfg_kwargs, args)
     config = JAXConfigV5(**cfg_kwargs)
     from src.jax.spheroid_optimizer import is_manifold_operator, VOCAB_KEYS
@@ -1438,6 +1489,24 @@ def main(args=None):
             except Exception as e:
                 print(f"⚠️ Checkpoint load notice: {e}. Starting fresh.")
 
+    if engram_cartridge_path:
+        from src.jax.engram_cartridge import attach_engram_cartridge_to_params
+        params, _cart_meta = attach_engram_cartridge_to_params(
+            params,
+            cartridge_path=engram_cartridge_path,
+            config=config,
+            target_dtype=target_dtype,
+            ensure_adapter_proj=True,
+            reset_adapter_if_missing_only=True,
+        )
+        _proj_shape = tuple(params["engram.proj.weight"].shape) if "engram.proj.weight" in params else None
+        _freeze_tag = "FROZEN (shared immutable cartridge)" if getattr(args, "freeze_engram_table", False) else "TRAINABLE (warm-start refinement)"
+        print(
+            f"🔌 [Engram Cartridge Mounted] Loaded '{os.path.basename(engram_cartridge_path)}' "
+            f"(preset={_cart_meta['engram_preset']}, {_cart_meta['total_params']/1e6:.1f}M params, source={_cart_meta['source_model']}) "
+            f"-> Host {args.preset} adapter={_proj_shape} | Table: {_freeze_tag}"
+        )
+
     if args.reset_best:
         best_eval_loss = float("inf")
         last_eval_loss = float("inf")
@@ -1843,13 +1912,30 @@ def main(args=None):
     # prefetch wrapper, which otherwise mixes shapes within a pmap scan.
 
     engram_freeze_steps = max(0, int(getattr(args, "engram_freeze_backbone_steps", 0) or 0))
+    freeze_engram_table = bool(getattr(args, "freeze_engram_table", False)) and ("engram.table.weight" in params)
+    phase2_param_masks = (
+        {k: (0.0 if k == "engram.table.weight" else 1.0) for k in params.keys()}
+        if freeze_engram_table
+        else None
+    )
+    if freeze_engram_table:
+        print(
+            "🔒 [Modular Engram Cartridge] engram.table.weight is LOCKED across all steps; "
+            "training per-model Engram adapter + backbone only."
+        )
     if engram_freeze_steps > 0 and getattr(config, "use_engram", False) and any(k.startswith("engram.") for k in params.keys()):
-        param_masks = {k: (1.0 if k.startswith("engram.") else 0.0) for k in params.keys()}
+        if freeze_engram_table:
+            param_masks = {
+                k: (1.0 if (k.startswith("engram.") and k != "engram.table.weight") else 0.0)
+                for k in params.keys()
+            }
+        else:
+            param_masks = {k: (1.0 if k.startswith("engram.") else 0.0) for k in params.keys()}
         n_eg_keys = sum(1 for v in param_masks.values() if v > 0.0)
         n_bb_keys = len(param_masks) - n_eg_keys
         print(
-            f"🧊 [Engram Graft Warmup] Freezing {n_bb_keys} pretrained backbone tensors for Steps 0..{engram_freeze_steps:,} "
-            f"(training {n_eg_keys} engram.* tensors first, then auto-unfreezing for joint co-adaptation)."
+            f"🧊 [Engram Graft Warmup] Freezing {n_bb_keys} tensors for Steps 0..{engram_freeze_steps:,} "
+            f"(training {n_eg_keys} {'adapter' if freeze_engram_table else 'engram.*'} tensors first, then auto-unfreezing backbone)."
         )
     else:
         param_masks = None
@@ -1938,7 +2024,7 @@ def main(args=None):
                 remat=remat_choice,
                 grad_accum=grad_accum,
                 deliberation_mode=args.deliberation_mode,
-                param_masks=None,
+                param_masks=phase2_param_masks,
                 scmer_lambda=eff_scmer_lambda,
                 scmer_subsample=eff_scmer_subsample,
                 scmer_interval=eff_scmer_interval,
@@ -1999,7 +2085,7 @@ def main(args=None):
                 repetition_penalty=args.repetition_penalty,
                 remat=remat_choice,
                 deliberation_mode=args.deliberation_mode,
-                param_masks=None,
+                param_masks=phase2_param_masks,
                 scmer_lambda=eff_scmer_lambda,
                 scmer_subsample=eff_scmer_subsample,
                 scmer_interval=eff_scmer_interval,
@@ -2032,7 +2118,7 @@ def main(args=None):
                 repetition_penalty=args.repetition_penalty,
                 remat=remat_choice,
                 deliberation_mode=args.deliberation_mode,
-                param_masks=None,
+                param_masks=phase2_param_masks,
                 scmer_lambda=eff_scmer_lambda,
                 scmer_subsample=eff_scmer_subsample,
                 scmer_interval=eff_scmer_interval,
@@ -2414,7 +2500,7 @@ def main(args=None):
                     train_step_fn_anneal = build_train_step_spheroid(
                         config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
                         repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                        deliberation_mode=args.deliberation_mode, param_masks=None,
+                        deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
                         scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                         scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                         scmer_pair_samples=eff_scmer_pairs,
@@ -2425,7 +2511,7 @@ def main(args=None):
                         compute_grad_step, apply_opt_step_anneal = build_spheroid_train_engine(
                             config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
                             repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                            deliberation_mode=args.deliberation_mode, param_masks=None,
+                            deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
                             scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                             scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                             scmer_pair_samples=eff_scmer_pairs,
@@ -2465,7 +2551,7 @@ def main(args=None):
                     remat=remat_choice,
                     grad_accum=grad_accum,
                     deliberation_mode=args.deliberation_mode,
-                    param_masks=None,
+                    param_masks=phase2_param_masks,
                     scmer_lambda=eff_scmer_lambda,
                     scmer_subsample=eff_scmer_subsample,
                     scmer_interval=eff_scmer_interval,
@@ -2541,7 +2627,7 @@ def main(args=None):
             train_step_fn_anneal = build_train_step_spheroid(
                 config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
                 repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                deliberation_mode=args.deliberation_mode, param_masks=None,
+                deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
                 scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                 scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                 scmer_pair_samples=eff_scmer_pairs,
@@ -2602,7 +2688,7 @@ def main(args=None):
                     compute_grad_step, apply_opt_step_anneal = build_spheroid_train_engine(
                         config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
                         repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                        deliberation_mode=args.deliberation_mode, param_masks=None,
+                        deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
                         scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                         scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                         scmer_pair_samples=eff_scmer_pairs,
@@ -3631,7 +3717,7 @@ def main(args=None):
                             remat=remat_choice,
                             grad_accum=grad_accum,
                             deliberation_mode=args.deliberation_mode,
-                            param_masks=None,
+                            param_masks=phase2_param_masks,
                             scmer_lambda=eff_scmer_lambda,
                             scmer_subsample=eff_scmer_subsample,
                             scmer_interval=eff_scmer_interval,
@@ -3696,7 +3782,7 @@ def main(args=None):
                         compute_grad_step, apply_opt_step_anneal = build_spheroid_train_engine(
                             config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
                             repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                            deliberation_mode=args.deliberation_mode, param_masks=None,
+                            deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
                             scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                             scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                             scmer_pair_samples=eff_scmer_pairs,
@@ -3712,7 +3798,7 @@ def main(args=None):
                         train_step_fn_anneal = build_train_step_spheroid(
                             config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
                             repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                            deliberation_mode=args.deliberation_mode, param_masks=None,
+                            deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
                             scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                             scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                             scmer_pair_samples=eff_scmer_pairs,
@@ -3847,7 +3933,10 @@ def main(args=None):
                         f"[Loss: {cumulative_loss_tokens/1e9:5.3f}B, Prompt: {cumulative_prompt_tokens/1e9:5.3f}B | Pad: {pad_ratio:4.1f}%] | "
                     )
 
-                phase_tag = " [ENGRAM_WARMUP]" if is_frozen_active else " [ALL_TRAINABLE]"
+                if is_frozen_active:
+                    phase_tag = " [ENGRAM_ADAPTER_WARMUP]" if freeze_engram_table else " [ENGRAM_WARMUP]"
+                else:
+                    phase_tag = " [CARTRIDGE_FROZEN]" if freeze_engram_table else " [ALL_TRAINABLE]"
 
                 clip_pct = (window_clipped_count / max(1, window_step_count)) * 100.0
                 diag_info = ""
@@ -4324,6 +4413,17 @@ def main(args=None):
                     _final_p = _spmd_recovery_backup[0] if ("_spmd_recovery_backup" in locals() and _spmd_recovery_backup is not None and "training_error" in locals() and training_error is not None) else _get_host_params()
                     _final_opt = _spmd_recovery_backup[1] if ("_spmd_recovery_backup" in locals() and _spmd_recovery_backup is not None and "training_error" in locals() and training_error is not None) else _get_host_opt_state()
                     ckpt_mgr.flush(_final_p, buffers, final_fname, meta_dict=final_meta, opt_state=_final_opt)
+                    _exp_cart = getattr(args, "export_engram_cartridge", None)
+                    if _exp_cart and isinstance(_final_p, dict) and "engram.table.weight" in _final_p:
+                        try:
+                            from src.jax.engram_cartridge import export_engram_cartridge
+                            _exp_info = export_engram_cartridge(_final_p, _exp_cart, meta=final_meta, force_bf16=True)
+                            print(
+                                f"🧩 [Engram Cartridge Exported] Saved portable {_exp_info['engram_preset']} table "
+                                f"({_exp_info['total_params']/1e6:.1f}M params, {_exp_info['file_size_bytes']/(1024**2):.1f} MB) -> {_exp_cart}"
+                            )
+                        except Exception as e_cart:
+                            print(f"⚠️ [Engram Cartridge Export Notice] Could not export cartridge: {e_cart}")
             except Exception as e_flush:
                 print(f"⚠️ [Checkpoint Flush Notice] Skipped final flush after device error: {e_flush}")
             ckpt_mgr.shutdown(wait=True)

@@ -575,7 +575,7 @@ def save_jax_cloud_bundle(
             "top_k_resonance", "cumulative_tokens", "cumulative_prompt_tokens",
             "cumulative_loss_tokens", "cumulative_padded_tokens", "lifetime_tokens",
             "tokens_by_dataset",
-            "use_engram", "engram_preset", "engram_head_dim", "engram_gate_init", "engram_row_align",
+            "use_engram", "engram_preset", "engram_head_dim", "engram_gate_init", "engram_row_align", "engram_always_project",
         ):
             if mk in meta:
                 bare_meta[mk] = meta[mk]
@@ -722,7 +722,7 @@ def infer_v5_config_from_checkpoint(
         "use_per_token_efference", "use_swiglu", "use_sensory_core_coupling",
         "use_parallel_plan_scan", "use_sequential_cascade", "use_sync_inward_cascade",
         "preserve_shell_norm_clamp", "use_core_halting", "top_k_resonance",
-        "use_engram", "engram_preset", "engram_head_dim", "engram_gate_init", "engram_row_align",
+        "use_engram", "engram_preset", "engram_head_dim", "engram_gate_init", "engram_row_align", "engram_always_project",
     ):
         if meta_k in ckpt and ckpt[meta_k] is not None:
             base_kwargs[meta_k] = ckpt[meta_k]
@@ -747,6 +747,8 @@ def infer_v5_config_from_checkpoint(
                     if eg_rows in (lay["padded_rows"], lay["total_prime_rows"]):
                         base_kwargs["engram_preset"] = p_name
                         break
+        if "engram.proj.weight" in state:
+            base_kwargs["engram_always_project"] = True
 
         # Infer radial_dim from radial_in_proj
         for rad_k in ("core.radial_in_proj.weight", "volumetric_core.radial_in_proj.weight"):

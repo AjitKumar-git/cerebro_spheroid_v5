@@ -2164,7 +2164,8 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("_aot_spmd_step = (", tpu_src)
         self.assertIn("spmd_train_step_frozen.clear_compiled()", tpu_src)
         self.assertIn("unfreeze_ramp = 0.20 + 0.80 * (float(unfreeze_elapsed) / 100.0)", tpu_src)
-        self.assertIn('phase_tag = " [ENGRAM_WARMUP]" if is_frozen_active else " [ALL_TRAINABLE]"', tpu_src)
+        self.assertIn('phase_tag = " [ENGRAM_ADAPTER_WARMUP]" if freeze_engram_table else " [ENGRAM_WARMUP]"', tpu_src)
+        self.assertIn('phase_tag = " [CARTRIDGE_FROZEN]" if freeze_engram_table else " [ALL_TRAINABLE]"', tpu_src)
 
         # 2. scripts/train_v5_micro_engram.py parses defaults cleanly and returns valid hardware profile
         script_path = os.path.join(repo_root, "scripts", "train_v5_micro_engram.py")
@@ -2173,7 +2174,8 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         spec.loader.exec_module(mod)
 
         args = mod.parse_args([])
-        self.assertEqual(args.engram, "auto")
+        self.assertEqual(args.engram, "t4")
+        self.assertEqual(args.export_cartridge, "auto")
         self.assertEqual(args.freeze_backbone_steps, 1500)
         self.assertEqual(args.target_tokens, 15_000_000_000)
         self.assertAlmostEqual(args.lr, 6e-4)
@@ -2186,6 +2188,98 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn(hw["engram_preset"], ("balanced", "t4"))
         self.assertIn(hw["dtype"], ("bf16", "fp16", "fp32"))
         self.assertGreaterEqual(hw["effective_batch_size"], 64)
+
+    def test_modular_cross_lineup_engram_cartridge_roundtrip(self):
+        """Verifies ONE exported Engram cartridge mounts cleanly across the ENTIRE V5 lineup
+        (v5_micro -> v5_small -> v5_compact -> v5_base -> v5_large) with per-model adapters,
+        vocab validation, frozen-table masks, and CLI/inference hooks."""
+        import importlib.util
+        import os
+        import tempfile
+        from src.v5_config import ModelConfigV5, PRESETS_V5, resolve_engram_layout
+        from src.jax.engram_cartridge import (
+            _array_shape,
+            attach_engram_cartridge_to_params,
+            export_engram_cartridge,
+            inspect_engram_cartridge,
+            load_engram_cartridge,
+        )
+
+        # Build a realistic small 'test'-preset table (verified primes, 16 heads x 8 = 128) in pure Python
+        lay = resolve_engram_layout(preset="test", head_dim=8)
+        rows, hd = lay["padded_rows"], lay["head_dim"]
+        table_src = [[((r * 13 + c * 7) % 97) * 0.01 - 0.48 for c in range(hd)] for r in range(rows)]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cart_path = os.path.join(tmpdir, "engram_shared_test.safetensors")
+            exp_meta = export_engram_cartridge(
+                {"engram.table.weight": table_src, "sensory.embedding.weight": [[0.0] * 384]},
+                cart_path,
+                meta={"source_model": "v5_micro_engram_t4", "step": 5000, "cumulative_tokens": 10_000_000_000, "vocab_size": 32000},
+                force_bf16=False,
+            )
+            self.assertTrue(os.path.exists(cart_path))
+            self.assertEqual(exp_meta["engram_preset"], "test")
+            self.assertEqual(exp_meta["engram_head_dim"], 8)
+            self.assertEqual(exp_meta["padded_rows"], rows)
+            self.assertEqual(exp_meta["source_model"], "v5_micro_engram_t4")
+
+            insp = inspect_engram_cartridge(cart_path)
+            self.assertEqual(insp["shape"], (rows, hd))
+            self.assertEqual(insp["vocab_size"], 32000)
+
+            # Mount the EXACT SAME cartridge into every model in the V5 lineup (384 -> 1024 -> 2048 -> 3072 -> 4096)
+            for preset_name in ("v5_micro", "v5_small", "v5_compact", "v5_base", "v5_large"):
+                cfg = ModelConfigV5(**PRESETS_V5[preset_name])
+                host_params = {}
+                attached, meta = attach_engram_cartridge_to_params(
+                    host_params,
+                    cartridge_path=cart_path,
+                    config=cfg,
+                    ensure_adapter_proj=True,
+                )
+                self.assertTrue(cfg.use_engram)
+                self.assertTrue(cfg.engram_always_project)
+                self.assertEqual(cfg.engram_preset, "test")
+                self.assertEqual(_array_shape(attached["engram.table.weight"]), (rows, hd))
+                self.assertAlmostEqual(float(attached["engram.table.weight"][0][0]), table_src[0][0], places=5)
+                self.assertAlmostEqual(float(attached["engram.table.weight"][-1][-1]), table_src[-1][-1], places=5)
+                self.assertEqual(_array_shape(attached["engram.proj.weight"]), (cfg.surface_dim, lay["out_dim"]))
+                self.assertEqual(_array_shape(attached["engram.norm.weight"]), (cfg.surface_dim,))
+                self.assertEqual(_array_shape(attached["engram.gate"]), (cfg.surface_dim,))
+                self.assertEqual(meta["source_model"], "v5_micro_engram_t4")
+
+            # Also verify basis-rotation adapter is created even when surface_dim == out_dim (e.g. v5_small 1024 == 1024)
+            cfg_eq = ModelConfigV5(surface_dim=lay["out_dim"], vocab_size=32000)
+            attached_eq, _ = attach_engram_cartridge_to_params({}, cart_path, cfg_eq, ensure_adapter_proj=True)
+            self.assertIn("engram.proj.weight", attached_eq)
+            self.assertEqual(_array_shape(attached_eq["engram.proj.weight"]), (lay["out_dim"], lay["out_dim"]))
+
+            # Tokenizer vocab_size mismatch must raise ValueError cleanly
+            with self.assertRaises(ValueError):
+                load_engram_cartridge(cart_path, expected_vocab_size=50257)
+
+        # CLI parser & trainer/runtime wiring checks
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        cli_path = os.path.join(repo_root, "scripts", "engram_cartridge.py")
+        spec = importlib.util.spec_from_file_location("engram_cartridge_cli", cli_path)
+        cli_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cli_mod)
+        parser = cli_mod.build_parser()
+        att_args = parser.parse_args(["attach", "--preset", "v5_small", "--cartridge", "engram_compact_246m.safetensors"])
+        self.assertEqual(att_args.preset, "v5_small")
+        self.assertTrue(att_args.freeze_table)
+        self.assertEqual(att_args.adapter_warmup_steps, 500)
+
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            tpu_src = f.read()
+        for sym in ('"--engram_cartridge"', '"--freeze_engram_table"', '"--export_engram_cartridge"', "phase2_param_masks", "attach_engram_cartridge_to_params"):
+            self.assertIn(sym, tpu_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "eval_runtime.py"), "r", encoding="utf-8") as f:
+            er_src = f.read()
+        self.assertIn("engram_cartridge: Optional[str] = None", er_src)
+        self.assertIn("attach_engram_cartridge_to_params", er_src)
 
 
 if __name__ == "__main__":
