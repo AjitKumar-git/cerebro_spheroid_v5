@@ -535,5 +535,224 @@ class TestAutotuneLibrary(unittest.TestCase):
 
 
 
+    def test_global_batch_size_scoring_reproduces_2xt4_winner(self):
+        """Verifies global-batch scoring prefers Batch=32 (GA=2, 32.9k tok/s) over Batch=4 (GA=16, 30.5k tok/s) on 2x T4."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = HardwareConfigCache(cache_path=os.path.join(tmpdir, "hw.json"))
+            observed = {
+                (4, False): (1.86, 30505.0, 9.7, 76.0, 3.4554, 537.5),
+                (8, True): (0.96, 31366.0, 9.7, 76.0, 2.9200, 1043.6),
+                (16, True): (0.50, 32711.0, 9.7, 76.0, 2.4440, 2009.1),
+                (32, True): (0.25, 32997.0, 10.0, 77.7, 1.8699, 3974.9),
+            }
+
+            def fake_bench(**kwargs):
+                key = (kwargs["batch_size"], kwargs["remat"])
+                if key not in observed:
+                    return {
+                        "preset": kwargs["preset"],
+                        "batch_size": kwargs["batch_size"],
+                        "remat": kwargs["remat"],
+                        "seq_len": kwargs["seq_len"],
+                        "prompt_len": kwargs["prompt_len"],
+                        "dtype": kwargs["dtype"],
+                        "tok_per_sec": 0.0,
+                        "steps_per_sec": 0.0,
+                        "step_ms": None,
+                        "compile_time": None,
+                        "memory_gb": 0.0,
+                        "memory_utilization_pct": 0.0,
+                        "status": "OOM (Memory Exceeded)",
+                    }
+                st_s, tok_s, gb, pct, dloss, ms = observed[key]
+                return {
+                    "preset": kwargs["preset"],
+                    "batch_size": kwargs["batch_size"],
+                    "remat": kwargs["remat"],
+                    "seq_len": kwargs["seq_len"],
+                    "prompt_len": kwargs["prompt_len"],
+                    "dtype": kwargs["dtype"],
+                    "compile_time": 1.0,
+                    "step_ms": ms,
+                    "steps_per_sec": st_s,
+                    "tok_per_sec": tok_s,
+                    "loss_reduction_per_sec": dloss,
+                    "memory_gb": gb,
+                    "memory_utilization_pct": pct,
+                    "memory_type": "VRAM",
+                    "status": "PASS",
+                }
+
+            hw_t4x2 = {
+                "device_kind": "Tesla T4",
+                "platform": "gpu",
+                "is_tpu": False,
+                "is_gpu": True,
+                "memory_type": "VRAM",
+                "total_memory_bytes": int(12.8 * (1024 ** 3)),
+                "total_gb": 12.8,
+                "hardware_signature": "Tesla_T4_12GB",
+                "device_count": 2,
+            }
+            tuner = AutoTuner(
+                objective=TuneObjective.BALANCED,
+                cache_manager=cache,
+                benchmark_fn=fake_bench,
+                hardware_info=hw_t4x2,
+                upload_winner=False,
+                verbose=False,
+            )
+            cands = [
+                {"batch_size": 4, "remat": False},
+                {"batch_size": 8, "remat": False},
+                {"batch_size": 8, "remat": True},
+                {"batch_size": 16, "remat": False},
+                {"batch_size": 16, "remat": True},
+                {"batch_size": 32, "remat": False},
+                {"batch_size": 32, "remat": True},
+            ]
+            winner = tuner.tune(
+                preset="v5_micro",
+                candidates=cands,
+                seq_len=2048,
+                prompt_len=1,
+                num_devices=2,
+                split_by="shells",
+                effective_batch_size=128,
+                dp_size=2,
+            )
+            self.assertEqual(winner["batch_size"], 32)
+            self.assertTrue(winner["remat"])
+            self.assertEqual(winner["effective_batch_size"], 128)
+            self.assertEqual(winner["dp_size"], 2)
+            self.assertEqual(winner["global_micro_batch"], 64)
+            self.assertEqual(winner["grad_accum"], 2)
+            self.assertAlmostEqual(winner["effective_steps_per_sec"], 0.125, places=6)
+
+            # Without effective_batch_size, Batch=4 / remat=False wins on raw micro step rate
+            winner_no_gbs = tuner.tune(
+                preset="v5_micro",
+                candidates=cands,
+                seq_len=2048,
+                prompt_len=1,
+                num_devices=2,
+                split_by="shells",
+                force_tune=True,
+            )
+            self.assertEqual(winner_no_gbs["batch_size"], 4)
+            self.assertFalse(winner_no_gbs["remat"])
+
+    def test_global_batch_size_caps_ladder_and_scopes_cache(self):
+        """Verifies effective_batch_size caps per-replica ladder at target // dp_size and scopes cache signatures."""
+        from autotune.engine import build_cache_signature
+
+        sig_base = build_cache_signature("Tesla_T4_12GB", seq_len=2048, max_batch_size=64)
+        self.assertIn("_cap64", sig_base)
+        self.assertNotIn("_gbs", sig_base)
+
+        sig_gbs = build_cache_signature("Tesla_T4_12GB", seq_len=2048, max_batch_size=64, effective_batch_size=128, dp_size=2)
+        self.assertIn("_dp2", sig_gbs)
+        self.assertTrue(sig_gbs.endswith("_gbs128"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = HardwareConfigCache(cache_path=os.path.join(tmpdir, "hw.json"))
+            seen_batches = []
+
+            def fake_bench(**kwargs):
+                seen_batches.append(kwargs["batch_size"])
+                return {
+                    "preset": kwargs["preset"],
+                    "batch_size": kwargs["batch_size"],
+                    "remat": kwargs["remat"],
+                    "seq_len": kwargs["seq_len"],
+                    "prompt_len": kwargs["prompt_len"],
+                    "dtype": kwargs["dtype"],
+                    "compile_time": 0.1,
+                    "step_ms": 50.0,
+                    "steps_per_sec": 20.0,
+                    "tok_per_sec": 20.0 * kwargs["batch_size"] * kwargs["seq_len"],
+                    "memory_gb": 8.0,
+                    "memory_utilization_pct": 70.0,
+                    "status": "PASS",
+                }
+
+            hw = {
+                "device_kind": "Tesla T4",
+                "platform": "gpu",
+                "is_tpu": False,
+                "is_gpu": True,
+                "memory_type": "VRAM",
+                "total_memory_bytes": 16 * (1024 ** 3),
+                "total_gb": 16.0,
+                "hardware_signature": "Tesla_T4_16GB",
+                "device_count": 2,
+            }
+            tuner = AutoTuner(
+                objective=TuneObjective.BALANCED,
+                cache_manager=cache,
+                benchmark_fn=fake_bench,
+                hardware_info=hw,
+                upload_winner=False,
+                verbose=False,
+            )
+            winner = tuner.tune(
+                preset="v5_micro",
+                seq_len=256,
+                num_devices=2,
+                split_by="shells",
+                effective_batch_size=64,
+                dp_size=2,
+            )
+            self.assertTrue(all(b <= 32 for b in seen_batches), f"Expected micro batches <= 32, saw {seen_batches}")
+            self.assertLessEqual(winner["batch_size"], 32)
+            self.assertEqual(winner["effective_batch_size"], 64)
+
+            # Different global batch size must miss cache and retune independently
+            seen_batches.clear()
+            winner2 = tuner.tune(
+                preset="v5_micro",
+                seq_len=256,
+                num_devices=2,
+                split_by="shells",
+                effective_batch_size=32,
+                dp_size=2,
+            )
+            self.assertTrue(all(b <= 16 for b in seen_batches), f"Expected micro batches <= 16, saw {seen_batches}")
+            self.assertLessEqual(winner2["batch_size"], 16)
+            self.assertEqual(winner2["effective_batch_size"], 32)
+
+    def test_global_batch_penalizes_oversized_and_scales_steps_per_sec(self):
+        """Verifies oversized global_micro > effective_batch_size is penalized and steps_per_sec uses global steps/sec."""
+        cfg_exact = {
+            "batch_size": 32,
+            "remat": True,
+            "tok_per_sec": 32997.0,
+            "steps_per_sec": 0.25,
+            "memory_utilization_pct": 77.7,
+        }
+        cfg_small = {
+            "batch_size": 4,
+            "remat": False,
+            "tok_per_sec": 30505.0,
+            "steps_per_sec": 1.86,
+            "memory_utilization_pct": 76.0,
+        }
+        cfg_oversized = {
+            "batch_size": 128,
+            "remat": False,
+            "tok_per_sec": 34000.0,
+            "steps_per_sec": 0.14,
+            "memory_utilization_pct": 85.0,
+        }
+        self.assertGreater(
+            score_benchmark_result(cfg_exact, "steps_per_sec", target_global_batch=128, dp_size=2),
+            score_benchmark_result(cfg_small, "steps_per_sec", target_global_batch=128, dp_size=2),
+        )
+        self.assertGreater(
+            score_benchmark_result(cfg_exact, "balanced", target_global_batch=128, dp_size=2),
+            score_benchmark_result(cfg_oversized, "balanced", target_global_batch=128, dp_size=2),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

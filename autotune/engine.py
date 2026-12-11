@@ -124,6 +124,43 @@ def extract_model_shape_hash(
     return ""
 
 
+def _resolve_eff_dp_size(
+    eff_devs: int,
+    eff_split_by: str,
+    mp_size: int = 1,
+    dp_size: Optional[int] = None,
+) -> int:
+    """Resolves effective data-parallel replica count across devices."""
+    if dp_size is not None and int(dp_size) > 0:
+        return max(1, int(dp_size))
+    if eff_devs <= 1:
+        return 1
+    norm_split = str(eff_split_by or "none").lower()
+    if norm_split in ("shells", "dp", "local_sgd"):
+        return max(1, int(eff_devs) // max(1, int(mp_size or 1)))
+    return 1
+
+
+def _annotate_result_with_global_batch(
+    res: Dict[str, Any],
+    target_global_batch: Optional[int],
+    dp_size: int,
+) -> None:
+    """Attaches data-parallel micro-batch, grad_accum, and global step rate metadata."""
+    eff_dp = max(1, int(dp_size or 1))
+    micro_bs = max(1, int(res.get("batch_size", 1) or 1))
+    global_micro = micro_bs * eff_dp
+    res["dp_size"] = eff_dp
+    res["global_micro_batch"] = global_micro
+    if target_global_batch is not None and int(target_global_batch) > 0:
+        eff_bs = int(target_global_batch)
+        ga = max(1, eff_bs // global_micro)
+        steps_s = float(res.get("steps_per_sec", 0.0) or 0.0)
+        res["effective_batch_size"] = eff_bs
+        res["grad_accum"] = ga
+        res["effective_steps_per_sec"] = steps_s / float(ga)
+
+
 def build_cache_signature(
     hardware_sig: str,
     seq_len: int = 256,
@@ -138,6 +175,8 @@ def build_cache_signature(
     config_overrides: Optional[Dict[str, Any]] = None,
     split_by: str = "none",
     opt_memory_mode: str = "compact",
+    effective_batch_size: Optional[int] = None,
+    dp_size: Optional[int] = None,
 ) -> str:
     """Builds a deterministic unique cache signature capturing all architectural and hardware dimensions."""
     dev_suffix = f"_dev{num_devices}" if num_devices > 1 else ""
@@ -153,10 +192,16 @@ def build_cache_signature(
     norm_opt_mode = str(opt_memory_mode or "compact").lower()
     opt_suffix = f"_opt{norm_opt_mode}" if norm_opt_mode != "compact" else ""
     model_hash = extract_model_shape_hash(model_config, config_overrides)
+    gbs_suffix = (
+        f"_gbs{int(effective_batch_size)}"
+        if (effective_batch_size is not None and int(effective_batch_size) > 0)
+        else ""
+    )
+    dp_suffix = f"_dp{int(dp_size)}" if (dp_size is not None and int(dp_size) > 1) else ""
 
     return (
         f"{hardware_sig}{seq_suffix}{cap_suffix}{dev_suffix}{split_suffix}{remat_suffix}"
-        f"{prompt_suffix}{worst_suffix}{dtype_suffix}{objective_suffix}{opt_suffix}{model_hash}"
+        f"{prompt_suffix}{worst_suffix}{dtype_suffix}{objective_suffix}{opt_suffix}{model_hash}{dp_suffix}{gbs_suffix}"
     )
 
 
@@ -238,6 +283,8 @@ class AutoTuner:
         model_config: Optional[Any] = None,
         config_overrides: Optional[Dict[str, Any]] = None,
         split_by: str = "auto",
+        effective_batch_size: Optional[int] = None,
+        dp_size: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Executes auto-tuning ONLY when a new architecture or unknown accelerator
@@ -263,6 +310,12 @@ class AutoTuner:
             model_config=eff_model_cfg,
             dtype=dtype,
         )
+        target_global_batch = (
+            int(effective_batch_size)
+            if (effective_batch_size is not None and int(effective_batch_size) > 0)
+            else None
+        )
+        eff_dp_size = _resolve_eff_dp_size(eff_devs, eff_split_by, dp_size=dp_size)
 
         cache_sig = build_cache_signature(
             hardware_sig=sig,
@@ -277,6 +330,8 @@ class AutoTuner:
             model_config=eff_model_cfg,
             config_overrides=config_overrides,
             split_by=eff_split_by,
+            effective_batch_size=target_global_batch,
+            dp_size=(eff_dp_size if target_global_batch is not None else None),
         )
 
         is_new = force_tune or self.architecture_detector.is_new_architecture(
@@ -290,7 +345,7 @@ class AutoTuner:
 
         if not is_new and self.use_cached_config:
             cached = self.cache_manager.load(arch_info.architecture_name, cache_sig)
-            if cached is None and cache_sig != sig and max_batch_size is None and eff_devs == 1:
+            if cached is None and cache_sig != sig and max_batch_size is None and eff_devs == 1 and target_global_batch is None:
                 cached = self.cache_manager.load(arch_info.architecture_name, sig)
 
             if cached and cached.get("tok_per_sec", 0) > 0:
@@ -298,6 +353,9 @@ class AutoTuner:
                     cached.get("num_devices", 1) == eff_devs
                     and (not require_remat or cached.get("remat", False))
                     and (cached.get("split_by") is None or str(cached.get("split_by")).lower() == eff_split_by)
+                    and (target_global_batch is None or int(cached.get("effective_batch_size") or 0) == target_global_batch)
+                    and (target_global_batch is None or int(cached.get("dp_size") or eff_dp_size) == eff_dp_size)
+                    and (target_global_batch is None or int(cached.get("batch_size", 0)) * eff_dp_size <= target_global_batch)
                 ):
                     if self.verbose:
                         print("=" * 80)
@@ -335,6 +393,8 @@ class AutoTuner:
             num_devices=eff_devs,
             require_remat=require_remat,
             split_by=eff_split_by,
+            effective_batch_size=effective_batch_size,
+            dp_size=dp_size,
         )
 
     def _tune_bisection(
@@ -351,6 +411,8 @@ class AutoTuner:
         verbose: bool,
         mem_type: str,
         required_remat: Optional[bool] = None,
+        target_global_batch: Optional[int] = None,
+        dp_size: int = 1,
         **runner_kwargs,
     ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
         """
@@ -425,19 +487,30 @@ class AutoTuner:
             ladder.record_result(b, r, res.get("status", "FAIL"), tok_per_sec=res.get("tok_per_sec", 0.0))
 
             if res.get("status") == "PASS":
+                _annotate_result_with_global_batch(res, target_global_batch, dp_size)
                 tok_s = res.get("tok_per_sec", 0.0)
                 steps_s = res.get("steps_per_sec", 0.0)
                 m_gb = res.get("memory_gb", res.get("vram_gb", 0))
                 m_pct = res.get("memory_utilization_pct", res.get("vram_utilization_pct", 0))
                 loss_v = res.get("loss_reduction_per_sec", 0.0)
                 loss_str = f" | dLoss/s: {loss_v:6.4f}" if loss_v > 0 else ""
+                ga_str = (
+                    f" | GA={res['grad_accum']} ({res['effective_steps_per_sec']:.3f} gstep/s)"
+                    if target_global_batch is not None
+                    else ""
+                )
 
                 if verbose:
                     print(
-                        f"✓ {steps_s:5.2f} steps/s | {tok_s:8,.0f} tok/s | "
+                        f"✓ {steps_s:5.2f} steps/s{ga_str} | {tok_s:8,.0f} tok/s | "
                         f"{mem_type}: {m_gb:4.1f} GB ({m_pct:4.1f}%){loss_str} | Latency: {res.get('step_ms', 0):6.1f}ms"
                     )
-                score = score_benchmark_result(res, obj_name)
+                score = score_benchmark_result(
+                    res,
+                    obj_name,
+                    target_global_batch=target_global_batch,
+                    dp_size=dp_size,
+                )
                 if score > best_score:
                     best_score = score
                     best_config = res
@@ -554,6 +627,8 @@ class AutoTuner:
         num_devices: Optional[int] = None,
         require_remat: bool = False,
         split_by: str = "auto",
+        effective_batch_size: Optional[int] = None,
+        dp_size: Optional[int] = None,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """Explores candidate configurations and selects the optimal hyperparameter settings."""
@@ -602,6 +677,28 @@ class AutoTuner:
             or 16
         )
         eff_shell_splits = resolve_shell_splits(num_shells_cfg, eff_devs, eff_split_by)
+        eff_mp_size = int(kwargs.get("mp_size", 1) or 1)
+        target_global_batch = (
+            int(effective_batch_size)
+            if (effective_batch_size is not None and int(effective_batch_size) > 0)
+            else None
+        )
+        eff_dp_size = _resolve_eff_dp_size(
+            eff_devs,
+            eff_split_by,
+            mp_size=eff_mp_size,
+            dp_size=dp_size,
+        )
+        max_micro_for_global = (
+            max(1, target_global_batch // eff_dp_size)
+            if target_global_batch is not None
+            else None
+        )
+        ladder_max_batch = (
+            min(int(max_batch_size), max_micro_for_global)
+            if (max_batch_size is not None and max_micro_for_global is not None)
+            else (int(max_batch_size) if max_batch_size is not None else max_micro_for_global)
+        )
         model_hash = extract_model_shape_hash(model_config, config_overrides)
         runner_kwargs = {
             "worst_case_seq_len": worst_case_seq_len,
@@ -625,6 +722,8 @@ class AutoTuner:
             config_overrides=config_overrides,
             split_by=eff_split_by,
             opt_memory_mode=eff_opt_mode,
+            effective_batch_size=target_global_batch,
+            dp_size=(eff_dp_size if target_global_batch is not None else None),
         )
         mem_type = hw.get("memory_type", "HBM" if is_tpu else ("VRAM" if is_gpu else "RAM"))
 
@@ -659,6 +758,13 @@ class AutoTuner:
             cfg_opt_mode = cfg.get("opt_memory_mode")
             if cfg_opt_mode is not None and str(cfg_opt_mode).lower() != eff_opt_mode:
                 return False
+            if target_global_batch is not None:
+                if int(cfg.get("effective_batch_size") or 0) != target_global_batch:
+                    return False
+                if int(cfg.get("dp_size") or eff_dp_size) != eff_dp_size:
+                    return False
+                if int(cfg.get("batch_size", 0)) * eff_dp_size > target_global_batch:
+                    return False
             if worst_case_seq_len and worst_case_seq_len > seq_len:
                 def _cfg_attr(name: str, default_val: int) -> int:
                     if model_config is not None:
@@ -735,7 +841,7 @@ class AutoTuner:
                 cached_remote = fetch_remote_hardware_config(
                     model=preset, device_signature=cache_sig, url=cloud_url, token=cloud_token
                 )
-                if cached_remote is None and cache_sig != sig and eff_devs == 1:
+                if cached_remote is None and cache_sig != sig and eff_devs == 1 and target_global_batch is None:
                     fallback_remote = fetch_remote_hardware_config(
                         model=preset, device_signature=sig, url=cloud_url, token=cloud_token
                     )
@@ -771,6 +877,8 @@ class AutoTuner:
             print(f"Target Preset/Arch : {preset} (PromptLen: {prompt_len}, SeqLen: {seq_len}{cap_str})")
             if eff_devs > 1 and eff_split_by != "none":
                 print(f"Split Strategy     : {eff_split_by} ({eff_shell_splits}-way across {eff_devs} devices)")
+            if target_global_batch is not None:
+                print(f"Global Batch Target: {target_global_batch} (DP Replicas: {eff_dp_size}, Max Micro: {max_micro_for_global}/replica)")
             print(f"Tune Objective     : {obj_enum.label}")
             print("-" * 80)
 
@@ -779,18 +887,18 @@ class AutoTuner:
         # Smart candidate ladder generation: on >=16GB accelerators, start at 32 or 64 for short seqs,
         # while preserving small safe micro-batches (2, 4, 8) at long contexts (>=1024) on <=24GB devices.
         min_batch = None
-        if total_gb >= 64.0 and max_batch_size is None:
+        if total_gb >= 64.0 and ladder_max_batch is None:
             min_batch = 64
-        elif total_gb >= 28.0 and max_batch_size is None:
+        elif total_gb >= 28.0 and ladder_max_batch is None:
             min_batch = 32
-        elif total_gb >= 16.0 and max_batch_size is None:
+        elif total_gb >= 16.0 and ladder_max_batch is None:
             if target_ladder_seq >= 2048:
                 min_batch = None  # Let search.py model-tier & seq-aware ladder include 2/4/8
             elif target_ladder_seq >= 1024:
                 min_batch = 8
             else:
                 min_batch = 32
-        elif total_gb >= 12.0 and max_batch_size is None:
+        elif total_gb >= 12.0 and ladder_max_batch is None:
             min_batch = None if target_ladder_seq >= 1024 else 16
 
         if candidates is None:
@@ -798,7 +906,7 @@ class AutoTuner:
                 preset=preset,
                 total_gb=total_gb,
                 seq_len=target_ladder_seq,
-                max_batch_size=max_batch_size,
+                max_batch_size=ladder_max_batch,
                 min_batch_size=min_batch,
                 fast=fast,
             )
@@ -831,6 +939,8 @@ class AutoTuner:
                     verbose=verbose,
                     mem_type=mem_type,
                     required_remat=True if require_remat else None,
+                    target_global_batch=target_global_batch,
+                    dp_size=eff_dp_size,
                     **runner_kwargs,
                 )
             else:
@@ -865,19 +975,30 @@ class AutoTuner:
                     )
 
                     if res.get("status") == "PASS":
+                        _annotate_result_with_global_batch(res, target_global_batch, eff_dp_size)
                         tok_s = res.get("tok_per_sec", 0.0)
                         steps_s = res.get("steps_per_sec", 0.0)
                         m_gb = res.get("memory_gb", res.get("vram_gb", 0))
                         m_pct = res.get("memory_utilization_pct", res.get("vram_utilization_pct", 0))
                         loss_v = res.get("loss_reduction_per_sec", 0.0)
                         loss_str = f" | dLoss/s: {loss_v:6.4f}" if loss_v > 0 else ""
+                        ga_str = (
+                            f" | GA={res['grad_accum']} ({res['effective_steps_per_sec']:.3f} gstep/s)"
+                            if target_global_batch is not None
+                            else ""
+                        )
 
                         if verbose:
                             print(
-                                f"✓ {steps_s:5.2f} steps/s | {tok_s:8,.0f} tok/s | "
+                                f"✓ {steps_s:5.2f} steps/s{ga_str} | {tok_s:8,.0f} tok/s | "
                                 f"{mem_type}: {m_gb:4.1f} GB ({m_pct:4.1f}%){loss_str} | Latency: {res.get('step_ms', 0):6.1f}ms"
                             )
-                        score = score_benchmark_result(res, obj_name)
+                        score = score_benchmark_result(
+                            res,
+                            obj_name,
+                            target_global_batch=target_global_batch,
+                            dp_size=eff_dp_size,
+                        )
                         if score > best_score:
                             best_score = score
                             best_config = res
@@ -914,8 +1035,12 @@ class AutoTuner:
             print(f"📊 AUTO-TUNING {mem_type}, STEPS/S & THROUGHPUT BENCHMARK RESULTS")
             print("=" * 92)
             mem_hdr = f"{mem_type} Util"
-            print(f"{'Preset':<10} | {'Batch':<5} | {'Remat':<5} | {'Compile':<8} | {'Step':<8} | {'Steps/s':<7} | {mem_hdr:<13} | {'Throughput':<14} | {'Status'}")
-            print("-" * 92)
+            if target_global_batch is not None:
+                print(f"{'Preset':<10} | {'Batch':<5} | {'Remat':<5} | {'GA':<3} | {'GStep/s':<8} | {'Step':<8} | {'Steps/s':<7} | {mem_hdr:<13} | {'Throughput':<14} | {'Status'}")
+                print("-" * 106)
+            else:
+                print(f"{'Preset':<10} | {'Batch':<5} | {'Remat':<5} | {'Compile':<8} | {'Step':<8} | {'Steps/s':<7} | {mem_hdr:<13} | {'Throughput':<14} | {'Status'}")
+                print("-" * 92)
             for r in results:
                 c_str = f"{r['compile_time']:.1f}s" if r.get('compile_time') is not None else "-"
                 s_str = f"{r['step_ms']:.1f}ms" if r.get('step_ms') is not None else "-"
@@ -925,8 +1050,13 @@ class AutoTuner:
                 v_str = f"{m_g:.1f}GB ({m_p:.0f}%)" if m_g > 0 else "-"
                 t_str = f"{r.get('tok_per_sec', 0):,.0f} tok/s" if r.get('tok_per_sec', 0) > 0 else "-"
                 winner_mark = " 🏆 (WINNER)" if (best_config and r == best_config) else ""
-                print(f"{r['preset']:<10} | {r['batch_size']:<5} | {str(r['remat']):<5} | {c_str:<8} | {s_str:<8} | {st_s:<7} | {v_str:<13} | {t_str:<14} | {r['status'] + winner_mark}")
-            print("=" * 92)
+                if target_global_batch is not None:
+                    ga_v = str(r['grad_accum']) if r.get('grad_accum') is not None else "-"
+                    gst_s = f"{r.get('effective_steps_per_sec', 0.0):.3f}/s" if r.get('effective_steps_per_sec', 0.0) > 0 else "-"
+                    print(f"{r['preset']:<10} | {r['batch_size']:<5} | {str(r['remat']):<5} | {ga_v:<3} | {gst_s:<8} | {s_str:<8} | {st_s:<7} | {v_str:<13} | {t_str:<14} | {r['status'] + winner_mark}")
+                else:
+                    print(f"{r['preset']:<10} | {r['batch_size']:<5} | {str(r['remat']):<5} | {c_str:<8} | {s_str:<8} | {st_s:<7} | {v_str:<13} | {t_str:<14} | {r['status'] + winner_mark}")
+            print("=" * (106 if target_global_batch is not None else 92))
 
         if best_config is None:
             fb_dtype, _ = resolve_jax_compute_dtype(dtype)
@@ -935,9 +1065,12 @@ class AutoTuner:
                 if (target_ladder_seq >= 2048 or num_shells_cfg >= 32)
                 else (8 if target_ladder_seq >= 1024 else 16)
             )
+            fb_bs = conservative_acc_bs if (is_tpu or is_gpu) else 2
+            if ladder_max_batch is not None:
+                fb_bs = max(1, min(fb_bs, int(ladder_max_batch)))
             best_config = {
                 "preset": preset,
-                "batch_size": conservative_acc_bs if (is_tpu or is_gpu) else 2,
+                "batch_size": fb_bs,
                 "remat": True,
                 "seq_len": seq_len,
                 "prompt_len": prompt_len,
@@ -950,9 +1083,11 @@ class AutoTuner:
                 "tuner_version": 2,
                 "status": "DEFAULT_FALLBACK",
             }
+            _annotate_result_with_global_batch(best_config, target_global_batch, eff_dp_size)
             if verbose:
                 print("⚠️ All benchmark candidates failed. Falling back to conservative defaults.")
         else:
+            _annotate_result_with_global_batch(best_config, target_global_batch, eff_dp_size)
             best_config["tune_objective"] = obj_name
             best_config["max_batch_size"] = max_batch_size
             if worst_case_seq_len is not None:
@@ -961,6 +1096,11 @@ class AutoTuner:
             if verbose:
                 print(f"🏆 OPTIMAL CONFIGURATION SELECTED ({obj_name.upper()}):")
                 print(f"   • Batch Size  : {best_config['batch_size']}")
+                if target_global_batch is not None:
+                    ga_w = best_config.get("grad_accum", 1)
+                    gsteps_w = best_config.get("effective_steps_per_sec", 0.0)
+                    print(f"   • Global Batch: {target_global_batch} (Micro: {best_config['batch_size']} × DP: {eff_dp_size} × GradAccum: {ga_w})")
+                    print(f"   • Global Step : {gsteps_w:.3f} global steps/second")
                 print(f"   • Remat Scan  : {best_config['remat']}")
                 print(f"   • Step Rate   : {best_config.get('steps_per_sec', 0.0):.2f} steps/second ({best_config.get('step_ms', 0):.1f} ms)")
                 print(f"   • Peak Speed  : {best_config.get('tok_per_sec', 0):,.0f} tokens/second")
@@ -1030,6 +1170,8 @@ def auto_tune_environment(
     num_devices: Optional[int] = None,
     require_remat: bool = False,
     split_by: str = "auto",
+    effective_batch_size: Optional[int] = None,
+    dp_size: Optional[int] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """Functional convenience entrypoint matching legacy CerebroSpheroid auto_tune_environment."""
@@ -1062,6 +1204,8 @@ def auto_tune_environment(
         num_devices=num_devices,
         require_remat=require_remat,
         split_by=split_by,
+        effective_batch_size=effective_batch_size,
+        dp_size=dp_size,
         **kwargs,
     )
 

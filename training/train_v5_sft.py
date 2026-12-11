@@ -324,6 +324,8 @@ def main(args=None):
             tune_objective=getattr(args, "tune_objective", "tok_per_sec"),
             prompt_len=args.prompt_len,
             max_batch_size=max_bs,
+            effective_batch_size=(int(args.effective_batch_size) if (getattr(args, "effective_batch_size", None) or 0) > 0 else None),
+            dp_size=1,
             opt_memory_mode=getattr(args, "opt_memory_mode", "compact"),
         )
         if not getattr(args, "batch_size_explicit", False) or args.batch_size is None:

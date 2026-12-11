@@ -151,6 +151,8 @@ def auto_tune_environment(
     config_overrides: Optional[Dict[str, Any]] = None,
     num_devices: Optional[int] = None,
     split_by: str = "auto",
+    effective_batch_size: Optional[int] = None,
+    dp_size: Optional[int] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """
@@ -194,6 +196,8 @@ def auto_tune_environment(
         config_overrides=config_overrides,
         num_devices=num_devices,
         split_by=split_by,
+        effective_batch_size=effective_batch_size,
+        dp_size=dp_size,
         **kwargs,
     )
 

@@ -46,6 +46,8 @@ def parse_args():
         help="Optimization objective: 'tok_per_sec' (tokens/sec), 'steps_per_sec' (steps/s), 'loss_reduction_per_sec' (loss reduction/sec), or 'balanced'",
     )
     parser.add_argument("--force-tune", "--force_tune", dest="force_tune", action="store_true", default=False, help="Force re-benchmark even if cached on bioflo.in")
+    parser.add_argument("--effective-batch-size", "--effective_batch_size", dest="effective_batch_size", type=int, default=None, help="Target global effective batch size across DP replicas and grad_accum")
+    parser.add_argument("--dp-size", "--dp_size", dest="dp_size", type=int, default=None, help="Override data-parallel replica count")
     parser.add_argument("--fast", "--fast-tune", dest="fast", action=argparse.BooleanOptionalAction, default=True, help="Fast search mode with geometric ladder and plateau early exit (default: True)")
     parser.add_argument("--launch-training", action="store_true", default=False, help="Launch pretraining with winning configuration immediately")
     parser.add_argument("--total-steps", type=int, default=1_000_000, help="Total training steps if launching")
@@ -64,6 +66,8 @@ def main():
         verbose=True,
         fast=args.fast,
         split_by=args.split_by,
+        effective_batch_size=args.effective_batch_size,
+        dp_size=args.dp_size,
     )
 
     if args.launch_training:

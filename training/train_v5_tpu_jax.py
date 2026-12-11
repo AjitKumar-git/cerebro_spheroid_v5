@@ -1615,6 +1615,20 @@ def main(args=None):
             )
         )
         _pre_split_by = ("dp" if _pre_use_dp else "shells") if _pre_use_spmd else "none"
+        _pre_dp_size = (
+            max(1, num_devices // max(1, _pre_mp_size))
+            if _pre_use_spmd
+            else (
+                num_devices
+                if (num_devices > 1 and _pre_multi_mode != "single" and args.optimizer in ("spheroid", "scmer"))
+                else 1
+            )
+        )
+        _tune_eff_bs = (
+            int(args.effective_batch_size)
+            if (getattr(args, "effective_batch_size_explicit", False) and getattr(args, "effective_batch_size", 0) > 0)
+            else None
+        )
         # Offload unsharded outer `params` from accelerator 0 to host CPU while the autotuner
         # probes memory so neither single-GPU/TPU nor multi-device probes double-allocate weights.
         if backend.lower() != "cpu":
@@ -1645,6 +1659,8 @@ def main(args=None):
             require_remat=require_tuned_remat,
             split_by=_pre_split_by,
             mp_size=_pre_mp_size,
+            effective_batch_size=_tune_eff_bs,
+            dp_size=_pre_dp_size,
             opt_memory_mode=getattr(args, "opt_memory_mode", "compact"),
         )
         if not getattr(args, "batch_size_explicit", False):

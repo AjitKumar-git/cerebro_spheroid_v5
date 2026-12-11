@@ -44,6 +44,8 @@ def main(args: Optional[list] = None):
     tune_parser.add_argument("--objective", type=str, default="balanced", help="Optimization objective (tok_per_sec, steps_per_sec, loss_reduction_per_sec, balanced)")
     tune_parser.add_argument("--fast", action=argparse.BooleanOptionalAction, default=True, help="High-speed tuning mode")
     tune_parser.add_argument("--force-tune", action="store_true", default=False, help="Bypass local cache")
+    tune_parser.add_argument("--effective-batch-size", "--effective_batch_size", dest="effective_batch_size", type=int, default=None, help="Target global batch size across DP replicas & grad_accum")
+    tune_parser.add_argument("--dp-size", "--dp_size", dest="dp_size", type=int, default=None, help="Override data-parallel replica count for global batch accounting")
 
     parsed = parser.parse_args(args)
 
@@ -96,6 +98,8 @@ def main(args: Optional[list] = None):
             seq_len=parsed.seq_len,
             force_tune=parsed.force_tune,
             fast=parsed.fast,
+            effective_batch_size=parsed.effective_batch_size,
+            dp_size=parsed.dp_size,
         )
 
 

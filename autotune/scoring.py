@@ -23,6 +23,7 @@ def calculate_loss_reduction_velocity(
     steps_per_sec: float,
     batch_size: int = 32,
     tok_per_sec: float = 0.0,
+    global_batch_size: Optional[int] = None,
 ) -> float:
     """
     Computes empirical and estimated rate of loss descent per wall-clock second:
@@ -49,7 +50,12 @@ def calculate_loss_reduction_velocity(
     # Convergence rate per second is proportional to tok_per_sec / (1 + B / B_crit)
     # where B_crit is the critical batch size (typical ~128 to 256 for small/medium models)
     b_crit = 128.0
-    efficiency_factor = 1.0 / (1.0 + (batch_size / b_crit))
+    eff_bs = (
+        int(global_batch_size)
+        if (global_batch_size is not None and int(global_batch_size) > 0)
+        else max(1, int(batch_size or 32))
+    )
+    efficiency_factor = 1.0 / (1.0 + (eff_bs / b_crit))
     theoretical_velocity = (tok_per_sec * 1e-4) * efficiency_factor * (steps_per_sec ** 0.25)
     return max(0.0, theoretical_velocity)
 
@@ -58,17 +64,17 @@ def score_benchmark_result(
     res: Dict[str, Any],
     tune_objective: str = "balanced",
     greedy: bool = True,
+    target_global_batch: Optional[int] = None,
+    dp_size: Optional[int] = None,
 ) -> float:
     """
     Scores a passing benchmark result based on the requested optimization objective.
+    When `target_global_batch` (or `res["effective_batch_size"]`) is provided, converts
+    micro-step rate (`steps_per_sec`) into true global optimizer update rate via
+    `grad_accum = max(1, target_global_batch // (batch_size * dp_size))`, penalizing
+    excessive gradient-accumulation overhead and oversized micro-batches.
     When `greedy=True`, applies a hardware saturation bonus for safely utilizing
-    60% to 92% of accelerator HBM/VRAM and prioritizing remat=False when memory permits.
-
-    Objectives:
-    - "tok_per_sec" / "tokens/sec": Raw throughput maximization.
-    - "steps_per_sec" / "steps/s": Highest optimizer updates per second (lowest latency).
-    - "loss_reduction_per_sec" / "loss reduction/sec": Convergence velocity (dLoss/dt).
-    - "balanced": Pareto efficiency balancing token throughput and optimizer updates.
+    65% to 92% of accelerator HBM/VRAM and prioritizing remat=False when memory permits.
     """
     tok_s = max(0.0, float(res.get("tok_per_sec", 0.0)))
     steps_s = max(0.0, float(res.get("steps_per_sec", 0.0)))
@@ -78,12 +84,36 @@ def score_benchmark_result(
     if tok_s <= 0.0 or steps_s <= 0.0:
         return 0.0
 
+    raw_eff_bs = target_global_batch if target_global_batch is not None else res.get("effective_batch_size")
+    target_eff_bs = int(raw_eff_bs) if (raw_eff_bs is not None and int(raw_eff_bs) > 0) else None
+    raw_dp = dp_size if dp_size is not None else res.get("dp_size")
+    eff_dp = max(1, int(raw_dp)) if (raw_dp is not None and int(raw_dp) > 0) else 1
+    micro_bs = max(1, int(res.get("batch_size", 32) or 32))
+    global_micro_bs = max(1, micro_bs * eff_dp)
+
+    if target_eff_bs is not None:
+        if target_global_batch is None and dp_size is None and res.get("grad_accum") is not None:
+            grad_accum = max(1, int(res["grad_accum"]))
+        else:
+            grad_accum = max(1, target_eff_bs // global_micro_bs)
+        eff_steps_s = steps_s / float(grad_accum)
+        oversize_mult = (float(target_eff_bs) / float(global_micro_bs)) if global_micro_bs > target_eff_bs else 1.0
+        # Penalize excessive gradient-accumulation micro-steps (carry/dispatch/collective overhead)
+        accum_mult = 1.0 / (1.0 + 0.005 * max(0, grad_accum - 1))
+        achieved_global_bs = global_micro_bs * grad_accum
+    else:
+        grad_accum = 1
+        eff_steps_s = steps_s
+        oversize_mult = 1.0
+        accum_mult = 1.0
+        achieved_global_bs = global_micro_bs
+
     obj = TuneObjective.from_str(tune_objective)
 
     if obj == TuneObjective.TOKENS_PER_SEC:
-        base_score = tok_s
+        base_score = tok_s * oversize_mult
     elif obj == TuneObjective.STEPS_PER_SEC:
-        base_score = (tok_s ** 0.25) * steps_s
+        base_score = (tok_s ** 0.25) * eff_steps_s * oversize_mult
     elif obj == TuneObjective.LOSS_REDUCTION_PER_SEC:
         init_loss = res.get("initial_loss")
         fin_loss = res.get("final_loss")
@@ -93,21 +123,21 @@ def score_benchmark_result(
             num_steps = int(res["benchmark_steps"]) + 1
         else:
             num_steps = 4
-        b = res.get("batch_size", 32)
         base_score = calculate_loss_reduction_velocity(
             initial_loss=init_loss,
             final_loss=fin_loss,
             num_steps=num_steps,
-            steps_per_sec=steps_s,
-            batch_size=b,
+            steps_per_sec=eff_steps_s,
+            batch_size=micro_bs,
             tok_per_sec=tok_s,
-        )
+            global_batch_size=achieved_global_bs,
+        ) * oversize_mult
     else:
-        # "balanced": Pareto efficiency balancing token throughput and optimizer updates/sec
-        base_score = tok_s * (steps_s ** 0.25)
+        # "balanced": Pareto efficiency balancing token throughput and global optimizer updates/sec
+        base_score = tok_s * (eff_steps_s ** 0.25) * oversize_mult
 
     if not greedy:
-        return base_score
+        return base_score * accum_mult
 
     # Greedy accelerator saturation bonus:
     # 1. Incentivize utilizing 65% to 92% of hardware capacity
@@ -121,8 +151,7 @@ def score_benchmark_result(
     # 2. Prefer remat=False when memory permits (avoids ~30% forward recomputation overhead)
     remat_bonus = 1.05 if not res.get("remat", False) else 1.0
 
-    return base_score * sat_mult * remat_bonus
-
+    return base_score * sat_mult * remat_bonus * accum_mult
 
 # Backward-compatible alias
 _score_benchmark_result = score_benchmark_result
