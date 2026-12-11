@@ -3471,7 +3471,6 @@ def main(args=None):
                             and _spmd_recovery_backup is None
                             and params is not None
                             and ("TPU" not in backend)
-                            and (engram_param_count_spmd == 0)
                             and (total_param_count_spmd <= 500_000_000)
                         ):
                             _spmd_recovery_backup = (unshard_to_host(params), unshard_to_host(opt_state))
@@ -3610,6 +3609,16 @@ def main(args=None):
                         else:
                             jax.clear_caches()
                             gc.collect()
+                            _has_deleted_spmd_buf = any(
+                                bool(getattr(x, "is_deleted", lambda: False)())
+                                for x in jax.tree_util.tree_leaves((params, opt_state))
+                            )
+                            if _has_deleted_spmd_buf:
+                                raise RuntimeError(
+                                    f"SPMD OOM occurred after donated input buffers were deleted and no host recovery backup "
+                                    f"was captured (total_params={total_param_count_spmd:,}). Reduce --batch_size or pass "
+                                    f"--remat True. Original OOM: {e_step}"
+                                ) from e_step
                         spmd_train_step_anneal = build_spmd_train_step_spheroid(
                             config,
                             buffers,

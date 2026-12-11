@@ -608,7 +608,7 @@ class TestGRPOAuditFixes(unittest.TestCase):
         )
 
         # 6. Teacher forcing with sampling_p=0.95 (5% self-output feedback) stays on the fast vectorized path
-        with open("cerebro_spheroid_v5/training/train_v5_tpu_jax.py" if os.path.exists("cerebro_spheroid_v5/training/train_v5_tpu_jax.py") else "training/train_v5_tpu_jax.py", "r", encoding="utf-8") as f:
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
             train_src = f.read()
         self.assertIn('parser.add_argument("--min_sampling_p", type=float, default=0.95', train_src)
         self.assertIn("return float(min_p), 0.0, 0.0", train_src)
@@ -1871,8 +1871,10 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         # Single per-step host params snapshot + weights-only best/periodic archives
         self.assertIn("ckpt_mgr.dispatch(_step_host_params, buffers, best_fname, meta_dict=meta_best, block_if_busy=False, opt_state=None)", trainer_src)
         self.assertIn("opt_state=None,\n                )", trainer_src)
-        # TPU guard on multi-GB _spmd_recovery_backup
+        # TPU guard on multi-GB _spmd_recovery_backup (must NOT block <=500M compact Engram on 2x T4 GPU)
         self.assertIn('and ("TPU" not in backend)', trainer_src)
+        self.assertNotIn("and (engram_param_count_spmd == 0)", trainer_src)
+        self.assertIn("_has_deleted_spmd_buf", trainer_src)
 
         with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as f:
             opt_src = f.read()
