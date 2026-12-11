@@ -2078,9 +2078,25 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             tokens_per_step_index=131_136,
             remote_tracker={"cumulative_tokens": 16_415_342_208, "step": 125_178},
             tokens_per_opt_step=131_136,
+            ckpt_loss_tokens=2_047_000_000,
+            ckpt_prompt_tokens=1_000_000,
         )
         self.assertEqual(tok_guarded, kaggle_cum)
         self.assertEqual(src_guarded, "checkpoint_guarded")
+
+        # Already-contaminated Colab checkpoint (ckpt_cum_tokens=16.556B at Step 126,000, loss=0, prompt=0)
+        # MUST auto-repair back to authentic ~2.065B tokens instead of keeping 16.556B
+        tok_repaired, src_repaired = resolve_fn(
+            ckpt_cum_tokens=16_556_000_000,
+            start_step=126_000,
+            tokens_per_step_index=131_136,
+            remote_tracker={"cumulative_tokens": 16_556_000_000, "step": 126_000},
+            tokens_per_opt_step=131_136,
+            ckpt_loss_tokens=0,
+            ckpt_prompt_tokens=0,
+        )
+        self.assertEqual(tok_repaired, 126_000 * 16_392)
+        self.assertEqual(src_repaired, "repaired_8x_contamination")
 
         # Slightly newer remote telemetry after crash (e.g. +500 steps) IS accepted cleanly
         tok_remote, src_remote = resolve_fn(
@@ -2089,6 +2105,8 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             tokens_per_step_index=16_392,
             remote_tracker={"cumulative_tokens": kaggle_cum + 500 * 16_392, "step": 125_678},
             tokens_per_opt_step=131_136,
+            ckpt_loss_tokens=2_047_000_000,
+            ckpt_prompt_tokens=1_000_000,
         )
         self.assertEqual(tok_remote, kaggle_cum + 500 * 16_392)
         self.assertEqual(src_remote, "remote")

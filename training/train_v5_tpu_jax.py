@@ -816,15 +816,17 @@ def resolve_resumed_cumulative_tokens(
     tokens_per_step_index: int,
     remote_tracker: Optional[Dict[str, Any]] = None,
     tokens_per_opt_step: Optional[int] = None,
+    ckpt_loss_tokens: int = 0,
+    ckpt_prompt_tokens: int = 0,
 ) -> Tuple[int, str]:
     """Safely resolve cumulative ingested tokens on checkpoint resumption.
 
     Rules:
     1. Positive checkpoint token counts (`ckpt_cum_tokens > 0`) are ground truth
-       measured by `_count_real_tokens`; NEVER overwrite them using `start_step * batch`
-       heuristics (which inflated 2.11B Local-SGD Kaggle checkpoints 8x to 16.4B on
-       Colab because Local-SGD increments `step` per device micro-batch while SPMD/Colab
-       increments `step` per global optimizer step).
+       measured by `_count_real_tokens`, UNLESS contaminated by the legacy Colab
+       `< start_step * 32768` 8x inflation bug (detected when `ckpt_cum_tokens` exceeds
+       authentic `ckpt_loss_tokens + ckpt_prompt_tokens` by >2x or has zero loss/prompt
+       breakdown while sitting near the 8x-inflated `start_step * 131072` ceiling).
     2. Remote `bioflo.in` tracker only advances `ckpt_cum_tokens` when `ckpt_cum_tokens <= 0`
        OR when the remote value is plausibly consistent with step advancement beyond
        `start_step` (rejecting stale 8x-inflated remote entries at the same/earlier step).
@@ -835,6 +837,26 @@ def resolve_resumed_cumulative_tokens(
     step_val = max(0, int(start_step or 0))
     per_idx = max(1, int(tokens_per_step_index or 1))
     per_opt = max(per_idx, int(tokens_per_opt_step or per_idx))
+    loss_plus_prompt = max(0, int(ckpt_loss_tokens or 0)) + max(0, int(ckpt_prompt_tokens or 0))
+    repaired_contamination = False
+
+    # Detect and repair checkpoints/trackers contaminated by the legacy 8x Local-SGD->Colab inflation:
+    # Authentic Kaggle Local-SGD checkpoints advance by ~16,392 tokens per step index (micro_bs=8 * 2049),
+    # whereas the legacy Colab heuristic inflated `cumulative_tokens` ~8x to `start_step * 131,072`
+    # while leaving `cumulative_loss_tokens` + `cumulative_prompt_tokens` at 0 (or at the small post-resume delta).
+    if ckpt_tok > 0 and step_val > 0:
+        local_sgd_est = step_val * 16_392
+        inflated_floor = step_val * 65_536
+        if loss_plus_prompt > 0 and ckpt_tok > int(loss_plus_prompt * 2.5) and ckpt_tok >= inflated_floor:
+            if loss_plus_prompt >= int(local_sgd_est * 0.5):
+                ckpt_tok = loss_plus_prompt
+            else:
+                # `loss_plus_prompt` only recorded tokens after a Colab resume from a bare bundle
+                ckpt_tok = local_sgd_est + loss_plus_prompt
+            repaired_contamination = True
+        elif loss_plus_prompt == 0 and ckpt_tok >= inflated_floor and per_idx > 32_768:
+            ckpt_tok = local_sgd_est
+            repaired_contamination = True
 
     remote_cum = 0
     remote_step = 0
@@ -849,12 +871,19 @@ def resolve_resumed_cumulative_tokens(
             remote_step = 0
 
     resolved = ckpt_tok
-    source = "checkpoint" if ckpt_tok > 0 else "zero"
+    if repaired_contamination:
+        source = "repaired_8x_contamination"
+    else:
+        source = "checkpoint" if ckpt_tok > 0 else "zero"
 
-    if remote_cum > ckpt_tok:
+    if remote_cum > ckpt_tok and not repaired_contamination:
         if ckpt_tok <= 0:
-            resolved = remote_cum
-            source = "remote"
+            if step_val > 0 and remote_cum >= step_val * 65_536 and loss_plus_prompt < step_val * 32_768:
+                resolved = (step_val * 16_392) + loss_plus_prompt
+                source = "repaired_8x_contamination"
+            else:
+                resolved = remote_cum
+                source = "remote"
         else:
             if remote_step > 0 and remote_step <= step_val:
                 accept_remote = remote_cum <= int(ckpt_tok * 1.15)
@@ -1754,6 +1783,8 @@ def main(args=None):
                 tokens_per_step_index=tokens_per_step_index,
                 remote_tracker=cached_remote_tracker,
                 tokens_per_opt_step=tokens_per_opt_step,
+                ckpt_loss_tokens=int(ckpt.get("cumulative_loss_tokens", 0)),
+                ckpt_prompt_tokens=int(ckpt.get("cumulative_prompt_tokens", 0)),
             )
 
         remaining_budget = max(0.0, target_budget - float(resumed_cum_tokens))
@@ -2203,8 +2234,18 @@ def main(args=None):
             tokens_per_step_index=tokens_per_step_index,
             remote_tracker=cached_remote_tracker,
             tokens_per_opt_step=tokens_per_opt_step,
+            ckpt_loss_tokens=cumulative_loss_tokens,
+            ckpt_prompt_tokens=cumulative_prompt_tokens,
         )
-        if tok_src == "remote":
+        if tok_src == "repaired_8x_contamination":
+            if cumulative_loss_tokens == 0 and is_pretrain_source and cumulative_tokens > 0:
+                cumulative_loss_tokens = int(cumulative_tokens * (real_target_slots / max(1, real_prompt_slots + real_target_slots)))
+                cumulative_prompt_tokens = max(0, cumulative_tokens - cumulative_loss_tokens)
+            print(
+                f"🛠️ [Token De-Contamination] Repaired 8x-inflated token counter ({ckpt_cum_tokens:,} -> {cumulative_tokens:,} / {cumulative_tokens/1e9:.3f}B) "
+                f"at Step {start_step:,}."
+            )
+        elif tok_src == "remote":
             print(f"🌐 [cloud_sync] Restored persistent cumulative tokens from bioflo.in website: {cumulative_tokens:,} tokens")
         elif tok_src == "checkpoint_guarded":
             remote_bad = int((cached_remote_tracker or {}).get("cumulative_tokens", 0) or 0)
