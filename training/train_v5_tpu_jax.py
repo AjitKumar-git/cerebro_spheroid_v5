@@ -950,6 +950,29 @@ def resolve_resumed_cumulative_tokens(
     return resolved, source
 
 
+# Shared donated-buffer OOM guard used by both SPMD and single-device loops:
+def _assert_live_donated_buffers(
+    params: Any,
+    opt_state: Any,
+    orig_exc: Exception,
+    total_params: int,
+    loop_label: str = "SPMD",
+) -> None:
+    """Raise an explicit RuntimeError when XLA buffer donation freed device buffers without a host backup."""
+    def _is_leaf_deleted(leaf: Any) -> bool:
+        attr = getattr(leaf, "is_deleted", None)
+        if attr is None:
+            return False
+        return bool(attr() if callable(attr) else attr)
+
+    if any(_is_leaf_deleted(x) for x in jax.tree_util.tree_leaves((params, opt_state))):
+        raise RuntimeError(
+            f"{loop_label} OOM occurred after donated input buffers were deleted and no host recovery backup "
+            f"was captured (total_params={total_params:,}). Reduce --batch_size or pass "
+            f"--remat True. Original OOM: {orig_exc}"
+        ) from orig_exc
+
+
 def main(args=None):
     if args is None:
         args = parse_args()
@@ -3767,16 +3790,13 @@ def main(args=None):
                         else:
                             jax.clear_caches()
                             gc.collect()
-                            _has_deleted_spmd_buf = any(
-                                bool(getattr(x, "is_deleted", lambda: False)())
-                                for x in jax.tree_util.tree_leaves((params, opt_state))
+                            _assert_live_donated_buffers(
+                                params,
+                                opt_state,
+                                e_step,
+                                total_param_count_spmd,
+                                loop_label="SPMD",
                             )
-                            if _has_deleted_spmd_buf:
-                                raise RuntimeError(
-                                    f"SPMD OOM occurred after donated input buffers were deleted and no host recovery backup "
-                                    f"was captured (total_params={total_param_count_spmd:,}). Reduce --batch_size or pass "
-                                    f"--remat True. Original OOM: {e_step}"
-                                ) from e_step
                         spmd_train_step_anneal = build_spmd_train_step_spheroid(
                             config,
                             buffers,
@@ -3862,16 +3882,13 @@ def main(args=None):
                         else:
                             jax.clear_caches()
                             gc.collect()
-                            _has_deleted_single_buf = any(
-                                bool(getattr(x, "is_deleted", lambda: False)())
-                                for x in jax.tree_util.tree_leaves((params, opt_state))
+                            _assert_live_donated_buffers(
+                                params,
+                                opt_state,
+                                e_step,
+                                total_param_count_spmd,
+                                loop_label="Single-device",
                             )
-                            if _has_deleted_single_buf:
-                                raise RuntimeError(
-                                    f"Single-device OOM occurred after donated input buffers were deleted and no host "
-                                    f"recovery backup was captured (total_params={total_param_count_spmd:,}). Reduce "
-                                    f"--batch_size or pass --remat True. Original OOM: {e_step}"
-                                ) from e_step
                         if compute_grad_step is None or remat_changed:
                             for _old_fn in (train_step_fn_anneal, train_step_fn_frozen, apply_opt_step_anneal, apply_opt_step_frozen):
                                 if _old_fn is not None and hasattr(_old_fn, "clear_compiled"):

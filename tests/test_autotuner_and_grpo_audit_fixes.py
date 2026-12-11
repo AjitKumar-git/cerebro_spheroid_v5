@@ -1896,7 +1896,8 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         # TPU guard on multi-GB _spmd_recovery_backup (must NOT block <=500M compact Engram on 2x T4 GPU)
         self.assertIn('and ("TPU" not in backend)', trainer_src)
         self.assertNotIn("and (engram_param_count_spmd == 0)", trainer_src)
-        self.assertIn("_has_deleted_spmd_buf", trainer_src)
+        self.assertIn("def _assert_live_donated_buffers(", trainer_src)
+        self.assertIn('loop_label="SPMD"', trainer_src)
 
         with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as f:
             opt_src = f.read()
@@ -2635,8 +2636,9 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             trn_src = fh.read()
         self.assertIn("_single_recovery_backup: Optional[Tuple[Any, Any]] = None", trn_src)
         self.assertIn("_single_recovery_backup = (jax.device_get(params), jax.device_get(opt_state))", trn_src)
-        self.assertIn("_has_deleted_single_buf", trn_src)
-        self.assertIn("Single-device OOM occurred after donated input buffers were deleted", trn_src)
+        self.assertIn("def _assert_live_donated_buffers(", trn_src)
+        self.assertIn('loop_label="Single-device"', trn_src)
+        self.assertIn("OOM occurred after donated input buffers were deleted", trn_src)
 
         # --- DEE-02: FP32 master weights alongside BF16 active params in detector trainer ---
         with open(os.path.join(repo_root, "scripts", "train_dee_ai_detector.py"), "r", encoding="utf-8") as fh:
@@ -2715,6 +2717,67 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("lax.while_loop", m_src)
         self.assertIn("def _compute_calibrated_thinking_confidence_loss(", m_src)
         self.assertIn("return_halt_logits", m_src)
+
+
+    def test_55_shared_donated_buffer_oom_guard(self):
+        """Verifies shared _assert_live_donated_buffers guard across SPMD and single-device loops."""
+        import ast
+        from types import SimpleNamespace
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        trn_path = os.path.join(repo_root, "training", "train_v5_tpu_jax.py")
+        with open(trn_path, "r", encoding="utf-8") as fh:
+            trn_src = fh.read()
+
+        self.assertIn('loop_label="SPMD"', trn_src)
+        self.assertIn('loop_label="Single-device"', trn_src)
+
+        tree = ast.parse(trn_src, filename=trn_path)
+        fn_node = next(
+            (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_assert_live_donated_buffers"),
+            None,
+        )
+        self.assertIsNotNone(fn_node, "_assert_live_donated_buffers missing at module scope")
+
+        def _fake_leaves(tree_obj):
+            if isinstance(tree_obj, (tuple, list)):
+                out = []
+                for item in tree_obj:
+                    out.extend(_fake_leaves(item))
+                return out
+            if isinstance(tree_obj, dict):
+                out = []
+                for item in tree_obj.values():
+                    out.extend(_fake_leaves(item))
+                return out
+            return [] if tree_obj is None else [tree_obj]
+
+        ns = {
+            "Any": object,
+            "jax": SimpleNamespace(tree_util=SimpleNamespace(tree_leaves=_fake_leaves)),
+        }
+        mod = ast.Module(body=[fn_node], type_ignores=[])
+        ast.fix_missing_locations(mod)
+        exec(compile(mod, trn_path, "exec"), ns)
+        guard_fn = ns["_assert_live_donated_buffers"]
+
+        orig_oom = MemoryError("RESOURCE_EXHAUSTED: out of memory")
+        live_callable = SimpleNamespace(is_deleted=lambda: False)
+        live_bool = SimpleNamespace(is_deleted=False)
+        guard_fn({"w": live_callable}, {"m": live_bool, "none": None}, orig_oom, 125_000_000, loop_label="SPMD")
+
+        deleted_callable = SimpleNamespace(is_deleted=lambda: True)
+        with self.assertRaises(RuntimeError) as ctx_spmd:
+            guard_fn({"w": deleted_callable}, {"m": live_callable}, orig_oom, 125_000_000, loop_label="SPMD")
+        self.assertIs(ctx_spmd.exception.__cause__, orig_oom)
+        self.assertIn("SPMD OOM occurred after donated input buffers were deleted", str(ctx_spmd.exception))
+        self.assertIn("125,000,000", str(ctx_spmd.exception))
+
+        deleted_bool = SimpleNamespace(is_deleted=True)
+        with self.assertRaises(RuntimeError) as ctx_single:
+            guard_fn({"w": live_callable}, {"m": deleted_bool}, orig_oom, 324_100_000, loop_label="Single-device")
+        self.assertIs(ctx_single.exception.__cause__, orig_oom)
+        self.assertIn("Single-device OOM occurred after donated input buffers were deleted", str(ctx_single.exception))
 
 
 if __name__ == "__main__":
