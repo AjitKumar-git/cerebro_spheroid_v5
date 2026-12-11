@@ -1274,7 +1274,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             trainer_src = f.read()
         self.assertIn('os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.88")', trainer_src)
         self.assertIn("replicated_params=use_replicated_dp_spmd", trainer_src)
-        self.assertIn("spmd_train_step_anneal.aot_compile(", trainer_src)
+        self.assertIn("_aot_spmd_step.aot_compile(", trainer_src)
         self.assertIn("_spmd_recovery_backup", trainer_src)
         self.assertIn("opt_state = shard_opt_state(opt_state, spmd_mesh, replicated_params=use_replicated_opt_spmd)", trainer_src)
         self.assertIn("safe_final_loss = 0.0", trainer_src)
@@ -2144,6 +2144,46 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             ckpt_src = f.read()
         self.assertIn('"cumulative_loss_tokens"', ckpt_src)
         self.assertIn('"tokens_by_dataset"', ckpt_src)
+
+    def test_v5_micro_engram_upgrade_script_and_backbone_freeze(self):
+        """Verifies Phase-1 Engram backbone freeze wiring in train_v5_tpu_jax.py and the
+        turnkey 10B v5_micro -> Engram intelligence upgrade script (scripts/train_v5_micro_engram.py)."""
+        import importlib.util
+        import os
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        tpu_path = os.path.join(repo_root, "training", "train_v5_tpu_jax.py")
+        with open(tpu_path, "r", encoding="utf-8") as f:
+            tpu_src = f.read()
+
+        # 1. train_v5_tpu_jax.py exposes --engram_freeze_backbone_steps and wires param_masks + AOT + unfreeze ramp
+        self.assertIn('"--engram_freeze_backbone_steps"', tpu_src)
+        self.assertIn('param_masks = {k: (1.0 if k.startswith("engram.") else 0.0) for k in params.keys()}', tpu_src)
+        self.assertIn("_aot_spmd_step = (", tpu_src)
+        self.assertIn("spmd_train_step_frozen.clear_compiled()", tpu_src)
+        self.assertIn("unfreeze_ramp = 0.20 + 0.80 * (float(unfreeze_elapsed) / 100.0)", tpu_src)
+        self.assertIn('phase_tag = " [ENGRAM_WARMUP]" if is_frozen_active else " [ALL_TRAINABLE]"', tpu_src)
+
+        # 2. scripts/train_v5_micro_engram.py parses defaults cleanly and returns valid hardware profile
+        script_path = os.path.join(repo_root, "scripts", "train_v5_micro_engram.py")
+        spec = importlib.util.spec_from_file_location("train_v5_micro_engram_mod", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        args = mod.parse_args([])
+        self.assertEqual(args.engram, "auto")
+        self.assertEqual(args.freeze_backbone_steps, 1500)
+        self.assertEqual(args.target_tokens, 15_000_000_000)
+        self.assertAlmostEqual(args.lr, 6e-4)
+        self.assertAlmostEqual(args.min_lr, 5e-5)
+        self.assertAlmostEqual(args.engram_gate_init, -4.0)
+        self.assertEqual(args.dataset_source, "pretrain")
+        self.assertTrue(args.cloud_sync)
+
+        hw = mod.detect_hardware_profile()
+        self.assertIn(hw["engram_preset"], ("balanced", "t4"))
+        self.assertIn(hw["dtype"], ("bf16", "fp16", "fp32"))
+        self.assertGreaterEqual(hw["effective_batch_size"], 64)
 
 
 if __name__ == "__main__":

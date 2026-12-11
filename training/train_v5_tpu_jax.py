@@ -383,6 +383,14 @@ def parse_args(args_list=None):
         help="Enable fused Engram N-gram conditional memory ('compact'/t4 ~246M for 2x T4 GPU, 'balanced'/preset_a ~1.50B, 'high_capacity'/preset_b ~3.20B, 'off' disabled)",
     )
     parser.add_argument("--engram_gate_init", "--engram-gate-init", dest="engram_gate_init", type=float, default=-4.0, help="Initial logit for Engram channel sigmoid gate (default: -4.0 -> sigmoid ≈ 0.018)")
+    parser.add_argument(
+        "--engram_freeze_backbone_steps",
+        "--engram-freeze-backbone-steps",
+        dest="engram_freeze_backbone_steps",
+        type=int,
+        default=0,
+        help="Optional Phase-1 Engram graft warmup steps keeping pretrained backbone weights frozen while training only engram.* parameters (default: 0 = all trainable)",
+    )
 
     # Target Workload & Cognitive Steering Hyperparameters
     parser.add_argument("--num_mtp_heads", "--num-mtp-heads", dest="num_mtp_heads", type=int, default=1, choices=[1, 2, 3, 4], help="Multi-Token Prediction heads (1: standard single-token emission; 2 or 3: speculative decoding & future-token predictive training)")
@@ -1834,7 +1842,17 @@ def main(args=None):
     # Multi-TPU rounds select a single elastic bucket and bypass the async
     # prefetch wrapper, which otherwise mixes shapes within a pmap scan.
 
-    param_masks = None
+    engram_freeze_steps = max(0, int(getattr(args, "engram_freeze_backbone_steps", 0) or 0))
+    if engram_freeze_steps > 0 and getattr(config, "use_engram", False) and any(k.startswith("engram.") for k in params.keys()):
+        param_masks = {k: (1.0 if k.startswith("engram.") else 0.0) for k in params.keys()}
+        n_eg_keys = sum(1 for v in param_masks.values() if v > 0.0)
+        n_bb_keys = len(param_masks) - n_eg_keys
+        print(
+            f"🧊 [Engram Graft Warmup] Freezing {n_bb_keys} pretrained backbone tensors for Steps 0..{engram_freeze_steps:,} "
+            f"(training {n_eg_keys} engram.* tensors first, then auto-unfreezing for joint co-adaptation)."
+        )
+    else:
+        param_masks = None
 
     pmap_round_fn = None
     spmd_train_step_anneal = None
@@ -2343,10 +2361,15 @@ def main(args=None):
                     else None
                 )
             try:
-                if hasattr(spmd_train_step_anneal, "aot_compile"):
+                _aot_spmd_step = (
+                    spmd_train_step_frozen
+                    if (param_masks is not None and engram_freeze_steps > 0 and start_step < engram_freeze_steps and spmd_train_step_frozen is not None)
+                    else spmd_train_step_anneal
+                )
+                if hasattr(_aot_spmd_step, "aot_compile"):
                     # AOT-compile the exact donating production executable once — avoids compiling a
                     # throwaway non-donating warmup executable that doubles compile time and pins VRAM.
-                    spmd_train_step_anneal.aot_compile(
+                    _aot_spmd_step.aot_compile(
                         params,
                         opt_state,
                         dummy_prompts,
@@ -2358,7 +2381,7 @@ def main(args=None):
                     )
                     init_loss_val = float(best_eval_loss) if (start_step > 0 and math.isfinite(best_eval_loss)) else 0.0
                 else:
-                    _warm_p, _warm_opt, initial_loss = spmd_train_step_anneal(
+                    _warm_p, _warm_opt, initial_loss = _aot_spmd_step(
                         params,
                         opt_state,
                         dummy_prompts,
@@ -3397,9 +3420,25 @@ def main(args=None):
             else:
                 enc_alpha = 1.0
 
-            is_past_freeze_limit = True
-            is_frozen_active = False
+            is_past_freeze_limit = (engram_freeze_steps <= 0) or (step > engram_freeze_steps)
+            is_frozen_active = (param_masks is not None) and (not is_past_freeze_limit)
             is_anneal = False
+            if param_masks is not None and engram_freeze_steps > 0 and prev_step <= engram_freeze_steps < step:
+                print(
+                    f"\n🔓 [Engram Graft Transition @ Step {step:,}] Engram warmup complete! "
+                    f"Unfreezing pretrained backbone for full joint co-adaptation (100-step smooth LR ramp)."
+                )
+                if (
+                    spmd_train_step_frozen is not None
+                    and spmd_train_step_frozen is not spmd_train_step_anneal
+                    and hasattr(spmd_train_step_frozen, "clear_compiled")
+                ):
+                    spmd_train_step_frozen.clear_compiled()
+            if param_masks is not None and engram_freeze_steps > 0 and step > engram_freeze_steps:
+                unfreeze_elapsed = step - engram_freeze_steps
+                if unfreeze_elapsed <= 100:
+                    unfreeze_ramp = 0.20 + 0.80 * (float(unfreeze_elapsed) / 100.0)
+                    cur_lr = cur_lr * unfreeze_ramp
 
             crossed_log_step = (prev_step == start_step) or ((step // max(1, args.log_every)) > (prev_step // max(1, args.log_every)))
             crossed_eval_step = bool(eval_batches) and ((step // max(1, args.eval_interval)) > (prev_step // max(1, args.eval_interval)))
@@ -3799,7 +3838,7 @@ def main(args=None):
                         f"[Loss: {cumulative_loss_tokens/1e9:5.3f}B, Prompt: {cumulative_prompt_tokens/1e9:5.3f}B | Pad: {pad_ratio:4.1f}%] | "
                     )
 
-                phase_tag = " [ALL_TRAINABLE]"
+                phase_tag = " [ENGRAM_WARMUP]" if is_frozen_active else " [ALL_TRAINABLE]"
 
                 clip_pct = (window_clipped_count / max(1, window_step_count)) * 100.0
                 diag_info = ""
