@@ -472,15 +472,17 @@ def estimate_sharded_memory_summary(
     include_optimizer: bool = True,
     opt_memory_mode: str = "compact",
     replicated_params: bool = False,
+    replicated_opt: Optional[bool] = None,
 ) -> Dict[str, float]:
     """
     Estimates total vs per-device HBM/VRAM footprint (MB) of weights and SCMER/Spheroid optimizer state
-    under the active 2D (fsdp, mp) mesh sharding (or ZeRO-1 replicated_params + sharded opt)
-    and `opt_memory_mode` ('compact' | 'exact' | 'fp32').
+    under the active 2D (fsdp, mp) mesh sharding (or ZeRO-1 replicated_params + sharded opt,
+    or fully replicated DP-SPMD with replicated_opt=True) and `opt_memory_mode` ('compact' | 'exact' | 'fp32').
     """
     fsdp_size, mp_size = get_mesh_axis_sizes(mesh)
     axis_sizes = {"fsdp": fsdp_size, "mp": mp_size}
     eff_mode = str(opt_memory_mode or "compact").strip().lower()
+    eff_rep_opt = False if replicated_opt is None else bool(replicated_opt)
 
     total_param_bytes = 0
     per_device_param_bytes = 0
@@ -538,7 +540,7 @@ def estimate_sharded_memory_summary(
         per_device_param_bytes += p_bytes if replicated_params else (p_bytes // shard_div)
         if include_optimizer:
             total_opt_bytes += opt_bytes
-            per_device_opt_bytes += opt_bytes // shard_div
+            per_device_opt_bytes += opt_bytes if eff_rep_opt else (opt_bytes // shard_div)
 
     return {
         "fsdp_size": float(fsdp_size),
@@ -562,14 +564,14 @@ def should_auto_use_spmd(
 ) -> Tuple[bool, int]:
     """
     Decides whether `--multi_tpu auto` should automatically switch from replicated Local-SGD
-    to sharded FSDP/SPMD based on estimated model+optimizer memory vs single-accelerator memory
-    and accelerator backend.
+    to single-controller SPMD (`dp` or FSDP `shells`) based on estimated model+optimizer memory
+    vs single-accelerator memory and accelerator backend.
 
-    On multi-GPU hosts (`backend` in gpu/cuda/rocm), single-controller FSDP SPMD (`jax.jit`)
-    is preferred over multi-thread `jax.pmap` Local-SGD so weights/optimizer states are sharded
-    across GPUs and per-device NCCL host-thread clique rendezvous stalls are avoided.
+    On multi-GPU hosts (`backend` in gpu/cuda/rocm), single-controller SPMD (`jax.jit`)
+    is preferred over multi-thread `jax.pmap` Local-SGD so per-device NCCL host-thread clique
+    rendezvous stalls are avoided.
 
-    When `engram_params > 0`, always enables sharded SPMD on multi-device setups while sizing
+    When `engram_params > 0`, always enables sharded FSDP SPMD on multi-device setups while sizing
     tensor-parallel `mp_size` from the dense backbone (`total_params - engram_params`), since
     the packed Engram table already shards 100% cleanly across `fsdp` alone (`("fsdp", None)`).
 
@@ -588,13 +590,30 @@ def should_auto_use_spmd(
             mp = 4
         return True, mp
     if eff_engram > 0 or est_replicated_gb > 0.20 * float(device_hbm_gb):
-        # Medium & large models (e.g. v5_small 324M+ or Engram 1.5B-3.2B on 16GB TPU v5e): shard
-        # across FSDP SPMD (single-controller jax.jit with buffer donation & zero replica drift).
+        # Medium & large models (e.g. v5_small 324M+ or Engram 1.5B-3.2B on 16GB TPU v5e): use
+        # single-controller SPMD (DP-SPMD when dense weights fit easily, or FSDP for large/Engram).
         mp = 2 if (est_replicated_gb > 0.90 * float(device_hbm_gb) and num_devices >= 4) else 1
         if est_replicated_gb > 1.80 * float(device_hbm_gb) and num_devices >= 8:
             mp = 4
         return True, mp
     return False, 1
+
+
+def _estimate_replicated_bytes_per_param(dtype_str: str, opt_memory_mode: str = "compact") -> float:
+    dt_l = str(dtype_str or "").lower()
+    eff_mode = str(opt_memory_mode or "compact").strip().lower()
+    if "bfloat16" in dt_l or "bf16" in dt_l:
+        if eff_mode == "compact":
+            # BF16 compact: 2B weights + ~2.6B opt = ~4.6-4.8B/param
+            return 4.8
+        if eff_mode == "exact":
+            return 6.8
+        return 10.5
+    if "float16" in dt_l or "fp16" in dt_l:
+        # FP16: 2B weights + 4B master_p + 4B m + ~0.4B v = ~10.4B/param
+        return 10.5
+    # FP32 SPMD (redundant master_p stripped): 4B weights + 4B m + ~0.8B v = ~8.8B/param
+    return 9.0
 
 
 def should_auto_use_replicated_dp(
@@ -604,30 +623,64 @@ def should_auto_use_replicated_dp(
     backend: str = "gpu",
     dtype_str: str = "float16",
     mp_size: int = 1,
+    engram_params: int = 0,
+    opt_memory_mode: str = "compact",
 ) -> bool:
     """
-    Determines whether single-controller multi-GPU SPMD should replicate weights+optimizer state
-    across devices (`split_by='dp'`, sharding only the batch across 'fsdp') instead of FSDP sharding.
+    Determines whether single-controller multi-device SPMD should replicate weights across
+    devices (`split_by='dp'`, sharding only the batch across 'fsdp') instead of FSDP sharding.
 
-    On PCIe multi-GPU nodes without NVLink (e.g., Kaggle 2x T4 with NCCL_P2P_DISABLE=1), FSDP
-    triggers per-layer AllGather/ReduceScatter across host RAM on every micro-batch. When
-    replicated weights + optimizer state comfortably fit (< 40% of per-GPU VRAM), Replicated DP-SPMD
-    keeps single-controller `jax.jit` stability while reducing communication to 1 AllReduce per step.
+    On both PCIe multi-GPU (e.g. 2x T4) and multi-TPU (e.g. 8x TPU v5e-8), running FSDP
+    on small/medium dense models (like v5_small 324M) injects ~500-900 serialized shell-scan
+    and Newton-Schulz collectives per step for tiny 2-4 MB slices. When `engram_params == 0`
+    and replicated weights+opt fit comfortably (<=35-40% of device memory), Replicated DP-SPMD
+    keeps single-controller `jax.jit` stability while eliminating all forward/backward FSDP collectives.
     """
-    if num_devices <= 1 or mp_size > 1:
+    if num_devices <= 1 or mp_size > 1 or max(0, int(engram_params)) > 0:
         return False
-    if str(backend or "").lower() not in ("gpu", "cuda", "rocm"):
+    b_l = str(backend or "").lower()
+    is_gpu = b_l in ("gpu", "cuda", "rocm")
+    is_tpu = "tpu" in b_l
+    if not (is_gpu or is_tpu):
         return False
-    dt_l = str(dtype_str or "").lower()
-    if "bfloat16" in dt_l or "bf16" in dt_l:
-        # BF16 compact: 2B weights + ~2.6B opt = ~4.6B/param
-        bytes_per_param = 4.8
-    elif "float16" in dt_l or "fp16" in dt_l:
-        # FP16: 2B weights + 4B master_p + 4B m + ~0.4B v = ~10.4B/param
-        bytes_per_param = 10.5
-    else:
-        # FP32 SPMD (redundant master_p stripped): 4B weights + 4B m + ~0.8B v = ~8.8B/param
-        bytes_per_param = 9.0
+    bytes_per_param = _estimate_replicated_bytes_per_param(dtype_str, opt_memory_mode=opt_memory_mode)
     replicated_gb = (float(total_params) * bytes_per_param) / (1024.0 ** 3)
-    return replicated_gb <= (0.40 * float(device_hbm_gb))
+    max_frac = 0.40 if is_gpu else 0.25
+    return replicated_gb <= (max_frac * float(device_hbm_gb))
+
+
+def should_auto_use_replicated_opt(
+    total_params: int,
+    num_devices: int,
+    device_hbm_gb: float = 16.0,
+    backend: str = "tpu",
+    dtype_str: str = "bfloat16",
+    mp_size: int = 1,
+    engram_params: int = 0,
+    opt_memory_mode: str = "compact",
+) -> bool:
+    """
+    Determines whether DP-SPMD (`split_by='dp'`) should also replicate optimizer state (`replicated_opt=True`)
+    instead of ZeRO-1 sharding.
+
+    When replicated weights + optimizer state stay under 18% of per-device HBM (e.g. v5_small 324M
+    BF16 compact ~1.45 GB on 15.7 GB TPU v5e = 9.2%), replicating `opt_state` reduces total
+    per-step communication to ONE gradient AllReduce (`psum`) with ZERO Newton-Schulz AllGathers,
+    while keeping 2x Tesla T4 FP16 (~24% HBM) on ZeRO-1 sharded optimizer state.
+    """
+    if not should_auto_use_replicated_dp(
+        total_params=total_params,
+        num_devices=num_devices,
+        device_hbm_gb=device_hbm_gb,
+        backend=backend,
+        dtype_str=dtype_str,
+        mp_size=mp_size,
+        engram_params=engram_params,
+        opt_memory_mode=opt_memory_mode,
+    ):
+        return False
+    bytes_per_param = _estimate_replicated_bytes_per_param(dtype_str, opt_memory_mode=opt_memory_mode)
+    replicated_gb = (float(total_params) * bytes_per_param) / (1024.0 ** 3)
+    return replicated_gb <= (0.18 * float(device_hbm_gb))
+
 

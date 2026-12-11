@@ -108,6 +108,7 @@ def estimate_peak_hbm(
     num_sensory_layers: int = 4,
     dtype_is_fp16: bool = False,
     engram_param_bytes: int = 0,
+    replicated_opt: Optional[bool] = None,
 ) -> MemoryBreakdown:
     """
     Computes accurate theoretical peak accelerator memory based on tensor shapes:
@@ -152,10 +153,14 @@ def estimate_peak_hbm(
         static_bytes = max(1, replicated_floor + (sharded_part // eff_shell_splits))
         opt_base_bytes = static_bytes
     elif eff_split_mode == "dp" and num_devices > 1:
-        # ZeRO-1 DP-SPMD: weights stay replicated for zero microbatch AllGathers while
-        # optimizer states (master_p, m, v) shard across all `num_devices` along 'fsdp'.
+        # Replicated DP-SPMD: weights stay replicated (zero forward/backward collectives).
+        # Optimizer state stays replicated when `replicated_opt=True` (1 gradient AllReduce total),
+        # or shards across `fsdp` (ZeRO-1) when HBM/VRAM is tight.
         static_bytes = total_static_bytes
-        opt_base_bytes = max(1, replicated_floor + (sharded_part // max(1, int(num_devices))))
+        if replicated_opt:
+            opt_base_bytes = total_static_bytes
+        else:
+            opt_base_bytes = max(1, replicated_floor + (sharded_part // max(1, int(num_devices))))
     else:
         static_bytes = total_static_bytes
         opt_base_bytes = total_static_bytes
@@ -249,20 +254,26 @@ def estimate_peak_hbm(
     )
 
 
+def _cfg_field(config: Any, name: str, default: Any = None) -> Any:
+    if isinstance(config, dict):
+        return config.get(name, default)
+    return getattr(config, name, default)
+
+
 def estimate_v5_param_count(config: Any) -> int:
     """Fast pure-Python parameter count estimate for ModelConfigV5 without allocating tensors."""
-    vocab = int(getattr(config, "vocab_size", 32000))
-    d = int(getattr(config, "surface_dim", getattr(config, "hidden_dim", 768)))
-    k = int(getattr(config, "num_shells", 16))
-    n_sens = int(getattr(config, "num_sensory_layers", 4))
-    n_tracts = int(getattr(config, "num_shortcut_tracts", 48))
-    tied = bool(getattr(config, "use_tied_embeddings", True))
+    vocab = int(_cfg_field(config, "vocab_size", 32000) or 32000)
+    d = int(_cfg_field(config, "surface_dim", None) or _cfg_field(config, "hidden_dim", 768) or 768)
+    k = int(_cfg_field(config, "num_shells", 16) or 16)
+    n_sens = int(_cfg_field(config, "num_sensory_layers", 4) or 4)
+    n_tracts = int(_cfg_field(config, "num_shortcut_tracts", 48) or 48)
+    tied = bool(_cfg_field(config, "use_tied_embeddings", True))
     emb_params = (vocab * d) * (1 if tied else 2)
     sensory_params = max(1, n_sens) * (10 * d * d)
     core_params = (k * 9 * d * d) + (n_tracts * d * d)
     motor_params = 8 * d * d
     engram_params = 0
-    if bool(getattr(config, "use_engram", False)):
+    if bool(_cfg_field(config, "use_engram", False)):
         try:
             from src.v5_config import resolve_engram_layout
             engram_params = int(resolve_engram_layout(config)["total_params"])
@@ -285,6 +296,7 @@ def estimate_v5_peak_hbm(
     split_by: str = "auto",
     shell_splits: Optional[int] = None,
     opt_memory_mode: str = "compact",
+    replicated_opt: Optional[bool] = None,
 ) -> MemoryBreakdown:
     """Convenience wrapper tailored for CerebroSpheroid V5 configurations."""
     # Determine bytes per token / element
@@ -343,4 +355,5 @@ def estimate_v5_peak_hbm(
         num_sensory_layers=num_sensory_layers,
         dtype_is_fp16=is_fp16,
         engram_param_bytes=engram_param_bytes,
+        replicated_opt=replicated_opt,
     )

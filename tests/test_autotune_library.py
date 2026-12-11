@@ -449,7 +449,7 @@ class TestAutotuneLibrary(unittest.TestCase):
         self.assertNotIn("l16", sig.architecture_signature)
 
     def test_autotuner_multitpu_defaults_to_split_by_shells(self):
-        """Verifies AutoTuner defaults split_by='auto' to 'shells' on multi-TPU setups."""
+        """Verifies AutoTuner routes large/Engram models to 'shells' and fitting dense models to 'dp' on multi-TPU."""
         with tempfile.TemporaryDirectory() as tmpdir:
             cache = HardwareConfigCache(cache_path=os.path.join(tmpdir, "hw.json"))
             seen_kwargs = []
@@ -492,17 +492,46 @@ class TestAutotuneLibrary(unittest.TestCase):
                 upload_winner=False,
                 verbose=False,
             )
-            winner = tuner.tune(
+            # 1. Larger v5_compact (>5.5 GB replicated footprint) defaults split_by='auto' to 'shells'
+            from src.v5_config import PRESETS_V5
+            winner_compact = tuner.tune(
+                preset="v5_compact",
+                candidates=[{"batch_size": 32, "remat": False}],
+                seq_len=256,
+                num_devices=8,
+                model_config=dict(PRESETS_V5["v5_compact"]),
+            )
+            self.assertEqual(seen_kwargs[0]["split_by"], "shells")
+            self.assertEqual(winner_compact["split_by"], "shells")
+            self.assertEqual(winner_compact["shell_splits"], 8)
+
+            # 2. v5_small + Engram defaults split_by='auto' to 'shells'
+            seen_kwargs.clear()
+            winner_engram = tuner.tune(
                 preset="v5_small",
                 candidates=[{"batch_size": 32, "remat": False}],
                 seq_len=256,
                 num_devices=8,
-                model_config={"num_shells": 16, "surface_dim": 640},
+                model_config={"num_shells": 16, "surface_dim": 1024, "use_engram": True, "engram_preset": "balanced"},
+                force_tune=True,
             )
-            self.assertEqual(len(seen_kwargs), 1)
             self.assertEqual(seen_kwargs[0]["split_by"], "shells")
-            self.assertEqual(winner["split_by"], "shells")
-            self.assertEqual(winner["shell_splits"], 8)
+            self.assertEqual(winner_engram["split_by"], "shells")
+            self.assertEqual(winner_engram["shell_splits"], 8)
+
+            # 3. Fitting dense v5_small without Engram defaults split_by='auto' to 'dp'
+            seen_kwargs.clear()
+            winner_dense = tuner.tune(
+                preset="v5_small",
+                candidates=[{"batch_size": 32, "remat": False}],
+                seq_len=256,
+                num_devices=8,
+                model_config={"num_shells": 16, "surface_dim": 1024, "use_engram": False},
+                force_tune=True,
+            )
+            self.assertEqual(seen_kwargs[0]["split_by"], "dp")
+            self.assertEqual(winner_dense["split_by"], "dp")
+            self.assertEqual(winner_dense["shell_splits"], 1)
 
 
 

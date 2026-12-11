@@ -372,3 +372,20 @@ def test_held_out_explicit_weights_override(monkeypatch):
     assert math.isclose(domain_weights[1], 0.50, abs_tol=1e-4)
     assert math.isclose(sum(domain_weights), 1.0, abs_tol=1e-4)
 
+
+def test_local_sgd_to_colab_resumption_preserves_authentic_tokens():
+    """Verify 2B Local-SGD Kaggle checkpoint is NOT inflated 8x to 16B on Colab resume."""
+    from training.train_v5_tpu_jax import resolve_resumed_cumulative_tokens
+
+    kaggle_tokens = 2_113_387_776
+    tok, src = resolve_resumed_cumulative_tokens(
+        ckpt_cum_tokens=kaggle_tokens,
+        start_step=125_178,
+        tokens_per_step_index=131_136,
+        remote_tracker={"cumulative_tokens": 16_415_342_208, "step": 125_178},
+        tokens_per_opt_step=131_136,
+    )
+    assert tok == kaggle_tokens
+    assert src == "checkpoint_guarded"
+
+

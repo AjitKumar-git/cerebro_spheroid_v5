@@ -133,6 +133,7 @@ from src.jax.sharding import (
     estimate_sharded_memory_summary,
     should_auto_use_spmd,
     should_auto_use_replicated_dp,
+    should_auto_use_replicated_opt,
 )
 from src.jax.rendezvous import (
     acquire_multidevice_clique_or_fallback,
@@ -809,6 +810,73 @@ def calibrate_curriculum_total_steps(
     return int(step) + rem_steps
 
 
+def resolve_resumed_cumulative_tokens(
+    ckpt_cum_tokens: int,
+    start_step: int,
+    tokens_per_step_index: int,
+    remote_tracker: Optional[Dict[str, Any]] = None,
+    tokens_per_opt_step: Optional[int] = None,
+) -> Tuple[int, str]:
+    """Safely resolve cumulative ingested tokens on checkpoint resumption.
+
+    Rules:
+    1. Positive checkpoint token counts (`ckpt_cum_tokens > 0`) are ground truth
+       measured by `_count_real_tokens`; NEVER overwrite them using `start_step * batch`
+       heuristics (which inflated 2.11B Local-SGD Kaggle checkpoints 8x to 16.4B on
+       Colab because Local-SGD increments `step` per device micro-batch while SPMD/Colab
+       increments `step` per global optimizer step).
+    2. Remote `bioflo.in` tracker only advances `ckpt_cum_tokens` when `ckpt_cum_tokens <= 0`
+       OR when the remote value is plausibly consistent with step advancement beyond
+       `start_step` (rejecting stale 8x-inflated remote entries at the same/earlier step).
+    3. Step-based fallback (`start_step * tokens_per_step_index`) runs ONLY when neither
+       the checkpoint nor the remote tracker has any recorded token count (`<= 0`).
+    """
+    ckpt_tok = max(0, int(ckpt_cum_tokens or 0))
+    step_val = max(0, int(start_step or 0))
+    per_idx = max(1, int(tokens_per_step_index or 1))
+    per_opt = max(per_idx, int(tokens_per_opt_step or per_idx))
+
+    remote_cum = 0
+    remote_step = 0
+    if isinstance(remote_tracker, dict):
+        try:
+            remote_cum = max(0, int(remote_tracker.get("cumulative_tokens", 0) or 0))
+        except Exception:
+            remote_cum = 0
+        try:
+            remote_step = max(0, int(remote_tracker.get("step", 0) or 0))
+        except Exception:
+            remote_step = 0
+
+    resolved = ckpt_tok
+    source = "checkpoint" if ckpt_tok > 0 else "zero"
+
+    if remote_cum > ckpt_tok:
+        if ckpt_tok <= 0:
+            resolved = remote_cum
+            source = "remote"
+        else:
+            if remote_step > 0 and remote_step <= step_val:
+                accept_remote = remote_cum <= int(ckpt_tok * 1.15)
+            elif remote_step > step_val:
+                step_delta = remote_step - step_val
+                max_plausible = ckpt_tok + int(step_delta * per_opt * 4) + int(ckpt_tok * 0.15)
+                accept_remote = remote_cum <= max_plausible
+            else:
+                accept_remote = remote_cum <= int(ckpt_tok * 1.25)
+            if accept_remote:
+                resolved = remote_cum
+                source = "remote"
+            else:
+                source = "checkpoint_guarded"
+
+    if resolved <= 0 and step_val > 0:
+        resolved = int(step_val) * int(per_idx)
+        source = "step_fallback"
+
+    return resolved, source
+
+
 def main(args=None):
     if args is None:
         args = parse_args()
@@ -1397,6 +1465,7 @@ def main(args=None):
             if (not _pre_use_spmd or _pre_multi_mode == "fsdp")
             else (int(args.mp_size) if int(getattr(args, "mp_size", 0)) > 0 else (_pre_auto_mp if _pre_multi_mode == "auto" else 1))
         )
+        _pre_opt_mem_mode = getattr(args, "opt_memory_mode", "compact")
         _pre_use_dp = (
             _pre_use_spmd
             and (_pre_multi_mode == "auto")
@@ -1407,6 +1476,8 @@ def main(args=None):
                 backend=backend,
                 dtype_str=str(target_dtype),
                 mp_size=_pre_mp_size,
+                engram_params=_pre_engram_params,
+                opt_memory_mode=_pre_opt_mem_mode,
             )
         )
         _pre_split_by = ("dp" if _pre_use_dp else "shells") if _pre_use_spmd else "none"
@@ -1576,6 +1647,7 @@ def main(args=None):
             spmd_mesh = rendezvous_info.get("mesh") or create_v5_mesh(devices=devices, mp_size=req_mp, config=config)
             spmd_fsdp_size, spmd_mp_size = get_mesh_axis_sizes(spmd_mesh)
     spmd_dp = spmd_fsdp_size if use_multi_tpu_spmd else eff_num_devices
+    opt_mem_mode = getattr(args, "opt_memory_mode", "compact")
     use_replicated_dp_spmd = (
         use_multi_tpu_spmd
         and spmd_mp_size == 1
@@ -1591,8 +1663,23 @@ def main(args=None):
                     backend=backend,
                     dtype_str=str(target_dtype),
                     mp_size=spmd_mp_size,
+                    engram_params=engram_param_count_spmd,
+                    opt_memory_mode=opt_mem_mode,
                 )
             )
+        )
+    )
+    use_replicated_opt_spmd = (
+        use_replicated_dp_spmd
+        and should_auto_use_replicated_opt(
+            total_param_count_spmd,
+            num_devices,
+            device_hbm_gb=hw_dev_gb,
+            backend=backend,
+            dtype_str=str(target_dtype),
+            mp_size=spmd_mp_size,
+            engram_params=engram_param_count_spmd,
+            opt_memory_mode=opt_mem_mode,
         )
     )
 
@@ -1621,6 +1708,10 @@ def main(args=None):
             print(f"⚡ [Batch Scaling] Target Effective Batch Size: {eff_bs} (Micro Batch: {args.batch_size} × Grad Accum: {args.grad_accum})")
 
     eff_batch_size = args.batch_size * spmd_dp * getattr(args, "grad_accum", 1)
+    # In Local-SGD, `step` increments by `step_stride = eff_num_devices * eff_local_steps`
+    # (1 per single-device micro-batch of `args.batch_size`), whereas in SPMD / single-device
+    # `step` increments by 1 per global optimizer step of `eff_batch_size`.
+    step_index_batch_size = args.batch_size if use_multi_tpu_local_sgd else eff_batch_size
 
     # Honest token slot accounting:
     # In pretraining (RectifiedContiguousPretrainStreamer), prompts are 1 token (BOS seed)
@@ -1634,31 +1725,37 @@ def main(args=None):
         real_target_slots = args.seq_len
 
     tokens_per_opt_step = eff_batch_size * (real_prompt_slots + real_target_slots)
+    tokens_per_step_index = step_index_batch_size * (real_prompt_slots + real_target_slots)
+
+    cached_remote_tracker: Optional[Dict[str, Any]] = None
+    if args.cloud_sync and not getattr(args, "reset_step_counter", False) and "ckpt" in locals() and isinstance(ckpt, dict):
+        try:
+            rt = fetch_remote_token_tracker(sync_model_name or args.preset, run_id=run_id, url=args.cloud_url, token=args.cloud_token)
+            rt_cum = int(rt.get("cumulative_tokens", 0)) if isinstance(rt, dict) else 0
+            if rt_cum <= 0:
+                rt = fetch_remote_token_tracker(sync_model_name or args.preset, run_id=None, url=args.cloud_url, token=args.cloud_token)
+            if isinstance(rt, dict):
+                cached_remote_tracker = rt
+        except Exception:
+            cached_remote_tracker = None
 
     if not getattr(args, "total_steps_explicit", False) and getattr(args, "target_tokens", None) is not None and args.target_tokens > 0:
         target_budget = float(args.target_tokens)
         resumed_cum_tokens = 0
         if "ckpt" in locals() and isinstance(ckpt, dict) and not getattr(args, "reset_step_counter", False):
-            resumed_cum_tokens = int(ckpt.get("cumulative_tokens", 0))
-            if args.cloud_sync:
-                try:
-                    rt = fetch_remote_token_tracker(sync_model_name or args.preset, run_id=run_id, url=args.cloud_url, token=args.cloud_token)
-                    rt_cum = int(rt.get("cumulative_tokens", 0)) if isinstance(rt, dict) else 0
-                    if rt_cum <= 0:
-                        rt_model = fetch_remote_token_tracker(sync_model_name or args.preset, run_id=None, url=args.cloud_url, token=args.cloud_token)
-                        rt_cum = int(rt_model.get("cumulative_tokens", 0)) if isinstance(rt_model, dict) else 0
-                    if rt_cum > resumed_cum_tokens:
-                        resumed_cum_tokens = rt_cum
-                except Exception:
-                    pass
-            if start_step > 0 and resumed_cum_tokens < start_step * 32768:
-                resumed_cum_tokens = max(resumed_cum_tokens, int(start_step) * int(tokens_per_opt_step))
+            resumed_cum_tokens, _ = resolve_resumed_cumulative_tokens(
+                ckpt_cum_tokens=int(ckpt.get("cumulative_tokens", 0)),
+                start_step=start_step,
+                tokens_per_step_index=tokens_per_step_index,
+                remote_tracker=cached_remote_tracker,
+                tokens_per_opt_step=tokens_per_opt_step,
+            )
 
         remaining_budget = max(0.0, target_budget - float(resumed_cum_tokens))
 
         calculated_steps = calculate_curriculum_aware_target_steps(
             target_budget=remaining_budget,
-            eff_batch_size=eff_batch_size,
+            eff_batch_size=step_index_batch_size,
             base_prompt_len=real_prompt_slots,
             base_seq_len=real_target_slots,
             context_curriculum=getattr(args, "context_curriculum", False),
@@ -1673,13 +1770,13 @@ def main(args=None):
                 f"🎯 [Target Token Budget Resumption] Target: {target_budget/1e9:.2f}B Tokens | "
                 f"Already Ingested: {resumed_cum_tokens/1e9:.2f}B Tokens | "
                 f"Remaining: {remaining_budget/1e9:.2f}B Tokens -> Initial Estimate: {calculated_steps:,} additional Steps "
-                f"(Est. Campaign End: Step {args.total_steps:,} at ~{tokens_per_opt_step:,} tok/step; pending telemetry sync)"
+                f"(Est. Campaign End: Step {args.total_steps:,} at ~{tokens_per_step_index:,} tok/step; pending telemetry sync)"
             )
         else:
             args.total_steps = calculated_steps
             print(
                 f"🎯 [Target Token Budget] {target_budget/1e9:.2f} Billion Tokens -> "
-                f"Scheduled for {args.total_steps:,} Steps (at ~{tokens_per_opt_step:,} tok/step)"
+                f"Scheduled for {args.total_steps:,} Steps (at ~{tokens_per_step_index:,} tok/step)"
             )
 
     # 6. Spheroid Optimizer & JIT / Multi-TPU Local-SGD Train Step Engine
@@ -1744,24 +1841,28 @@ def main(args=None):
                 spmd_mesh,
                 opt_memory_mode=opt_mem_mode,
                 replicated_params=use_replicated_dp_spmd,
+                replicated_opt=use_replicated_opt_spmd,
             )
             spmd_layout_label = (
-                "ZeRO-1 Replicated DP-SPMD (Zero-PCIe-AllGather)"
-                if use_replicated_dp_spmd
-                else "2D FSDP/SPMD"
+                "Replicated DP-SPMD (1-AllReduce)"
+                if use_replicated_opt_spmd
+                else (
+                    "ZeRO-1 Replicated DP-SPMD (Zero-AllGather)"
+                    if use_replicated_dp_spmd
+                    else "2D FSDP/SPMD"
+                )
             )
             active_mem_mb = mem_info["per_device_mb"]
             print(
                 f"🧩 [Multi-{backend} {spmd_layout_label}] Active Mesh: (fsdp={spmd_fsdp_size}, mp={spmd_mp_size}) across {num_devices} devices | "
                 f"OptMode={opt_mem_mode} | Per-Device Weights+Opt: {active_mem_mb:.1f} MB (vs {mem_info['total_mb']:.1f} MB replicated) | "
-                f"Global Micro-Batch: {args.batch_size * spmd_fsdp_size} ({args.batch_size}/FSDP-shard) x GradAccum: {grad_accum}"
+                f"Global Micro-Batch: {args.batch_size * spmd_fsdp_size} ({args.batch_size}/{'DP' if use_replicated_dp_spmd else 'FSDP'}-shard) x GradAccum: {grad_accum}"
             )
             if _is_resuming_opt:
                 from src.jax.checkpoint import restore_spheroid_opt_state
                 opt_state = restore_spheroid_opt_state(discovered_ckpt, params, memory_mode=opt_mem_mode)
                 params = shard_params(params, spmd_mesh, replicated_params=use_replicated_dp_spmd)
-                # ZeRO-1: always shard optimizer states across 'fsdp' even when weights are replicated
-                opt_state = shard_opt_state(opt_state, spmd_mesh, replicated_params=False)
+                opt_state = shard_opt_state(opt_state, spmd_mesh, replicated_params=use_replicated_opt_spmd)
             else:
                 params = shard_params(params, spmd_mesh, replicated_params=use_replicated_dp_spmd)
                 opt_state = init_sharded_opt_state(
@@ -1769,6 +1870,7 @@ def main(args=None):
                     params,
                     spmd_mesh,
                     replicated_params=use_replicated_dp_spmd,
+                    replicated_opt=use_replicated_opt_spmd,
                 )
             spmd_train_step_anneal = build_spmd_train_step_spheroid(
                 config,
@@ -1790,6 +1892,7 @@ def main(args=None):
                 scmer_pair_samples=eff_scmer_pairs,
                 donate=True,
                 replicated_params=use_replicated_dp_spmd,
+                replicated_opt=use_replicated_opt_spmd,
             )
             spmd_train_step_frozen = build_spmd_train_step_spheroid(
                 config,
@@ -1811,6 +1914,7 @@ def main(args=None):
                 scmer_pair_samples=eff_scmer_pairs,
                 donate=True,
                 replicated_params=use_replicated_dp_spmd,
+                replicated_opt=use_replicated_opt_spmd,
             ) if param_masks is not None else spmd_train_step_anneal
             compute_grad_step, apply_opt_step, train_step_fn = None, None, None
         elif use_multi_tpu_local_sgd:
@@ -2070,30 +2174,41 @@ def main(args=None):
         cumulative_padded_tokens = 0
         initial_lifetime_tokens = int(loaded_ckpt.get("lifetime_tokens", 14_745_600_000))
     else:
-        cumulative_tokens = int(loaded_ckpt.get("cumulative_tokens", 0))
+        ckpt_cum_tokens = int(loaded_ckpt.get("cumulative_tokens", 0))
         cumulative_prompt_tokens = int(loaded_ckpt.get("cumulative_prompt_tokens", 0))
         cumulative_loss_tokens = int(loaded_ckpt.get("cumulative_loss_tokens", 0))
         cumulative_padded_tokens = int(loaded_ckpt.get("cumulative_padded_tokens", 0))
         initial_lifetime_tokens = int(loaded_ckpt.get("lifetime_tokens", 0))
 
-        # Check website remote token tracker to prevent token regression on worker restart
-        if args.cloud_sync:
+        # Check website remote token tracker (reusing cached lookup) without inflating
+        # valid checkpoint token counts across Local-SGD <-> SPMD hardware transitions.
+        if args.cloud_sync and cached_remote_tracker is None and loaded_ckpt:
             try:
-                remote_tracker = fetch_remote_token_tracker(sync_model_name or args.preset, run_id=run_id, url=args.cloud_url, token=args.cloud_token)
-                remote_cum = int(remote_tracker.get("cumulative_tokens", 0)) if isinstance(remote_tracker, dict) else 0
-                if remote_cum <= 0:
-                    model_tracker = fetch_remote_token_tracker(sync_model_name or args.preset, run_id=None, url=args.cloud_url, token=args.cloud_token)
-                    remote_cum = int(model_tracker.get("cumulative_tokens", 0)) if isinstance(model_tracker, dict) else 0
-                if remote_cum > cumulative_tokens:
-                    print(f"🌐 [cloud_sync] Restored persistent cumulative tokens from bioflo.in website: {remote_cum:,} tokens")
-                    cumulative_tokens = remote_cum
+                rt = fetch_remote_token_tracker(sync_model_name or args.preset, run_id=run_id, url=args.cloud_url, token=args.cloud_token)
+                rt_cum = int(rt.get("cumulative_tokens", 0)) if isinstance(rt, dict) else 0
+                if rt_cum <= 0:
+                    rt = fetch_remote_token_tracker(sync_model_name or args.preset, run_id=None, url=args.cloud_url, token=args.cloud_token)
+                if isinstance(rt, dict):
+                    cached_remote_tracker = rt
             except Exception:
                 pass
-        if start_step > 0 and cumulative_tokens < start_step * 32768:
-            est_tok = int(start_step) * int(tokens_per_opt_step)
-            if est_tok > cumulative_tokens:
-                print(f"🎯 [Token Recovery] Restored step-consistent cumulative tokens: {est_tok:,} ({est_tok/1e9:.3f}B) from Step {start_step:,}")
-                cumulative_tokens = est_tok
+        cumulative_tokens, tok_src = resolve_resumed_cumulative_tokens(
+            ckpt_cum_tokens=ckpt_cum_tokens,
+            start_step=start_step,
+            tokens_per_step_index=tokens_per_step_index,
+            remote_tracker=cached_remote_tracker,
+            tokens_per_opt_step=tokens_per_opt_step,
+        )
+        if tok_src == "remote":
+            print(f"🌐 [cloud_sync] Restored persistent cumulative tokens from bioflo.in website: {cumulative_tokens:,} tokens")
+        elif tok_src == "checkpoint_guarded":
+            remote_bad = int((cached_remote_tracker or {}).get("cumulative_tokens", 0) or 0)
+            print(
+                f"🛡️ [Token Guard] Preserved authentic checkpoint cumulative_tokens ({cumulative_tokens:,}) "
+                f"over mismatched remote tracker value ({remote_bad:,}) at Step {start_step:,}."
+            )
+        elif tok_src == "step_fallback":
+            print(f"🎯 [Token Recovery] Restored step-consistent cumulative tokens: {cumulative_tokens:,} ({cumulative_tokens/1e9:.3f}B) from Step {start_step:,}")
 
     lifetime_tokens = initial_lifetime_tokens + cumulative_tokens
     resumed_cum_tokens = cumulative_tokens
@@ -2223,6 +2338,8 @@ def main(args=None):
                     use_multi_tpu_local_sgd = False
                     spmd_mesh = None
                     spmd_fsdp_size, spmd_mp_size, spmd_dp, eff_num_devices = 1, 1, 1, 1
+                    eff_batch_size = args.batch_size * spmd_dp * grad_accum
+                    step_index_batch_size = eff_batch_size
                     params = jax.tree_util.tree_map(lambda x: jax.device_put(x, devices[0]), unshard_to_host(params))
                     opt_state = jax.tree_util.tree_map(lambda x: jax.device_put(x, devices[0]), unshard_to_host(opt_state))
                     train_step_fn_anneal = build_train_step_spheroid(
@@ -2263,6 +2380,8 @@ def main(args=None):
                 args.batch_size, grad_accum = oom_handler.handle_oom(
                     e_warm_spmd, step=0, current_remat=remat_choice
                 )
+                eff_batch_size = args.batch_size * spmd_dp * grad_accum
+                step_index_batch_size = args.batch_size if use_multi_tpu_local_sgd else eff_batch_size
                 remat_choice = oom_handler.remat
                 oom_handler.update_streamer(elastic_batcher or local_streamer)
                 spmd_train_step_anneal = build_spmd_train_step_spheroid(
@@ -2285,6 +2404,7 @@ def main(args=None):
                     scmer_pair_samples=eff_scmer_pairs,
                     donate=True,
                     replicated_params=use_replicated_dp_spmd,
+                    replicated_opt=use_replicated_opt_spmd,
                 )
                 spmd_train_step_frozen = build_spmd_train_step_spheroid(
                     config,
@@ -2306,6 +2426,7 @@ def main(args=None):
                     scmer_pair_samples=eff_scmer_pairs,
                     donate=True,
                     replicated_params=use_replicated_dp_spmd,
+                    replicated_opt=use_replicated_opt_spmd,
                 ) if param_masks is not None else spmd_train_step_anneal
     elif use_multi_tpu_local_sgd:
         dummy_prompts = np.zeros((eff_num_devices, eff_local_steps, args.batch_size, dummy_prompt_len), dtype=np.int32)
@@ -2343,6 +2464,9 @@ def main(args=None):
             jax.clear_caches()
             use_multi_tpu_local_sgd = False
             eff_num_devices, eff_local_steps, step_stride = 1, 1, 1
+            spmd_dp = 1
+            eff_batch_size = args.batch_size * spmd_dp * grad_accum
+            step_index_batch_size = eff_batch_size
             rep_params = None
             rep_opt_state = None
             train_step_fn_anneal = build_train_step_spheroid(
@@ -2402,6 +2526,8 @@ def main(args=None):
                 if not is_oom_error(e_warm) or args.batch_size <= 1:
                     raise
                 args.batch_size, grad_accum = oom_handler.handle_oom(e_warm, step=0)
+                eff_batch_size = args.batch_size * spmd_dp * grad_accum
+                step_index_batch_size = args.batch_size if use_multi_tpu_local_sgd else eff_batch_size
                 oom_handler.update_streamer(elastic_batcher or local_streamer)
                 if grad_accum > 1 and compute_grad_step is None:
                     compute_grad_step, apply_opt_step_anneal = build_spheroid_train_engine(
@@ -3079,7 +3205,7 @@ def main(args=None):
         else:
             recal_steps = calculate_curriculum_aware_target_steps(
                 target_budget=rem_budget,
-                eff_batch_size=eff_batch_size,
+                eff_batch_size=step_index_batch_size,
                 base_prompt_len=real_prompt_slots,
                 base_seq_len=real_target_slots,
                 context_curriculum=getattr(args, "context_curriculum", False),
@@ -3137,6 +3263,8 @@ def main(args=None):
                     if new_bs < args.batch_size:
                         print(f"🛡️ [Phase HBM Guard] Scaling micro batch_size {args.batch_size} -> {new_bs} for {active_window}-token phase.")
                         args.batch_size = new_bs
+                        eff_batch_size = args.batch_size * spmd_dp * grad_accum
+                        step_index_batch_size = args.batch_size if use_multi_tpu_local_sgd else eff_batch_size
                         if local_streamer is not None and hasattr(local_streamer, "batch_size"):
                             local_streamer.batch_size = new_bs
                         if elastic_batcher is not None:
@@ -3370,6 +3498,8 @@ def main(args=None):
                         args.batch_size, grad_accum = oom_handler.handle_oom(
                             e_step, step=step, failed_batch=failed_batches_to_stash, current_remat=remat_choice
                         )
+                        eff_batch_size = args.batch_size * spmd_dp * grad_accum
+                        step_index_batch_size = args.batch_size if use_multi_tpu_local_sgd else eff_batch_size
                         remat_changed = (oom_handler.remat != remat_choice)
                         remat_choice = oom_handler.remat
                         steps_since_shape_change = 0
@@ -3391,7 +3521,7 @@ def main(args=None):
                             gc.collect()
                             _bk_p, _bk_opt = _spmd_recovery_backup
                             params = shard_params(_bk_p, spmd_mesh, replicated_params=use_replicated_dp_spmd)
-                            opt_state = shard_opt_state(_bk_opt, spmd_mesh, replicated_params=False)
+                            opt_state = shard_opt_state(_bk_opt, spmd_mesh, replicated_params=use_replicated_opt_spmd)
                         else:
                             jax.clear_caches()
                             gc.collect()
@@ -3415,6 +3545,7 @@ def main(args=None):
                             scmer_pair_samples=eff_scmer_pairs,
                             donate=True,
                             replicated_params=use_replicated_dp_spmd,
+                            replicated_opt=use_replicated_opt_spmd,
                         )
                         spmd_train_step_frozen = build_spmd_train_step_spheroid(
                             config,
@@ -3436,6 +3567,7 @@ def main(args=None):
                             scmer_pair_samples=eff_scmer_pairs,
                             donate=True,
                             replicated_params=use_replicated_dp_spmd,
+                            replicated_opt=use_replicated_opt_spmd,
                         ) if param_masks is not None else spmd_train_step_anneal
                     elif use_multi_tpu_local_sgd:
                         if "_multi_tpu_queue" in locals() and _multi_tpu_queue is not None:
@@ -3589,7 +3721,7 @@ def main(args=None):
                         cumulative_tokens=cumulative_tokens,
                         resumed_cum_tokens=resumed_cum_tokens,
                         target_token_budget=target_token_budget,
-                        eff_batch_size=eff_batch_size,
+                        eff_batch_size=step_index_batch_size,
                         base_prompt_len=real_prompt_slots,
                         base_seq_len=real_target_slots,
                         context_curriculum=getattr(args, "context_curriculum", False),
@@ -3863,7 +3995,7 @@ def main(args=None):
                         "cumulative_padded_tokens": cumulative_padded_tokens,
                         "lifetime_tokens": lifetime_tokens,
                         "target_tokens": getattr(args, "target_tokens", 200_000_000_000),
-                        "effective_batch_size": args.batch_size * (spmd_fsdp_size if use_multi_tpu_spmd else 1) * grad_accum,
+                        "effective_batch_size": args.batch_size * spmd_dp * grad_accum,
                         "tokens_by_dataset": batcher.get_tokens_by_dataset() if hasattr(batcher, "get_tokens_by_dataset") else {},
                         "converged": bool(converged_target_met),
                         "timestamp": time.time(),
@@ -3962,7 +4094,7 @@ def main(args=None):
                     "cumulative_padded_tokens": cumulative_padded_tokens,
                     "lifetime_tokens": lifetime_tokens,
                     "target_tokens": getattr(args, "target_tokens", 200_000_000_000),
-                    "effective_batch_size": args.batch_size * (spmd_fsdp_size if use_multi_tpu_spmd else 1) * grad_accum,
+                    "effective_batch_size": args.batch_size * spmd_dp * grad_accum,
                     "tokens_by_dataset": batcher.get_tokens_by_dataset() if hasattr(batcher, "get_tokens_by_dataset") else {},
                     "timestamp": time.time(),
                 }
@@ -4001,7 +4133,7 @@ def main(args=None):
                         cumulative_tokens=cumulative_tokens,
                         target_tokens=getattr(args, "target_tokens", 200_000_000_000),
                         tokens_by_dataset=ds_stats,
-                        effective_batch_size=args.batch_size * (spmd_fsdp_size if use_multi_tpu_spmd else 1) * grad_accum,
+                        effective_batch_size=args.batch_size * spmd_dp * grad_accum,
                         step=step,
                         loss=float(loss_val),
                         tok_per_sec=reported_tps,
@@ -4086,7 +4218,7 @@ def main(args=None):
             "cumulative_padded_tokens": cumulative_padded_tokens if "cumulative_padded_tokens" in locals() else 0,
             "lifetime_tokens": lifetime_tokens if "lifetime_tokens" in locals() else 0,
             "target_tokens": getattr(args, "target_tokens", 200_000_000_000),
-            "effective_batch_size": args.batch_size * (spmd_fsdp_size if ("use_multi_tpu_spmd" in locals() and use_multi_tpu_spmd) else 1) * (grad_accum if "grad_accum" in locals() else 1),
+            "effective_batch_size": args.batch_size * (spmd_dp if "spmd_dp" in locals() else 1) * (grad_accum if "grad_accum" in locals() else 1),
             "tokens_by_dataset": ds_stats,
             "timestamp": time.time(),
         }
@@ -4112,7 +4244,7 @@ def main(args=None):
                     cumulative_tokens=cumulative_tokens if "cumulative_tokens" in locals() else 0,
                     target_tokens=getattr(args, "target_tokens", 200_000_000_000),
                     tokens_by_dataset=ds_stats,
-                    effective_batch_size=args.batch_size * (spmd_fsdp_size if ("use_multi_tpu_spmd" in locals() and use_multi_tpu_spmd) else 1) * (grad_accum if "grad_accum" in locals() else 1),
+                    effective_batch_size=args.batch_size * (spmd_dp if "spmd_dp" in locals() else 1) * (grad_accum if "grad_accum" in locals() else 1),
                     step=step_val,
                     loss=safe_final_loss,
                     tok_per_sec=(

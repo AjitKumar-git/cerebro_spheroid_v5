@@ -572,7 +572,9 @@ def save_jax_cloud_bundle(
             "use_per_token_efference", "use_swiglu",
             "use_sensory_core_coupling", "use_parallel_plan_scan", "use_sequential_cascade",
             "use_sync_inward_cascade", "preserve_shell_norm_clamp", "use_core_halting",
-            "top_k_resonance", "cumulative_tokens", "lifetime_tokens",
+            "top_k_resonance", "cumulative_tokens", "cumulative_prompt_tokens",
+            "cumulative_loss_tokens", "cumulative_padded_tokens", "lifetime_tokens",
+            "tokens_by_dataset",
             "use_engram", "engram_preset", "engram_head_dim", "engram_gate_init", "engram_row_align",
         ):
             if mk in meta:

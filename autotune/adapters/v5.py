@@ -39,25 +39,33 @@ def _resolve_v5_split_strategy(
     config: Any,
     dtype_str: str,
     mp_size: int = 1,
+    opt_memory_mode: str = "compact",
 ) -> str:
-    """Resolves 'auto' split strategy across TPU (FSDP 'shells') and multi-GPU ('dp' vs 'shells')."""
+    """Resolves 'auto' split strategy across multi-TPU and multi-GPU ('dp' vs FSDP 'shells')."""
     raw_split = str(split_by or "auto").lower()
     if raw_split != "auto":
         return raw_split
     if num_devices <= 1:
         return "none"
-    if is_tpu:
-        return "shells"
-    if is_gpu:
+    if is_tpu or is_gpu:
         try:
             from src.jax.sharding import should_auto_use_replicated_dp
+            engram_params = 0
+            if bool(getattr(config, "use_engram", False)):
+                try:
+                    from src.v5_config import resolve_engram_layout
+                    engram_params = int(resolve_engram_layout(config)["total_params"])
+                except Exception:
+                    engram_params = 1
             if should_auto_use_replicated_dp(
                 total_params=estimate_v5_param_count(config),
                 num_devices=num_devices,
                 device_hbm_gb=total_gb,
-                backend="gpu",
+                backend=("tpu" if is_tpu else "gpu"),
                 dtype_str=dtype_str,
                 mp_size=mp_size,
+                engram_params=engram_params,
+                opt_memory_mode=opt_memory_mode,
             ):
                 return "dp"
         except Exception:
@@ -118,6 +126,7 @@ def benchmark_v5_model(
     dummy_prompts = dummy_targets = prompt_b = target_b = None
     keep_cached_buffers = False
 
+    eff_opt_mode = str(opt_memory_mode or "compact").strip().lower()
     eff_split_by = _resolve_v5_split_strategy(
         split_by,
         is_tpu=is_tpu,
@@ -127,10 +136,10 @@ def benchmark_v5_model(
         config=config,
         dtype_str=dtype_str,
         mp_size=mp_size,
+        opt_memory_mode=eff_opt_mode,
     )
     num_shells_cfg = int(getattr(config, "num_shells", 16))
     shell_splits = resolve_shell_splits(num_shells_cfg, num_devices, eff_split_by)
-    eff_opt_mode = str(opt_memory_mode or "compact").strip().lower()
     mem_label = "HBM" if is_tpu else ("VRAM" if is_gpu else "RAM")
 
     try:
@@ -141,6 +150,29 @@ def benchmark_v5_model(
             and len(avail_devices) >= num_devices
         )
         replicated_params = (eff_split_by == "dp")
+        replicated_opt = False
+        if replicated_params and use_spmd:
+            try:
+                from src.jax.sharding import should_auto_use_replicated_opt
+                engram_cnt = 0
+                if bool(getattr(config, "use_engram", False)):
+                    try:
+                        from src.v5_config import resolve_engram_layout
+                        engram_cnt = int(resolve_engram_layout(config)["total_params"])
+                    except Exception:
+                        engram_cnt = 1
+                replicated_opt = should_auto_use_replicated_opt(
+                    total_params=estimate_v5_param_count(config),
+                    num_devices=num_devices,
+                    device_hbm_gb=total_gb,
+                    backend=("tpu" if is_tpu else "gpu"),
+                    dtype_str=dtype_str,
+                    mp_size=mp_size,
+                    engram_params=engram_cnt,
+                    opt_memory_mode=eff_opt_mode,
+                )
+            except Exception:
+                replicated_opt = False
         mesh = None
         fsdp_size = 1
 
@@ -157,6 +189,7 @@ def benchmark_v5_model(
             num_devices if use_spmd else 1,
             mp_size if use_spmd else 1,
             eff_opt_mode,
+            replicated_opt,
         )
 
         # 0. Pre-Allocation Theoretical OOM Guard: prune guaranteed OOM candidates in 0ms
@@ -176,6 +209,7 @@ def benchmark_v5_model(
                 split_by=eff_split_by,
                 shell_splits=shell_splits,
                 opt_memory_mode=eff_opt_mode,
+                replicated_opt=replicated_opt,
             )
             if pre_mem.predicted_oom:
                 return {
@@ -228,6 +262,7 @@ def benchmark_v5_model(
                     mesh,
                     target_dtype=target_dtype,
                     replicated_params=replicated_params,
+                    replicated_opt=replicated_opt,
                 )
             else:
                 params, buffers = init_params_v5(init_key, config)
@@ -248,6 +283,7 @@ def benchmark_v5_model(
             num_devices if use_spmd else 1,
             mp_size if use_spmd else 1,
             eff_opt_mode,
+            replicated_opt,
         )
         if step_fn_key in _V5_TRAIN_STEP_CACHE:
             train_step_fn = _V5_TRAIN_STEP_CACHE[step_fn_key]
@@ -265,6 +301,7 @@ def benchmark_v5_model(
                     remat=remat,
                     donate=True,
                     replicated_params=replicated_params,
+                    replicated_opt=replicated_opt,
                 )
             else:
                 train_step_fn = build_train_step_spheroid(
@@ -291,6 +328,7 @@ def benchmark_v5_model(
             split_by=eff_split_by,
             shell_splits=shell_splits,
             opt_memory_mode=eff_opt_mode,
+            replicated_opt=replicated_opt,
         )
 
         # Instant OOM Prediction: if mathematically guaranteed to exceed memory, prune in 0ms!

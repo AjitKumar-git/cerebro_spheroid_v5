@@ -1132,8 +1132,8 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn(8, batches_13gb)
         self.assertIn(16, batches_13gb)
 
-        # 3. should_auto_use_replicated_dp routes v5_small (338M) FP16 on 2x T4 to DP-SPMD,
-        #    while keeping TPU and larger v5_compact (1.34B) on FSDP ('shells')
+        # 3. should_auto_use_replicated_dp routes fitting dense v5_small to DP-SPMD on both T4 GPU
+        #    and TPU v5e-8, while keeping larger v5_compact (1.34B) and Engram models on FSDP ('shells')
         small_params = estimate_v5_param_count(ModelConfigV5(**PRESETS_V5["v5_small"]))
         compact_params = estimate_v5_param_count(ModelConfigV5(**PRESETS_V5["v5_compact"]))
         self.assertGreater(small_params, 300_000_000)
@@ -1148,9 +1148,14 @@ class TestEndToEndAuditFixes(unittest.TestCase):
                 compact_params, num_devices=2, device_hbm_gb=13.0, backend="GPU", dtype_str="float16", mp_size=1
             )
         )
-        self.assertFalse(
+        self.assertTrue(
             should_auto_use_replicated_dp(
                 small_params, num_devices=8, device_hbm_gb=16.0, backend="TPU", dtype_str="bfloat16", mp_size=1
+            )
+        )
+        self.assertFalse(
+            should_auto_use_replicated_dp(
+                compact_params, num_devices=8, device_hbm_gb=16.0, backend="TPU", dtype_str="bfloat16", mp_size=1
             )
         )
         self.assertEqual(resolve_shell_splits(16, 2, "dp"), 1)
@@ -1254,9 +1259,10 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("fp16_loss_scale = 256.0 if has_fp16_params else 1.0", opt_src)
         self.assertIn("replicated_params: bool = False", opt_src)
         self.assertIn('dtype=(jnp.float32 if getattr(x, "dtype", None) == jnp.float16 else x.dtype)', opt_src)
-        # ZeRO-1 opt_state + ZeRO-2 grad_accum sharding + AOT warmup compilation
-        self.assertIn("opt_shard = build_opt_state_sharding_tree(sample_opt_jit, mesh, replicated_params=False)", opt_src)
-        self.assertIn("grad_shard = build_param_sharding_tree(sample_params, mesh, replicated_params=False)", opt_src)
+        # Replicated opt_state when eff_rep_opt=True or ZeRO-1 opt_state/grad_accum sharding + AOT warmup
+        self.assertIn("build_opt_state_sharding_tree(sample_opt_jit, mesh, replicated_params=False)", opt_src)
+        self.assertIn("build_opt_state_sharding_tree(sample_opt_jit, mesh, replicated_params=True)", opt_src)
+        self.assertIn("grad_shard = build_param_sharding_tree(sample_params, mesh, replicated_params=eff_rep_opt) if fsdp_size > 1 else None", opt_src)
         self.assertIn("spmd_step.aot_compile = aot_compile", opt_src)
         self.assertIn("spmd_step.clear_compiled =", opt_src)
 
@@ -1270,7 +1276,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("replicated_params=use_replicated_dp_spmd", trainer_src)
         self.assertIn("spmd_train_step_anneal.aot_compile(", trainer_src)
         self.assertIn("_spmd_recovery_backup", trainer_src)
-        self.assertIn("opt_state = shard_opt_state(opt_state, spmd_mesh, replicated_params=False)", trainer_src)
+        self.assertIn("opt_state = shard_opt_state(opt_state, spmd_mesh, replicated_params=use_replicated_opt_spmd)", trainer_src)
         self.assertIn("safe_final_loss = 0.0", trainer_src)
 
     def test_tpu_v5e_spmd_routing_local_sgd_batch_scaling_and_xla_cache(self):
@@ -1869,9 +1875,256 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("jax.device_put(np.asarray(val, dtype=np.float32), replicated)", opt_src)
         self.assertIn("q_b = np.concatenate([q_np, np.full((pad_b, q_np.shape[1]), pad_id, dtype=q_np.dtype)], axis=0)", opt_src)
 
+    def test_v5_small_tpu_v5e_throughput_and_fsdp_collective_fixes(self):
+        """Regression test for v5_small 8x TPU v5e-8 throughput recovery & FSDP collective reductions:
+        1) Dense v5_small (324.1M BF16 compact, no Engram) on 8x TPU v5e-8 (15.7 GB) routes to
+           replicated DP-SPMD ('dp') with replicated_opt=True (1 gradient AllReduce/step);
+        2) v5_small + Engram, v5_compact, and v5_base stay on FSDP ('shells') with replicated_opt=False;
+        3) 2x Tesla T4 (13 GB FP16) retains ZeRO-1 (replicated_opt=False) under DP-SPMD;
+        4) estimate_v5_peak_hbm accounts for replicated_opt=True vs False and confirms v5_small fits safely;
+        5) Local chunked NS-5/spectral clamp + doubled v5_small outer shell block thresholds exist in source.
+        """
+        import os
+        from autotune.engine import _resolve_engine_split_by
+        from autotune.memory import estimate_v5_param_count, estimate_v5_peak_hbm
+        from src.jax.sharding import should_auto_use_replicated_dp, should_auto_use_replicated_opt
+        from src.v5_config import ModelConfigV5, PRESETS_V5, resolve_engram_layout
+
+        small_cfg = ModelConfigV5(**PRESETS_V5["v5_small"])
+        compact_cfg = ModelConfigV5(**PRESETS_V5["v5_compact"])
+        base_cfg = ModelConfigV5(**PRESETS_V5["v5_base"])
+        small_params = estimate_v5_param_count(small_cfg)
+        compact_params = estimate_v5_param_count(compact_cfg)
+        base_params = estimate_v5_param_count(base_cfg)
+        engram_balanced = int(resolve_engram_layout(preset="balanced", head_dim=64)["total_params"])
+
+        # Dict config support in estimate_v5_param_count
+        self.assertEqual(
+            estimate_v5_param_count(dict(PRESETS_V5["v5_small"])),
+            small_params,
+        )
+
+        # 1. Routing matrix
+        self.assertTrue(
+            should_auto_use_replicated_dp(
+                small_params, 8, 15.7, backend="TPU", dtype_str="bfloat16", mp_size=1, engram_params=0, opt_memory_mode="compact"
+            )
+        )
+        self.assertTrue(
+            should_auto_use_replicated_opt(
+                small_params, 8, 15.7, backend="TPU", dtype_str="bfloat16", mp_size=1, engram_params=0, opt_memory_mode="compact"
+            )
+        )
+        # v5_small + Engram -> FSDP ('shells'), replicated_opt=False
+        self.assertFalse(
+            should_auto_use_replicated_dp(
+                small_params, 8, 15.7, backend="TPU", dtype_str="bfloat16", mp_size=1, engram_params=engram_balanced, opt_memory_mode="compact"
+            )
+        )
+        self.assertFalse(
+            should_auto_use_replicated_opt(
+                small_params, 8, 15.7, backend="TPU", dtype_str="bfloat16", mp_size=1, engram_params=engram_balanced, opt_memory_mode="compact"
+            )
+        )
+        # v5_compact & v5_base -> FSDP ('shells'), replicated_opt=False
+        for big_p in (compact_params, base_params):
+            self.assertFalse(
+                should_auto_use_replicated_dp(
+                    big_p, 8, 15.7, backend="TPU", dtype_str="bfloat16", mp_size=1, engram_params=0, opt_memory_mode="compact"
+                )
+            )
+            self.assertFalse(
+                should_auto_use_replicated_opt(
+                    big_p, 8, 15.7, backend="TPU", dtype_str="bfloat16", mp_size=1, engram_params=0, opt_memory_mode="compact"
+                )
+            )
+        # 2x Tesla T4 FP16 -> DP-SPMD with ZeRO-1 (replicated_opt=False)
+        self.assertTrue(
+            should_auto_use_replicated_dp(
+                small_params, 2, 13.0, backend="GPU", dtype_str="float16", mp_size=1, engram_params=0, opt_memory_mode="compact"
+            )
+        )
+        self.assertFalse(
+            should_auto_use_replicated_opt(
+                small_params, 2, 13.0, backend="GPU", dtype_str="float16", mp_size=1, engram_params=0, opt_memory_mode="compact"
+            )
+        )
+
+        # 2. Memory estimation with replicated_opt=True vs False on 8x TPU v5e-8
+        mem_rep = estimate_v5_peak_hbm(
+            small_cfg, batch_size=8, seq_len=2048, remat=True, dtype="bfloat16",
+            total_memory_bytes=int(15.7 * (1024 ** 3)), num_devices=8, split_by="dp", replicated_opt=True,
+        )
+        mem_zero1 = estimate_v5_peak_hbm(
+            small_cfg, batch_size=8, seq_len=2048, remat=True, dtype="bfloat16",
+            total_memory_bytes=int(15.7 * (1024 ** 3)), num_devices=8, split_by="dp", replicated_opt=False,
+        )
+        self.assertFalse(mem_rep.predicted_oom)
+        self.assertLess(mem_rep.peak_hbm_gb, 7.5)
+        self.assertGreater(mem_rep.opt_state_bytes, mem_zero1.opt_state_bytes)
+
+        # 3. Engine split resolution on 8x TPU v5e-8
+        self.assertEqual(
+            _resolve_engine_split_by(
+                "auto", is_tpu=True, is_gpu=False, eff_devs=8, total_gb=15.7, model_config=small_cfg, dtype="auto"
+            ),
+            "dp",
+        )
+        self.assertEqual(
+            _resolve_engine_split_by(
+                "auto", is_tpu=True, is_gpu=False, eff_devs=8, total_gb=15.7, model_config=compact_cfg, dtype="auto"
+            ),
+            "shells",
+        )
+        self.assertEqual(
+            _resolve_engine_split_by(
+                "auto",
+                is_tpu=True,
+                is_gpu=False,
+                eff_devs=8,
+                total_gb=15.7,
+                model_config={"num_shells": 16, "surface_dim": 1024, "use_engram": True},
+                dtype="auto",
+            ),
+            "shells",
+        )
+
+        # 4. Source invariants for FSDP collective reduction and shell outer block sizing
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as f:
+            opt_src = f.read()
+        self.assertIn("def _spmd_local_newtonschulz5_jax(", opt_src)
+        self.assertIn("def _spmd_local_clamp_spectral_norm_jax(", opt_src)
+        self.assertIn("replicated_opt: Optional[bool] = None", opt_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
+            v5_src = f.read()
+        self.assertIn("shell_dim_prod >= 18000", v5_src)
+        self.assertIn("shell_outer_max_bt = 16384", v5_src)
+
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as f:
+            tpu_src = f.read()
+        self.assertIn("use_replicated_opt_spmd = (", tpu_src)
+        self.assertIn("replicated_opt=use_replicated_opt_spmd", tpu_src)
+
+    def test_cross_platform_token_recovery_and_local_sgd_step_budget(self):
+        """Regression test for the 2B Kaggle -> 16B Colab ingested token inflation bug:
+        1) Resuming a Kaggle Local-SGD checkpoint (step=125_178, cumulative_tokens=2_113_387_776)
+           in Colab (tokens_per_step_index=131_136) MUST preserve 2_113_387_776 instead of overwriting
+           it to 125_178 * 131_136 = 16_415_342_208 (~16.4B) via `< start_step * 32768`;
+        2) Stale 8x-inflated remote tracker entries at the same/earlier step MUST be rejected when
+           positive checkpoint cumulative_tokens already exists, while legitimate post-checkpoint
+           telemetry advances and missing-token legacy checkpoints still recover cleanly;
+        3) Local-SGD uses step_index_batch_size (args.batch_size) rather than eff_batch_size for
+           step budget estimation/calibration, preventing 8x underestimate (762k -> 6.09M steps);
+        4) Cloud bundle metadata includes cumulative_prompt_tokens/loss_tokens/padded_tokens/tokens_by_dataset.
+        """
+        import ast
+        import math
+        import os
+        from typing import Any, Dict, List, Optional, Tuple
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        tpu_path = os.path.join(repo_root, "training", "train_v5_tpu_jax.py")
+        with open(tpu_path, "r", encoding="utf-8") as f:
+            tpu_src = f.read()
+
+        tree = ast.parse(tpu_src)
+        wanted_fns = {
+            "_iter_curriculum_stage_segments",
+            "calculate_curriculum_aware_target_steps",
+            "calculate_curriculum_window_tokens",
+            "calibrate_curriculum_total_steps",
+            "resolve_resumed_cumulative_tokens",
+        }
+        ns = {
+            "math": math,
+            "Any": Any,
+            "Dict": Dict,
+            "List": List,
+            "Optional": Optional,
+            "Tuple": Tuple,
+        }
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in wanted_fns:
+                mod = ast.Module(body=[node], type_ignores=[])
+                exec(compile(mod, tpu_path, "exec"), ns)
+
+        resolve_fn = ns["resolve_resumed_cumulative_tokens"]
+        calc_steps_fn = ns["calculate_curriculum_aware_target_steps"]
+
+        # Exact Kaggle Step 125,178 (2.113B) -> Colab (131,136 tok/step) resume scenario
+        kaggle_cum = 2_113_387_776
+        tok, src = resolve_fn(
+            ckpt_cum_tokens=kaggle_cum,
+            start_step=125_178,
+            tokens_per_step_index=131_136,
+            remote_tracker=None,
+            tokens_per_opt_step=131_136,
+        )
+        self.assertEqual(tok, kaggle_cum)
+        self.assertEqual(src, "checkpoint")
+
+        # Polluted bioflo.in tracker (16.415B at Step 125,178) MUST NOT overwrite 2.113B checkpoint
+        tok_guarded, src_guarded = resolve_fn(
+            ckpt_cum_tokens=kaggle_cum,
+            start_step=125_178,
+            tokens_per_step_index=131_136,
+            remote_tracker={"cumulative_tokens": 16_415_342_208, "step": 125_178},
+            tokens_per_opt_step=131_136,
+        )
+        self.assertEqual(tok_guarded, kaggle_cum)
+        self.assertEqual(src_guarded, "checkpoint_guarded")
+
+        # Slightly newer remote telemetry after crash (e.g. +500 steps) IS accepted cleanly
+        tok_remote, src_remote = resolve_fn(
+            ckpt_cum_tokens=kaggle_cum,
+            start_step=125_178,
+            tokens_per_step_index=16_392,
+            remote_tracker={"cumulative_tokens": kaggle_cum + 500 * 16_392, "step": 125_678},
+            tokens_per_opt_step=131_136,
+        )
+        self.assertEqual(tok_remote, kaggle_cum + 500 * 16_392)
+        self.assertEqual(src_remote, "remote")
+
+        # Legacy checkpoint with missing token counter (0) still falls back safely
+        tok_legacy, src_legacy = resolve_fn(
+            ckpt_cum_tokens=0,
+            start_step=1_000,
+            tokens_per_step_index=16_392,
+            remote_tracker=None,
+            tokens_per_opt_step=131_136,
+        )
+        self.assertEqual(tok_legacy, 16_392_000)
+        self.assertEqual(src_legacy, "step_fallback")
+
+        # Local-SGD initial budget estimate uses step_index_batch_size (8), not 64 -> ~6.09M steps
+        rem_steps = calc_steps_fn(
+            target_budget=100_000_000_000 - 65_568_000,
+            eff_batch_size=8,
+            base_prompt_len=1,
+            base_seq_len=2048,
+            context_curriculum=False,
+            start_step=250,
+        )
+        self.assertGreater(rem_steps, 6_000_000)
+        self.assertLess(rem_steps, 6_200_000)
+
+        # Source invariants
+        self.assertNotIn("cumulative_tokens < start_step * 32768", tpu_src)
+        self.assertNotIn("resumed_cum_tokens < start_step * 32768", tpu_src)
+        self.assertIn("step_index_batch_size = args.batch_size if use_multi_tpu_local_sgd else eff_batch_size", tpu_src)
+        self.assertIn("replicated_params=use_replicated_opt_spmd", tpu_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as f:
+            ckpt_src = f.read()
+        self.assertIn('"cumulative_loss_tokens"', ckpt_src)
+        self.assertIn('"tokens_by_dataset"', ckpt_src)
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 
 

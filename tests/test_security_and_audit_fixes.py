@@ -1007,7 +1007,8 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         self.assertIn("backend=backend", tpu_src)
         self.assertIn("args.grad_accum = max(1, eff_target // max(1, args.batch_size * spmd_dp))", tpu_src)
         self.assertIn("eff_batch_size = args.batch_size * spmd_dp * getattr(args, \"grad_accum\", 1)", tpu_src)
-        self.assertIn('_pmap_prefetch_device_put = ("TPU" in backend)', tpu_src)
+        self.assertIn("if _pmap_batch_sharding is not None:", tpu_src)
+        self.assertIn("q_a = jax.device_put(q_a, _pmap_batch_sharding)", tpu_src)
         # Topology is resolved BEFORE Step 7 batch scaling
         self.assertLess(
             tpu_src.index("use_multi_tpu_spmd = ("),
@@ -1267,21 +1268,30 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         fake_src_pkg = types.ModuleType("src")
         fake_src_jax_pkg = types.ModuleType("src.jax")
 
-        with mock.patch.dict(
-            sys.modules,
-            {
-                "jax": fake_jax,
-                "jax.numpy": fake_jnp,
-                "jax.lax": fake_jax.lax,
-                "jax.tree_util": fake_jax.tree_util,
-                "jax.sharding": fake_jax.sharding,
-                "src": fake_src_pkg,
-                "src.jax": fake_src_jax_pkg,
-                "src.jax.v5_model": fake_v5_model,
-                "src.jax.scmer": fake_scmer,
-                "src.jax.negative_covariance": fake_neg_cov,
-            },
-        ):
+        patched_mods = {
+            "jax": fake_jax,
+            "jax.numpy": fake_jnp,
+            "jax.lax": fake_jax.lax,
+            "jax.tree_util": fake_jax.tree_util,
+            "jax.sharding": fake_jax.sharding,
+            "src": fake_src_pkg,
+            "src.jax": fake_src_jax_pkg,
+            "src.jax.v5_model": fake_v5_model,
+            "src.jax.scmer": fake_scmer,
+            "src.jax.negative_covariance": fake_neg_cov,
+        }
+        if importlib.util.find_spec("numpy") is None:
+            patched_mods["numpy"] = types.SimpleNamespace(
+                float32=f32_dt,
+                int32="int32",
+                array=lambda x, dtype=None: x,
+                asarray=lambda x, dtype=None: x,
+                broadcast_to=lambda x, shape: x,
+                concatenate=lambda parts, axis=0: parts[0],
+                full=lambda shape, fill_value, dtype=None: _FakeArray(shape, dtype or f32_dt),
+            )
+
+        with mock.patch.dict(sys.modules, patched_mods):
             sh_spec = importlib.util.spec_from_file_location(
                 "src.jax.sharding", os.path.join(REPO_ROOT, "src", "jax", "sharding.py")
             )

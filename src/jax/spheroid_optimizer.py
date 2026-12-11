@@ -146,6 +146,195 @@ def clamp_spectral_norm_jax(
     return W_clamped, v_final.astype(v.dtype)
 
 
+def _spmd_local_newtonschulz5_jax(
+    G: jnp.ndarray,
+    steps: int = 3,
+    eps: float = 1e-7,
+    mesh: Optional[Any] = None,
+    param_key: str = "",
+) -> jnp.ndarray:
+    """
+    Runs `zeropower_via_newtonschulz5_jax` without cross-chip ICI matmul collectives when `G` is
+    sharded across an FSDP/MP SPMD mesh.
+
+    For 2D tensors (<=33M elements), gathers ONCE to `PartitionSpec()`, runs all 3 quintic
+    iterations locally on MXU, and re-applies the parameter PartitionSpec.
+    For 3D/4D stacked tensors (e.g. [K, D, E] shell stacks or [T_tracts, D, D]), computes the
+    exact global `slice_norms` and `slice_scale` first, then processes slices in bounded chunks
+    (<=16M elements/chunk) with 1 AllGather per chunk and 0 collectives inside the NS-5 loop.
+    """
+    if mesh is None:
+        return zeropower_via_newtonschulz5_jax(G, steps=steps, eps=eps).astype(jnp.float32)
+
+    from jax.sharding import NamedSharding, PartitionSpec
+    try:
+        from .sharding import get_mesh_axis_sizes, get_param_partition_tuple
+    except ImportError:
+        from src.jax.sharding import get_mesh_axis_sizes, get_param_partition_tuple
+
+    fsdp_size, mp_size = get_mesh_axis_sizes(mesh)
+    if fsdp_size <= 1 and mp_size <= 1:
+        return zeropower_via_newtonschulz5_jax(G, steps=steps, eps=eps).astype(jnp.float32)
+
+    ptup = get_param_partition_tuple(param_key, tuple(G.shape), fsdp_size=fsdp_size, mp_size=mp_size) if param_key else tuple(None for _ in G.shape)
+    if all(ax is None for ax in ptup):
+        return zeropower_via_newtonschulz5_jax(G, steps=steps, eps=eps).astype(jnp.float32)
+
+    rep_sharding = NamedSharding(mesh, PartitionSpec())
+    out_sharding = NamedSharding(mesh, PartitionSpec(*ptup))
+    numel = int(math.prod(G.shape))
+
+    if G.ndim <= 2:
+        if numel <= 33_554_432:
+            g_rep = jax.lax.with_sharding_constraint(G, rep_sharding)
+            out = zeropower_via_newtonschulz5_jax(g_rep, steps=steps, eps=eps).astype(jnp.float32)
+            return jax.lax.with_sharding_constraint(out, out_sharding)
+        return zeropower_via_newtonschulz5_jax(G, steps=steps, eps=eps).astype(jnp.float32)
+
+    orig_shape = G.shape
+    g_mat = G.astype(jnp.float32).reshape(-1, orig_shape[-2], orig_shape[-1])
+    n_slices, rows, cols = g_mat.shape
+    transposed = rows > cols
+
+    slice_norms = jnp.sqrt(jnp.sum(jnp.square(g_mat), axis=(-2, -1), keepdims=True) + eps)
+    if orig_shape[0] > 1:
+        max_slice_norm = jnp.maximum(jnp.max(slice_norms), 1e-6)
+        slice_scale = jnp.clip(slice_norms / (0.05 * max_slice_norm + eps), 0.0, 1.0)
+    else:
+        slice_scale = jnp.ones_like(slice_norms)
+
+    max_chunk_elems = 16_777_216
+    slice_elems = max(1, int(rows) * int(cols))
+    chunk_sz = max(1, min(int(n_slices), max_chunk_elems // slice_elems))
+
+    if chunk_sz >= n_slices:
+        g_rep = jax.lax.with_sharding_constraint(g_mat, rep_sharding)
+        norm_rep = jax.lax.with_sharding_constraint(slice_norms, rep_sharding)
+        scale_rep = jax.lax.with_sharding_constraint(slice_scale, rep_sharding)
+        if transposed:
+            g_rep = jnp.swapaxes(g_rep, -2, -1)
+        X = g_rep / norm_rep
+        a, b, c = 3.4445, -4.7750, 2.0315
+        for _ in range(int(steps)):
+            A = jnp.matmul(X, jnp.swapaxes(X, -2, -1))
+            B = b * A + c * jnp.matmul(A, A)
+            X = a * X + jnp.matmul(B, X)
+        X = X * scale_rep
+        if transposed:
+            X = jnp.swapaxes(X, -2, -1)
+        out = X.reshape(orig_shape).astype(jnp.float32)
+        return jax.lax.with_sharding_constraint(out, out_sharding)
+
+    n_chunks = (int(n_slices) + chunk_sz - 1) // chunk_sz
+    pad_n = n_chunks * chunk_sz - int(n_slices)
+    if pad_n > 0:
+        g_pad = jnp.concatenate([g_mat, jnp.zeros((pad_n, rows, cols), dtype=jnp.float32)], axis=0)
+        n_pad = jnp.concatenate([slice_norms, jnp.ones((pad_n, 1, 1), dtype=jnp.float32)], axis=0)
+        s_pad = jnp.concatenate([slice_scale, jnp.zeros((pad_n, 1, 1), dtype=jnp.float32)], axis=0)
+    else:
+        g_pad, n_pad, s_pad = g_mat, slice_norms, slice_scale
+
+    g_chunks = g_pad.reshape(n_chunks, chunk_sz, rows, cols)
+    n_chunks_arr = n_pad.reshape(n_chunks, chunk_sz, 1, 1)
+    s_chunks_arr = s_pad.reshape(n_chunks, chunk_sz, 1, 1)
+
+    def _ns_chunk(_, inp):
+        chk_g, chk_n, chk_s = inp
+        chk_g = jax.lax.with_sharding_constraint(chk_g, rep_sharding)
+        chk_n = jax.lax.with_sharding_constraint(chk_n, rep_sharding)
+        chk_s = jax.lax.with_sharding_constraint(chk_s, rep_sharding)
+        if transposed:
+            chk_g = jnp.swapaxes(chk_g, -2, -1)
+        x_c = chk_g / chk_n
+        a, b, c = 3.4445, -4.7750, 2.0315
+        for _ in range(int(steps)):
+            A = jnp.matmul(x_c, jnp.swapaxes(x_c, -2, -1))
+            B = b * A + c * jnp.matmul(A, A)
+            x_c = a * x_c + jnp.matmul(B, x_c)
+        x_c = x_c * chk_s
+        if transposed:
+            x_c = jnp.swapaxes(x_c, -2, -1)
+        return None, jax.lax.with_sharding_constraint(x_c, rep_sharding)
+
+    _, out_chunks = lax.scan(_ns_chunk, None, (g_chunks, n_chunks_arr, s_chunks_arr))
+    out_flat = out_chunks.reshape(n_chunks * chunk_sz, rows, cols)[:n_slices]
+    out = out_flat.reshape(orig_shape).astype(jnp.float32)
+    return jax.lax.with_sharding_constraint(out, out_sharding)
+
+
+def _spmd_local_clamp_spectral_norm_jax(
+    W: jnp.ndarray,
+    v: jnp.ndarray,
+    max_spec_norm: float = 1.0,
+    power_steps: int = 3,
+    eps: float = 1e-6,
+    mesh: Optional[Any] = None,
+    param_key: str = "",
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """
+    Runs `clamp_spectral_norm_jax` without cross-chip ICI power-iteration collectives when `W`
+    is sharded across an FSDP/MP SPMD mesh.
+    """
+    if mesh is None:
+        return clamp_spectral_norm_jax(W, v, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps)
+
+    from jax.sharding import NamedSharding, PartitionSpec
+    try:
+        from .sharding import get_mesh_axis_sizes, get_param_partition_tuple
+    except ImportError:
+        from src.jax.sharding import get_mesh_axis_sizes, get_param_partition_tuple
+
+    fsdp_size, mp_size = get_mesh_axis_sizes(mesh)
+    if fsdp_size <= 1 and mp_size <= 1:
+        return clamp_spectral_norm_jax(W, v, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps)
+
+    ptup = get_param_partition_tuple(param_key, tuple(W.shape), fsdp_size=fsdp_size, mp_size=mp_size) if param_key else tuple(None for _ in W.shape)
+    if all(ax is None for ax in ptup):
+        return clamp_spectral_norm_jax(W, v, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps)
+
+    rep_sharding = NamedSharding(mesh, PartitionSpec())
+    out_sharding = NamedSharding(mesh, PartitionSpec(*ptup))
+    numel = int(math.prod(W.shape))
+
+    if W.ndim <= 2 or numel <= 16_777_216:
+        w_rep = jax.lax.with_sharding_constraint(W, rep_sharding)
+        v_rep = jax.lax.with_sharding_constraint(v, rep_sharding)
+        w_clamped, v_next = clamp_spectral_norm_jax(
+            w_rep, v_rep, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps
+        )
+        return jax.lax.with_sharding_constraint(w_clamped, out_sharding), jax.lax.with_sharding_constraint(v_next, rep_sharding)
+
+    orig_shape = W.shape
+    w_mat = W.reshape(-1, orig_shape[-2], orig_shape[-1])
+    n_slices, rows, cols = w_mat.shape
+    v_mat = v.reshape(n_slices, cols, 1)
+    chunk_sz = max(1, min(int(n_slices), 16_777_216 // max(1, int(rows) * int(cols))))
+    n_chunks = (int(n_slices) + chunk_sz - 1) // chunk_sz
+    pad_n = n_chunks * chunk_sz - int(n_slices)
+    if pad_n > 0:
+        w_pad = jnp.concatenate([w_mat, jnp.zeros((pad_n, rows, cols), dtype=W.dtype)], axis=0)
+        v_pad = jnp.concatenate([v_mat, jnp.zeros((pad_n, cols, 1), dtype=v.dtype)], axis=0)
+    else:
+        w_pad, v_pad = w_mat, v_mat
+
+    w_chunks = w_pad.reshape(n_chunks, chunk_sz, rows, cols)
+    v_chunks = v_pad.reshape(n_chunks, chunk_sz, cols, 1)
+
+    def _clamp_chunk(_, inp):
+        chk_w, chk_v = inp
+        chk_w = jax.lax.with_sharding_constraint(chk_w, rep_sharding)
+        chk_v = jax.lax.with_sharding_constraint(chk_v, rep_sharding)
+        wc, vn = clamp_spectral_norm_jax(
+            chk_w, chk_v, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps
+        )
+        return None, (jax.lax.with_sharding_constraint(wc, rep_sharding), jax.lax.with_sharding_constraint(vn, rep_sharding))
+
+    _, (wc_chunks, vn_chunks) = lax.scan(_clamp_chunk, None, (w_chunks, v_chunks))
+    wc_flat = wc_chunks.reshape(n_chunks * chunk_sz, rows, cols)[:n_slices].reshape(orig_shape)
+    vn_flat = vn_chunks.reshape(n_chunks * chunk_sz, cols, 1)[:n_slices].reshape(v.shape)
+    return jax.lax.with_sharding_constraint(wc_flat, out_sharding), jax.lax.with_sharding_constraint(vn_flat, rep_sharding)
+
+
 def _normalize_opt_memory_mode(memory_mode: Optional[str]) -> str:
     mode = str(memory_mode or DEFAULT_OPT_MEMORY_MODE).strip().lower()
     if mode not in OPT_MEMORY_MODES:
@@ -406,6 +595,7 @@ def _apply_spheroid_grads(
     neg_cov_pair_samples: Optional[int] = None,
     grad_clip_norm: float = 1.0,
     lr_1d_scale: float = 0.2,
+    mesh: Optional[Any] = None,
 ) -> Tuple[Dict[str, jnp.ndarray], Dict[str, Any]]:
     """Applies Polar Newton-Schulz, recurrent spectral clamp, and float32 master-weight AdamW."""
     eff_lambda = neg_cov_lambda if neg_cov_lambda is not None else scmer_lambda
@@ -498,7 +688,7 @@ def _apply_spheroid_grads(
                 # Recurrent manifold weights are bounded by contractive spectral clamp; exempt from weight decay
                 decay_factor = 0.0 if k in RECURRENT_KEYS else weight_decay
                 p_decayed = p_f32 * (1.0 - base_lr * decay_factor)
-                O = zeropower_via_newtonschulz5_jax(m_new, steps=3).astype(jnp.float32)
+                O = _spmd_local_newtonschulz5_jax(m_new, steps=3, mesh=mesh, param_key=k).astype(jnp.float32)
 
                 rows = param.shape[-2]
                 cols = param.shape[-1]
@@ -506,7 +696,9 @@ def _apply_spheroid_grads(
                 p_updated = p_decayed - (base_lr * aspect_scale) * O
 
                 if k in RECURRENT_KEYS:
-                    p_updated, v_next = clamp_spectral_norm_jax(p_updated, opt_s["power_v"][k], max_spec_norm=1.0)
+                    p_updated, v_next = _spmd_local_clamp_spectral_norm_jax(
+                        p_updated, opt_s["power_v"][k], max_spec_norm=1.0, mesh=mesh, param_key=k
+                    )
                     new_power_v[k] = v_next
 
                 sq_diff_m = sq_diff_m + jnp.sum(jnp.square(p_updated - p_f32))
@@ -1039,6 +1231,7 @@ def build_spmd_train_step_spheroid(
     lr_1d_scale: float = 0.2,
     donate: bool = True,
     replicated_params: bool = False,
+    replicated_opt: Optional[bool] = None,
 ) -> Callable:
     """
     2D Multi-TPU SPMD (FSDP x Tensor/Model Parallel) training step for SpheroidOptimizer/SCMER.
@@ -1109,12 +1302,17 @@ def build_spmd_train_step_spheroid(
         )
 
     fsdp_size, _ = get_mesh_axis_sizes(mesh)
+    eff_rep_opt = False if replicated_opt is None else bool(replicated_opt)
     p_shard = build_param_sharding_tree(sample_params, mesh, replicated_params=replicated_params)
-    # ZeRO-1 / ZeRO-2: keep optimizer states and grad_accum carries sharded across 'fsdp'
-    # even when `replicated_params=True` keeps weights replicated for zero micro-batch AllGathers.
+    # Replicated DP-SPMD can keep opt_state replicated (`eff_rep_opt=True`) when HBM has plenty
+    # of headroom (1 AllReduce/step total) or shard opt_state across 'fsdp' (ZeRO-1 / FSDP).
     sample_opt_jit, _ = _strip_redundant_f32_master_p(sample_params, sample_opt_state)
-    opt_shard = build_opt_state_sharding_tree(sample_opt_jit, mesh, replicated_params=False)
-    grad_shard = build_param_sharding_tree(sample_params, mesh, replicated_params=False) if fsdp_size > 1 else None
+    opt_shard = (
+        build_opt_state_sharding_tree(sample_opt_jit, mesh, replicated_params=True)
+        if eff_rep_opt
+        else build_opt_state_sharding_tree(sample_opt_jit, mesh, replicated_params=False)
+    )
+    grad_shard = build_param_sharding_tree(sample_params, mesh, replicated_params=eff_rep_opt) if fsdp_size > 1 else None
     replicated = NamedSharding(mesh, PartitionSpec())
     sharded_buffers = shard_buffers(buffers, mesh)
 
@@ -1255,6 +1453,7 @@ def build_spmd_train_step_spheroid(
                 scmer_pair_samples=eff_pairs,
                 grad_clip_norm=grad_clip_norm,
                 lr_1d_scale=lr_1d_scale,
+                mesh=(None if eff_rep_opt else mesh),
             )
             return new_p, new_opt, loss_val
 

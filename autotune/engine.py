@@ -43,27 +43,43 @@ def _resolve_engine_split_by(
     model_config: Optional[Any],
     dtype: str,
     mp_size: int = 1,
+    opt_memory_mode: str = "compact",
 ) -> str:
     raw_split = str(split_by or "auto").lower()
     if raw_split != "auto":
         return raw_split
     if eff_devs <= 1:
         return "none"
-    if is_tpu:
-        return "shells"
-    if is_gpu:
+    if is_tpu or is_gpu:
         try:
             from src.jax.sharding import should_auto_use_replicated_dp
             est_params = estimate_v5_param_count(model_config) if model_config is not None else 338_000_000
+            use_eg = (
+                bool(model_config.get("use_engram", False))
+                if isinstance(model_config, dict)
+                else bool(getattr(model_config, "use_engram", False))
+            )
+            engram_params = 0
+            if use_eg:
+                try:
+                    from src.v5_config import resolve_engram_layout
+                    engram_params = int(resolve_engram_layout(model_config)["total_params"])
+                except Exception:
+                    engram_params = 1
             dt_l = str(dtype or "auto").lower()
-            eff_dt = "float16" if dt_l in ("auto", "fp16", "float16") else dt_l
+            if dt_l == "auto":
+                eff_dt = "bfloat16" if is_tpu else "float16"
+            else:
+                eff_dt = dt_l
             if should_auto_use_replicated_dp(
                 total_params=est_params,
                 num_devices=eff_devs,
                 device_hbm_gb=total_gb,
-                backend="gpu",
+                backend=("tpu" if is_tpu else "gpu"),
                 dtype_str=eff_dt,
                 mp_size=mp_size,
+                engram_params=engram_params,
+                opt_memory_mode=opt_memory_mode,
             ):
                 return "dp"
         except Exception:
@@ -88,11 +104,15 @@ def extract_model_shape_hash(
         )
         if use_eg:
             d_shape["use_engram"] = True
-            eg_p = getattr(model_config, "engram_preset", None) or (
-                model_config.get("engram_preset") if isinstance(model_config, dict) else "balanced"
+            eg_p = (
+                getattr(model_config, "engram_preset", None)
+                or (model_config.get("engram_preset") if isinstance(model_config, dict) else None)
+                or "balanced"
             )
-            eg_hd = getattr(model_config, "engram_head_dim", None) or (
-                model_config.get("engram_head_dim") if isinstance(model_config, dict) else 64
+            eg_hd = (
+                getattr(model_config, "engram_head_dim", None)
+                or (model_config.get("engram_head_dim") if isinstance(model_config, dict) else None)
+                or 64
             )
             d_shape["engram_preset"] = str(eg_p)
             d_shape["engram_head_dim"] = int(eg_hd)
@@ -563,6 +583,7 @@ class AutoTuner:
         total_gb = hw["total_gb"]
         sig = hw["hardware_signature"]
         eff_devs = int(num_devices) if num_devices and num_devices > 0 else int(hw.get("device_count", 1))
+        eff_opt_mode = str(kwargs.get("opt_memory_mode") or "compact").lower()
         eff_split_by = _resolve_engine_split_by(
             split_by,
             is_tpu=is_tpu,
@@ -572,6 +593,7 @@ class AutoTuner:
             model_config=model_config,
             dtype=dtype,
             mp_size=int(kwargs.get("mp_size", 1) or 1),
+            opt_memory_mode=eff_opt_mode,
         )
         num_shells_cfg = int(
             getattr(model_config, "num_shells", None)
@@ -581,8 +603,6 @@ class AutoTuner:
         )
         eff_shell_splits = resolve_shell_splits(num_shells_cfg, eff_devs, eff_split_by)
         model_hash = extract_model_shape_hash(model_config, config_overrides)
-
-        eff_opt_mode = str(kwargs.get("opt_memory_mode") or "compact").lower()
         runner_kwargs = {
             "worst_case_seq_len": worst_case_seq_len,
             "model_config": model_config,

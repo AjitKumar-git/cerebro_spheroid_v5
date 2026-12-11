@@ -2577,7 +2577,7 @@ def training_rollout(
                         shell_outer_max_bt = 2048
                     elif shell_dim_prod >= 24000:
                         shell_outer_max_bt = 4096
-                    elif shell_dim_prod >= 8000:
+                    elif shell_dim_prod >= 18000:
                         shell_outer_max_bt = 8192
                     else:
                         shell_outer_max_bt = 16384

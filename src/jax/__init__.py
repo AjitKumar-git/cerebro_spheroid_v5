@@ -61,6 +61,8 @@ if _HAS_JAX_RUNTIME:
         constrain_sharding,
         estimate_sharded_memory_summary,
         should_auto_use_spmd,
+        should_auto_use_replicated_dp,
+        should_auto_use_replicated_opt,
     )
     from .checkpoint import (
         encode_safetensors_bytes,
@@ -118,6 +120,8 @@ __all__ = [
     "constrain_sharding",
     "estimate_sharded_memory_summary",
     "should_auto_use_spmd",
+    "should_auto_use_replicated_dp",
+    "should_auto_use_replicated_opt",
     "encode_safetensors_bytes",
     "decode_safetensors_bytes",
     "is_safetensors_file",
