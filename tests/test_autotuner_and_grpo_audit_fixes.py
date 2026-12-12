@@ -2387,7 +2387,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn('is_engram_table = (k == "engram.table.weight")', opt_src)
         self.assertIn("opt_v[k] = jnp.zeros(p.shape, dtype=jnp.bfloat16)", opt_src)
         self.assertIn("g * clip_scale.astype(g.dtype)", opt_src)
-        self.assertIn("jax.jit(_apply_core, donate_argnums=(0, 1, 2))", opt_src)
+        self.assertIn("jax.jit(_apply_core, donate_argnums=(0, 1))", opt_src)
         self.assertIn("jax.jit(_fused_core, donate_argnums=(0, 1))", opt_src)
         self.assertIn("train_step.aot_compile = aot_compile", opt_src)
 
@@ -2401,6 +2401,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("_aot_single_step.aot_compile(", tpu_src)
         self.assertIn("target_weights=dummy_weights,", tpu_src)
         self.assertIn("def _accum_grads_in_place(", tpu_src)
+        self.assertIn("@partial(jax.jit, donate_argnums=(0,))", tpu_src)
         self.assertIn("def _scale_grads_in_place(", tpu_src)
 
     def test_dee_v5_micro_ai_origin_classifier_stack(self):

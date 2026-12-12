@@ -24,7 +24,8 @@ def generate_vram_maximizing_candidates(
     Generates a progressive search ladder designed to push hardware memory
     to its optimal capacity (~85-92% HBM on TPU / VRAM on GPU) without leaving free memory on the table.
     """
-    is_small_tier = preset in ("v5_nano", "v5_micro", "v5_small", "tpu_v5e_1", "tpu_v6e_1", "tpu_v6e", "v5_test")
+    is_micro_tier = preset in ("v5_nano", "v5_micro", "v5_test")
+    is_small_tier = is_micro_tier or preset in ("v5_small", "tpu_v5e_1", "tpu_v6e_1", "tpu_v6e")
     is_compact_tier = ("compact" in preset) or (preset == "v5_compact")
 
     if total_gb >= 64.0:
@@ -45,7 +46,20 @@ def generate_vram_maximizing_candidates(
             base_ladder = [16, 32, 64, 96, 128, 192, 256, 384]
     elif total_gb >= 12.0:
         # Standard datacenter accelerator: TPU v5e-1 (16GB), T4 (16GB), V100 (16GB), L4 (24GB), RTX 3090/4090 (24GB)
-        if is_small_tier:
+        if is_micro_tier:
+            if seq_len >= 4096:
+                base_ladder = [2, 4, 8, 16, 32]
+            elif seq_len >= 2048:
+                base_ladder = [4, 8, 16, 32, 64]
+            elif seq_len >= 1024:
+                base_ladder = [8, 16, 32, 64, 128]
+            elif seq_len >= 512:
+                base_ladder = [16, 32, 64, 128]
+            elif max_batch_size is not None and max_batch_size <= 64:
+                base_ladder = [16, 32, 64]
+            else:
+                base_ladder = [32, 64, 128, 192, 256, 384, 512, 768, 1024]
+        elif is_small_tier:
             if seq_len >= 4096:
                 base_ladder = [2, 4, 8, 16]
             elif seq_len >= 2048:
@@ -163,8 +177,9 @@ def generate_vram_maximizing_candidates(
 
     candidates = []
     for b in base_ladder:
-        # Long context (>= 1024) on <= 24GB accelerator requires activation remat to prevent HBM OOM
-        skip_non_remat = (
+        # Long context (>= 1024) on <= 24GB accelerator requires activation remat for >=300M models;
+        # micro/nano tiers (~28M active) can safely explore remat=False at higher batches on 12-24GB HBM.
+        skip_non_remat = (not is_micro_tier) and (
             (total_gb <= 24.0 and seq_len >= 1024 and b >= 64)
             or (total_gb <= 24.0 and seq_len >= 2048 and b >= 32)
             or (total_gb <= 24.0 and seq_len >= 4096 and b >= 16)

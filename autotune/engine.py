@@ -523,82 +523,129 @@ class AutoTuner:
         if not unique_batches:
             return results, best_config
 
-        # 1. Anchor probe: test the median batch size with remat=False
-        low = 0
-        high = len(unique_batches) - 1
-        mid = (low + high) // 2
-        anchor_batch = unique_batches[mid]
-
-        res_anchor = eval_batch(anchor_batch)
-
-        if res_anchor.get("status") == "PASS":
-            best_pass_idx = mid
-            # For non-monotonic objectives (steps/s, loss_reduction/s, balanced), smaller batches
-            # below the median anchor can outperform larger ones—probe lower bracket too.
-            if obj_name != TuneObjective.TOKENS_PER_SEC.value and mid > low:
-                lower_mid = (low + mid) // 2
-                if lower_mid < mid:
-                    eval_batch(unique_batches[lower_mid])
-                if low < lower_mid:
-                    eval_batch(unique_batches[low])
-
-            # Probe highest candidate to find upper bound
-            res_high = eval_batch(unique_batches[high])
-            if res_high.get("status") == "PASS":
-                best_pass_idx = high
-            else:
-                # Bracket is [mid, high]: bisect between them
-                l, r = mid, high
-                while r - l > 1:
-                    m = (l + r) // 2
-                    res_m = eval_batch(unique_batches[m])
-                    if res_m.get("status") == "PASS":
-                        l = m
-                        best_pass_idx = m
-                    else:
-                        r = m
-        else:
-            # Anchor OOMed! Bisect downward between low and mid
-            best_pass_idx = None
-            l, r = low, mid
-            while r - l > 1:
-                m = (l + r) // 2
-                res_m = eval_batch(unique_batches[m])
-                if res_m.get("status") == "PASS":
-                    l = m
-                    best_pass_idx = m
+        # 1. Anchor probe & bisection strictly across remat=False-capable batches first
+        # (prevents a remat=True-only upper tail from skipping intermediate remat=False batches).
+        best_pass_idx: Optional[int] = None
+        if required_remat is not None:
+            req_r = bool(required_remat)
+            valid_indices = [i for i, b in enumerate(unique_batches) if req_r in allowed_remat.get(b, set())]
+            if valid_indices:
+                lo_pos = 0
+                hi_pos = len(valid_indices) - 1
+                mid_pos = (lo_pos + hi_pos) // 2
+                res_anchor = eval_batch(unique_batches[valid_indices[mid_pos]], remat=req_r)
+                if res_anchor.get("status") == "PASS":
+                    best_pass_idx = valid_indices[mid_pos]
+                    if obj_name != TuneObjective.TOKENS_PER_SEC.value and mid_pos > lo_pos:
+                        lower_pos = (lo_pos + mid_pos) // 2
+                        if lower_pos < mid_pos:
+                            eval_batch(unique_batches[valid_indices[lower_pos]], remat=req_r)
+                        if lo_pos < lower_pos:
+                            eval_batch(unique_batches[valid_indices[lo_pos]], remat=req_r)
+                    if hi_pos > mid_pos:
+                        res_high = eval_batch(unique_batches[valid_indices[hi_pos]], remat=req_r)
+                        if res_high.get("status") == "PASS":
+                            best_pass_idx = valid_indices[hi_pos]
+                        else:
+                            l_p, r_p = mid_pos, hi_pos
+                            while r_p - l_p > 1:
+                                m_p = (l_p + r_p) // 2
+                                res_m = eval_batch(unique_batches[valid_indices[m_p]], remat=req_r)
+                                if res_m.get("status") == "PASS":
+                                    l_p = m_p
+                                    best_pass_idx = valid_indices[m_p]
+                                else:
+                                    r_p = m_p
                 else:
-                    r = m
-            if best_pass_idx is None:
-                res_low = eval_batch(unique_batches[low])
-                if res_low.get("status") == "PASS":
-                    best_pass_idx = low
+                    l_p, r_p = lo_pos, mid_pos
+                    while r_p - l_p > 1:
+                        m_p = (l_p + r_p) // 2
+                        res_m = eval_batch(unique_batches[valid_indices[m_p]], remat=req_r)
+                        if res_m.get("status") == "PASS":
+                            l_p = m_p
+                            best_pass_idx = valid_indices[m_p]
+                        else:
+                            r_p = m_p
+                    if best_pass_idx is None:
+                        res_low = eval_batch(unique_batches[valid_indices[lo_pos]], remat=req_r)
+                        if res_low.get("status") == "PASS":
+                            best_pass_idx = valid_indices[lo_pos]
+            return results, best_config
+
+        non_remat_indices = [i for i, b in enumerate(unique_batches) if False in allowed_remat.get(b, set())]
+        if non_remat_indices:
+            lo_pos = 0
+            hi_pos = len(non_remat_indices) - 1
+            mid_pos = (lo_pos + hi_pos) // 2
+            res_anchor = eval_batch(unique_batches[non_remat_indices[mid_pos]], remat=False)
+
+            if res_anchor.get("status") == "PASS":
+                best_pass_idx = non_remat_indices[mid_pos]
+                # For non-monotonic objectives (steps/s, loss_reduction/s, balanced), smaller batches
+                # below the median anchor can outperform larger ones—probe lower bracket too.
+                if obj_name != TuneObjective.TOKENS_PER_SEC.value and mid_pos > lo_pos:
+                    lower_pos = (lo_pos + mid_pos) // 2
+                    if lower_pos < mid_pos:
+                        eval_batch(unique_batches[non_remat_indices[lower_pos]], remat=False)
+                    if lo_pos < lower_pos:
+                        eval_batch(unique_batches[non_remat_indices[lo_pos]], remat=False)
+
+                # Probe highest non-remat candidate to find upper bound cleanly
+                if hi_pos > mid_pos:
+                    res_high = eval_batch(unique_batches[non_remat_indices[hi_pos]], remat=False)
+                    if res_high.get("status") == "PASS":
+                        best_pass_idx = non_remat_indices[hi_pos]
+                    else:
+                        l_p, r_p = mid_pos, hi_pos
+                        while r_p - l_p > 1:
+                            m_p = (l_p + r_p) // 2
+                            res_m = eval_batch(unique_batches[non_remat_indices[m_p]], remat=False)
+                            if res_m.get("status") == "PASS":
+                                l_p = m_p
+                                best_pass_idx = non_remat_indices[m_p]
+                            else:
+                                r_p = m_p
+            else:
+                # Anchor OOMed! Bisect downward between lo_pos and mid_pos
+                l_p, r_p = lo_pos, mid_pos
+                while r_p - l_p > 1:
+                    m_p = (l_p + r_p) // 2
+                    res_m = eval_batch(unique_batches[non_remat_indices[m_p]], remat=False)
+                    if res_m.get("status") == "PASS":
+                        l_p = m_p
+                        best_pass_idx = non_remat_indices[m_p]
+                    else:
+                        r_p = m_p
+                if best_pass_idx is None:
+                    res_low = eval_batch(unique_batches[non_remat_indices[lo_pos]], remat=False)
+                    if res_low.get("status") == "PASS":
+                        best_pass_idx = non_remat_indices[lo_pos]
 
         # 2. Check activation rematerialization (remat=True)
-        # Test if next larger batch fits with activation checkpointing and beats best score
-        if required_remat is None and best_pass_idx is not None and best_pass_idx + 1 < len(unique_batches):
-            next_b = unique_batches[best_pass_idx + 1]
-            res_remat = eval_batch(next_b, remat=True)
-            if res_remat.get("status") == "PASS":
-                curr_idx = best_pass_idx + 1
-                while curr_idx + 1 < len(unique_batches):
-                    higher_b = unique_batches[curr_idx + 1]
-                    res_h = eval_batch(higher_b, remat=True)
-                    if res_h.get("status") == "PASS":
-                        curr_idx += 1
-                    else:
-                        break
-        elif required_remat is None and best_pass_idx is None:
-            # If all remat=False OOMed, bisect with remat=True
-            l, r = low, high
+        # Test if larger batches fit with activation checkpointing and beat best score
+        if best_pass_idx is not None and best_pass_idx + 1 < len(unique_batches):
+            curr_idx = best_pass_idx + 1
+            while curr_idx < len(unique_batches):
+                higher_b = unique_batches[curr_idx]
+                res_h = eval_batch(higher_b, remat=True)
+                if res_h.get("status") == "PASS":
+                    curr_idx += 1
+                else:
+                    break
+        elif best_pass_idx is None:
+            # If all remat=False OOMed (or none allowed), bisect with remat=True
+            l, r = 0, len(unique_batches) - 1
+            any_remat_pass = False
             while l <= r:
                 m = (l + r) // 2
                 res_m = eval_batch(unique_batches[m], remat=True)
                 if res_m.get("status") == "PASS":
+                    any_remat_pass = True
                     l = m + 1
                 else:
                     r = m - 1
-
+            if any_remat_pass and obj_name != TuneObjective.TOKENS_PER_SEC.value and unique_batches:
+                eval_batch(unique_batches[0], remat=True)
         return results, best_config
 
     def tune(

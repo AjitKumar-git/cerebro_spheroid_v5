@@ -3698,7 +3698,7 @@ def main(args=None):
                         consumed_micro_batches: List[Tuple[Any, ...]] = []
                         if compute_grad_step is not None and grad_accum > 1:
                             if "_accum_grads_in_place" not in locals():
-                                @partial(jax.jit, donate_argnums=(0, 1))
+                                @partial(jax.jit, donate_argnums=(0,))
                                 def _accum_grads_in_place(acc_g, micro_g):
                                     return jax.tree_util.tree_map(lambda a, b: a + b, acc_g, micro_g)
 

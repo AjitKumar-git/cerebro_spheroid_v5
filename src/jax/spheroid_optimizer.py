@@ -917,7 +917,7 @@ def build_spheroid_train_engine(
     """
     Builds decoupled JIT-compiled gradient computation and optimizer application functions.
     Enables gradient accumulation across batches with zero intermediate Python overhead.
-    When `donate=True`, `apply_opt_step` donates `(params, opt_state, grads)` in-place to
+    When `donate=True`, `apply_opt_step` donates `(params, opt_state)` in-place to
     avoid keeping duplicate copies of weights, optimizer moments, and large Engram tables in HBM.
     """
     eff_lambda = neg_cov_lambda if neg_cov_lambda is not None else scmer_lambda
@@ -950,7 +950,7 @@ def build_spheroid_train_engine(
     def _get_apply_fn(allow_don: bool) -> Callable:
         if allow_don not in _apply_variants:
             if allow_don:
-                _apply_variants[allow_don] = jax.jit(_apply_core, donate_argnums=(0, 1, 2))
+                _apply_variants[allow_don] = jax.jit(_apply_core, donate_argnums=(0, 1))
             else:
                 _apply_variants[allow_don] = jax.jit(_apply_core)
         return _apply_variants[allow_don]

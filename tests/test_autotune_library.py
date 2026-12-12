@@ -754,5 +754,159 @@ class TestAutotuneLibrary(unittest.TestCase):
         )
 
 
+    def test_v5_micro_tpu_v5e_ladder_and_bisection_explores_remat_false_and_b64(self):
+        """Verifies TPU v5e-1 (15.7GB) v5_micro at seq_len=2048 includes batch 64 and remat=False,
+        and that bisection never skips intermediate remat=False batches or batch 64 when gbs=64."""
+        cands_tpu = generate_vram_maximizing_candidates("v5_micro", total_gb=15.7, seq_len=2048, fast=True)
+        batches_tpu = sorted({c["batch_size"] for c in cands_tpu})
+        self.assertEqual(batches_tpu, [4, 8, 16, 32, 64])
+        # Micro tier keeps remat=False available for 32 and 64 on 15.7GB HBM
+        remat_false_batches = sorted({c["batch_size"] for c in cands_tpu if not c["remat"]})
+        self.assertEqual(remat_false_batches, [4, 8, 16, 32, 64])
+
+        # Short-sequence v5_micro ladder remains aligned with v5_small
+        c_micro_256 = generate_vram_maximizing_candidates("v5_micro", total_gb=16.0, seq_len=256)
+        c_small_256 = generate_vram_maximizing_candidates("v5_small", total_gb=16.0, seq_len=256)
+        self.assertEqual([c["batch_size"] for c in c_micro_256], [c["batch_size"] for c in c_small_256])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = HardwareConfigCache(cache_path=os.path.join(tmpdir, "hw.json"))
+            probed = []
+
+            def fake_bench(**kwargs):
+                b = kwargs["batch_size"]
+                r = kwargs["remat"]
+                probed.append((b, r))
+                # Simulate 15.7GB TPU v5e-1 where b=64 without remat OOMs, while b=64 remat=True passes at GA=1
+                if b == 64 and not r:
+                    return {
+                        "preset": kwargs["preset"],
+                        "batch_size": b,
+                        "remat": r,
+                        "seq_len": kwargs["seq_len"],
+                        "prompt_len": kwargs["prompt_len"],
+                        "dtype": kwargs["dtype"],
+                        "tok_per_sec": 0.0,
+                        "steps_per_sec": 0.0,
+                        "step_ms": None,
+                        "compile_time": None,
+                        "memory_gb": 0.0,
+                        "memory_utilization_pct": 0.0,
+                        "status": "OOM (Memory Exceeded)",
+                    }
+                # Faster step rate without remat; batch 64 with remat=True eliminates GA=2
+                steps_s = (36.0 if not r else 28.0) / float(b)
+                tok_s = steps_s * b * kwargs["seq_len"]
+                return {
+                    "preset": kwargs["preset"],
+                    "batch_size": b,
+                    "remat": r,
+                    "seq_len": kwargs["seq_len"],
+                    "prompt_len": kwargs["prompt_len"],
+                    "dtype": kwargs["dtype"],
+                    "compile_time": 1.0,
+                    "step_ms": 1000.0 / steps_s,
+                    "steps_per_sec": steps_s,
+                    "tok_per_sec": tok_s,
+                    "memory_gb": 4.2 if r else (1.8 + 0.18 * b),
+                    "memory_utilization_pct": 27.0 if r else (12.0 + 1.2 * b),
+                    "memory_type": "HBM",
+                    "status": "PASS",
+                }
+
+            hw_tpu = {
+                "device_kind": "TPU v5 lite",
+                "platform": "tpu",
+                "is_tpu": True,
+                "is_gpu": False,
+                "memory_type": "HBM",
+                "total_memory_bytes": int(15.7 * (1024 ** 3)),
+                "total_gb": 15.7,
+                "hardware_signature": "TPU_v5_lite_16GB",
+                "device_count": 1,
+            }
+            tuner = AutoTuner(
+                objective=TuneObjective.BALANCED,
+                cache_manager=cache,
+                benchmark_fn=fake_bench,
+                hardware_info=hw_tpu,
+                upload_winner=False,
+                verbose=False,
+                fast=True,
+            )
+            winner = tuner.tune(
+                preset="v5_micro",
+                seq_len=2048,
+                prompt_len=1,
+                num_devices=1,
+                split_by="none",
+                effective_batch_size=64,
+                dp_size=1,
+                strategy="bisection",
+            )
+            self.assertIn((16, False), probed)
+            self.assertIn((32, False), probed)
+            self.assertIn((64, True), probed)
+            # (32, False) beats (64, True) when 36/32 * 0.5 = 0.5625 gstep/s > 28/64 = 0.4375 gstep/s;
+            # either way neither remat=False intermediate nor GA=1 b=64 remat=True was skipped.
+            self.assertIn(winner["batch_size"], (32, 64))
+
+    def test_bisection_does_not_skip_intermediate_remat_false_when_tail_is_remat_only(self):
+        """When upper candidates only permit remat=True, bisection must still probe remat=False intermediates."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = HardwareConfigCache(cache_path=os.path.join(tmpdir, "hw.json"))
+            probed = []
+
+            def fake_bench(**kwargs):
+                probed.append((kwargs["batch_size"], kwargs["remat"]))
+                steps_s = 20.0 / float(kwargs["batch_size"])
+                return {
+                    "preset": kwargs["preset"],
+                    "batch_size": kwargs["batch_size"],
+                    "remat": kwargs["remat"],
+                    "seq_len": kwargs["seq_len"],
+                    "prompt_len": kwargs["prompt_len"],
+                    "dtype": kwargs["dtype"],
+                    "compile_time": 0.5,
+                    "step_ms": 1000.0 / steps_s,
+                    "steps_per_sec": steps_s,
+                    "tok_per_sec": steps_s * kwargs["batch_size"] * kwargs["seq_len"],
+                    "memory_gb": 5.0,
+                    "memory_utilization_pct": 35.0,
+                    "status": "PASS",
+                }
+
+            hw = {
+                "device_kind": "TPU v5 lite",
+                "platform": "tpu",
+                "is_tpu": True,
+                "is_gpu": False,
+                "memory_type": "HBM",
+                "total_memory_bytes": int(15.7 * (1024 ** 3)),
+                "total_gb": 15.7,
+                "hardware_signature": "TPU_v5_lite_16GB",
+                "device_count": 1,
+            }
+            tuner = AutoTuner(
+                objective=TuneObjective.BALANCED,
+                cache_manager=cache,
+                benchmark_fn=fake_bench,
+                hardware_info=hw,
+                upload_winner=False,
+                verbose=False,
+                fast=True,
+            )
+            tuner.tune(
+                preset="v5_small",
+                seq_len=2048,
+                prompt_len=1,
+                effective_batch_size=64,
+                dp_size=1,
+                strategy="bisection",
+            )
+            self.assertIn((16, False), probed)
+            self.assertIn((32, True), probed)
+
+
 if __name__ == "__main__":
     unittest.main()
