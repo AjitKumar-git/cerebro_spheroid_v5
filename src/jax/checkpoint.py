@@ -564,7 +564,7 @@ def save_jax_cloud_bundle(
     if meta:
         for mk in (
             "model", "sync_model", "preset", "stage", "config", "best_eval_loss", "ema_loss",
-            "use_rope", "rope_theta", "max_seq_len", "max_phase_steps", "num_sensory_layers",
+            "use_rope", "rope_theta", "max_seq_len", "sensory_position_steps", "max_phase_steps", "num_sensory_layers",
             "thinking_cycles", "min_thinking_cycles", "max_thinking_cycles",
             "thinking_halt_threshold", "thinking_cost_weight",
             "use_confidence_thinking", "thinking_confidence_loss_weight",
@@ -695,6 +695,12 @@ def load_raw_checkpoint_dict(ckpt_path: str) -> Dict[str, Any]:
 def infer_v5_config_from_checkpoint(
     ckpt_or_path: Union[str, Dict[str, Any]],
     default_preset: str = "v5_small",
+    *,
+    max_seq_len: Optional[int] = None,
+    sensory_position_steps: Optional[int] = None,
+    max_phase_steps: Optional[int] = None,
+    rope_theta: Optional[float] = None,
+    config_overrides: Optional[Dict[str, Any]] = None,
 ) -> ModelConfigV5:
     """Pure-Python/NumPy inference of `ModelConfigV5` directly from `.safetensors`, `.safetensors.zip`, or `.pt`.
     Requires ZERO PyTorch dependency.
@@ -871,6 +877,39 @@ def infer_v5_config_from_checkpoint(
             base_kwargs.setdefault("top_k_resonance", 0)
             base_kwargs.setdefault("use_centralized_readout", False)
 
+    # Apply explicit long-context / SFT config overrides after tensor-shape inference
+    if isinstance(config_overrides, dict):
+        for k, v in config_overrides.items():
+            if k in valid_fields and v is not None:
+                base_kwargs[k] = v
+
+    from src.v5_config import MAX_CONTEXT_LENGTH, resolve_long_context_rope_theta
+
+    context_override_applied = False
+    if sensory_position_steps is not None:
+        base_kwargs["sensory_position_steps"] = max(1, min(int(sensory_position_steps), MAX_CONTEXT_LENGTH))
+        context_override_applied = True
+    if max_phase_steps is not None:
+        base_kwargs["max_phase_steps"] = max(1, min(int(max_phase_steps), MAX_CONTEXT_LENGTH))
+        context_override_applied = True
+    if max_seq_len is not None:
+        req_seq = max(1, min(int(max_seq_len), MAX_CONTEXT_LENGTH))
+        base_kwargs["max_seq_len"] = req_seq
+        if rope_theta is None and req_seq > 32768:
+            base_kwargs["rope_theta"] = max(
+                float(base_kwargs.get("rope_theta", 500000.0)),
+                resolve_long_context_rope_theta(req_seq),
+            )
+        context_override_applied = True
+    if rope_theta is not None:
+        base_kwargs["rope_theta"] = float(rope_theta)
+    if context_override_applied:
+        base_kwargs["max_seq_len"] = max(
+            int(base_kwargs.get("max_seq_len", 2048)),
+            int(base_kwargs.get("sensory_position_steps", 2048)),
+            int(base_kwargs.get("max_phase_steps", 2048)),
+        )
+
     clean_kwargs = {k: v for k, v in base_kwargs.items() if k in valid_fields}
     return ModelConfigV5(**clean_kwargs)
 
@@ -881,6 +920,12 @@ def load_jax_checkpoint(
     target_dtype=None,
     seed: int = 42,
     default_preset: str = "v5_small",
+    *,
+    max_seq_len: Optional[int] = None,
+    sensory_position_steps: Optional[int] = None,
+    max_phase_steps: Optional[int] = None,
+    rope_theta: Optional[float] = None,
+    config_overrides: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], Tuple[Any, Any], ModelConfigV5, dict]:
     """Unified JAX-native checkpoint loader supporting `.safetensors`, `.safetensors.zip`, and legacy `.pt`.
     Requires ZERO PyTorch for `.safetensors` and `.safetensors.zip` checkpoints.
@@ -891,7 +936,19 @@ def load_jax_checkpoint(
         target_dtype = jnp.float32
 
     ckpt = load_raw_checkpoint_dict(ckpt_path)
-    cfg = config if config is not None else infer_v5_config_from_checkpoint(ckpt, default_preset=default_preset)
+    cfg = (
+        config
+        if config is not None
+        else infer_v5_config_from_checkpoint(
+            ckpt,
+            default_preset=default_preset,
+            max_seq_len=max_seq_len,
+            sensory_position_steps=sensory_position_steps,
+            max_phase_steps=max_phase_steps,
+            rope_theta=rope_theta,
+            config_overrides=config_overrides,
+        )
+    )
     params, buffers = init_params_v5(jax.random.PRNGKey(seed), cfg)
     restored, buffers = adapt_and_load_checkpoint_weights(ckpt, params, target_dtype, cfg, buffers=buffers)
 

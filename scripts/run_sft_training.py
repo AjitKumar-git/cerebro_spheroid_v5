@@ -147,6 +147,38 @@ def parse_args():
         help="Motor action target generation length (default: 1024 tokens)",
     )
     parser.add_argument(
+        "--max-seq-len",
+        "--max_seq_len",
+        dest="max_seq_len",
+        type=int,
+        default=None,
+        help="Expanded RoPE context horizon for SFT (defaults to >= prompt_len+seq_len; supports up to 1,048,576)",
+    )
+    parser.add_argument(
+        "--sensory-position-steps",
+        "--sensory_position_steps",
+        dest="sensory_position_steps",
+        type=int,
+        default=None,
+        help="Optional learned sensory position table override for SFT (auto-grows up to 8192)",
+    )
+    parser.add_argument(
+        "--max-phase-steps",
+        "--max_phase_steps",
+        dest="max_phase_steps",
+        type=int,
+        default=None,
+        help="Optional learned motor phase table override for SFT (auto-grows up to 8192)",
+    )
+    parser.add_argument(
+        "--rope-theta",
+        "--rope_theta",
+        dest="rope_theta",
+        type=float,
+        default=None,
+        help="Optional RoPE base frequency override (auto ABF-scales above 32k when omitted)",
+    )
+    parser.add_argument(
         "--lr",
         type=float,
         default=3.0e-5,
@@ -413,6 +445,10 @@ def main():
         max_batch_size=args.max_batch_size,
         prompt_len=args.prompt_len,
         seq_len=args.seq_len,
+        max_seq_len=args.max_seq_len,
+        sensory_position_steps=args.sensory_position_steps,
+        max_phase_steps=args.max_phase_steps,
+        rope_theta=args.rope_theta,
         lr=args.lr,
         min_lr=args.min_lr,
         warmup_steps=args.warmup_steps,

@@ -1576,8 +1576,11 @@ def _compute_token_ce_and_z_loss(
     return loss_c, opt_w
 
 
-KV_CACHE_BUCKETS: Tuple[int, ...] = (64, 128, 256, 512, 1024, 2048)
-MEMORY_KV_BUCKETS: Tuple[int, ...] = (0, 64, 128, 192, 256)
+KV_CACHE_BUCKETS: Tuple[int, ...] = (
+    64, 128, 256, 512, 1024, 2048,
+    4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576,
+)
+MEMORY_KV_BUCKETS: Tuple[int, ...] = (0, 64, 128, 192, 256, 512, 1024, 2048, 4096)
 
 
 def _select_static_bucket(length: int, buckets: Optional[Tuple[int, ...]]) -> int:

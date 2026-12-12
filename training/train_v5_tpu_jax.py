@@ -312,18 +312,20 @@ def parse_args(args_list=None):
     parser.add_argument("--multi-tpu", "--multi_tpu", dest="multi_tpu", type=str, default="auto", choices=["auto", "local_sgd", "fsdp", "spmd", "single"], help="Multi-TPU execution mode: 'auto' (local_sgd for small models, FSDP/SPMD for large models), 'local_sgd', 'fsdp' (ZeRO-3 weight+opt sharding), 'spmd' (2D FSDP x Tensor Parallel), or 'single'")
     parser.add_argument("--mp-size", "--mp_size", dest="mp_size", type=int, default=0, help="Tensor/model-parallel shard count across 'mp' axis for --multi_tpu spmd (0=auto, 1=pure FSDP, 2/4/8=2D hybrid)")
     parser.add_argument("--local-steps", "--local_steps", dest="local_steps", type=int, default=2, help="Sequential local optimizer steps per TPU before pmean parameter merge (default: 2)")
-    parser.add_argument("--seq-len", "--target_len", dest="seq_len", type=int, default=2048, help="Target response sequence length (default: 2048)")
-    parser.add_argument("--target-seq-len", "--target_seq_len", dest="target_seq_len", type=int, default=None, help="Target sequence length to transition toward (e.g. 2048)")
+    parser.add_argument("--seq-len", "--seq_len", "--target_len", dest="seq_len", type=int, default=2048, help="Target response sequence length (default: 2048; supports up to 1,048,576)")
+    parser.add_argument("--target-seq-len", "--target_seq_len", dest="target_seq_len", type=int, default=None, help="Target sequence length to transition toward (e.g. 4096, 8192, 32768, 1048576)")
     parser.add_argument("--seq-transition-steps", "--seq_transition_steps", dest="seq_transition_steps", type=int, default=0, help="Steps over which to transition sequence length (0 = immediate transition to target_seq_len)")
-    parser.add_argument("--prompt_len", type=int, default=256, help="Prompt context length (default: 256)")
-    parser.add_argument("--total_window", type=int, default=2048, help="Total sequence budget (default: 2048 from step 0)")
+    parser.add_argument("--prompt_len", "--prompt-len", dest="prompt_len", type=int, default=256, help="Prompt context length (default: 256)")
+    parser.add_argument("--total_window", "--total-window", dest="total_window", type=int, default=2048, help="Total sequence budget (default: 2048; supports up to 1,048,576)")
+    parser.add_argument("--max-seq-len", "--max_seq_len", dest="max_seq_len", type=int, default=None, help="Model rotary context horizon (defaults to >= total_window; supports up to 1,048,576)")
+    parser.add_argument("--rope-theta", "--rope_theta", dest="rope_theta", type=float, default=None, help="Optional RoPE base frequency override (auto ABF-scales above 32k when omitted)")
     parser.add_argument("--elastic_window", action=argparse.BooleanOptionalAction, default=True, help="Enable complementary context/target buckets")
-    parser.add_argument("--context-curriculum", action=argparse.BooleanOptionalAction, default=False, help="Grow context window through curriculum stages (default: False, fixed 2048 from step 0)")
+    parser.add_argument("--context-curriculum", action=argparse.BooleanOptionalAction, default=False, help="Grow context window through curriculum stages up to total_window (default: False)")
     parser.add_argument("--context-stage-steps", type=int, default=100000, help="Steps per context stage (default: 100,000 steps/stage)")
     parser.add_argument("--min-context-window", "--min_context_window", dest="min_context_window", type=int, default=2048, help="Minimum context window stage for curriculum (default: 2048)")
-    parser.add_argument("--use-rope", "--use_rope", dest="use_rope", action=argparse.BooleanOptionalAction, default=True, help="Use rotary Q/K positions for new long-context training runs (default: True)")
-    parser.add_argument("--max-phase-steps", "--max_phase_steps", dest="max_phase_steps", type=int, default=2048, help="Learned output phase-clock horizon for new runs (default: 2048)")
-    parser.add_argument("--sensory-position-steps", "--sensory_position_steps", dest="sensory_position_steps", type=int, default=2048, help="Learned sensory positional embedding steps (default: 2048)")
+    parser.add_argument("--use-rope", "--use_rope", dest="use_rope", action=argparse.BooleanOptionalAction, default=True, help="Use rotary Q/K positions for long-context training runs (default: True)")
+    parser.add_argument("--max-phase-steps", "--max_phase_steps", dest="max_phase_steps", type=int, default=2048, help="Learned output phase-clock table size (auto-grows up to 8192; RoPE covers >8k..1M)")
+    parser.add_argument("--sensory-position-steps", "--sensory_position_steps", dest="sensory_position_steps", type=int, default=2048, help="Learned sensory positional embedding table size (auto-grows up to 8192; RoPE covers >8k..1M)")
 
     # Learning Rate & Optimization
     parser.add_argument("--lr", type=float, default=2e-3, help="Peak Spheroid learning rate (default: 2e-3)")
@@ -531,13 +533,67 @@ def parse_args(args_list=None):
         arg == "--effective-batch-size" or arg == "--effective_batch_size" or arg.startswith("--effective-batch-size=") or arg.startswith("--effective_batch_size=")
         for arg in raw_args
     )
-    parsed.seq_len = min(int(parsed.seq_len), 2048)
-    parsed.max_phase_steps = min(int(parsed.max_phase_steps), 2048)
-    parsed.sensory_position_steps = min(int(parsed.sensory_position_steps), 2048)
-    if parsed.total_window is None:
-        parsed.total_window = parsed.prompt_len + parsed.seq_len
-    parsed.total_window = min(int(parsed.total_window), 2048)
-    return parsed
+    parsed.seq_len_explicit = any(
+        arg in ("--seq-len", "--seq_len", "--target_len")
+        or arg.startswith(("--seq-len=", "--seq_len=", "--target_len="))
+        for arg in raw_args
+    )
+    parsed.prompt_len_explicit = any(
+        arg in ("--prompt_len", "--prompt-len")
+        or arg.startswith(("--prompt_len=", "--prompt-len="))
+        for arg in raw_args
+    )
+    parsed.total_window_explicit = any(
+        arg in ("--total_window", "--total-window")
+        or arg.startswith(("--total_window=", "--total-window="))
+        for arg in raw_args
+    )
+    parsed.max_phase_steps_explicit = any(
+        arg in ("--max-phase-steps", "--max_phase_steps")
+        or arg.startswith(("--max-phase-steps=", "--max_phase_steps="))
+        for arg in raw_args
+    )
+    parsed.sensory_position_steps_explicit = any(
+        arg in ("--sensory-position-steps", "--sensory_position_steps")
+        or arg.startswith(("--sensory-position-steps=", "--sensory_position_steps="))
+        for arg in raw_args
+    )
+    return _normalize_context_horizon_args(parsed)
+
+
+def _normalize_context_horizon_args(args: Any) -> Any:
+    """Normalizes sequence/context arguments up to 1M tokens without silently clamping at 2048."""
+    from src.v5_config import MAX_AUTO_LEARNED_POS_STEPS, MAX_CONTEXT_LENGTH
+
+    args.seq_len = max(1, min(int(args.seq_len), MAX_CONTEXT_LENGTH))
+    args.prompt_len = max(1, min(int(args.prompt_len), MAX_CONTEXT_LENGTH))
+    if args.total_window is None:
+        args.total_window = args.seq_len if not getattr(args, "prompt_len_explicit", False) else (args.prompt_len + args.seq_len)
+    elif not getattr(args, "total_window_explicit", False):
+        if getattr(args, "prompt_len_explicit", False) and getattr(args, "seq_len_explicit", False):
+            args.total_window = max(int(args.total_window), args.prompt_len + args.seq_len)
+        elif getattr(args, "seq_len_explicit", False) and args.seq_len > int(args.total_window):
+            args.total_window = args.seq_len
+        elif getattr(args, "prompt_len_explicit", False) and (args.prompt_len + args.seq_len) > int(args.total_window):
+            args.total_window = args.prompt_len + args.seq_len
+    args.total_window = max(1, min(int(args.total_window), MAX_CONTEXT_LENGTH))
+
+    active_window = max(args.total_window, args.seq_len)
+    auto_pos_cap = min(active_window, MAX_AUTO_LEARNED_POS_STEPS)
+    if not getattr(args, "max_phase_steps_explicit", False):
+        args.max_phase_steps = max(int(args.max_phase_steps), auto_pos_cap)
+    args.max_phase_steps = max(1, min(int(args.max_phase_steps), MAX_CONTEXT_LENGTH))
+
+    if not getattr(args, "sensory_position_steps_explicit", False):
+        args.sensory_position_steps = max(int(args.sensory_position_steps), auto_pos_cap)
+    args.sensory_position_steps = max(1, min(int(args.sensory_position_steps), MAX_CONTEXT_LENGTH))
+
+    req_max_seq = getattr(args, "max_seq_len", None)
+    if req_max_seq is None:
+        args.max_seq_len = max(active_window, args.max_phase_steps, args.sensory_position_steps)
+    else:
+        args.max_seq_len = max(active_window, min(int(req_max_seq), MAX_CONTEXT_LENGTH))
+    return args
 
 
 def build_data_stream(
@@ -854,6 +910,35 @@ def calibrate_curriculum_total_steps(
     return int(step) + rem_steps
 
 
+def cap_micro_batch_for_seq(
+    cur_bs: int,
+    seq_val: int,
+    autotuner_verified_batch: Optional[int] = None,
+    autotuner_verified_seq: int = 0,
+    remat_matches_verified: bool = False,
+) -> int:
+    """Caps micro-batch tokens for un-tuned or expanded-window safety without overriding an AutoTuner-verified winner."""
+    cur_bs_i = max(1, int(cur_bs))
+    seq_i = max(1, int(seq_val))
+    if (
+        remat_matches_verified
+        and autotuner_verified_batch is not None
+        and int(autotuner_verified_batch) > 0
+        and cur_bs_i <= int(autotuner_verified_batch)
+        and seq_i <= int(autotuner_verified_seq)
+    ):
+        return cur_bs_i
+    max_toks = 32768 if seq_i >= 4096 else 65536
+    if cur_bs_i * seq_i <= max_toks:
+        return cur_bs_i
+    capped = max(1, max_toks // seq_i)
+    if capped >= 16:
+        capped = (capped // 16) * 16
+    elif capped >= 8:
+        capped = (capped // 8) * 8
+    return capped
+
+
 def resolve_resumed_cumulative_tokens(
     ckpt_cum_tokens: int,
     start_step: int,
@@ -862,6 +947,7 @@ def resolve_resumed_cumulative_tokens(
     tokens_per_opt_step: Optional[int] = None,
     ckpt_loss_tokens: int = 0,
     ckpt_prompt_tokens: int = 0,
+    min_expected_tokens_per_step: Optional[int] = None,
 ) -> Tuple[int, str]:
     """Safely resolve cumulative ingested tokens on checkpoint resumption.
 
@@ -942,6 +1028,17 @@ def resolve_resumed_cumulative_tokens(
                 source = "remote"
             else:
                 source = "checkpoint_guarded"
+
+    if (
+        min_expected_tokens_per_step is not None
+        and int(min_expected_tokens_per_step) > 0
+        and step_val > 0
+        and not repaired_contamination
+    ):
+        step_floor = int(step_val) * int(min_expected_tokens_per_step)
+        if resolved < int(step_floor * 0.85):
+            resolved = step_floor
+            source = "recovered_under_count"
 
     if resolved <= 0 and step_val > 0:
         resolved = int(step_val) * int(per_idx)
@@ -1066,10 +1163,26 @@ def main(args=None):
     if config_preset not in PRESETS_V5:
         config_preset = "v5_small"
     cfg_kwargs = PRESETS_V5[config_preset].copy()
+    from src.v5_config import resolve_long_context_rope_theta
     cfg_kwargs["use_rope"] = bool(args.use_rope)
     cfg_kwargs["max_phase_steps"] = int(args.max_phase_steps)
     if getattr(args, "sensory_position_steps", None) is not None:
         cfg_kwargs["sensory_position_steps"] = int(args.sensory_position_steps)
+    eff_max_seq = max(
+        int(getattr(args, "max_seq_len", 2048) or 2048),
+        int(args.total_window or 2048),
+        int(args.seq_len or 2048),
+        int(args.max_phase_steps),
+        int(getattr(args, "sensory_position_steps", 2048) or 2048),
+    )
+    cfg_kwargs["max_seq_len"] = eff_max_seq
+    if getattr(args, "rope_theta", None) is not None:
+        cfg_kwargs["rope_theta"] = float(args.rope_theta)
+    elif eff_max_seq > 32768:
+        cfg_kwargs["rope_theta"] = max(
+            float(cfg_kwargs.get("rope_theta", 500000.0)),
+            resolve_long_context_rope_theta(eff_max_seq),
+        )
     if getattr(args, "num_mtp_heads", None) is not None:
         cfg_kwargs["num_mtp_heads"] = args.num_mtp_heads
     if getattr(args, "use_adaptive_thinking", None) is not None:
@@ -1499,8 +1612,12 @@ def main(args=None):
                 
                 # Campaign Reset: Keep weights, reset schedule & step counter ONLY when seeding from external foundation model
                 if getattr(args, "reset_step_counter", False):
-                    if discovered_ckpt == target_local and existing_preset_step > 0:
-                        print(f"ℹ️ [Resumption Safeguard] Preserving Step {start_step:,} for active {args.preset} run (reset_step_counter ignored on resumption).")
+                    if existing_preset_step > 0:
+                        args.reset_step_counter = False
+                        print(
+                            f"ℹ️ [Resumption Safeguard] Preserving Step {start_step:,} and cumulative token budget "
+                            f"for active {args.preset} run (reset_step_counter cleared on resumption)."
+                        )
                     else:
                         start_step = 0
                         best_eval_loss = float("inf")
@@ -1535,13 +1652,20 @@ def main(args=None):
         last_eval_loss = float("inf")
         print("🔄 [Benchmark Recalibration] Reset best_eval_loss tracker baseline.")
 
-    # 5. Context Stage Curriculum & Horizon Sizing (Fixed 2048 from Step 0 by default)
-    min_curriculum_window = min(2048, int(getattr(args, "min_context_window", 2048) or 2048))
-    max_curriculum_window = min(2048, int(args.total_window or 2048))
+    # 5. Context Stage Curriculum & Horizon Sizing (2048 default; uncapped up to 1M tokens)
+    from src.v5_config import MAX_CONTEXT_LENGTH as _MAX_CTX_LEN
+    min_curriculum_window = min(_MAX_CTX_LEN, int(getattr(args, "min_context_window", 2048) or 2048))
+    max_curriculum_window = min(_MAX_CTX_LEN, int(args.total_window or 2048))
     if getattr(args, "target_seq_len", None) is not None:
-        max_curriculum_window = min(2048, max(max_curriculum_window, args.prompt_len + args.target_seq_len))
+        _tgt_win = (
+            int(args.target_seq_len)
+            if not getattr(args, "prompt_len_explicit", False)
+            else (int(args.prompt_len) + int(args.target_seq_len))
+        )
+        max_curriculum_window = min(_MAX_CTX_LEN, max(max_curriculum_window, _tgt_win))
 
-    context_stages = [w for w in [2048] if w >= min_curriculum_window and w <= max_curriculum_window]
+    _candidate_stages = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
+    context_stages = [w for w in _candidate_stages if w >= min_curriculum_window and w <= max_curriculum_window]
     if not context_stages:
         context_stages = [max_curriculum_window]
 
@@ -1556,7 +1680,7 @@ def main(args=None):
     else:
         context_stage_steps = max(1, args.total_steps)
         active_stage_idx = 0
-        args.total_window = max(min_curriculum_window, min(2048, args.total_window or 2048))
+        args.total_window = max(min_curriculum_window, min(_MAX_CTX_LEN, args.total_window or 2048))
 
     is_pretrain_source = args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain") or args.dataset_source.lower() in ("deepweb", "ajitkumar-bio/deepweb")
     if is_pretrain_source:
@@ -1570,6 +1694,9 @@ def main(args=None):
     require_tuned_remat = (remat_arg == "true")
 
     tuned_split_by: Optional[str] = None
+    autotuner_verified_batch: Optional[int] = None
+    autotuner_verified_seq: int = 0
+    autotuner_verified_remat: bool = False
     if args.auto_tune:
         _pre_multi_mode = getattr(args, "multi_tpu", "auto")
         _pre_total_params = sum(int(np.prod(v.shape)) for v in params.values())
@@ -1665,6 +1792,10 @@ def main(args=None):
         )
         if not getattr(args, "batch_size_explicit", False):
             args.batch_size = best_cfg["batch_size"]
+        if best_cfg.get("tok_per_sec", 0) > 0 and int(best_cfg.get("batch_size", 0) or 0) > 0:
+            autotuner_verified_batch = int(best_cfg["batch_size"])
+            autotuner_verified_seq = max(int(args.seq_len), int(worst_case_seq or 0))
+            autotuner_verified_remat = bool(best_cfg.get("remat", False))
         if best_cfg.get("split_by"):
             tuned_split_by = str(best_cfg["split_by"]).lower()
         if remat_arg == "auto":
@@ -1701,19 +1832,18 @@ def main(args=None):
     if require_tuned_remat and not remat_choice:
         remat_choice = True
 
-    # Scale micro-batch if necessary to keep micro-batch tokens bounded
-    # At seq >= 4096, O(T^2) attention & remat buffers push 65,536 tokens (bs=16) to 21.4GB > 15.75GB HBM,
-    # so cap seq >= 4096 at 32,768 micro tokens (bs=8) while keeping 65,536 for seq <= 2048.
+    # Scale micro-batch if necessary to keep micro-batch tokens bounded on un-tuned or expanded-window runs.
+    # When AutoTuner has already verified (batch_size, seq_len, remat) on this exact accelerator, honor its winner.
+    _remat_safe_for_tuned = bool(remat_choice) or (not autotuner_verified_remat)
+
     def _cap_batch_for_seq(cur_bs: int, seq_val: int) -> int:
-        max_toks = 32768 if int(seq_val) >= 4096 else 65536
-        if cur_bs * int(seq_val) <= max_toks:
-            return cur_bs
-        capped = max(1, max_toks // max(1, int(seq_val)))
-        if capped >= 16:
-            capped = (capped // 16) * 16
-        elif capped >= 8:
-            capped = (capped // 8) * 8
-        return capped
+        return cap_micro_batch_for_seq(
+            cur_bs,
+            seq_val,
+            autotuner_verified_batch=autotuner_verified_batch,
+            autotuner_verified_seq=autotuner_verified_seq,
+            remat_matches_verified=_remat_safe_for_tuned,
+        )
 
     capped_bs = _cap_batch_for_seq(args.batch_size, args.seq_len)
     if capped_bs < args.batch_size:
@@ -1721,6 +1851,15 @@ def main(args=None):
         args.batch_size = capped_bs
         max_micro_tokens = 32768 if int(args.seq_len) >= 4096 else 65536
         print(f"🛡️ [HBM Safety Guard] Scaling micro batch size {old_bs} -> {args.batch_size} for sequence length {args.seq_len} (caps micro tokens at {args.batch_size * args.seq_len:,} <= {max_micro_tokens:,})")
+    elif (
+        _remat_safe_for_tuned
+        and autotuner_verified_batch is not None
+        and args.batch_size * int(args.seq_len) > (32768 if int(args.seq_len) >= 4096 else 65536)
+    ):
+        print(
+            f"🛡️ [HBM Safety Guard] Preserving AutoTuner-verified micro batch size {args.batch_size} "
+            f"(remat={remat_choice}, {args.batch_size * args.seq_len:,} micro tokens @ seq={args.seq_len})."
+        )
 
     # Resolve multi-accelerator parallelism topology (2D FSDP/SPMD vs Local-SGD) BEFORE batch scaling
     # so effective batch size and grad_accum accurately account for FSDP data-parallel shard count.
@@ -1893,6 +2032,17 @@ def main(args=None):
         target_budget = float(args.target_tokens)
         resumed_cum_tokens = 0
         if "ckpt" in locals() and isinstance(ckpt, dict) and not getattr(args, "reset_step_counter", False):
+            _ckpt_eff_bs_est = int(ckpt.get("effective_batch_size", 0) or 0)
+            _min_win_slots_est = (
+                int(min_curriculum_window)
+                if getattr(args, "context_curriculum", False)
+                else int(real_prompt_slots + real_target_slots)
+            )
+            _min_expected_tps_est = (
+                _ckpt_eff_bs_est * _min_win_slots_est
+                if (_ckpt_eff_bs_est > 0 and not getattr(args, "elastic_window", False))
+                else None
+            )
             resumed_cum_tokens, _ = resolve_resumed_cumulative_tokens(
                 ckpt_cum_tokens=int(ckpt.get("cumulative_tokens", 0)),
                 start_step=start_step,
@@ -1901,6 +2051,7 @@ def main(args=None):
                 tokens_per_opt_step=tokens_per_opt_step,
                 ckpt_loss_tokens=int(ckpt.get("cumulative_loss_tokens", 0)),
                 ckpt_prompt_tokens=int(ckpt.get("cumulative_prompt_tokens", 0)),
+                min_expected_tokens_per_step=_min_expected_tps_est,
             )
 
         remaining_budget = max(0.0, target_budget - float(resumed_cum_tokens))
@@ -1963,19 +2114,26 @@ def main(args=None):
             "training per-model Engram adapter + backbone only."
         )
     if engram_freeze_steps > 0 and getattr(config, "use_engram", False) and any(k.startswith("engram.") for k in params.keys()):
-        if freeze_engram_table:
-            param_masks = {
-                k: (1.0 if (k.startswith("engram.") and k != "engram.table.weight") else 0.0)
-                for k in params.keys()
-            }
+        if start_step >= engram_freeze_steps:
+            param_masks = None
+            print(
+                f"✅ [Engram Graft Warmup] Phase 1 freeze (Steps 0..{engram_freeze_steps:,}) already completed "
+                f"(resuming at Step {start_step:,} in Phase 2 co-adaptation)."
+            )
         else:
-            param_masks = {k: (1.0 if k.startswith("engram.") else 0.0) for k in params.keys()}
-        n_eg_keys = sum(1 for v in param_masks.values() if v > 0.0)
-        n_bb_keys = len(param_masks) - n_eg_keys
-        print(
-            f"🧊 [Engram Graft Warmup] Freezing {n_bb_keys} tensors for Steps 0..{engram_freeze_steps:,} "
-            f"(training {n_eg_keys} {'adapter' if freeze_engram_table else 'engram.*'} tensors first, then auto-unfreezing backbone)."
-        )
+            if freeze_engram_table:
+                param_masks = {
+                    k: (1.0 if (k.startswith("engram.") and k != "engram.table.weight") else 0.0)
+                    for k in params.keys()
+                }
+            else:
+                param_masks = {k: (1.0 if k.startswith("engram.") else 0.0) for k in params.keys()}
+            n_eg_keys = sum(1 for v in param_masks.values() if v > 0.0)
+            n_bb_keys = len(param_masks) - n_eg_keys
+            print(
+                f"🧊 [Engram Graft Warmup] Freezing {n_bb_keys} tensors for Steps 0..{engram_freeze_steps:,} "
+                f"(training {n_eg_keys} {'adapter' if freeze_engram_table else 'engram.*'} tensors first, then auto-unfreezing backbone)."
+            )
     else:
         param_masks = None
 
@@ -2375,6 +2533,17 @@ def main(args=None):
                     cached_remote_tracker = rt
             except Exception:
                 pass
+        _ckpt_eff_bs = int(loaded_ckpt.get("effective_batch_size", 0) or 0)
+        _min_win_slots = (
+            int(min_curriculum_window)
+            if getattr(args, "context_curriculum", False)
+            else int(real_prompt_slots + real_target_slots)
+        )
+        _min_expected_tps = (
+            _ckpt_eff_bs * _min_win_slots
+            if (_ckpt_eff_bs > 0 and not getattr(args, "elastic_window", False))
+            else None
+        )
         cumulative_tokens, tok_src = resolve_resumed_cumulative_tokens(
             ckpt_cum_tokens=ckpt_cum_tokens,
             start_step=start_step,
@@ -2383,6 +2552,7 @@ def main(args=None):
             tokens_per_opt_step=tokens_per_opt_step,
             ckpt_loss_tokens=cumulative_loss_tokens,
             ckpt_prompt_tokens=cumulative_prompt_tokens,
+            min_expected_tokens_per_step=_min_expected_tps,
         )
         if tok_src == "repaired_8x_contamination":
             if cumulative_loss_tokens == 0 and is_pretrain_source and cumulative_tokens > 0:
@@ -2391,6 +2561,14 @@ def main(args=None):
             print(
                 f"🛠️ [Token De-Contamination] Repaired 8x-inflated token counter ({ckpt_cum_tokens:,} -> {cumulative_tokens:,} / {cumulative_tokens/1e9:.3f}B) "
                 f"at Step {start_step:,}."
+            )
+        elif tok_src == "recovered_under_count":
+            if is_pretrain_source and cumulative_tokens > 0 and cumulative_loss_tokens < cumulative_tokens:
+                cumulative_loss_tokens = int(cumulative_tokens * (real_target_slots / max(1, real_prompt_slots + real_target_slots)))
+                cumulative_prompt_tokens = max(0, cumulative_tokens - cumulative_loss_tokens)
+            print(
+                f"🛠️ [Token Recovery] Repaired under-counted cumulative_tokens ({ckpt_cum_tokens:,} -> {cumulative_tokens:,} / {cumulative_tokens/1e9:.3f}B) "
+                f"at Step {start_step:,} (consistent with effective_batch_size={_ckpt_eff_bs})."
             )
         elif tok_src == "remote":
             print(f"🌐 [cloud_sync] Restored persistent cumulative tokens from bioflo.in website: {cumulative_tokens:,} tokens")
@@ -4290,6 +4468,9 @@ def main(args=None):
                         "ppl": eval_ppl,
                         "preset": args.preset,
                         "use_rope": config.use_rope,
+                        "rope_theta": config.rope_theta,
+                        "max_seq_len": config.max_seq_len,
+                        "sensory_position_steps": config.sensory_position_steps,
                         "max_phase_steps": config.max_phase_steps,
                         "num_sensory_layers": config.num_sensory_layers,
                         "use_centralized_readout": config.use_centralized_readout,
@@ -4389,6 +4570,9 @@ def main(args=None):
                     "best_eval_loss": best_eval_loss,
                     "preset": args.preset,
                     "use_rope": config.use_rope,
+                    "rope_theta": config.rope_theta,
+                    "max_seq_len": config.max_seq_len,
+                    "sensory_position_steps": config.sensory_position_steps,
                     "max_phase_steps": config.max_phase_steps,
                     "num_sensory_layers": config.num_sensory_layers,
                     "use_centralized_readout": config.use_centralized_readout,
@@ -4525,6 +4709,9 @@ def main(args=None):
             "eval_loss": best_eval_loss if "best_eval_loss" in locals() else float("inf"),
             "preset": args.preset,
             "use_rope": config.use_rope,
+            "rope_theta": config.rope_theta,
+            "max_seq_len": config.max_seq_len,
+            "sensory_position_steps": config.sensory_position_steps,
             "max_phase_steps": config.max_phase_steps,
             "use_engram": getattr(config, "use_engram", False),
             "engram_preset": getattr(config, "engram_preset", "balanced"),
@@ -4635,8 +4822,20 @@ def run_training(**kwargs):
             args.local_steps_explicit = True
         elif attr == "remat":
             args.remat_explicit = True
+        elif attr in ("seq_len", "target_len"):
+            args.seq_len_explicit = True
+        elif attr == "prompt_len":
+            args.prompt_len_explicit = True
+        elif attr == "total_window":
+            args.total_window_explicit = True
+        elif attr == "max_phase_steps":
+            args.max_phase_steps_explicit = True
+        elif attr == "sensory_position_steps":
+            args.sensory_position_steps_explicit = True
         if attr == "remat":
             setattr(args, "remat", str(v).lower())
+        elif attr == "target_len":
+            setattr(args, "seq_len", v)
         elif hasattr(args, attr):
             setattr(args, attr, v)
         elif hasattr(args, k):
@@ -4648,12 +4847,7 @@ def run_training(**kwargs):
             args.total_steps_explicit = True
         elif k == "remat":
             setattr(args, "remat", str(v).lower())
-    args.seq_len = min(int(args.seq_len), 2048)
-    args.max_phase_steps = min(int(args.max_phase_steps), 2048)
-    args.sensory_position_steps = min(int(args.sensory_position_steps), 2048)
-    if args.total_window is None:
-        args.total_window = args.prompt_len + args.seq_len
-    args.total_window = min(int(args.total_window), 2048)
+    _normalize_context_horizon_args(args)
     return main(args)
 
 

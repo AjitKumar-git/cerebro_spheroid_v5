@@ -13,6 +13,29 @@ from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 
+# Canonical context horizon bounds for agentic long-context training & inference
+MAX_CONTEXT_LENGTH: int = 1_048_576          # 1M-token RoPE agentic context ceiling
+MAX_AUTO_LEARNED_POS_STEPS: int = 8192       # Auto-sizing ceiling for learned pos/phase tables (RoPE handles >8k..1M)
+
+
+def resolve_long_context_rope_theta(
+    max_seq_len: int,
+    base_theta: float = 500000.0,
+) -> float:
+    """Returns RoPE base frequency for `max_seq_len`.
+
+    Preserves `base_theta` (500,000.0) up to 32,768 tokens for bit-identical parity with
+    existing checkpoints, and applies smooth Adjusted Base Frequency (ABF) scaling for
+    64k..1M+ agentic contexts when no explicit `--rope-theta` override is supplied.
+    """
+    seq = max(1, int(max_seq_len))
+    base = float(base_theta)
+    if seq <= 32768:
+        return base
+    scale = float(seq) / 32768.0
+    return round(base * (scale ** 1.1), 1)
+
+
 # Archived pre-V5.1 defaults (preserved for historical reference only; no longer used as active fallback)
 LEGACY_V5_CONFIG_ARCHIVE: Dict[str, Any] = {
     "max_phase_steps": 4096,

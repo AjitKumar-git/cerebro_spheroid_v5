@@ -285,7 +285,8 @@ def main():
         os.environ["HF_HOME"] = "/tmp/hf_cache"
     os.makedirs(os.environ["HF_HOME"], exist_ok=True)
 
-    total_window = min(2048, args.prompt_len + args.seq_len)
+    from src.v5_config import MAX_CONTEXT_LENGTH
+    total_window = min(MAX_CONTEXT_LENGTH, args.prompt_len + args.seq_len)
 
     print("=" * 84)
     print("🧠 CEREBROSPHEROID V5: AUTONOMOUS TRAINING & REASONING ENGINE")

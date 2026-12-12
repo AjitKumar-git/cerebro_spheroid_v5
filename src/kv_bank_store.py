@@ -54,7 +54,7 @@ except Exception:
 
 VALID_BANK_KINDS = ("skill", "domain_kb", "context", "system_prompt")
 VALID_WIRE_DTYPES = ("bf16", "f32", "int8")
-DEFAULT_MEMORY_BUCKETS: Tuple[int, ...] = (64, 128, 256, 512, 1024)
+DEFAULT_MEMORY_BUCKETS: Tuple[int, ...] = (64, 128, 256, 512, 1024, 2048, 4096)
 MAX_MANIFEST_BYTES = 16 * 1024 * 1024   # 16 MiB cap for remote manifest.json
 MAX_SHARD_BYTES = 64 * 1024 * 1024      # 64 MiB cap per remote .safetensors bank
 _HEX_HASH_RE = re.compile(r"^[0-9a-f]{16,64}$")

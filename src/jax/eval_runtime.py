@@ -150,9 +150,20 @@ class JAXCerebroEngine:
         use_rope: Optional[bool] = None,
         mp_size: int = 1,
         engram_cartridge: Optional[str] = None,
+        max_seq_len: Optional[int] = None,
+        sensory_position_steps: Optional[int] = None,
+        max_phase_steps: Optional[int] = None,
+        rope_theta: Optional[float] = None,
     ) -> "JAXCerebroEngine":
         target_dtype = _resolve_eval_dtype(dtype)
-        cfg = infer_v5_config_from_checkpoint(ckpt_path, default_preset=default_preset)
+        cfg = infer_v5_config_from_checkpoint(
+            ckpt_path,
+            default_preset=default_preset,
+            max_seq_len=max_seq_len,
+            sensory_position_steps=sensory_position_steps,
+            max_phase_steps=max_phase_steps,
+            rope_theta=rope_theta,
+        )
         if use_rope is not None:
             cfg.use_rope = bool(use_rope)
         params, buffers, cfg, meta = load_jax_checkpoint(
@@ -597,7 +608,12 @@ class JAXCerebroEngine:
         p_ids = list(prompt_ids) or [1]
 
         use_full_prompt = self._is_sft_checkpoint() if full_prompt_deliberation is None else bool(full_prompt_deliberation)
-        max_tot = max(32, int(self.config.max_phase_steps) - 2)
+        horizon_limit = (
+            max(int(self.config.max_seq_len), int(self.config.max_phase_steps))
+            if bool(getattr(self.config, "use_rope", True))
+            else int(self.config.max_phase_steps)
+        )
+        max_tot = max(32, horizon_limit - 2)
         if len(cont) >= max_tot:
             cont = cont[: max_tot - 1]
         n_cont = len(cont)

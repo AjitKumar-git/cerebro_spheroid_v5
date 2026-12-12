@@ -116,6 +116,10 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--grad_accum", "--grad-accum", dest="grad_accum", type=int, default=1, help="Gradient accumulation micro-steps per optimizer update")
     parser.add_argument("--prompt_len", "--prompt-len", dest="prompt_len", type=int, default=512, help="Sensory context prompt length (default: 512 tokens)")
     parser.add_argument("--seq_len", "--seq-len", dest="seq_len", type=int, default=1024, help="Motor action target length (default: 1024 tokens)")
+    parser.add_argument("--max_seq_len", "--max-seq-len", dest="max_seq_len", type=int, default=None, help="Expanded RoPE context horizon for SFT (defaults to >= prompt_len+seq_len; supports up to 1,048,576)")
+    parser.add_argument("--sensory_position_steps", "--sensory-position-steps", dest="sensory_position_steps", type=int, default=None, help="Optional learned sensory position table override for SFT (auto-grows up to 8192)")
+    parser.add_argument("--max_phase_steps", "--max-phase-steps", dest="max_phase_steps", type=int, default=None, help="Optional learned motor phase table override for SFT (auto-grows up to 8192)")
+    parser.add_argument("--rope_theta", "--rope-theta", dest="rope_theta", type=float, default=None, help="Optional RoPE base frequency override (auto ABF-scales above 32k when omitted)")
     parser.add_argument("--lr", type=float, default=3.0e-5, help="Peak SFT learning rate (default: 3.0e-5)")
     parser.add_argument("--min_lr", "--min-lr", dest="min_lr", type=float, default=3.0e-6, help="SFT floor learning rate (default: 3.0e-6)")
     parser.add_argument("--warmup_steps", "--warmup-steps", dest="warmup_steps", type=int, default=500, help="Linear warmup steps (default: 500)")
@@ -437,6 +441,43 @@ def main(args=None):
         config_dict["thinking_target_avg_cycles"] = float(getattr(args, "thinking_target_cycles", 2.5))
         config_dict["thinking_cost_weight"] = float(getattr(args, "thinking_cost_weight", 0.005))
     config = ModelConfigV5(**config_dict)
+    import dataclasses as _dc
+    from src.v5_config import MAX_AUTO_LEARNED_POS_STEPS, MAX_CONTEXT_LENGTH, resolve_long_context_rope_theta
+    req_sft_ctx = min(
+        MAX_CONTEXT_LENGTH,
+        max(
+            int(getattr(config, "max_seq_len", 2048)),
+            int(args.prompt_len) + int(args.seq_len),
+            int(getattr(args, "max_seq_len", 0) or 0),
+        ),
+    )
+    auto_sft_pos = min(req_sft_ctx, MAX_AUTO_LEARNED_POS_STEPS)
+    eff_sft_sens_pos = (
+        max(1, min(int(args.sensory_position_steps), MAX_CONTEXT_LENGTH))
+        if getattr(args, "sensory_position_steps", None) is not None
+        else max(int(getattr(config, "sensory_position_steps", 2048)), auto_sft_pos)
+    )
+    eff_sft_phase_steps = (
+        max(1, min(int(args.max_phase_steps), MAX_CONTEXT_LENGTH))
+        if getattr(args, "max_phase_steps", None) is not None
+        else max(int(getattr(config, "max_phase_steps", 2048)), auto_sft_pos)
+    )
+    if getattr(args, "rope_theta", None) is not None:
+        eff_sft_theta = float(args.rope_theta)
+    elif req_sft_ctx > 32768:
+        eff_sft_theta = max(
+            float(getattr(config, "rope_theta", 500000.0)),
+            resolve_long_context_rope_theta(req_sft_ctx),
+        )
+    else:
+        eff_sft_theta = float(getattr(config, "rope_theta", 500000.0))
+    config = _dc.replace(
+        config,
+        max_seq_len=max(req_sft_ctx, eff_sft_sens_pos, eff_sft_phase_steps),
+        sensory_position_steps=eff_sft_sens_pos,
+        max_phase_steps=eff_sft_phase_steps,
+        rope_theta=eff_sft_theta,
+    )
     target_dtype, dtype_str = resolve_jax_compute_dtype(args.dtype)
 
     init_rng = jax.random.PRNGKey(42)
@@ -963,6 +1004,11 @@ def main(args=None):
                         "ppl": eval_ppl,
                         "preset": base_preset,
                         "model": sft_model_name,
+                        "use_rope": bool(getattr(config, "use_rope", True)),
+                        "rope_theta": float(getattr(config, "rope_theta", 500000.0)),
+                        "max_seq_len": int(getattr(config, "max_seq_len", 2048)),
+                        "sensory_position_steps": int(getattr(config, "sensory_position_steps", 2048)),
+                        "max_phase_steps": int(getattr(config, "max_phase_steps", 2048)),
                         "sync_model": sft_model_name,
                         "cumulative_tokens": cumulative_tokens,
                         "effective_batch_size": eff_batch_size,
@@ -1023,6 +1069,11 @@ def main(args=None):
                     "best_eval_loss": best_eval_loss,
                     "preset": base_preset,
                     "model": sft_model_name,
+                    "use_rope": bool(getattr(config, "use_rope", True)),
+                    "rope_theta": float(getattr(config, "rope_theta", 500000.0)),
+                    "max_seq_len": int(getattr(config, "max_seq_len", 2048)),
+                    "sensory_position_steps": int(getattr(config, "sensory_position_steps", 2048)),
+                    "max_phase_steps": int(getattr(config, "max_phase_steps", 2048)),
                     "sync_model": sft_model_name,
                     "cumulative_tokens": cumulative_tokens,
                     "effective_batch_size": eff_batch_size,
@@ -1086,6 +1137,11 @@ def main(args=None):
             "eval_loss": best_eval_loss,
             "preset": base_preset,
             "model": sft_model_name,
+            "use_rope": bool(getattr(config, "use_rope", True)),
+            "rope_theta": float(getattr(config, "rope_theta", 500000.0)),
+            "max_seq_len": int(getattr(config, "max_seq_len", 2048)),
+            "sensory_position_steps": int(getattr(config, "sensory_position_steps", 2048)),
+            "max_phase_steps": int(getattr(config, "max_phase_steps", 2048)),
             "sync_model": sft_model_name,
             "cumulative_tokens": cumulative_tokens if "cumulative_tokens" in locals() else 0,
             "effective_batch_size": eff_batch_size if "eff_batch_size" in locals() else 256,

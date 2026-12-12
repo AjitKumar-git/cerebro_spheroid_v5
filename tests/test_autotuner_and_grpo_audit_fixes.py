@@ -2781,6 +2781,232 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("Single-device OOM occurred after donated input buffers were deleted", str(ctx_single.exception))
 
 
+    def test_57_long_context_1m_expansion_buckets_and_checkpoint_overrides(self):
+        """Verifies 2048 hard caps are removed, buckets extend to 1M tokens, and checkpoint overrides expand SFT horizons."""
+        import argparse
+        import ast
+        import re
+        import sys
+        from typing import Any
+        from src.v5_config import (
+            MAX_AUTO_LEARNED_POS_STEPS,
+            MAX_CONTEXT_LENGTH,
+            resolve_long_context_rope_theta,
+        )
+        from src.kv_bank_store import DEFAULT_MEMORY_BUCKETS
+        from src.jax.checkpoint import infer_v5_config_from_checkpoint
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+        def _load_funcs(rel_path, fn_names):
+            full_path = os.path.join(repo_root, rel_path)
+            with open(full_path, "r", encoding="utf-8") as fh:
+                src_text = fh.read()
+            tree = ast.parse(src_text, filename=full_path)
+            ns = {
+                "argparse": argparse,
+                "os": os,
+                "sys": sys,
+                "Any": Any,
+                "get_sync_token": lambda: "",
+            }
+            selected = [
+                node for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name in fn_names
+            ]
+            mod = ast.Module(body=selected, type_ignores=[])
+            exec(compile(mod, full_path, "exec"), ns)
+            return ns
+
+        tpu_ns = _load_funcs(os.path.join("training", "train_v5_tpu_jax.py"), {"parse_args", "_normalize_context_horizon_args"})
+        parse_tpu_args = tpu_ns["parse_args"]
+        sft_ns = _load_funcs(os.path.join("training", "train_v5_sft.py"), {"parse_sft_args"})
+        parse_sft_args = sft_ns["parse_sft_args"]
+
+        class _ShapeStub:
+            def __init__(self, shape):
+                self.shape = shape
+
+        self.assertEqual(MAX_CONTEXT_LENGTH, 1_048_576)
+        self.assertEqual(MAX_AUTO_LEARNED_POS_STEPS, 8192)
+        self.assertEqual(resolve_long_context_rope_theta(2048), 500000.0)
+        self.assertEqual(resolve_long_context_rope_theta(32768), 500000.0)
+        self.assertGreater(resolve_long_context_rope_theta(65536), 500000.0)
+        self.assertGreater(resolve_long_context_rope_theta(1_048_576), 15_000_000.0)
+        self.assertIn(4096, DEFAULT_MEMORY_BUCKETS)
+
+        # Verify v5_model.py KV_CACHE_BUCKETS reaches 1M and MEMORY_KV_BUCKETS reaches 4096 (without requiring jax)
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as fh:
+            v5_src = fh.read()
+        self.assertIn("4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576", v5_src)
+        self.assertIn("MEMORY_KV_BUCKETS: Tuple[int, ...] = (0, 64, 128, 192, 256, 512, 1024, 2048, 4096)", v5_src)
+
+        # Verify no hard 2048 clamping remains in trainer or autonomous launcher
+        for rel in (
+            os.path.join("training", "train_v5_tpu_jax.py"),
+            os.path.join("scripts", "run_autonomous_training.py"),
+        ):
+            with open(os.path.join(repo_root, rel), "r", encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertIsNone(
+                re.search(r"\bmin\(\s*(?:2048\s*,|[^,\n]+,\s*2048\s*\))", src),
+                f"Hard 2048 cap still present in {rel}",
+            )
+
+        # Default parse_args preserves 2048 defaults
+        d_args = parse_tpu_args([])
+        self.assertEqual(d_args.seq_len, 2048)
+        self.assertEqual(d_args.total_window, 2048)
+        self.assertEqual(d_args.max_phase_steps, 2048)
+        self.assertEqual(d_args.sensory_position_steps, 2048)
+        self.assertEqual(d_args.max_seq_len, 2048)
+
+        # Explicit 4096 SFT/pretrain expansion is honored without clamping
+        a_4k = parse_tpu_args(["--seq-len", "4096"])
+        self.assertEqual(a_4k.seq_len, 4096)
+        self.assertEqual(a_4k.total_window, 4096)
+        self.assertEqual(a_4k.max_phase_steps, 4096)
+        self.assertEqual(a_4k.sensory_position_steps, 4096)
+        self.assertEqual(a_4k.max_seq_len, 4096)
+
+        # 1M-token agentic horizon unlocks max_seq_len=1_048_576 while auto-bounding learned tables to 8192
+        a_1m = parse_tpu_args(["--seq-len", "16384", "--max-seq-len", "1048576"])
+        self.assertEqual(a_1m.seq_len, 16384)
+        self.assertEqual(a_1m.total_window, 16384)
+        self.assertEqual(a_1m.max_seq_len, 1_048_576)
+        self.assertEqual(a_1m.max_phase_steps, 8192)
+        self.assertEqual(a_1m.sensory_position_steps, 8192)
+
+        # Explicit learned-table override above 8192 is still respected
+        a_exp = parse_tpu_args(["--seq-len", "16384", "--sensory-position-steps", "16384", "--max-phase-steps", "16384"])
+        self.assertEqual(a_exp.sensory_position_steps, 16384)
+        self.assertEqual(a_exp.max_phase_steps, 16384)
+
+        # Checkpoint inference preserves saved 2048 shapes by default, and honors explicit overrides for SFT/1M
+        fake_ckpt = {
+            "preset": "v5_micro",
+            "model_state": {
+                "sensory.embedding.weight": _ShapeStub((32000, 384)),
+                "sensory.pos_embed.weight": _ShapeStub((2048, 384)),
+                "motor.phase_embed.weight": _ShapeStub((2048, 384)),
+            },
+        }
+        cfg_default = infer_v5_config_from_checkpoint(fake_ckpt, default_preset="v5_micro")
+        self.assertEqual(cfg_default.sensory_position_steps, 2048)
+        self.assertEqual(cfg_default.max_phase_steps, 2048)
+        self.assertEqual(cfg_default.rope_theta, 500000.0)
+
+        cfg_sft_4k = infer_v5_config_from_checkpoint(
+            fake_ckpt,
+            default_preset="v5_micro",
+            max_seq_len=4096,
+            sensory_position_steps=4096,
+            max_phase_steps=4096,
+        )
+        self.assertEqual(cfg_sft_4k.max_seq_len, 4096)
+        self.assertEqual(cfg_sft_4k.sensory_position_steps, 4096)
+        self.assertEqual(cfg_sft_4k.max_phase_steps, 4096)
+        self.assertEqual(cfg_sft_4k.rope_theta, 500000.0)
+
+        cfg_agent_1m = infer_v5_config_from_checkpoint(
+            fake_ckpt,
+            default_preset="v5_micro",
+            max_seq_len=1_048_576,
+            sensory_position_steps=4096,
+            max_phase_steps=4096,
+        )
+        self.assertEqual(cfg_agent_1m.max_seq_len, 1_048_576)
+        self.assertEqual(cfg_agent_1m.sensory_position_steps, 4096)
+        self.assertEqual(cfg_agent_1m.max_phase_steps, 4096)
+        self.assertGreater(cfg_agent_1m.rope_theta, 15_000_000.0)
+
+        # SFT parser exposes long-context flags
+        sft_args = parse_sft_args([
+            "--prompt-len", "2048",
+            "--seq-len", "2048",
+            "--max-seq-len", "1048576",
+            "--sensory-position-steps", "4096",
+            "--max-phase-steps", "4096",
+        ])
+        self.assertEqual(sft_args.max_seq_len, 1_048_576)
+        self.assertEqual(sft_args.sensory_position_steps, 4096)
+        self.assertEqual(sft_args.max_phase_steps, 4096)
+
+
+    def test_58_autotuner_hbm_guard_and_engram_resumption_token_budget(self):
+        """Verifies AutoTuner-verified Batch 64 is not downgraded by the 65k cap, and reset_step_counter is cleared on active resumption."""
+        import ast
+        from typing import Any, Dict, Optional, Tuple
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        tpu_path = os.path.join(repo_root, "training", "train_v5_tpu_jax.py")
+        with open(tpu_path, "r", encoding="utf-8") as fh:
+            tpu_src = fh.read()
+
+        tree = ast.parse(tpu_src, filename=tpu_path)
+        ns = {"Any": Any, "Dict": Dict, "Optional": Optional, "Tuple": Tuple}
+        selected = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+            and node.name in ("cap_micro_batch_for_seq", "resolve_resumed_cumulative_tokens")
+        ]
+        exec(compile(ast.Module(body=selected, type_ignores=[]), tpu_path, "exec"), ns)
+        cap_micro = ns["cap_micro_batch_for_seq"]
+        resolve_tok = ns["resolve_resumed_cumulative_tokens"]
+
+        # 1. AutoTuner-verified Batch 64 @ seq=2048 with remat=True is preserved (not downgraded to 32)
+        self.assertEqual(
+            cap_micro(64, 2048, autotuner_verified_batch=64, autotuner_verified_seq=2048, remat_matches_verified=True),
+            64,
+        )
+        # 2. Un-tuned or remat-downgraded or expanded-window runs still get HBM safety capping
+        self.assertEqual(cap_micro(64, 2048), 32)
+        self.assertEqual(
+            cap_micro(64, 2048, autotuner_verified_batch=64, autotuner_verified_seq=2048, remat_matches_verified=False),
+            32,
+        )
+        self.assertEqual(
+            cap_micro(64, 4096, autotuner_verified_batch=64, autotuner_verified_seq=2048, remat_matches_verified=True),
+            8,
+        )
+        self.assertEqual(
+            cap_micro(128, 2048, autotuner_verified_batch=64, autotuner_verified_seq=2048, remat_matches_verified=True),
+            32,
+        )
+
+        # 3. Resumption safeguard clears args.reset_step_counter on any existing_preset_step > 0
+        self.assertIn("if existing_preset_step > 0:", tpu_src)
+        self.assertIn("args.reset_step_counter = False", tpu_src)
+        self.assertIn("if start_step >= engram_freeze_steps:", tpu_src)
+
+        # 4. Prior reset-bug under-counted checkpoint (e.g. Step 14,500 with only 0.721B recorded) self-heals to 1.901B
+        tok, src = resolve_tok(
+            ckpt_cum_tokens=721_248_000,
+            start_step=14_500,
+            tokens_per_step_index=131_136,
+            remote_tracker=None,
+            tokens_per_opt_step=131_136,
+            ckpt_loss_tokens=721_000_000,
+            ckpt_prompt_tokens=248_000,
+            min_expected_tokens_per_step=64 * 2049,
+        )
+        self.assertEqual(src, "recovered_under_count")
+        self.assertEqual(tok, 14_500 * 64 * 2049)
+
+        # 5. Authentic Kaggle Local-SGD checkpoint (2.11B @ Step 125,178, effective_batch_size=8) stays untouched
+        kaggle_tok = 2_113_387_776
+        tok_k, src_k = resolve_tok(
+            ckpt_cum_tokens=kaggle_tok,
+            start_step=125_178,
+            tokens_per_step_index=131_136,
+            remote_tracker={"cumulative_tokens": 16_415_342_208, "step": 125_178},
+            tokens_per_opt_step=131_136,
+            min_expected_tokens_per_step=8 * 2049,
+        )
+        self.assertEqual(tok_k, kaggle_tok)
+        self.assertEqual(src_k, "checkpoint_guarded")
+
+
 if __name__ == "__main__":
     unittest.main()
 
