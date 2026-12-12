@@ -379,6 +379,11 @@ def parse_args(args_list=None):
     parser.add_argument("--selective_focal_gamma", "--selective-focal-gamma", dest="selective_focal_gamma", type=float, default=0.5, help="Mild focal exponent (1-p)^gamma for downweighting mastered tokens (default: 0.5)")
     parser.add_argument("--selective_noise_cap", "--selective-noise-cap", dest="selective_noise_cap", type=float, default=8.5, help="Per-token CE ceiling above which unlearnable web-noise spikes are attenuated (default: 8.5)")
     parser.add_argument("--z_loss_weight", "--z-loss-weight", dest="z_loss_weight", type=float, default=0.0, help="Logit Z-loss regularizer weight (e.g., 1e-4) to stabilize bf16 logits (default: 0.0)")
+    parser.add_argument("--shortcut_dropout_rate", "--shortcut-dropout-rate", dest="shortcut_dropout_rate", type=float, default=0.25, help="Per-tract inverted dropout rate on axonal shortcuts during training to prevent middle-shell dormancy (default: 0.25)")
+    parser.add_argument("--sync_inward_alpha_min", "--sync-inward-alpha-min", dest="sync_inward_alpha_min", type=float, default=-0.5, help="Minimum logit floor for core.sync_inward_alpha inward cascade gates (default: -0.5 => sigmoid ≈ 0.378)")
+    parser.add_argument("--shortcut_mix_max", "--shortcut-mix-max", dest="shortcut_mix_max", type=float, default=0.50, help="Upper clip ceiling on core.shortcut_mix_scale so shortcuts cannot bypass middle shells (default: 0.50)")
+    parser.add_argument("--shell_gain_min", "--shell-gain-min", dest="shell_gain_min", type=float, default=0.20, help="Minimum floor for core.shell_gains so all shells stay active (default: 0.20)")
+    parser.add_argument("--shell_balance_loss_weight", "--shell-balance-loss-weight", dest="shell_balance_loss_weight", type=float, default=0.01, help="Reverse-KL anti-starvation regularizer weight on motor.shell_score (default: 0.01; disabled at eval)")
     parser.add_argument("--use_bidirectional_tracts", "--use-bidirectional-tracts", dest="use_bidirectional_tracts", action=argparse.BooleanOptionalAction, default=False, help="Enable bidirectional corticofugal small-world shortcut tracts (for new from-scratch runs; default: False)")
     parser.add_argument("--num_sensory_layers", "--num-sensory-layers", dest="num_sensory_layers", type=int, default=None, help="Causal sensory self-attention layers before KV projection (default: 4 on --from_scratch, 1 on resume)")
     parser.add_argument(
@@ -1197,6 +1202,11 @@ def main(args=None):
     cfg_kwargs["selective_focal_gamma"] = float(getattr(args, "selective_focal_gamma", 0.5))
     cfg_kwargs["selective_noise_cap"] = float(getattr(args, "selective_noise_cap", 8.5))
     cfg_kwargs["z_loss_weight"] = float(getattr(args, "z_loss_weight", 0.0))
+    cfg_kwargs["shortcut_dropout_rate"] = float(getattr(args, "shortcut_dropout_rate", 0.25))
+    cfg_kwargs["sync_inward_alpha_min"] = float(getattr(args, "sync_inward_alpha_min", -0.5))
+    cfg_kwargs["shortcut_mix_max"] = float(getattr(args, "shortcut_mix_max", 0.50))
+    cfg_kwargs["shell_gain_min"] = float(getattr(args, "shell_gain_min", 0.20))
+    cfg_kwargs["shell_balance_loss_weight"] = float(getattr(args, "shell_balance_loss_weight", 0.01))
     engram_flag = str(getattr(args, "engram", "off") or "off").strip().lower()
     engram_cartridge_path = getattr(args, "engram_cartridge", None)
     if engram_cartridge_path:
@@ -2379,6 +2389,14 @@ def main(args=None):
 
         @partial(jax.jit, static_argnames=("pure_tf", "deliberation_mode"))
         def _train_step_adamw_jit(p, opt_s, q_batch, r_batch, cur_lr, feedback_tokens, sampling_p, pure_tf: bool, deliberation_mode: str, encephalization_alpha: float = 1.0, target_weights: Optional[jnp.ndarray] = None):
+            adamw_drop_key = (
+                jax.random.PRNGKey(
+                    jnp.sum(q_batch.astype(jnp.int32) * jnp.int32(31))
+                    ^ jnp.sum(r_batch.astype(jnp.int32) * jnp.int32(131))
+                )
+                if float(getattr(config, "shortcut_dropout_rate", 0.0)) > 0.0
+                else None
+            )
             def loss_fn(param_dict):
                 return training_rollout(
                     params=param_dict,
@@ -2397,6 +2415,7 @@ def main(args=None):
                     deliberation_mode=deliberation_mode,
                     encephalization_alpha=encephalization_alpha,
                     target_weights=target_weights,
+                    shortcut_dropout_key=adamw_drop_key,
                 )
             loss_val, grads = jax.value_and_grad(loss_fn)(p)
             grad_norm = optax.global_norm(grads)
@@ -2440,6 +2459,14 @@ def main(args=None):
 
         @partial(jax.jit, static_argnames=("pure_tf", "deliberation_mode"))
         def _compute_grad_adamw_jit(p, q_batch, r_batch, feedback_tokens, sampling_p, pure_tf: bool, deliberation_mode: str, encephalization_alpha: float = 1.0, target_weights: Optional[jnp.ndarray] = None):
+            adamw_grad_drop_key = (
+                jax.random.PRNGKey(
+                    jnp.sum(q_batch.astype(jnp.int32) * jnp.int32(31))
+                    ^ jnp.sum(r_batch.astype(jnp.int32) * jnp.int32(131))
+                )
+                if float(getattr(config, "shortcut_dropout_rate", 0.0)) > 0.0
+                else None
+            )
             def loss_fn(param_dict):
                 return training_rollout(
                     params=param_dict,
@@ -2458,6 +2485,7 @@ def main(args=None):
                     deliberation_mode=deliberation_mode,
                     encephalization_alpha=encephalization_alpha,
                     target_weights=target_weights,
+                    shortcut_dropout_key=adamw_grad_drop_key,
                 )
             return jax.value_and_grad(loss_fn)(p)
 
@@ -3139,7 +3167,7 @@ def main(args=None):
             print(f"⚠️ [Smart Mixture Engine] Setup notice: {e_mix}")
             smart_mixture_controller = None
 
-    eval_config = dataclasses.replace(config, use_selective_loss=False, z_loss_weight=0.0) if dataclasses.is_dataclass(config) else config
+    eval_config = dataclasses.replace(config, use_selective_loss=False, z_loss_weight=0.0, shortcut_dropout_rate=0.0, shell_balance_loss_weight=0.0) if dataclasses.is_dataclass(config) else config
 
     if use_multi_tpu_spmd and spmd_mesh is not None:
         eval_step_loss = build_spmd_eval_step(

@@ -125,6 +125,12 @@ class ModelConfigV5:
     use_sensory_core_coupling: bool = True     # Per-token sensory-core coupling without recurrent h_t drift
     use_parallel_plan_scan: bool = True        # Parallel associative scan for plan recurrence
     preserve_shell_norm_clamp: bool = True     # Preserve per-shell radial norm hierarchy
+    # Depth-preservation & anti-shortcut-collapse guardrails (prevents middle-shell dormancy on deep K>=16 spheroids)
+    sync_inward_alpha_min: float = -0.5        # Minimum logit for core.sync_inward_alpha (sigmoid(-0.5) ≈ 0.378 cascade floor)
+    shortcut_dropout_rate: float = 0.25        # Per-tract inverted dropout during training so shortcuts cannot starve middle shells
+    shortcut_mix_max: float = 0.50             # Upper ceiling on core.shortcut_mix_scale (safe for mid-run resume & from-scratch)
+    shell_gain_min: float = 0.20               # Minimum effective core.shell_gains so inner/middle SwiGLU shells stay awake
+    shell_balance_loss_weight: float = 0.01    # Reverse-KL anti-starvation regularizer on motor.shell_score (0.0 at eval)
     # Engram N-Gram Conditional Memory (Single Packed TPU Table + Multiplicative-XOR Hashing)
     use_engram: bool = False                   # Enable O(1) N-gram conditional memory lookup
     engram_preset: str = "balanced"            # "balanced" (~1.50B) | "high_capacity" (~3.20B) | "test" | "custom"

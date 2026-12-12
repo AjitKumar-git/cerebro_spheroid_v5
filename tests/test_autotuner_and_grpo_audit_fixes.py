@@ -3007,6 +3007,69 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertEqual(src_k, "checkpoint_guarded")
 
 
+    def test_59_depth_preservation_anti_shortcut_collapse_guardrails(self):
+        """Verifies shortcut dropout, inward-cascade floor, shell-gain floor, and shell-balance reg guardrails."""
+        import ast
+        from src.v5_config import ModelConfigV5
+
+        # 1. Config defaults match safe mid-run resume & from-scratch depth-preservation targets
+        cfg = ModelConfigV5()
+        self.assertAlmostEqual(cfg.sync_inward_alpha_min, -0.5, places=6)
+        self.assertAlmostEqual(cfg.shortcut_dropout_rate, 0.25, places=6)
+        self.assertAlmostEqual(cfg.shortcut_mix_max, 0.50, places=6)
+        self.assertAlmostEqual(cfg.shell_gain_min, 0.20, places=6)
+        self.assertAlmostEqual(cfg.shell_balance_loss_weight, 0.01, places=6)
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as fh:
+            model_src = fh.read()
+        with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as fh:
+            opt_src = fh.read()
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as fh:
+            tpu_src = fh.read()
+
+        # 2. v5_model.py wires all 5 helpers into both deliberate_step and shell-outer Pure-TF, and keeps raw CE pure
+        self.assertIn('"core.shell_gains": jnp.ones(K, dtype=jnp.float32) * 0.25,', model_src)
+        for helper_name in (
+            "def _effective_sync_inward_alphas(",
+            "def _effective_shell_gains(",
+            "def _effective_shortcut_mix_scale(",
+            "def _apply_shortcut_tract_dropout(",
+            "def _compute_shell_balance_loss(",
+        ):
+            self.assertIn(helper_name, model_src)
+        self.assertIn("alphas_so = _effective_sync_inward_alphas(params, config, target_dtype)", model_src)
+        self.assertIn("s_mix_so = _effective_shortcut_mix_scale(params, config, target_dtype)", model_src)
+        self.assertIn("gains_so = _effective_shell_gains(params, config, target_dtype)", model_src)
+        self.assertIn("shortcut_dropout_key: Optional[jax.Array] = None", model_src)
+        bal_idx = model_src.index("opt_loss = opt_loss + _compute_shell_balance_loss(params, config)")
+        sg_idx = model_src.index("base_loss = opt_loss + lax.stop_gradient(raw_ce - opt_loss)")
+        self.assertLess(bal_idx, sg_idx)
+
+        # 3. spheroid_optimizer.py clips sync_inward_alpha, shortcut_mix_scale, shell_scale >= 0.15, shell_gains >= gain_min
+        self.assertIn('"sync_inward_alpha"', opt_src)
+        self.assertIn('elif "sync_inward_alpha" in k:', opt_src)
+        self.assertIn("p_updated = jnp.clip(p_updated, _alpha_min, 6.0)", opt_src)
+        self.assertIn("p_updated = jnp.clip(p_updated, 0.15, 5.0)", opt_src)
+        self.assertIn("p_updated = jnp.clip(p_updated, _gain_min, 2.0)", opt_src)
+        self.assertIn("p_updated = jnp.clip(p_updated, 0.01, max(0.02, _s_mix_max))", opt_src)
+        self.assertIn("shortcut_dropout_key=eff_drop_key", opt_src)
+
+        # 4. train_v5_tpu_jax.py exposes CLI flags, forwards into cfg_kwargs, and disables dropout/reg on held-out eval
+        tree = ast.parse(tpu_src)
+        parse_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "parse_args")
+        parse_src = ast.get_source_segment(tpu_src, parse_fn) or ""
+        for flag in (
+            "--shortcut-dropout-rate",
+            "--sync-inward-alpha-min",
+            "--shortcut-mix-max",
+            "--shell-gain-min",
+            "--shell-balance-loss-weight",
+        ):
+            self.assertIn(flag, parse_src)
+        self.assertIn("shortcut_dropout_rate=0.0, shell_balance_loss_weight=0.0", tpu_src)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -468,9 +468,16 @@ def _compute_loss_and_grads(
     target_weights: Optional[jnp.ndarray] = None,
     mesh: Optional[Any] = None,
     memory_ids: Optional[jnp.ndarray] = None,
+    dropout_key: Optional[jax.Array] = None,
 ):
     """Computes loss and gradients for SpheroidOptimizer with static teacher-forcing dispatch."""
     target_len = r_batch.shape[1]
+
+    eff_drop_key = dropout_key
+    if eff_drop_key is None and float(getattr(config, "shortcut_dropout_rate", 0.0)) > 0.0:
+        seed_q = jnp.sum(q_batch.astype(jnp.int32) * jnp.int32(31))
+        seed_r = jnp.sum(r_batch.astype(jnp.int32) * jnp.int32(131))
+        eff_drop_key = jax.random.PRNGKey(seed_q ^ seed_r)
 
     has_fp16_params = any(getattr(v, "dtype", None) == jnp.float16 for v in p.values())
     fp16_loss_scale = 256.0 if has_fp16_params else 1.0
@@ -494,6 +501,7 @@ def _compute_loss_and_grads(
             target_weights=target_weights,
             mesh=mesh,
             memory_ids=memory_ids,
+            shortcut_dropout_key=eff_drop_key,
         )
         return raw_loss * fp16_loss_scale if has_fp16_params else raw_loss
 
@@ -605,6 +613,7 @@ def _apply_spheroid_grads(
     grad_clip_norm: float = 1.0,
     lr_1d_scale: float = 0.2,
     mesh: Optional[Any] = None,
+    config: Optional[ModelConfigV5] = None,
 ) -> Tuple[Dict[str, jnp.ndarray], Dict[str, Any]]:
     """Applies Polar Newton-Schulz, recurrent spectral clamp, and float32 master-weight AdamW."""
     eff_lambda = neg_cov_lambda if neg_cov_lambda is not None else scmer_lambda
@@ -771,20 +780,25 @@ def _apply_spheroid_grads(
                 v_hat = v_new / (1.0 - jnp.power(0.95, cur_step))
                 step_dir = m_hat / (jnp.sqrt(v_hat) + 1e-6)
                 is_core_valve = k.startswith("core.") and any(
-                    t in k for t in ("shell_gains", "shortcut_gate", "laminar_", "_mix_scale")
+                    t in k for t in ("shell_gains", "shortcut_gate", "laminar_", "_mix_scale", "sync_inward_alpha")
                 )
                 eff_lr_1d = base_lr if is_core_valve else lr_1d
                 p_updated = p_f32 - eff_lr_1d * step_dir
 
-                # Guard structural coupling scalars and shell gains from collapsing to zero
+                # Guard structural coupling scalars, inward cascade gates, and shell gains from depth collapse
+                _s_mix_max = float(getattr(config, "shortcut_mix_max", 0.50)) if config is not None else 0.50
+                _gain_min = float(getattr(config, "shell_gain_min", 0.20)) if config is not None else 0.20
+                _alpha_min = float(getattr(config, "sync_inward_alpha_min", -0.5)) if config is not None else -0.5
                 if "radial_mix_scale" in k:
                     p_updated = jnp.clip(p_updated, 0.02, 1.0)
                 elif "shortcut_mix_scale" in k:
-                    p_updated = jnp.clip(p_updated, 0.01, 1.0)
+                    p_updated = jnp.clip(p_updated, 0.01, max(0.02, _s_mix_max))
                 elif "shell_scale" in k:
-                    p_updated = jnp.clip(p_updated, 0.05, 5.0)
+                    p_updated = jnp.clip(p_updated, 0.15, 5.0)
                 elif "shell_gains" in k:
-                    p_updated = jnp.clip(p_updated, 0.15, 2.0)
+                    p_updated = jnp.clip(p_updated, _gain_min, 2.0)
+                elif "sync_inward_alpha" in k:
+                    p_updated = jnp.clip(p_updated, _alpha_min, 6.0)
                 elif "sync_inward_beta" in k:
                     p_updated = jnp.clip(p_updated, -2.0, 1.2)
 
@@ -942,6 +956,7 @@ def build_spheroid_train_engine(
             scmer_interval=eff_interval, scmer_margin=eff_margin,
             scmer_pair_samples=eff_pairs,
             grad_clip_norm=grad_clip_norm, lr_1d_scale=lr_1d_scale,
+            config=config,
         )
 
     _apply_variants: Dict[bool, Callable] = {}
@@ -1017,8 +1032,13 @@ def build_train_step_spheroid(
             return compiled_variants[key]
 
         def _fused_core(p, opt_s, q_batch, r_batch, base_lr, feedback_tokens, sampling_p, encephalization_alpha, target_weights):
+            step_drop_key = (
+                jax.random.fold_in(jax.random.PRNGKey(42), opt_s["step"].astype(jnp.int32))
+                if float(getattr(config, "shortcut_dropout_rate", 0.0)) > 0.0
+                else None
+            )
             loss_val, grads = _compute_loss_and_grads(
-                p, q_batch, r_batch, buffers, config, pad_id, repetition_penalty, remat, feedback_tokens, sampling_p, pure_tf, deliberation_mode=d_mode, encephalization_alpha=encephalization_alpha, target_weights=target_weights
+                p, q_batch, r_batch, buffers, config, pad_id, repetition_penalty, remat, feedback_tokens, sampling_p, pure_tf, deliberation_mode=d_mode, encephalization_alpha=encephalization_alpha, target_weights=target_weights, dropout_key=step_drop_key
             )
             new_params, new_opt_s = _apply_spheroid_grads(
                 p, opt_s, grads, base_lr, weight_decay, param_masks=param_masks,
@@ -1026,6 +1046,7 @@ def build_train_step_spheroid(
                 scmer_interval=eff_interval, scmer_margin=eff_margin,
                 scmer_pair_samples=eff_pairs,
                 grad_clip_norm=grad_clip_norm, lr_1d_scale=lr_1d_scale,
+                config=config,
             )
             return new_params, new_opt_s, loss_val
 
@@ -1280,6 +1301,11 @@ def build_pmap_local_sgd_step_spheroid(
                     else:
                         q_b, r_b = batch_slice
                         fb_b, wt_b = None, None
+                    pmap_drop_key = (
+                        jax.random.fold_in(jax.random.PRNGKey(42), cur_opt["step"].astype(jnp.int32))
+                        if float(getattr(config, "shortcut_dropout_rate", 0.0)) > 0.0
+                        else None
+                    )
                     loss_k, grads_k = _compute_loss_and_grads(
                         cur_p,
                         q_b,
@@ -1293,6 +1319,7 @@ def build_pmap_local_sgd_step_spheroid(
                         sampling_p,
                         pure_tf,
                         target_weights=wt_b,
+                        dropout_key=pmap_drop_key,
                     )
                     nxt_p, nxt_opt = _apply_spheroid_grads(
                         cur_p, cur_opt, grads_k, base_lr, weight_decay,
@@ -1300,6 +1327,7 @@ def build_pmap_local_sgd_step_spheroid(
                         scmer_interval=eff_interval, scmer_margin=eff_margin,
                         scmer_pair_samples=eff_pairs,
                         grad_clip_norm=grad_clip_norm, lr_1d_scale=lr_1d_scale,
+                        config=config,
                     )
                     return (nxt_p, nxt_opt), loss_k
 
@@ -1487,6 +1515,11 @@ def build_spmd_train_step_spheroid(
             idx += 1
             wt_in = rest[idx] if has_weights else None
 
+            spmd_drop_key = (
+                jax.random.fold_in(jax.random.PRNGKey(42), opt_s["step"].astype(jnp.int32))
+                if float(getattr(config, "shortcut_dropout_rate", 0.0)) > 0.0
+                else None
+            )
             if n_accum == 1:
                 loss_val, grads = _compute_loss_and_grads(
                     p,
@@ -1504,6 +1537,7 @@ def build_spmd_train_step_spheroid(
                     encephalization_alpha=enc_alpha,
                     target_weights=wt_in,
                     mesh=mesh,
+                    dropout_key=spmd_drop_key,
                 )
             else:
                 zero_grads = jax.tree_util.tree_map(
@@ -1517,7 +1551,7 @@ def build_spmd_train_step_spheroid(
                     zero_grads = jax.lax.with_sharding_constraint(zero_grads, grad_shard)
 
                 def _accum_body(carry, mb):
-                    g_acc, l_acc = carry
+                    g_acc, l_acc, mb_idx = carry
                     if has_fb and has_weights:
                         qb, rb, fbb, wtb = mb
                     elif has_fb:
@@ -1529,6 +1563,7 @@ def build_spmd_train_step_spheroid(
                     else:
                         qb, rb = mb
                         fbb, wtb = None, None
+                    mb_drop_key = jax.random.fold_in(spmd_drop_key, mb_idx) if spmd_drop_key is not None else None
                     mb_loss, mb_grads = _compute_loss_and_grads(
                         p,
                         qb,
@@ -1545,11 +1580,12 @@ def build_spmd_train_step_spheroid(
                         encephalization_alpha=enc_alpha,
                         target_weights=wtb,
                         mesh=mesh,
+                        dropout_key=mb_drop_key,
                     )
                     nxt_g = jax.tree_util.tree_map(lambda a, b: a + b, g_acc, mb_grads)
                     if grad_shard is not None:
                         nxt_g = jax.lax.with_sharding_constraint(nxt_g, grad_shard)
-                    return (nxt_g, l_acc + mb_loss), None
+                    return (nxt_g, l_acc + mb_loss, mb_idx + jnp.int32(1)), None
 
                 if has_fb and has_weights:
                     scan_xs = (q_in, r_in, fb_in, wt_in)
@@ -1560,7 +1596,9 @@ def build_spmd_train_step_spheroid(
                 else:
                     scan_xs = (q_in, r_in)
 
-                (sum_grads, sum_loss), _ = lax.scan(_accum_body, (zero_grads, jnp.array(0.0, dtype=jnp.float32)), scan_xs)
+                (sum_grads, sum_loss, _), _ = lax.scan(
+                    _accum_body, (zero_grads, jnp.array(0.0, dtype=jnp.float32), jnp.int32(0)), scan_xs
+                )
                 inv_n = jnp.asarray(1.0 / float(n_accum), dtype=jnp.float32)
                 grads = jax.tree_util.tree_map(
                     lambda g: (g * inv_n.astype(g.dtype)) if jnp.issubdtype(g.dtype, jnp.inexact) else g,
@@ -1583,6 +1621,7 @@ def build_spmd_train_step_spheroid(
                 grad_clip_norm=grad_clip_norm,
                 lr_1d_scale=lr_1d_scale,
                 mesh=(None if eff_rep_opt else mesh),
+                config=config,
             )
             return new_p, new_opt, loss_val
 

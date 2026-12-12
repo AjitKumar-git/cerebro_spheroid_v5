@@ -249,7 +249,7 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
         "sensory.out_self.weight": jnp.zeros((s_dim, s_dim), dtype=jnp.float32),
 
         # 2. Volumetric Core (concentric spherical shells)
-        "core.shell_gains": jnp.ones(K, dtype=jnp.float32) * 0.15,
+        "core.shell_gains": jnp.ones(K, dtype=jnp.float32) * 0.25,
         "core.radial_mix_scale": jnp.array(0.1, dtype=jnp.float32),
         "core.shortcut_mix_scale": jnp.array(0.05, dtype=jnp.float32),
         "core.radial_in_proj.weight": jax.random.normal(keys[6], (r_dim, s_dim)) * (1.0 / math.sqrt(s_dim)),
@@ -767,6 +767,74 @@ def encode_sensory(
     return flux, (k, v)
 
 
+def _effective_sync_inward_alphas(
+    params: Dict[str, jnp.ndarray],
+    config: Optional[ModelConfigV5],
+    dtype: Any,
+) -> jnp.ndarray:
+    """Clamps core.sync_inward_alpha logits above sync_inward_alpha_min before sigmoid so inward shells stay open."""
+    alpha_min = float(getattr(config, "sync_inward_alpha_min", -0.5)) if config is not None else -0.5
+    raw_alpha = params["core.sync_inward_alpha"].astype(jnp.float32)
+    return jax.nn.sigmoid(jnp.maximum(raw_alpha, alpha_min)).astype(dtype)
+
+
+def _effective_shell_gains(
+    params: Dict[str, jnp.ndarray],
+    config: Optional[ModelConfigV5],
+    dtype: Any,
+) -> jnp.ndarray:
+    """Clamps core.shell_gains above shell_gain_min so dormant middle shells immediately receive active compute."""
+    gain_min = float(getattr(config, "shell_gain_min", 0.20)) if config is not None else 0.20
+    return jnp.maximum(params["core.shell_gains"].astype(jnp.float32), gain_min).astype(dtype)
+
+
+def _effective_shortcut_mix_scale(
+    params: Dict[str, jnp.ndarray],
+    config: Optional[ModelConfigV5],
+    dtype: Any,
+) -> jnp.ndarray:
+    """Clips core.shortcut_mix_scale within [0.005, shortcut_mix_max] to prevent shortcut highway dominance."""
+    mix_max = float(getattr(config, "shortcut_mix_max", 0.50)) if config is not None else 0.50
+    raw_s = params.get("core.shortcut_mix_scale", jnp.array(0.05, dtype=jnp.float32)).astype(jnp.float32)
+    return jnp.clip(raw_s, 0.005, max(0.01, mix_max)).astype(dtype)
+
+
+def _apply_shortcut_tract_dropout(
+    cond_f32: jnp.ndarray,
+    config: Optional[ModelConfigV5],
+    dropout_key: Optional[jax.Array],
+) -> jnp.ndarray:
+    """Applies per-tract inverted Bernoulli dropout during training so dominant shortcuts cannot bypass middle shells."""
+    if dropout_key is None or config is None:
+        return cond_f32
+    drop_p = float(getattr(config, "shortcut_dropout_rate", 0.0))
+    if drop_p <= 0.0 or drop_p >= 1.0:
+        return cond_f32
+    keep_p = 1.0 - drop_p
+    keep_mask = jax.random.bernoulli(dropout_key, p=keep_p, shape=cond_f32.shape).astype(jnp.float32)
+    return cond_f32 * (keep_mask / keep_p)
+
+
+def _compute_shell_balance_loss(
+    params: Dict[str, jnp.ndarray],
+    config: Optional[ModelConfigV5],
+) -> jnp.ndarray:
+    """Normalized reverse-KL anti-starvation regularizer on motor.shell_score (0 when uniform, >0 when shells starve)."""
+    if config is None:
+        return jnp.array(0.0, dtype=jnp.float32)
+    w = float(getattr(config, "shell_balance_loss_weight", 0.0))
+    if w <= 0.0 or "motor.shell_score" not in params:
+        return jnp.array(0.0, dtype=jnp.float32)
+    scores = params["motor.shell_score"].astype(jnp.float32)
+    k_shells = int(scores.shape[0])
+    if k_shells < 2:
+        return jnp.array(0.0, dtype=jnp.float32)
+    log_probs = jax.nn.log_softmax(scores, axis=0)
+    log_k = math.log(float(k_shells))
+    rev_kl = jnp.maximum(-jnp.mean(log_probs) - log_k, 0.0) / max(log_k, 1e-6)
+    return jnp.asarray(w, dtype=jnp.float32) * rev_kl
+
+
 def _apply_shortcut_tracts(
     state_radial: jnp.ndarray,
     h_rad: jnp.ndarray,
@@ -776,9 +844,14 @@ def _apply_shortcut_tracts(
     s_mix: jnp.ndarray,
     st_dtype: Any,
     config: Optional[ModelConfigV5],
+    shortcut_dropout_key: Optional[jax.Array] = None,
 ) -> jnp.ndarray:
     """Applies small-world shortcut tracts; gathers top-k tracts before einsum when use_sparse_mot=True."""
-    cond_f32 = jax.nn.sigmoid(params["core.shortcut_gate"].astype(jnp.float32))
+    cond_f32 = _apply_shortcut_tract_dropout(
+        jax.nn.sigmoid(params["core.shortcut_gate"].astype(jnp.float32)),
+        config,
+        shortcut_dropout_key,
+    )
     conductances = cond_f32.astype(st_dtype)
     if config is not None and getattr(config, "use_sparse_mot", False):
         k_val = min(int(getattr(config, "top_k_tracts", 8)), conductances.shape[0])
@@ -803,6 +876,7 @@ def deliberate_step(
     config: Optional[ModelConfigV5] = None,
     mesh: Optional[Any] = None,
     use_remat: bool = False,
+    shortcut_dropout_key: Optional[jax.Array] = None,
 ) -> jnp.ndarray:
     """Executes a single subconscious deliberation step across all concentric laminae with fused 3D tensor contractions."""
     state = constrain_sharding(state, ("fsdp", None, None), mesh)
@@ -815,9 +889,9 @@ def deliberate_step(
         # M_k(x) = alpha_k * [beta_k * x + (1 - beta_k) * Phi_k(RMSNorm(x))]
         # Executed via lax.scan (+ jax.checkpoint when use_remat=True) so XLA compiles 1 shell body
         # instead of unrolling K-1 copies and streams FSDP parameter slices 1 shell at a time.
-        alphas = jax.nn.sigmoid(params["core.sync_inward_alpha"]).astype(st_dtype)
+        alphas = _effective_sync_inward_alphas(params, config, st_dtype)
         betas = jax.nn.sigmoid(params["core.sync_inward_beta"]).astype(st_dtype)
-        s_mix = jnp.clip(params.get("core.shortcut_mix_scale", jnp.array(0.05, dtype=jnp.float32)), 0.005, 1.0).astype(st_dtype)
+        s_mix = _effective_shortcut_mix_scale(params, config, st_dtype)
         use_swiglu = bool(getattr(config, "use_swiglu", True))
 
         sync_inward_norm_w = params["core.sync_inward_norm.weight"]
@@ -828,7 +902,7 @@ def deliberate_step(
         intra_w_gate = params["core.intra_swiglu.w_gate"]
         intra_w_val = params["core.intra_swiglu.w_val"]
         intra_w_down = params["core.intra_swiglu.w_down"]
-        shell_gains = params["core.shell_gains"].astype(st_dtype)
+        shell_gains = _effective_shell_gains(params, config, st_dtype)
 
         s_top = state[:, K - 1, :]
         s_top_f32 = s_top.astype(jnp.float32)
@@ -901,14 +975,15 @@ def deliberate_step(
         )
 
         h_rad = rms_norm(work, params["core.radial_norm.weight"])
-        return _apply_shortcut_tracts(work, h_rad, params, src_idx, dst_idx, s_mix, st_dtype, config)
+        return _apply_shortcut_tracts(work, h_rad, params, src_idx, dst_idx, s_mix, st_dtype, config, shortcut_dropout_key=shortcut_dropout_key)
 
     if getattr(config, "use_sequential_cascade", False):
         # Sequential K-1 -> 0 Transformer-like shell cascade: each shell feeds directly into the next inward shell
         # in the same pass so all K shells receive direct O(1) gradient, followed by vectorized outward/shortcut flux.
         K = state.shape[1]
         r_mix = jnp.clip(params.get("core.radial_mix_scale", jnp.array(0.1, dtype=jnp.float32)), 0.01, 1.0).astype(st_dtype)
-        s_mix = jnp.clip(params.get("core.shortcut_mix_scale", jnp.array(0.05, dtype=jnp.float32)), 0.005, 1.0).astype(st_dtype)
+        s_mix = _effective_shortcut_mix_scale(params, config, st_dtype)
+        seq_shell_gains = _effective_shell_gains(params, config, st_dtype)
         w_up_out = params.get("core.radial_up_out.weight", params["core.radial_up.weight"])
         use_laminar = getattr(config, "use_laminar_transport", True) and ("core.laminar_in_gate" in params)
         if use_laminar:
@@ -935,7 +1010,7 @@ def deliberate_step(
                 down_k = jnp.matmul(g_k * val_k, params["core.intra_swiglu.w_down"][k])
             else:
                 down_k = jnp.matmul(g_k, params["core.intra_swiglu.w_down"][k])
-            s_k_out = s_k + down_k * params["core.shell_gains"][k].astype(st_dtype)
+            s_k_out = s_k + down_k * seq_shell_gains[k]
             work = work.at[:, k, :].set(s_k_out)
 
         h_rad = rms_norm(work, params["core.radial_norm.weight"])
@@ -947,7 +1022,9 @@ def deliberate_step(
         else:
             state_radial = work.at[:, 1:, :].add(r_mix * out_up)
 
-        return _apply_shortcut_tracts(state_radial, h_rad, params, src_idx, dst_idx, s_mix, st_dtype, config)
+        return _apply_shortcut_tracts(
+            state_radial, h_rad, params, src_idx, dst_idx, s_mix, st_dtype, config, shortcut_dropout_key=shortcut_dropout_key
+        )
 
     # 1. Batched Intra-shell Pre-Norm across all K shells simultaneously (float32 accumulation)
     state_f32 = state.astype(jnp.float32)
@@ -969,8 +1046,9 @@ def deliberate_step(
         down = jnp.einsum("bke,ked->bkd", gate * val, params["core.intra_swiglu.w_down"])
     else:
         down = jnp.einsum("bke,ked->bkd", gate, params["core.intra_swiglu.w_down"])
+    eff_gains = _effective_shell_gains(params, config, st_dtype)
     state_intra = constrain_sharding(
-        state + down * params["core.shell_gains"][None, :, None].astype(st_dtype),
+        state + down * eff_gains[None, :, None],
         ("fsdp", None, None),
         mesh,
     )
@@ -980,7 +1058,7 @@ def deliberate_step(
 
     # Learnable radial and shortcut mixing scales (initialized to 0.1 and 0.05)
     r_mix = jnp.clip(params.get("core.radial_mix_scale", jnp.array(0.1, dtype=jnp.float32)), 0.01, 1.0).astype(st_dtype)
-    s_mix = jnp.clip(params.get("core.shortcut_mix_scale", jnp.array(0.05, dtype=jnp.float32)), 0.005, 1.0).astype(st_dtype)
+    s_mix = _effective_shortcut_mix_scale(params, config, st_dtype)
     w_up_out = params.get("core.radial_up_out.weight", params["core.radial_up.weight"])
 
     # Inter-shell bi-directional radial wave propagation with decoupled inward/outward projections
@@ -1002,7 +1080,9 @@ def deliberate_step(
         state_radial = state_radial.at[:, 1:, :].add(r_mix * out_up)
 
     # 4. Small-world hierarchical axonal shortcut tracts in 1 vectorized step
-    return _apply_shortcut_tracts(state_radial, h_rad, params, src_idx, dst_idx, s_mix, st_dtype, config)
+    return _apply_shortcut_tracts(
+        state_radial, h_rad, params, src_idx, dst_idx, s_mix, st_dtype, config, shortcut_dropout_key=shortcut_dropout_key
+    )
 
 
 def deliberate_cycles_jax(
@@ -1016,6 +1096,7 @@ def deliberate_cycles_jax(
     mesh: Optional[Any] = None,
     keys_pre_rotated: bool = False,
     return_halt_logits: bool = False,
+    shortcut_dropout_key: Optional[jax.Array] = None,
 ) -> Union[
     Tuple[jnp.ndarray, jnp.ndarray],
     Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray],
@@ -1101,7 +1182,10 @@ def deliberate_cycles_jax(
 
     def _single_cycle(curr_s, step_idx):
         probed_state = _apply_probe(curr_s, step_idx)
-        raw_next = deliberate_step(params, probed_state, buffers, config=config, mesh=mesh)
+        step_drop_key = jax.random.fold_in(shortcut_dropout_key, step_idx) if shortcut_dropout_key is not None else None
+        raw_next = deliberate_step(
+            params, probed_state, buffers, config=config, mesh=mesh, shortcut_dropout_key=step_drop_key
+        )
         step_energy = jnp.mean((raw_next.astype(jnp.float32) - probed_state.astype(jnp.float32)) ** 2)
         if use_contract:
             alpha = (delib_decay ** step_idx).astype(st_dtype)
@@ -1741,6 +1825,7 @@ def training_rollout(
     memory_keys_pre_rotated: bool = False,
     prefill_tokens: Optional[jnp.ndarray] = None,
     prefill_len: Optional[Union[int, jnp.ndarray]] = None,
+    shortcut_dropout_key: Optional[jax.Array] = None,
 ) -> Union[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray]]:
     """Differentiable training and autoregressive generation rollout in pure JAX."""
     # Dual-Pass Twin Resonance: runs teacher-forcing pass and deliberative rollout pass on identical tokens
@@ -1780,6 +1865,7 @@ def training_rollout(
             memory_kv=memory_kv,
             memory_valid_mask=memory_valid_mask,
             memory_keys_pre_rotated=memory_keys_pre_rotated,
+            shortcut_dropout_key=(jax.random.fold_in(shortcut_dropout_key, 10) if shortcut_dropout_key is not None else None),
         )
         loss_delib = training_rollout(
             params=params,
@@ -1816,6 +1902,7 @@ def training_rollout(
             memory_kv=memory_kv,
             memory_valid_mask=memory_valid_mask,
             memory_keys_pre_rotated=memory_keys_pre_rotated,
+            shortcut_dropout_key=(jax.random.fold_in(shortcut_dropout_key, 11) if shortcut_dropout_key is not None else None),
         )
         return 0.5 * loss_tf + 0.5 * loss_delib
 
@@ -1937,6 +2024,7 @@ def training_rollout(
     # Subconscious deliberation cycles with ACT / Calibrated Confidence-Gated PonderNet
     _want_conf_logits = bool(targets is not None and config is not None and getattr(config, "use_confidence_thinking", False))
     if _want_conf_logits:
+        delib_drop_key = jax.random.fold_in(shortcut_dropout_key, 1) if shortcut_dropout_key is not None else None
         state, ponder_cost, energy_loss, delib_halt_logits = deliberate_cycles_jax(
             params,
             state,
@@ -1948,9 +2036,11 @@ def training_rollout(
             mesh=mesh,
             keys_pre_rotated=delib_keys_pre_rotated,
             return_halt_logits=True,
+            shortcut_dropout_key=delib_drop_key,
         )
     else:
         delib_halt_logits = None
+        delib_drop_key = jax.random.fold_in(shortcut_dropout_key, 1) if (targets is not None and shortcut_dropout_key is not None) else None
         state, ponder_cost, energy_loss = deliberate_cycles_jax(
             params,
             state,
@@ -1961,6 +2051,7 @@ def training_rollout(
             return_energy=True,
             mesh=mesh,
             keys_pre_rotated=delib_keys_pre_rotated,
+            shortcut_dropout_key=delib_drop_key,
         )
 
     # Initial executive plan and refractory trace
@@ -2526,9 +2617,9 @@ def training_rollout(
                 # (zero [K, B, T, D] st_out copy and 1 shell_tap matmul instead of K).
                 K_so = num_shells
                 src_idx_so, dst_idx_so = buffers
-                alphas_so = jax.nn.sigmoid(params["core.sync_inward_alpha"]).astype(target_dtype)
+                alphas_so = _effective_sync_inward_alphas(params, config, target_dtype)
                 betas_so = jax.nn.sigmoid(params["core.sync_inward_beta"]).astype(target_dtype)
-                s_mix_so = jnp.clip(params.get("core.shortcut_mix_scale", jnp.array(0.05, dtype=jnp.float32)), 0.005, 1.0).astype(target_dtype)
+                s_mix_so = _effective_shortcut_mix_scale(params, config, target_dtype)
                 use_swiglu_so = bool(getattr(config, "use_swiglu", True))
                 sync_norm_w_so = params["core.sync_inward_norm.weight"]
                 phi_g_so = params["core.sync_inward_phi.w_gate"]
@@ -2538,10 +2629,15 @@ def training_rollout(
                 intra_g_so = params["core.intra_swiglu.w_gate"]
                 intra_v_so = params["core.intra_swiglu.w_val"]
                 intra_d_so = params["core.intra_swiglu.w_down"]
-                gains_so = params["core.shell_gains"].astype(target_dtype)
+                gains_so = _effective_shell_gains(params, config, target_dtype)
                 rad_norm_w_so = params["core.radial_norm.weight"]
 
-                cond_so_f32 = jax.nn.sigmoid(params["core.shortcut_gate"].astype(jnp.float32))
+                tf_drop_key = jax.random.fold_in(shortcut_dropout_key, 2) if shortcut_dropout_key is not None else None
+                cond_so_f32 = _apply_shortcut_tract_dropout(
+                    jax.nn.sigmoid(params["core.shortcut_gate"].astype(jnp.float32)),
+                    config,
+                    tf_drop_key,
+                )
                 cond_so = cond_so_f32.astype(target_dtype)
                 if config is not None and getattr(config, "use_sparse_mot", False):
                     k_tr_so = min(int(getattr(config, "top_k_tracts", 8)), cond_so.shape[0])
@@ -2803,7 +2899,11 @@ def training_rollout(
                             coupled = jnp.concatenate([coupled[:, :-1, :], c_mantle], axis=1)
                     # Outer _couple_step is already checkpointed via couple_fn when use_remat=True;
                     # pass use_remat=False here to avoid nested double-rematerialization during backprop.
-                    st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh, use_remat=False)
+                    if shortcut_dropout_key is not None:
+                        tf_drop_key_c = jax.random.fold_in(shortcut_dropout_key, 2)
+                        st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh, use_remat=False, shortcut_dropout_key=tf_drop_key_c)
+                    else:
+                        st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh, use_remat=False)
                     c0 = transform_spectral_core_jax(st_out[:, 0, :], params, config) if use_cent_readout else st_out[:, 0, :]
                     sf = _extract_surface_readout_jax(
                         st_out, config=config, encephalization_alpha=encephalization_alpha, shell_score=params.get("motor.shell_score")
@@ -3165,6 +3265,7 @@ def training_rollout(
 
         mask_denom = jnp.maximum(mask_sum, 1.0)
         opt_loss = loss_sum / mask_denom
+        opt_loss = opt_loss + _compute_shell_balance_loss(params, config)
         raw_ce = raw_ce_sum / mask_denom
         base_loss = opt_loss + lax.stop_gradient(raw_ce - opt_loss)
         if ponder_cost is not None and (getattr(config, "use_adaptive_thinking", False) or getattr(config, "use_confidence_thinking", False)):
