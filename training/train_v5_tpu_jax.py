@@ -393,6 +393,7 @@ def parse_args(args_list=None):
     parser.add_argument("--mot_balance_loss_weight", "--mot-balance-loss-weight", dest="mot_balance_loss_weight", type=float, default=0.01, help="Switch-style load-balancing regularizer weight across all shortcut tracts (default: 0.01; disabled at eval)")
     parser.add_argument("--shortcut_rank", "--shortcut-rank", dest="shortcut_rank", type=int, default=None, help="Low-rank axonal tract bottleneck dimension (default: preset — 256/384/512 for compact/base/large, 0 full-rank for micro/small)")
     parser.add_argument("--shortcut_logit_softcap", "--shortcut-logit-softcap", dest="shortcut_logit_softcap", type=float, default=4.0, help="Smooth tanh soft-cap on dynamic MoT router logits (default: 4.0)")
+    parser.add_argument("--shortcut_max_span", "--shortcut-max-span", dest="shortcut_max_span", type=int, default=None, help="Bounded-span dilated skip ceiling |src-dst| (default: preset — 4 on compact, 5 on base/large, 0 legacy on micro/small)")
     parser.add_argument("--use_convex_inward_cascade", "--use-convex-inward-cascade", dest="use_convex_inward_cascade", action=argparse.BooleanOptionalAction, default=None, help="Use O(1) variance-preserving convex inward cascade (default: preset — True on compact/base/large)")
     parser.add_argument("--use_balanced_shell_readout", "--use-balanced-shell-readout", dest="use_balanced_shell_readout", action=argparse.BooleanOptionalAction, default=None, help="Use unit-RMS balanced shell_pool projection into motor fusion (default: preset — True on compact/base/large)")
     parser.add_argument("--use_bidirectional_tracts", "--use-bidirectional-tracts", dest="use_bidirectional_tracts", action=argparse.BooleanOptionalAction, default=False, help="Enable bidirectional corticofugal small-world shortcut tracts (for new from-scratch runs; default: False)")
@@ -1231,6 +1232,8 @@ def main(args=None):
     if getattr(args, "shortcut_rank", None) is not None:
         cfg_kwargs["shortcut_rank"] = int(args.shortcut_rank)
     cfg_kwargs["shortcut_logit_softcap"] = float(getattr(args, "shortcut_logit_softcap", 4.0))
+    if getattr(args, "shortcut_max_span", None) is not None:
+        cfg_kwargs["shortcut_max_span"] = int(args.shortcut_max_span)
     if getattr(args, "use_convex_inward_cascade", None) is not None:
         cfg_kwargs["use_convex_inward_cascade"] = bool(args.use_convex_inward_cascade)
     if getattr(args, "use_balanced_shell_readout", None) is not None:

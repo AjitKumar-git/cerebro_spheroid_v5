@@ -168,12 +168,87 @@ def transform_spectral_core_jax(core: jnp.ndarray, params: dict, config: Any) ->
     return rms_norm(core + beta * reconstructed, norm_w)
 
 
-def generate_small_world_indices(num_shells: int, num_tracts: int, bidirectional: bool = False) -> Tuple[jnp.ndarray, jnp.ndarray]:
-    """Generates deterministic small-world axonal shortcut wiring in JAX.
-    
-    bidirectional=False restores the canonical baseline wiring under which
-    v5_small was trained for 245k+ steps.
+def _build_bounded_span_tract_pairs(
+    num_shells: int,
+    num_tracts: int,
+    bidirectional: bool = True,
+    max_span: int = 4,
+) -> Tuple[List[int], List[int]]:
+    """Builds deterministic, degree-balanced, duplicate-free bounded-span dilated cortical skips.
+
+    Guarantees 2 <= |src - dst| <= max_span (when num_shells >= 3) so outer sensory shells
+    cannot teleport directly into Shell 0-1 past the middle core, while keeping O(K / max_span)
+    shortcut gradient depth and uniform per-shell in/out-degree across all K shells.
     """
+    k = max(1, int(num_shells))
+    t = max(0, int(num_tracts))
+    if t == 0 or k <= 1:
+        return [0] * t, [0] * t
+    if k == 2:
+        srcs = [1 if (i % 2 == 0 or not bidirectional) else 0 for i in range(t)]
+        dsts = [1 - s for s in srcs]
+        return srcs, dsts
+
+    eff_max = min(max(2, int(max_span)), k - 1)
+    candidates: List[Tuple[int, int, int, int]] = []
+    # (src, dst, direction_priority [0=inward, 1=outward], span)
+    for span in range(2, eff_max + 1):
+        for s in range(k):
+            if s - span >= 0:
+                candidates.append((s, s - span, 0, span))
+            if bidirectional and (s + span < k):
+                candidates.append((s, s + span, 1, span))
+    if not bidirectional:
+        # Allow outward bounded-span skips only after all distinct inward pairs are used
+        for span in range(2, eff_max + 1):
+            for s in range(k):
+                if s + span < k:
+                    candidates.append((s, s + span, 1, span))
+
+    in_deg = [0] * k
+    out_deg = [0] * k
+    use_cnt: Dict[Tuple[int, int], int] = {}
+    srcs: List[int] = []
+    dsts: List[int] = []
+    for _ in range(t):
+        best_s, best_d, _, _ = min(
+            candidates,
+            key=lambda c: (
+                use_cnt.get((c[0], c[1]), 0),
+                in_deg[c[1]] + out_deg[c[0]],
+                in_deg[c[1]],
+                out_deg[c[0]],
+                c[2],
+                c[3],
+                c[0],
+            ),
+        )
+        srcs.append(best_s)
+        dsts.append(best_d)
+        in_deg[best_d] += 1
+        out_deg[best_s] += 1
+        use_cnt[(best_s, best_d)] = use_cnt.get((best_s, best_d), 0) + 1
+    return srcs, dsts
+
+
+def generate_small_world_indices(
+    num_shells: int,
+    num_tracts: int,
+    bidirectional: bool = False,
+    max_span: int = 0,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """Generates deterministic small-world or bounded-span dilated axonal shortcut wiring in JAX.
+
+    max_span > 0 enables degree-balanced, duplicate-free dilated cortical skips (2 <= |src - dst| <= max_span),
+    preventing full-radius outer->inner bypasses (e.g., 14->1) on deep K>=16 spheroids.
+    max_span == 0 with bidirectional=False restores the canonical baseline wiring for frozen checkpoints.
+    """
+    if int(max_span or 0) > 0:
+        b_srcs, b_dsts = _build_bounded_span_tract_pairs(
+            num_shells, num_tracts, bidirectional=bidirectional, max_span=int(max_span)
+        )
+        return jnp.array(b_srcs, dtype=jnp.int32), jnp.array(b_dsts, dtype=jnp.int32)
+
     srcs, dsts = [], []
     if not bidirectional:
         for i in range(num_tracts):
@@ -416,7 +491,8 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
         params.update(init_engram_params_jax(engram_key, config))
 
     use_bi = bool(getattr(config, "use_bidirectional_tracts", False))
-    src_idx, dst_idx = generate_small_world_indices(K, T, bidirectional=use_bi)
+    max_span = int(getattr(config, "shortcut_max_span", 0) or 0)
+    src_idx, dst_idx = generate_small_world_indices(K, T, bidirectional=use_bi, max_span=max_span)
     buffers = (src_idx, dst_idx)
     return params, buffers
 

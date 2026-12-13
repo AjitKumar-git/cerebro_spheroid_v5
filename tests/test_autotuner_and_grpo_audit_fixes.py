@@ -3278,6 +3278,69 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             self.assertIn(flag, parse_src)
 
 
+    def test_63_bounded_span_dilated_shortcut_topology(self):
+        """Verifies Option A bounded-span dilated cortical skips: zero duplicates, strict span bound, balanced shell degree."""
+        import ast
+        from typing import Dict, List, Tuple
+        from src.v5_config import ModelConfigV5, PRESETS_V5
+
+        # 1. Presets: frozen micro/small stay at 0 (bit-exact legacy wiring); compact/base/large enforce bounded-span skips
+        self.assertEqual(ModelConfigV5(**PRESETS_V5["v5_micro"]).shortcut_max_span, 0)
+        self.assertEqual(ModelConfigV5(**PRESETS_V5["v5_small"]).shortcut_max_span, 0)
+        self.assertEqual(ModelConfigV5(**PRESETS_V5["v5_compact"]).shortcut_max_span, 4)
+        self.assertEqual(ModelConfigV5(**PRESETS_V5["v5_base"]).shortcut_max_span, 5)
+        self.assertEqual(ModelConfigV5(**PRESETS_V5["v5_large"]).shortcut_max_span, 5)
+
+        # 2. Execute _build_bounded_span_tract_pairs directly (JAX-independent pure-Python proof)
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as fh:
+            model_src = fh.read()
+        tree_m = ast.parse(model_src)
+        helper_fn = next(
+            n for n in tree_m.body if isinstance(n, ast.FunctionDef) and n.name == "_build_bounded_span_tract_pairs"
+        )
+        ns = {"Dict": Dict, "List": List, "Tuple": Tuple}
+        exec(compile(ast.Module(body=[helper_fn], type_ignores=[]), "<bounded_span>", "exec"), ns)
+        build_pairs = ns["_build_bounded_span_tract_pairs"]
+
+        for preset_name in ("v5_compact", "v5_base", "v5_large"):
+            cfg = ModelConfigV5(**PRESETS_V5[preset_name])
+            srcs, dsts = build_pairs(
+                cfg.num_shells,
+                cfg.num_shortcut_tracts,
+                bidirectional=cfg.use_bidirectional_tracts,
+                max_span=cfg.shortcut_max_span,
+            )
+            pairs = list(zip(srcs, dsts))
+            self.assertEqual(len(pairs), cfg.num_shortcut_tracts)
+            # Zero duplicate (src, dst) expressways (unlike legacy duplicate 14->1)
+            self.assertEqual(len(set(pairs)), cfg.num_shortcut_tracts)
+            # Every tract strictly satisfies 2 <= |src - dst| <= shortcut_max_span
+            for s, d in pairs:
+                self.assertGreaterEqual(abs(s - d), 2)
+                self.assertLessEqual(abs(s - d), cfg.shortcut_max_span)
+            # Balanced per-shell incoming degree: every shell >= 3 and interior middle shells balanced within ±1
+            in_deg = [0] * cfg.num_shells
+            for _, d in pairs:
+                in_deg[d] += 1
+            self.assertGreaterEqual(min(in_deg), 3)
+            mid_in = in_deg[4 : cfg.num_shells - 4]
+            self.assertLessEqual(max(mid_in) - min(mid_in), 1)
+            self.assertGreaterEqual(min(mid_in), max(in_deg[0], in_deg[-1]))
+
+        # 3. Verify init_params_v5, ai_detector, checkpoint save/restore & CLI wiring
+        self.assertIn("generate_small_world_indices(K, T, bidirectional=use_bi, max_span=max_span)", model_src)
+        with open(os.path.join(repo_root, "src", "jax", "ai_detector.py"), "r", encoding="utf-8") as fh:
+            det_src = fh.read()
+        with open(os.path.join(repo_root, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as fh:
+            ckpt_src = fh.read()
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as fh:
+            tpu_src = fh.read()
+        self.assertIn('max_span=int(getattr(config, "shortcut_max_span", 0) or 0)', det_src)
+        self.assertGreaterEqual(ckpt_src.count('"shortcut_max_span"'), 2)
+        self.assertIn("--shortcut-max-span", tpu_src)
+
+
 if __name__ == "__main__":
     unittest.main()
 

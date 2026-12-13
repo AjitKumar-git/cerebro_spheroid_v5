@@ -584,8 +584,9 @@ def zero_shot_lm_curvature_features_jax(
     if buffers is None:
         buffers = generate_small_world_indices(
             int(config.num_shells),
-            int(config.num_tracts),
+            int(getattr(config, "num_shortcut_tracts", getattr(config, "num_tracts", 48))),
             bidirectional=bool(getattr(config, "use_bidirectional_tracts", True)),
+            max_span=int(getattr(config, "shortcut_max_span", 0) or 0),
         )
 
     flux, (k_sens, v_sens) = encode_sensory(
