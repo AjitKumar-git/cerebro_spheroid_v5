@@ -140,6 +140,9 @@ class ModelConfigV5:
     mot_block_top_k: int = 0                   # Block-level dense MXU candidate tract pool (0 = auto)
     mot_balance_loss_weight: float = 0.01      # Switch-style load-balancing reg T*sum(f*P)-1 across all T tracts (0.0 at eval)
     shortcut_rank: int = 0                     # Low-rank tract bottleneck (0 = full-rank [T,D,D]; >0 = factorized [T,D,r]+[T,r,D])
+    shortcut_logit_softcap: float = 4.0        # Smooth Gemma-2 tanh logit soft-cap for dynamic MoT simplex routing
+    use_convex_inward_cascade: bool = False    # O(1) variance-preserving convex inward transport (1-a)*s_in + a*(...) (True on compact/base/large)
+    use_balanced_shell_readout: bool = False   # Unit-RMS balanced shell_pool projection into motor fusion (True on compact/base/large)
     # Engram N-Gram Conditional Memory (Single Packed TPU Table + Multiplicative-XOR Hashing)
     use_engram: bool = False                   # Enable O(1) N-gram conditional memory lookup
     engram_preset: str = "balanced"            # "balanced" (~1.50B) | "high_capacity" (~3.20B) | "test" | "custom"
@@ -245,6 +248,8 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "mot_token_top_k": 8,
         "shortcut_rank": 256,
         "use_dynamic_mot": True,
+        "use_convex_inward_cascade": True,
+        "use_balanced_shell_readout": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -265,6 +270,8 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "mot_token_top_k": 12,
         "shortcut_rank": 384,
         "use_dynamic_mot": True,
+        "use_convex_inward_cascade": True,
+        "use_balanced_shell_readout": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -285,6 +292,8 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "mot_token_top_k": 16,
         "shortcut_rank": 512,
         "use_dynamic_mot": True,
+        "use_convex_inward_cascade": True,
+        "use_balanced_shell_readout": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,

@@ -3199,9 +3199,9 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         for sym in (
             "def _effective_shortcut_gate(",
             "def _cap_shortcut_conductances(",
-            "gate_eff = _effective_shortcut_gate(params, config)",
-            "tok_gates = _cap_shortcut_conductances(tok_gates, config)",
-            "tok_gates_so = _cap_shortcut_conductances(cond_bmt * tok_mask_so, config)",
+            "def _route_dynamic_mot_simplex(",
+            "tok_gates, _, _, m_blk = _route_dynamic_mot_simplex(",
+            "tok_gates_so, tok_mask_so, soft_logits_bmt, m_blk_so = _route_dynamic_mot_simplex(",
             "tr_cond_so = _cap_shortcut_conductances(",
         ):
             self.assertIn(sym, model_src)
@@ -3214,6 +3214,67 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         parse_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "parse_args")
         parse_src = ast.get_source_segment(tpu_src, parse_fn) or ""
         for flag in ("--shortcut-mix-max", "--shortcut-gate-min", "--shortcut-gate-max", "--shortcut-flux-cap"):
+            self.assertIn(flag, parse_src)
+
+
+    def test_62_elegant_architecture_audit_fixes(self):
+        """Verifies the 5 principled architectural fixes: no zombie shortcut_weight, 1e-4 polar slice floor, Softmax Simplex MoT, convex inward cascade & RMS-balanced shell readout."""
+        import ast
+        from src.v5_config import ModelConfigV5, PRESETS_V5
+
+        # 1. Presets: frozen micro/small keep bit-exact resume defaults; compact/base/large enable convex inward + RMS-balanced shell readout
+        for frozen_name in ("v5_micro", "v5_small"):
+            cfg = ModelConfigV5(**PRESETS_V5[frozen_name])
+            self.assertAlmostEqual(cfg.shortcut_logit_softcap, 4.0, places=6)
+            self.assertFalse(cfg.use_convex_inward_cascade)
+            self.assertFalse(cfg.use_balanced_shell_readout)
+
+        for scaled_name in ("v5_compact", "v5_base", "v5_large"):
+            cfg = ModelConfigV5(**PRESETS_V5[scaled_name])
+            self.assertAlmostEqual(cfg.shortcut_logit_softcap, 4.0, places=6)
+            self.assertTrue(cfg.use_convex_inward_cascade)
+            self.assertTrue(cfg.use_balanced_shell_readout)
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as fh:
+            model_src = fh.read()
+        with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as fh:
+            opt_src = fh.read()
+        with open(os.path.join(repo_root, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as fh:
+            ckpt_src = fh.read()
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as fh:
+            tpu_src = fh.read()
+
+        # 2. Zero zombie core.shortcut_weight allocation in init_params_v5 dict literal (only conditional under shortcut_rank == 0)
+        tree_m = ast.parse(model_src)
+        init_fn = next(n for n in tree_m.body if isinstance(n, ast.FunctionDef) and n.name == "init_params_v5")
+        init_src = ast.get_source_segment(model_src, init_fn) or ""
+        self.assertEqual(init_src.count('"core.shortcut_weight"'), 1)
+
+        # 3. Softmax Simplex Dynamic MoT + smooth tanh logit soft-cap + smooth tanh mix scale + convex cascade + balanced shell pool
+        for sym in (
+            "def _unit_rms_norm(",
+            "def _softcap_shortcut_logits(",
+            "def _route_dynamic_mot_simplex(",
+            "def _project_shell_pool(",
+            "mix_max * jnp.tanh(raw_s / mix_max)",
+            "s_k = ((1.0 - a_k) * s_k_in + msg_k) if use_convex_inward else (s_k_in + msg_k)",
+            "s_k = ((1.0 - a_k) * s_k_in + msg_k) if use_convex_inward_so else (s_k_in + msg_k)",
+        ):
+            self.assertIn(sym, model_src)
+
+        # 4. Polar Newton-Schulz no longer starves quiet middle shells with 0.05 slice threshold
+        self.assertNotIn("0.05 * max_slice_norm", opt_src)
+        self.assertEqual(opt_src.count("1e-4 * max_slice_norm"), 2)
+        self.assertIn("p_updated = jnp.clip(p_updated, -8.0, 8.0)", opt_src)
+
+        # 5. Checkpoint persistence & CLI wiring
+        for field in ('"shortcut_logit_softcap"', '"use_convex_inward_cascade"', '"use_balanced_shell_readout"'):
+            self.assertIn(field, ckpt_src)
+        tree_t = ast.parse(tpu_src)
+        parse_fn = next(n for n in tree_t.body if isinstance(n, ast.FunctionDef) and n.name == "parse_args")
+        parse_src = ast.get_source_segment(tpu_src, parse_fn) or ""
+        for flag in ("--shortcut-logit-softcap", "--use-convex-inward-cascade", "--use-balanced-shell-readout"):
             self.assertIn(flag, parse_src)
 
 

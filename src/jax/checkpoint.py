@@ -571,7 +571,7 @@ def save_jax_cloud_bundle(
             "thinking_confidence_target_ce", "thinking_target_avg_cycles",
             "num_mtp_heads", "use_tied_embeddings",
             "use_centralized_readout", "use_shell_tap", "use_bidirectional_tracts",
-            "use_sparse_mot", "top_k_tracts", "use_dynamic_mot", "mot_token_top_k", "mot_block_top_k", "mot_balance_loss_weight", "shortcut_rank", "shortcut_mix_max", "shortcut_gate_min", "shortcut_gate_max", "shortcut_flux_cap", "use_laminar_transport",
+            "use_sparse_mot", "top_k_tracts", "use_dynamic_mot", "mot_token_top_k", "mot_block_top_k", "mot_balance_loss_weight", "shortcut_rank", "shortcut_logit_softcap", "shortcut_mix_max", "shortcut_gate_min", "shortcut_gate_max", "shortcut_flux_cap", "use_convex_inward_cascade", "use_balanced_shell_readout", "use_laminar_transport",
             "use_spectral_core_readout", "use_deliberation_probe", "use_adaptive_thinking",
             "use_per_token_efference", "use_swiglu",
             "use_sensory_core_coupling", "use_parallel_plan_scan", "use_sequential_cascade",

@@ -259,7 +259,6 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
         "core.radial_norm.weight": jnp.ones(s_dim, dtype=jnp.float32),
         "core.w_radial_in": jax.random.normal(keys[9], (K - 1, r_dim, r_dim)) * (1.0 / math.sqrt(r_dim)),
         "core.w_radial_out": jax.random.normal(keys[10], (K - 1, r_dim, r_dim)) * (1.0 / math.sqrt(r_dim)),
-        "core.shortcut_weight": jax.random.normal(keys[11], (T, s_dim, s_dim)) * (0.05 / math.sqrt(s_dim)),
         "core.shortcut_gate": jnp.zeros(T, dtype=jnp.float32),
 
         # 3. Premotor Motor Decoder with Affine-Tied Head
@@ -801,15 +800,90 @@ def _effective_shell_gains(
     return jnp.maximum(params["core.shell_gains"].astype(jnp.float32), gain_min).astype(dtype)
 
 
+def _unit_rms_norm(x: jnp.ndarray, eps: float = 1e-6) -> jnp.ndarray:
+    """Parameter-free float32 unit-RMS normalization for scale-invariant branch balancing."""
+    x_f32 = x.astype(jnp.float32)
+    inv_rms = jax.lax.rsqrt(jnp.mean(jnp.square(x_f32), axis=-1, keepdims=True) + eps)
+    return (x_f32 * inv_rms).astype(x.dtype)
+
+
+def _softcap_shortcut_logits(
+    logits_f32: jnp.ndarray,
+    config: Optional[ModelConfigV5],
+) -> jnp.ndarray:
+    """Smooth Gemma-2 tanh soft-capping on shortcut router logits (bounded with non-zero gradient everywhere)."""
+    cap = float(getattr(config, "shortcut_logit_softcap", 4.0)) if config is not None else 4.0
+    if cap <= 0.0:
+        return logits_f32
+    return cap * jnp.tanh(logits_f32 / cap)
+
+
+def _route_dynamic_mot_simplex(
+    raw_logits_f32: jnp.ndarray,
+    config: Optional[ModelConfigV5],
+    dropout_key: Optional[jax.Array],
+    is_low_rank: bool = False,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, int]:
+    """Routes per-token dynamic MoT on the exact probability simplex (sum(tok_gates) == 1.0).
+
+    Uses smooth tanh logit soft-capping, logit-space tract dropout (no variance spikes), and
+    renormalized Top-k softmax so total shortcut conductance is invariant to k_tok and T and
+    matches the Switch-style load-balancing softmax distribution identically.
+    """
+    t_total = int(raw_logits_f32.shape[-1])
+    soft_logits = _softcap_shortcut_logits(raw_logits_f32, config)
+    route_logits = soft_logits
+    if dropout_key is not None and config is not None:
+        drop_p = float(getattr(config, "shortcut_dropout_rate", 0.0))
+        if 0.0 < drop_p < 1.0 and t_total > 1:
+            keep_p = 1.0 - drop_p
+            mask_shape = (1,) * max(0, soft_logits.ndim - 1) + (t_total,)
+            keep_mask = jax.random.bernoulli(dropout_key, p=keep_p, shape=mask_shape)
+            any_kept = jnp.any(keep_mask, axis=-1, keepdims=True)
+            keep_mask = jnp.where(any_kept, keep_mask, jnp.ones_like(keep_mask))
+            route_logits = jnp.where(keep_mask, soft_logits, -1e4)
+    if config is not None and getattr(config, "use_sparse_mot", False):
+        k_tok, m_blk = _resolve_mot_top_k(t_total, config, is_low_rank=is_low_rank)
+        if k_tok < t_total:
+            _, topk_idx = lax.top_k(route_logits, k_tok)
+            tok_mask = jnp.sum(jax.nn.one_hot(topk_idx, t_total, dtype=jnp.float32), axis=-2)
+            masked_logits = jnp.where(tok_mask > 0.0, route_logits, -1e9)
+            tok_gates = jax.nn.softmax(masked_logits, axis=-1) * tok_mask
+        else:
+            tok_mask = jnp.ones_like(soft_logits)
+            tok_gates = jax.nn.softmax(route_logits, axis=-1)
+    else:
+        m_blk = t_total
+        tok_mask = jnp.ones_like(soft_logits)
+        tok_gates = jax.nn.softmax(route_logits, axis=-1)
+    return tok_gates, tok_mask, soft_logits, m_blk
+
+
+def _project_shell_pool(
+    sp_pre: jnp.ndarray,
+    w_shell_t: jnp.ndarray,
+    w_shell_scaled: jnp.ndarray,
+    shell_scale_dt: jnp.ndarray,
+    use_balanced: bool,
+) -> jnp.ndarray:
+    """Projects multi-shell pool into motor space, optionally RMS-balanced to match core & resonance variance."""
+    if use_balanced:
+        return (_unit_rms_norm(jnp.matmul(sp_pre, w_shell_t)) * shell_scale_dt).astype(sp_pre.dtype)
+    return jnp.matmul(sp_pre, w_shell_scaled)
+
+
 def _effective_shortcut_mix_scale(
     params: Dict[str, jnp.ndarray],
     config: Optional[ModelConfigV5],
     dtype: Any,
 ) -> jnp.ndarray:
-    """Clips core.shortcut_mix_scale within [0.005, shortcut_mix_max] to prevent shortcut highway dominance."""
-    mix_max = float(getattr(config, "shortcut_mix_max", 0.20)) if config is not None else 0.20
-    raw_s = params.get("core.shortcut_mix_scale", jnp.array(0.05, dtype=jnp.float32)).astype(jnp.float32)
-    return jnp.clip(raw_s, 0.005, max(0.01, mix_max)).astype(dtype)
+    """Smoothly bounds core.shortcut_mix_scale below shortcut_mix_max via tanh ceiling (non-zero gradient everywhere)."""
+    mix_max = max(0.01, float(getattr(config, "shortcut_mix_max", 0.20)) if config is not None else 0.20)
+    raw_s = jnp.maximum(
+        params.get("core.shortcut_mix_scale", jnp.array(0.05, dtype=jnp.float32)).astype(jnp.float32),
+        0.005,
+    )
+    return (mix_max * jnp.tanh(raw_s / mix_max)).astype(dtype)
 
 
 def _effective_shortcut_gate(
@@ -962,18 +1036,12 @@ def _apply_shortcut_tracts(
         router_w = params["core.shortcut_router.weight"].astype(jnp.float32)  # [T, D]
         h_src_all = h_rad[:, src_idx, :]  # [B, T, D]
         dyn_logits = jnp.einsum("btd,td->bt", h_src_all.astype(jnp.float32), router_w) / math.sqrt(float(D))
-        gate_eff = _effective_shortcut_gate(params, config)
-        logits_bt = gate_eff[None, :] + dyn_logits  # [B, T]
-        cond_f32 = _apply_shortcut_tract_dropout(jax.nn.sigmoid(logits_bt), config, shortcut_dropout_key)
+        raw_logits_bt = params["core.shortcut_gate"].astype(jnp.float32)[None, :] + dyn_logits  # [B, T]
+        tok_gates, _, _, m_blk = _route_dynamic_mot_simplex(
+            raw_logits_bt, config, shortcut_dropout_key, is_low_rank=is_low_rank
+        )
         if getattr(config, "use_sparse_mot", False):
-            k_tok, m_blk = _resolve_mot_top_k(t_total, config, is_low_rank=is_low_rank)
-            if k_tok < t_total:
-                _, topk_idx = lax.top_k(cond_f32, k_tok)
-                tok_mask = jnp.sum(jax.nn.one_hot(topk_idx, t_total, dtype=jnp.float32), axis=-2)
-                tok_gates = cond_f32 * tok_mask
-            else:
-                tok_gates = cond_f32
-            tok_gates = _cap_shortcut_conductances(tok_gates, config)
+            k_tok, _ = _resolve_mot_top_k(t_total, config, is_low_rank=is_low_rank)
             m_sel = k_tok if B == 1 else m_blk
             if m_sel < t_total:
                 _, sel_idx = lax.top_k(jnp.sum(tok_gates, axis=0), m_sel)
@@ -983,10 +1051,7 @@ def _apply_shortcut_tracts(
                 sel_gates = tok_gates[:, sel_idx].astype(st_dtype)
                 shortcut_flux = _contract_shortcut_tracts(src_acts, params, sel_idx) * sel_gates[:, :, None]
                 return state_radial.at[:, sel_dst, :].add(s_mix * shortcut_flux).astype(st_dtype)
-            shortcut_flux = _contract_shortcut_tracts(h_src_all, params, None) * tok_gates.astype(st_dtype)[:, :, None]
-            return state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
-        capped_cond = _cap_shortcut_conductances(cond_f32, config)
-        shortcut_flux = _contract_shortcut_tracts(h_src_all, params, None) * capped_cond.astype(st_dtype)[:, :, None]
+        shortcut_flux = _contract_shortcut_tracts(h_src_all, params, None) * tok_gates.astype(st_dtype)[:, :, None]
         return state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
 
     cond_f32 = _apply_shortcut_tract_dropout(
@@ -1034,6 +1099,7 @@ def deliberate_step(
         betas = jax.nn.sigmoid(params["core.sync_inward_beta"]).astype(st_dtype)
         s_mix = _effective_shortcut_mix_scale(params, config, st_dtype)
         use_swiglu = bool(getattr(config, "use_swiglu", True))
+        use_convex_inward = bool(getattr(config, "use_convex_inward_cascade", False))
 
         sync_inward_norm_w = params["core.sync_inward_norm.weight"]
         phi_w_gate = params["core.sync_inward_phi.w_gate"]
@@ -1078,7 +1144,7 @@ def deliberate_step(
             phi_v = constrain_sharding(jnp.matmul(normed_kp1, phi_v_k), ("fsdp", "mp"), mesh)
             phi_k = jnp.matmul(phi_g * phi_v, phi_d_k)
             msg_k = a_k * (b_k * x_kp1 + (1.0 - b_k) * phi_k)
-            s_k = s_k_in + msg_k
+            s_k = ((1.0 - a_k) * s_k_in + msg_k) if use_convex_inward else (s_k_in + msg_k)
 
             s_f32 = s_k.astype(jnp.float32)
             v_k = jnp.mean(jnp.square(s_f32), axis=-1, keepdims=True)
@@ -1667,9 +1733,14 @@ def emit_step(
     # 3. Multi-Shell Softmax Pooling
     if getattr(config, "use_shell_tap", True) and (not use_cent_readout):
         shell_weights = jax.nn.softmax(params["motor.shell_score"].astype(jnp.float32), axis=0)[None, :, None].astype(st_dtype)
-        shell_proj = jnp.matmul(state, params["motor.shell_proj.weight"].T)
-        norm_factor = math.sqrt(float(state.shape[1]))
-        shell_pool = (jnp.sum(shell_weights * shell_proj, axis=1) * (params["motor.shell_scale"].astype(st_dtype) * norm_factor)).astype(st_dtype)
+        if bool(getattr(config, "use_balanced_shell_readout", False)):
+            sp_pre_emit = jnp.sum(shell_weights * state, axis=1)
+            sp_proj_emit = jnp.matmul(sp_pre_emit, params["motor.shell_proj.weight"].T)
+            shell_pool = (_unit_rms_norm(sp_proj_emit) * params["motor.shell_scale"].astype(st_dtype)).astype(st_dtype)
+        else:
+            shell_proj = jnp.matmul(state, params["motor.shell_proj.weight"].T)
+            norm_factor = math.sqrt(float(state.shape[1]))
+            shell_pool = (jnp.sum(shell_weights * shell_proj, axis=1) * (params["motor.shell_scale"].astype(st_dtype) * norm_factor)).astype(st_dtype)
     else:
         shell_pool = jnp.zeros((B, D), dtype=st_dtype)
 
@@ -2661,11 +2732,13 @@ def training_rollout(
         p_scaled_all = (phases * (p_scale_val / p_norms)).astype(target_dtype)  # [T, D]
 
         use_shell_tap = getattr(config, "use_shell_tap", True) and (not use_cent_readout)
+        use_balanced_shell_ro = bool(getattr(config, "use_balanced_shell_readout", False))
         w_shell_t = params["motor.shell_proj.weight"].T
+        shell_scale_raw_dt = params["motor.shell_scale"].astype(target_dtype)
         if use_shell_tap:
             shell_weights = jax.nn.softmax(params["motor.shell_score"].astype(jnp.float32), axis=0).astype(target_dtype)
             norm_factor = math.sqrt(float(num_shells))
-            shell_scale = (params["motor.shell_scale"].astype(target_dtype) * norm_factor).astype(target_dtype)
+            shell_scale = (shell_scale_raw_dt * norm_factor).astype(target_dtype)
             w_shell_scaled = (w_shell_t * shell_scale).astype(target_dtype)
         else:
             shell_weights = jnp.zeros(num_shells, dtype=target_dtype)
@@ -2763,6 +2836,7 @@ def training_rollout(
                 betas_so = jax.nn.sigmoid(params["core.sync_inward_beta"]).astype(target_dtype)
                 s_mix_so = _effective_shortcut_mix_scale(params, config, target_dtype)
                 use_swiglu_so = bool(getattr(config, "use_swiglu", True))
+                use_convex_inward_so = bool(getattr(config, "use_convex_inward_cascade", False))
                 sync_norm_w_so = params["core.sync_inward_norm.weight"]
                 phi_g_so = params["core.sync_inward_phi.w_gate"]
                 phi_v_so = params["core.sync_inward_phi.w_val"]
@@ -2890,7 +2964,7 @@ def training_rollout(
                         phi_v = constrain_sharding(jnp.matmul(normed_kp1, phi_v_k), ("fsdp", None, "mp"), mesh)
                         phi_k = jnp.matmul(phi_g * phi_v, phi_d_k)
                         msg_k = a_k * (b_k * x_kp1 + (1.0 - b_k) * phi_k)
-                        s_k = s_k_in + msg_k
+                        s_k = ((1.0 - a_k) * s_k_in + msg_k) if use_convex_inward_so else (s_k_in + msg_k)
 
                         s_f32 = s_k.astype(jnp.float32)
                         v_k = jnp.mean(jnp.square(s_f32), axis=-1, keepdims=True)
@@ -2943,27 +3017,11 @@ def training_rollout(
                             )
                             tract_ar = jnp.arange(t_total_so, dtype=jnp.int32)
                             dyn_logits = all_scores[:, :, src_idx_so, tract_ar]  # [B, tb, T]
-                            logits_bmt = _effective_shortcut_gate(params, config)[None, None, :] + dyn_logits
-                            cond_bmt = _apply_shortcut_tract_dropout(
-                                jax.nn.sigmoid(logits_bmt), config, tf_drop_key
+                            raw_logits_bmt = params["core.shortcut_gate"].astype(jnp.float32)[None, None, :] + dyn_logits
+                            tok_gates_so, tok_mask_so, soft_logits_bmt, m_blk_so = _route_dynamic_mot_simplex(
+                                raw_logits_bmt, config, tf_drop_key, is_low_rank=is_low_rank_so
                             )
-                            if getattr(config, "use_sparse_mot", False):
-                                k_tok_so, m_blk_so = _resolve_mot_top_k(
-                                    t_total_so, config, is_low_rank=is_low_rank_so
-                                )
-                                if k_tok_so < t_total_so:
-                                    _, topk_idx_so = lax.top_k(cond_bmt, k_tok_so)
-                                    tok_mask_so = jnp.sum(
-                                        jax.nn.one_hot(topk_idx_so, t_total_so, dtype=jnp.float32), axis=-2
-                                    )
-                                else:
-                                    tok_mask_so = jnp.ones_like(cond_bmt)
-                                tok_gates_so = _cap_shortcut_conductances(cond_bmt * tok_mask_so, config)
-                            else:
-                                m_blk_so = t_total_so
-                                tok_mask_so = jnp.ones_like(cond_bmt)
-                                tok_gates_so = _cap_shortcut_conductances(cond_bmt, config)
-                            block_mot_bal = _compute_mot_balance_loss(logits_bmt, tok_mask_so, config)
+                            block_mot_bal = _compute_mot_balance_loss(soft_logits_bmt, tok_mask_so, config)
                             if m_blk_so < t_total_so:
                                 _, blk_idx_so = lax.top_k(jnp.sum(tok_gates_so, axis=(0, 1)), m_blk_so)
                                 sel_src_so = src_idx_so[blk_idx_so]
@@ -3006,7 +3064,13 @@ def training_rollout(
                         c0_out = transform_spectral_core_jax(c0_dt, params, config) if use_cent_readout else c0_dt
                         sf_out = sf_f32.astype(target_dtype)
                         sp_out = (
-                            jnp.matmul(sp_pre_f32.astype(target_dtype), w_shell_scaled)
+                            _project_shell_pool(
+                                sp_pre_f32.astype(target_dtype),
+                                w_shell_t,
+                                w_shell_scaled,
+                                shell_scale_raw_dt,
+                                use_balanced_shell_ro,
+                            )
                             if use_shell_tap
                             else jnp.zeros_like(c0_dt)
                         )
@@ -3118,7 +3182,7 @@ def training_rollout(
                     )
                     if use_shell_tap:
                         sp_pre = jnp.sum(shell_weights[None, :, None] * st_out, axis=1)
-                        sp = jnp.matmul(sp_pre, w_shell_scaled)
+                        sp = _project_shell_pool(sp_pre, w_shell_t, w_shell_scaled, shell_scale_raw_dt, use_balanced_shell_ro)
                     else:
                         sp = jnp.zeros((st_out.shape[0], surface_dim), dtype=target_dtype)
                     return (
@@ -3297,7 +3361,8 @@ def training_rollout(
             # Parallel associative scan over T tokens (log2(T) depth instead of T-step sequential scan)
             if shell_pool_all is None:
                 if use_shell_tap:
-                    sp_static = jnp.sum(shell_weights[None, :, None] * jnp.matmul(state, w_shell_scaled), axis=1)
+                    sp_static_pre = jnp.sum(shell_weights[None, :, None] * state, axis=1)
+                    sp_static = _project_shell_pool(sp_static_pre, w_shell_t, w_shell_scaled, shell_scale_raw_dt, use_balanced_shell_ro)
                     sp_all = jnp.broadcast_to(sp_static[:, None, :], (B, T, surface_dim))
                 else:
                     sp_all = jnp.zeros((B, T, surface_dim), dtype=target_dtype)

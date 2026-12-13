@@ -99,7 +99,8 @@ def zeropower_via_newtonschulz5_jax(G: jnp.ndarray, steps: int = 2, eps: float =
     # If 3D batched tensor with multiple slices, scale polar update by relative slice confidence
     if G_f32.ndim > 2 and orig_shape[0] > 1:
         max_slice_norm = jnp.maximum(jnp.max(slice_norms), 1e-6)
-        slice_scale = jnp.clip(slice_norms / (0.05 * max_slice_norm + eps), 0.0, 1.0)
+        # Only suppress numerical-zero / masked-out slices (1e-4 floor) so quiet middle shells keep full polar updates
+        slice_scale = jnp.clip(slice_norms / (1e-4 * max_slice_norm + eps), 0.0, 1.0)
     else:
         slice_scale = 1.0
 
@@ -203,7 +204,7 @@ def _spmd_local_newtonschulz5_jax(
     slice_norms = jnp.sqrt(jnp.sum(jnp.square(g_mat), axis=(-2, -1), keepdims=True) + eps)
     if orig_shape[0] > 1:
         max_slice_norm = jnp.maximum(jnp.max(slice_norms), 1e-6)
-        slice_scale = jnp.clip(slice_norms / (0.05 * max_slice_norm + eps), 0.0, 1.0)
+        slice_scale = jnp.clip(slice_norms / (1e-4 * max_slice_norm + eps), 0.0, 1.0)
     else:
         slice_scale = jnp.ones_like(slice_norms)
 
@@ -800,7 +801,11 @@ def _apply_spheroid_grads(
                 elif "shortcut_mix_scale" in k:
                     p_updated = jnp.clip(p_updated, 0.01, max(0.02, _s_mix_max))
                 elif "shortcut_gate" in k:
-                    p_updated = jnp.clip(p_updated, _gate_min, max(_gate_min + 0.1, _gate_max))
+                    if config is not None and bool(getattr(config, "use_dynamic_mot", True)):
+                        # Dynamic MoT uses smooth tanh logit soft-capping + shift-invariant softmax simplex; keep wide float guard only
+                        p_updated = jnp.clip(p_updated, -8.0, 8.0)
+                    else:
+                        p_updated = jnp.clip(p_updated, _gate_min, max(_gate_min + 0.1, _gate_max))
                 elif "shell_scale" in k:
                     p_updated = jnp.clip(p_updated, 0.15, 5.0)
                 elif "shell_gains" in k:
