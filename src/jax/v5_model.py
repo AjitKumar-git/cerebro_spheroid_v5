@@ -331,6 +331,19 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
             params[f"motor.mtp.{m}.norm.weight"] = jnp.ones(s_dim, dtype=jnp.float32)
             params[f"motor.mtp.{m}.affine_scale"] = jnp.ones(s_dim, dtype=jnp.float32)
 
+    # Axonal shortcut tract weights: canonical full-rank [T, D, D] (shortcut_rank==0) or low-rank [T, D, r] + [T, r, D]
+    shortcut_rank = int(getattr(config, "shortcut_rank", 0) or 0)
+    if shortcut_rank > 0:
+        sk_down = jax.random.fold_in(keys[11], 1)
+        sk_up = jax.random.fold_in(keys[11], 2)
+        params["core.shortcut_down"] = jax.random.normal(sk_down, (T, s_dim, shortcut_rank)) * (1.0 / math.sqrt(s_dim))
+        params["core.shortcut_up"] = jax.random.normal(sk_up, (T, shortcut_rank, s_dim)) * (0.05 / math.sqrt(shortcut_rank))
+    else:
+        params["core.shortcut_weight"] = jax.random.normal(keys[11], (T, s_dim, s_dim)) * (0.05 / math.sqrt(s_dim))
+    if getattr(config, "use_dynamic_mot", False):
+        # Zero-initialized source-shell axonal router so resumed checkpoints start with exact Step-0 parity
+        params["core.shortcut_router.weight"] = jnp.zeros((T, s_dim), dtype=jnp.float32)
+
     # 3D Tensorized Batched Intra-Shell SwiGLU across all K shells in parallel
     params["core.intra_norms.weight"] = jnp.ones((K, s_dim), dtype=jnp.float32)
     params["core.intra_swiglu.w_gate"] = jax.random.normal(keys[24], (K, s_dim, s_dim * 2)) * (1.0 / math.sqrt(s_dim))
@@ -804,15 +817,81 @@ def _apply_shortcut_tract_dropout(
     config: Optional[ModelConfigV5],
     dropout_key: Optional[jax.Array],
 ) -> jnp.ndarray:
-    """Applies per-tract inverted Bernoulli dropout during training so dominant shortcuts cannot bypass middle shells."""
+    """Applies per-tract inverted Bernoulli dropout along axis -1 during training so dominant shortcuts cannot bypass middle shells."""
     if dropout_key is None or config is None:
         return cond_f32
     drop_p = float(getattr(config, "shortcut_dropout_rate", 0.0))
     if drop_p <= 0.0 or drop_p >= 1.0:
         return cond_f32
     keep_p = 1.0 - drop_p
-    keep_mask = jax.random.bernoulli(dropout_key, p=keep_p, shape=cond_f32.shape).astype(jnp.float32)
+    mask_shape = (1,) * max(0, cond_f32.ndim - 1) + (cond_f32.shape[-1],)
+    keep_mask = jax.random.bernoulli(dropout_key, p=keep_p, shape=mask_shape).astype(jnp.float32)
     return cond_f32 * (keep_mask / keep_p)
+
+
+def _resolve_mot_top_k(
+    num_tracts: int,
+    config: Optional[ModelConfigV5],
+    is_low_rank: bool = False,
+) -> Tuple[int, int]:
+    """Resolves (k_tok, m_blk) for input-conditioned dynamic MoT."""
+    t_total = max(1, int(num_tracts))
+    top_k_cfg = int(getattr(config, "top_k_tracts", 16) or 16) if config is not None else 16
+    tok_cfg = int(getattr(config, "mot_token_top_k", 0) or 0) if config is not None else 0
+    if tok_cfg > 0:
+        k_tok = min(t_total, tok_cfg)
+    else:
+        k_tok = min(t_total, max(1, min(top_k_cfg, max(4, top_k_cfg // 2))))
+    blk_cfg = int(getattr(config, "mot_block_top_k", 0) or 0) if config is not None else 0
+    if blk_cfg > 0:
+        m_blk = min(t_total, max(k_tok, blk_cfg))
+    elif is_low_rank:
+        # Low-rank D/8 tracts are 4x cheaper than full-rank: run all T<=64 densely, or >=64 candidates for T>=128
+        m_blk = t_total if t_total <= 64 else min(t_total, max(top_k_cfg * 2, 64))
+    else:
+        m_blk = min(t_total, max(k_tok, top_k_cfg, int(round(top_k_cfg * 1.5))))
+    return k_tok, m_blk
+
+
+def _compute_mot_balance_loss(
+    logits_f32: jnp.ndarray,
+    tok_mask_f32: jnp.ndarray,
+    config: Optional[ModelConfigV5],
+) -> jnp.ndarray:
+    """Switch-style load-balancing regularizer T * sum(stop_grad(f_m) * P_m) - 1 over all T tracts."""
+    if config is None:
+        return jnp.array(0.0, dtype=jnp.float32)
+    w = float(getattr(config, "mot_balance_loss_weight", 0.0))
+    t_tracts = int(logits_f32.shape[-1])
+    if w <= 0.0 or t_tracts < 2:
+        return jnp.array(0.0, dtype=jnp.float32)
+    probs = jax.nn.softmax(logits_f32, axis=-1)
+    reduce_axes = tuple(range(logits_f32.ndim - 1))
+    p_mean = jnp.mean(probs, axis=reduce_axes)
+    tok_frac = tok_mask_f32 / jnp.maximum(jnp.sum(tok_mask_f32, axis=-1, keepdims=True), 1.0)
+    f_mean = lax.stop_gradient(jnp.mean(tok_frac, axis=reduce_axes))
+    load_bal = jnp.maximum(float(t_tracts) * jnp.sum(f_mean * p_mean) - 1.0, 0.0)
+    return jnp.asarray(w, dtype=jnp.float32) * load_bal
+
+
+def _contract_shortcut_tracts(
+    src_acts: jnp.ndarray,
+    params: Dict[str, jnp.ndarray],
+    tract_idx: Optional[jnp.ndarray] = None,
+) -> jnp.ndarray:
+    """Contracts shortcut tracts using either low-rank [T,D,r]+[T,r,D] or canonical full-rank [T,D,D] weights."""
+    if "core.shortcut_down" in params and "core.shortcut_up" in params:
+        w_down = params["core.shortcut_down"] if tract_idx is None else params["core.shortcut_down"][tract_idx]
+        w_up = params["core.shortcut_up"] if tract_idx is None else params["core.shortcut_up"][tract_idx]
+        if src_acts.ndim == 4:
+            mid = jnp.einsum("bmtd,mdr->bmtr", src_acts, w_down)
+            return jnp.einsum("bmtr,mrd->bmtd", mid, w_up)
+        mid = jnp.einsum("btd,tdr->btr", src_acts, w_down)
+        return jnp.einsum("btr,trd->btd", mid, w_up)
+    w_full = params["core.shortcut_weight"] if tract_idx is None else params["core.shortcut_weight"][tract_idx]
+    if src_acts.ndim == 4:
+        return jnp.einsum("bmtd,mde->bmte", src_acts, w_full)
+    return jnp.einsum("btd,tde->bte", src_acts, w_full)
 
 
 def _compute_shell_balance_loss(
@@ -846,7 +925,44 @@ def _apply_shortcut_tracts(
     config: Optional[ModelConfigV5],
     shortcut_dropout_key: Optional[jax.Array] = None,
 ) -> jnp.ndarray:
-    """Applies small-world shortcut tracts; gathers top-k tracts before einsum when use_sparse_mot=True."""
+    """Applies small-world shortcut tracts with optional source-shell input-conditioned dynamic MoT & low-rank support."""
+    t_total = int(params["core.shortcut_gate"].shape[0])
+    is_low_rank = ("core.shortcut_down" in params) and ("core.shortcut_up" in params)
+    use_dyn_mot = (
+        config is not None
+        and getattr(config, "use_dynamic_mot", False)
+        and ("core.shortcut_router.weight" in params)
+    )
+    if use_dyn_mot:
+        B = h_rad.shape[0]
+        D = h_rad.shape[-1]
+        router_w = params["core.shortcut_router.weight"].astype(jnp.float32)  # [T, D]
+        h_src_all = h_rad[:, src_idx, :]  # [B, T, D]
+        dyn_logits = jnp.einsum("btd,td->bt", h_src_all.astype(jnp.float32), router_w) / math.sqrt(float(D))
+        logits_bt = params["core.shortcut_gate"].astype(jnp.float32)[None, :] + dyn_logits  # [B, T]
+        cond_f32 = _apply_shortcut_tract_dropout(jax.nn.sigmoid(logits_bt), config, shortcut_dropout_key)
+        if getattr(config, "use_sparse_mot", False):
+            k_tok, m_blk = _resolve_mot_top_k(t_total, config, is_low_rank=is_low_rank)
+            if k_tok < t_total:
+                _, topk_idx = lax.top_k(cond_f32, k_tok)
+                tok_mask = jnp.sum(jax.nn.one_hot(topk_idx, t_total, dtype=jnp.float32), axis=-2)
+                tok_gates = cond_f32 * tok_mask
+            else:
+                tok_gates = cond_f32
+            m_sel = k_tok if B == 1 else m_blk
+            if m_sel < t_total:
+                _, sel_idx = lax.top_k(jnp.sum(tok_gates, axis=0), m_sel)
+                sel_src = src_idx[sel_idx]
+                sel_dst = dst_idx[sel_idx]
+                src_acts = h_rad[:, sel_src, :]
+                sel_gates = tok_gates[:, sel_idx].astype(st_dtype)
+                shortcut_flux = _contract_shortcut_tracts(src_acts, params, sel_idx) * sel_gates[:, :, None]
+                return state_radial.at[:, sel_dst, :].add(s_mix * shortcut_flux).astype(st_dtype)
+            shortcut_flux = _contract_shortcut_tracts(h_src_all, params, None) * tok_gates.astype(st_dtype)[:, :, None]
+            return state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
+        shortcut_flux = _contract_shortcut_tracts(h_src_all, params, None) * cond_f32.astype(st_dtype)[:, :, None]
+        return state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
+
     cond_f32 = _apply_shortcut_tract_dropout(
         jax.nn.sigmoid(params["core.shortcut_gate"].astype(jnp.float32)),
         config,
@@ -860,12 +976,11 @@ def _apply_shortcut_tracts(
             top_cond = top_cond_f32.astype(st_dtype)
             sel_src = src_idx[top_idx]
             sel_dst = dst_idx[top_idx]
-            sel_w = params["core.shortcut_weight"][top_idx]
             src_acts = h_rad[:, sel_src, :]
-            shortcut_flux = jnp.einsum("btd,tde->bte", src_acts, sel_w) * top_cond[None, :, None]
+            shortcut_flux = _contract_shortcut_tracts(src_acts, params, top_idx) * top_cond[None, :, None]
             return state_radial.at[:, sel_dst, :].add(s_mix * shortcut_flux).astype(st_dtype)
     src_acts = h_rad[:, src_idx, :]
-    shortcut_flux = jnp.einsum("btd,tde->bte", src_acts, params["core.shortcut_weight"]) * conductances[None, :, None]
+    shortcut_flux = _contract_shortcut_tracts(src_acts, params, None) * conductances[None, :, None]
     return state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
 
 
@@ -2537,6 +2652,7 @@ def training_rollout(
             else apply_rope(causal_keys, jnp.arange(total_len, dtype=jnp.int32), theta=config.rope_theta)
         )
         top_k_res = getattr(config, "top_k_resonance", 0) if config is not None else 0
+        mot_balance_loss = jnp.array(0.0, dtype=jnp.float32)
 
         if use_core_coupling:
             # T-chunked parallel per-token concentric core coupling from teacher-forced tf_flux.
@@ -2633,25 +2749,13 @@ def training_rollout(
                 rad_norm_w_so = params["core.radial_norm.weight"]
 
                 tf_drop_key = jax.random.fold_in(shortcut_dropout_key, 2) if shortcut_dropout_key is not None else None
-                cond_so_f32 = _apply_shortcut_tract_dropout(
-                    jax.nn.sigmoid(params["core.shortcut_gate"].astype(jnp.float32)),
-                    config,
-                    tf_drop_key,
+                t_total_so = int(params["core.shortcut_gate"].shape[0])
+                is_low_rank_so = ("core.shortcut_down" in params) and ("core.shortcut_up" in params)
+                use_dyn_mot_so = (
+                    config is not None
+                    and getattr(config, "use_dynamic_mot", False)
+                    and ("core.shortcut_router.weight" in params)
                 )
-                cond_so = cond_so_f32.astype(target_dtype)
-                if config is not None and getattr(config, "use_sparse_mot", False):
-                    k_tr_so = min(int(getattr(config, "top_k_tracts", 8)), cond_so.shape[0])
-                    if k_tr_so < cond_so.shape[0]:
-                        tr_cond_f32, tr_idx_so = lax.top_k(cond_so_f32, k_tr_so)
-                        tr_cond_so = tr_cond_f32.astype(target_dtype)
-                        tr_src_so = src_idx_so[tr_idx_so]
-                        tr_dst_so = dst_idx_so[tr_idx_so]
-                        tr_w_so = params["core.shortcut_weight"][tr_idx_so]
-                    else:
-                        tr_cond_so, tr_src_so, tr_dst_so, tr_w_so = cond_so, src_idx_so, dst_idx_so, params["core.shortcut_weight"]
-                else:
-                    tr_cond_so, tr_src_so, tr_dst_so, tr_w_so = cond_so, src_idx_so, dst_idx_so, params["core.shortcut_weight"]
-
                 inner_end_so = max(2, K_so // 2)
                 raw_score_so = params.get("motor.shell_score")
                 if raw_score_so is not None and raw_score_so.shape[0] >= inner_end_so:
@@ -2661,10 +2765,29 @@ def training_rollout(
                 sf_shell_w_so = jnp.zeros((K_so,), dtype=jnp.float32).at[1:inner_end_so].set(inner_w_so)
                 sp_shell_w_so = shell_weights.astype(jnp.float32) if use_shell_tap else jnp.zeros((K_so,), dtype=jnp.float32)
                 c0_shell_w_so = jnp.zeros((K_so,), dtype=jnp.float32).at[0].set(1.0)
-                tr_scale_so = (s_mix_so * tr_cond_so).astype(target_dtype)
-                tr_w_c0_so = c0_shell_w_so[tr_dst_so]
-                tr_w_sf_so = sf_shell_w_so[tr_dst_so]
-                tr_w_sp_so = sp_shell_w_so[tr_dst_so]
+
+                if not use_dyn_mot_so:
+                    cond_so_f32 = _apply_shortcut_tract_dropout(
+                        jax.nn.sigmoid(params["core.shortcut_gate"].astype(jnp.float32)),
+                        config,
+                        tf_drop_key,
+                    )
+                    cond_so = cond_so_f32.astype(target_dtype)
+                    if config is not None and getattr(config, "use_sparse_mot", False):
+                        k_tr_so = min(int(getattr(config, "top_k_tracts", 8)), cond_so.shape[0])
+                        if k_tr_so < cond_so.shape[0]:
+                            tr_cond_f32, tr_idx_so = lax.top_k(cond_so_f32, k_tr_so)
+                            tr_cond_so = tr_cond_f32.astype(target_dtype)
+                            tr_src_so = src_idx_so[tr_idx_so]
+                            tr_dst_so = dst_idx_so[tr_idx_so]
+                        else:
+                            tr_idx_so, tr_cond_so, tr_src_so, tr_dst_so = None, cond_so, src_idx_so, dst_idx_so
+                    else:
+                        tr_idx_so, tr_cond_so, tr_src_so, tr_dst_so = None, cond_so, src_idx_so, dst_idx_so
+                    tr_scale_so = (s_mix_so * tr_cond_so).astype(target_dtype)
+                    tr_w_c0_so = c0_shell_w_so[tr_dst_so]
+                    tr_w_sf_so = sf_shell_w_so[tr_dst_so]
+                    tr_w_sp_so = sp_shell_w_so[tr_dst_so]
 
                 state_rev_so = jnp.swapaxes(state[:, :-1, :], 0, 1)[::-1]  # [K-1, B, D]
                 rad_rev_so = rad_prof[0, :-1, 0][::-1]  # [K-1]
@@ -2783,15 +2906,71 @@ def training_rollout(
                             else jnp.zeros_like(c0_base)
                         )
 
-                        h_src = rms_norm(wk_bk[:, tr_src_so, :, :], rad_norm_w_so)
-                        flux_all = (
-                            jnp.einsum("bmtd,mde->bmte", h_src, tr_w_so)
-                            * tr_scale_so[None, :, None, None]
-                        ).astype(jnp.float32)
-                        c0_f32 = c0_base + jnp.einsum("m,bmtd->btd", tr_w_c0_so, flux_all)
-                        sf_f32 = sf_base + jnp.einsum("m,bmtd->btd", tr_w_sf_so, flux_all)
+                        if use_dyn_mot_so:
+                            # Single MXU matmul over K shells -> exact per-token source-shell axonal router logits [B, tb, T]
+                            h_shells = rms_norm(wk_bk, rad_norm_w_so)  # [B, K, tb, D]
+                            router_w_so = params["core.shortcut_router.weight"].astype(jnp.float32)  # [T, D]
+                            all_scores = (
+                                jnp.einsum("bktd,md->btkm", h_shells.astype(jnp.float32), router_w_so)
+                                / math.sqrt(float(surface_dim))
+                            )
+                            tract_ar = jnp.arange(t_total_so, dtype=jnp.int32)
+                            dyn_logits = all_scores[:, :, src_idx_so, tract_ar]  # [B, tb, T]
+                            logits_bmt = params["core.shortcut_gate"].astype(jnp.float32)[None, None, :] + dyn_logits
+                            cond_bmt = _apply_shortcut_tract_dropout(
+                                jax.nn.sigmoid(logits_bmt), config, tf_drop_key
+                            )
+                            if getattr(config, "use_sparse_mot", False):
+                                k_tok_so, m_blk_so = _resolve_mot_top_k(
+                                    t_total_so, config, is_low_rank=is_low_rank_so
+                                )
+                                if k_tok_so < t_total_so:
+                                    _, topk_idx_so = lax.top_k(cond_bmt, k_tok_so)
+                                    tok_mask_so = jnp.sum(
+                                        jax.nn.one_hot(topk_idx_so, t_total_so, dtype=jnp.float32), axis=-2
+                                    )
+                                else:
+                                    tok_mask_so = jnp.ones_like(cond_bmt)
+                                tok_gates_so = cond_bmt * tok_mask_so
+                            else:
+                                m_blk_so = t_total_so
+                                tok_mask_so = jnp.ones_like(cond_bmt)
+                                tok_gates_so = cond_bmt
+                            block_mot_bal = _compute_mot_balance_loss(logits_bmt, tok_mask_so, config)
+                            if m_blk_so < t_total_so:
+                                _, blk_idx_so = lax.top_k(jnp.sum(tok_gates_so, axis=(0, 1)), m_blk_so)
+                                sel_src_so = src_idx_so[blk_idx_so]
+                                sel_dst_so = dst_idx_so[blk_idx_so]
+                                tr_tok_gates = jnp.transpose(tok_gates_so[:, :, blk_idx_so], (0, 2, 1))
+                                sel_tr_idx = blk_idx_so
+                            else:
+                                sel_src_so = src_idx_so
+                                sel_dst_so = dst_idx_so
+                                tr_tok_gates = jnp.transpose(tok_gates_so, (0, 2, 1))
+                                sel_tr_idx = None
+                            h_src = h_shells[:, sel_src_so, :, :]
+                            tr_dyn_scale = (s_mix_so * tr_tok_gates.astype(target_dtype))[:, :, :, None]
+                            flux_all = (
+                                _contract_shortcut_tracts(h_src, params, sel_tr_idx) * tr_dyn_scale
+                            ).astype(jnp.float32)
+                            w_c0_use = c0_shell_w_so[sel_dst_so]
+                            w_sf_use = sf_shell_w_so[sel_dst_so]
+                            w_sp_use = sp_shell_w_so[sel_dst_so]
+                        else:
+                            block_mot_bal = jnp.array(0.0, dtype=jnp.float32)
+                            h_src = rms_norm(wk_bk[:, tr_src_so, :, :], rad_norm_w_so)
+                            flux_all = (
+                                _contract_shortcut_tracts(h_src, params, tr_idx_so)
+                                * tr_scale_so[None, :, None, None]
+                            ).astype(jnp.float32)
+                            w_c0_use = tr_w_c0_so
+                            w_sf_use = tr_w_sf_so
+                            w_sp_use = tr_w_sp_so
+
+                        c0_f32 = c0_base + jnp.einsum("m,bmtd->btd", w_c0_use, flux_all)
+                        sf_f32 = sf_base + jnp.einsum("m,bmtd->btd", w_sf_use, flux_all)
                         sp_pre_f32 = (
-                            sp_base + jnp.einsum("m,bmtd->btd", tr_w_sp_so, flux_all)
+                            sp_base + jnp.einsum("m,bmtd->btd", w_sp_use, flux_all)
                             if use_shell_tap
                             else sp_base
                         )
@@ -2808,6 +2987,7 @@ def training_rollout(
                             constrain_sharding(c0_out, ("fsdp", None, None), mesh),
                             constrain_sharding(sf_out, ("fsdp", None, None), mesh),
                             constrain_sharding(sp_out, ("fsdp", None, None), mesh),
+                            block_mot_bal,
                         )
 
                     readout_fn = jax.checkpoint(_tracts_and_readout) if use_remat else _tracts_and_readout
@@ -2848,23 +3028,24 @@ def training_rollout(
                     )
 
                 if t_blk == T:
-                    eff_core_all, surface_all, shell_pool_all = _run_shell_outer_block(tf_seq_dt, probe_seq)
+                    eff_core_all, surface_all, shell_pool_all, mot_balance_loss = _run_shell_outer_block(tf_seq_dt, probe_seq)
                 else:
                     n_blk = T // t_blk
                     tf_blocks = jnp.swapaxes(tf_seq_dt.reshape(B, n_blk, t_blk, surface_dim), 0, 1)
                     if probe_seq is not None:
                         pr_blocks = jnp.swapaxes(probe_seq.reshape(B, n_blk, t_blk, surface_dim), 0, 1)
-                        _, (ec_chunks, sf_chunks, sp_chunks) = lax.scan(
+                        _, (ec_chunks, sf_chunks, sp_chunks, mb_chunks) = lax.scan(
                             lambda _, inp: (None, _run_shell_outer_block(inp[0], inp[1])),
                             None,
                             (tf_blocks, pr_blocks),
                         )
                     else:
-                        _, (ec_chunks, sf_chunks, sp_chunks) = lax.scan(
+                        _, (ec_chunks, sf_chunks, sp_chunks, mb_chunks) = lax.scan(
                             lambda _, tf_b: (None, _run_shell_outer_block(tf_b, None)),
                             None,
                             tf_blocks,
                         )
+                    mot_balance_loss = jnp.mean(mb_chunks)
                     eff_core_all = constrain_sharding(
                         jnp.swapaxes(ec_chunks, 0, 1).reshape(B, T, surface_dim), ("fsdp", None, None), mesh
                     )
@@ -3265,7 +3446,7 @@ def training_rollout(
 
         mask_denom = jnp.maximum(mask_sum, 1.0)
         opt_loss = loss_sum / mask_denom
-        opt_loss = opt_loss + _compute_shell_balance_loss(params, config)
+        opt_loss = opt_loss + _compute_shell_balance_loss(params, config) + mot_balance_loss
         raw_ce = raw_ce_sum / mask_denom
         base_loss = opt_loss + lax.stop_gradient(raw_ce - opt_loss)
         if ponder_cost is not None and (getattr(config, "use_adaptive_thinking", False) or getattr(config, "use_confidence_thinking", False)):

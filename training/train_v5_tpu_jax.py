@@ -384,6 +384,11 @@ def parse_args(args_list=None):
     parser.add_argument("--shortcut_mix_max", "--shortcut-mix-max", dest="shortcut_mix_max", type=float, default=0.50, help="Upper clip ceiling on core.shortcut_mix_scale so shortcuts cannot bypass middle shells (default: 0.50)")
     parser.add_argument("--shell_gain_min", "--shell-gain-min", dest="shell_gain_min", type=float, default=0.20, help="Minimum floor for core.shell_gains so all shells stay active (default: 0.20)")
     parser.add_argument("--shell_balance_loss_weight", "--shell-balance-loss-weight", dest="shell_balance_loss_weight", type=float, default=0.01, help="Reverse-KL anti-starvation regularizer weight on motor.shell_score (default: 0.01; disabled at eval)")
+    parser.add_argument("--use_dynamic_mot", "--use-dynamic-mot", dest="use_dynamic_mot", action=argparse.BooleanOptionalAction, default=None, help="Enable source-shell input-conditioned dynamic MoT routing (default: True)")
+    parser.add_argument("--mot_token_top_k", "--mot-token-top-k", dest="mot_token_top_k", type=int, default=None, help="Per-token active shortcut tracts for dynamic MoT (default: preset/auto)")
+    parser.add_argument("--mot_block_top_k", "--mot-block-top-k", dest="mot_block_top_k", type=int, default=None, help="Block-level dense MXU candidate tract pool for dynamic MoT (default: auto)")
+    parser.add_argument("--mot_balance_loss_weight", "--mot-balance-loss-weight", dest="mot_balance_loss_weight", type=float, default=0.01, help="Switch-style load-balancing regularizer weight across all shortcut tracts (default: 0.01; disabled at eval)")
+    parser.add_argument("--shortcut_rank", "--shortcut-rank", dest="shortcut_rank", type=int, default=None, help="Low-rank axonal tract bottleneck dimension (default: preset — 256/384/512 for compact/base/large, 0 full-rank for micro/small)")
     parser.add_argument("--use_bidirectional_tracts", "--use-bidirectional-tracts", dest="use_bidirectional_tracts", action=argparse.BooleanOptionalAction, default=False, help="Enable bidirectional corticofugal small-world shortcut tracts (for new from-scratch runs; default: False)")
     parser.add_argument("--num_sensory_layers", "--num-sensory-layers", dest="num_sensory_layers", type=int, default=None, help="Causal sensory self-attention layers before KV projection (default: 4 on --from_scratch, 1 on resume)")
     parser.add_argument(
@@ -1207,6 +1212,15 @@ def main(args=None):
     cfg_kwargs["shortcut_mix_max"] = float(getattr(args, "shortcut_mix_max", 0.50))
     cfg_kwargs["shell_gain_min"] = float(getattr(args, "shell_gain_min", 0.20))
     cfg_kwargs["shell_balance_loss_weight"] = float(getattr(args, "shell_balance_loss_weight", 0.01))
+    if getattr(args, "use_dynamic_mot", None) is not None:
+        cfg_kwargs["use_dynamic_mot"] = bool(args.use_dynamic_mot)
+    if getattr(args, "mot_token_top_k", None) is not None:
+        cfg_kwargs["mot_token_top_k"] = int(args.mot_token_top_k)
+    if getattr(args, "mot_block_top_k", None) is not None:
+        cfg_kwargs["mot_block_top_k"] = int(args.mot_block_top_k)
+    cfg_kwargs["mot_balance_loss_weight"] = float(getattr(args, "mot_balance_loss_weight", 0.01))
+    if getattr(args, "shortcut_rank", None) is not None:
+        cfg_kwargs["shortcut_rank"] = int(args.shortcut_rank)
     engram_flag = str(getattr(args, "engram", "off") or "off").strip().lower()
     engram_cartridge_path = getattr(args, "engram_cartridge", None)
     if engram_cartridge_path:
@@ -3167,7 +3181,7 @@ def main(args=None):
             print(f"⚠️ [Smart Mixture Engine] Setup notice: {e_mix}")
             smart_mixture_controller = None
 
-    eval_config = dataclasses.replace(config, use_selective_loss=False, z_loss_weight=0.0, shortcut_dropout_rate=0.0, shell_balance_loss_weight=0.0) if dataclasses.is_dataclass(config) else config
+    eval_config = dataclasses.replace(config, use_selective_loss=False, z_loss_weight=0.0, shortcut_dropout_rate=0.0, shell_balance_loss_weight=0.0, mot_balance_loss_weight=0.0) if dataclasses.is_dataclass(config) else config
 
     if use_multi_tpu_spmd and spmd_mesh is not None:
         eval_step_loss = build_spmd_eval_step(

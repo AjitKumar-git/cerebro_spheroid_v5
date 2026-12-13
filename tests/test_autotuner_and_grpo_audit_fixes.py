@@ -514,7 +514,7 @@ class TestGRPOAuditFixes(unittest.TestCase):
         self.assertIn("def _shell_outer_step(", v5_src)
         self.assertIn("shell_body = jax.checkpoint(_shell_outer_step) if use_remat else _shell_outer_step", v5_src)
         self.assertIn("def _tracts_and_readout(", v5_src)
-        self.assertIn('jnp.einsum("bmtd,mde->bmte", h_src, tr_w_so)', v5_src)
+        self.assertIn("_contract_shortcut_tracts(h_src, params,", v5_src)
         self.assertIn("sp_pre = jnp.sum(shell_weights[None, :, None] * st_out, axis=1)", v5_src)
 
         # 4. Exact numerical parity proof: linear shortcut-tract folding + single shell_tap matmul
@@ -3068,6 +3068,108 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         ):
             self.assertIn(flag, parse_src)
         self.assertIn("shortcut_dropout_rate=0.0, shell_balance_loss_weight=0.0", tpu_src)
+
+
+    def test_60_dynamic_mot_and_low_rank_factorized_tracts(self):
+        """Verifies drop-in dynamic MoT on micro/small and low-rank factorized dynamic MoT on compact/base/large."""
+        import ast
+        from src.v5_config import ModelConfigV5, PRESETS_V5, infer_v5_config_from_state_dict
+        from autotune.memory import estimate_v5_param_count
+        from src.jax import sharding as sharding_mod
+
+        class _FakeTensor:
+            def __init__(self, shape):
+                self.shape = shape
+
+        # 1. Presets: frozen micro/small stay full-rank drop-in dynamic MoT; compact/base/large get low-rank D/8 tracts
+        small = ModelConfigV5(**PRESETS_V5["v5_small"])
+        micro = ModelConfigV5(**PRESETS_V5["v5_micro"])
+        compact = ModelConfigV5(**PRESETS_V5["v5_compact"])
+        base = ModelConfigV5(**PRESETS_V5["v5_base"])
+        large = ModelConfigV5(**PRESETS_V5["v5_large"])
+
+        self.assertTrue(small.use_dynamic_mot)
+        self.assertEqual(small.shortcut_rank, 0)
+        self.assertTrue(micro.use_dynamic_mot)
+        self.assertEqual(micro.shortcut_rank, 0)
+
+        self.assertTrue(compact.use_dynamic_mot)
+        self.assertEqual((compact.shortcut_rank, compact.mot_token_top_k), (256, 8))
+        self.assertTrue(base.use_dynamic_mot)
+        self.assertEqual((base.shortcut_rank, base.mot_token_top_k), (384, 12))
+        self.assertTrue(large.use_dynamic_mot)
+        self.assertEqual((large.shortcut_rank, large.mot_token_top_k), (512, 16))
+
+        # 2. Low-rank factorization significantly reduces shortcut parameter bloat on compact/base/large
+        compact_lr_params = estimate_v5_param_count(compact)
+        compact_full_params = estimate_v5_param_count(ModelConfigV5(**{**PRESETS_V5["v5_compact"], "shortcut_rank": 0}))
+        self.assertLess(compact_lr_params, compact_full_params - 150_000_000)
+        self.assertGreater(compact_lr_params, 950_000_000)
+
+        # 3. State-dict config inference distinguishes low-rank vs full-rank checkpoints cleanly
+        inf_lr = infer_v5_config_from_state_dict(
+            {
+                "core.shortcut_down": _FakeTensor((64, 2048, 256)),
+                "core.shortcut_up": _FakeTensor((64, 256, 2048)),
+                "core.shortcut_router.weight": _FakeTensor((64, 2048)),
+                "core.shortcut_gate": _FakeTensor((64,)),
+            },
+            base_config=ModelConfigV5(),
+        )
+        self.assertEqual((inf_lr.num_shortcut_tracts, inf_lr.shortcut_rank), (64, 256))
+        self.assertTrue(inf_lr.use_dynamic_mot)
+        inf_full = infer_v5_config_from_state_dict(
+            {"core.shortcut_weight": _FakeTensor((48, 1024, 1024)), "core.shortcut_gate": _FakeTensor((48,))},
+            base_config=ModelConfigV5(**PRESETS_V5["v5_compact"]),
+        )
+        self.assertEqual((inf_full.num_shortcut_tracts, inf_full.shortcut_rank), (48, 0))
+
+        # 4. Sharding keeps tract axis 0 unsharded for shortcut_down/up and replicates tiny shortcut_router.weight
+        self.assertEqual(
+            sharding_mod.get_param_partition_tuple("core.shortcut_down", (64, 2048, 256), 8, 1),
+            (None, "fsdp", None),
+        )
+        self.assertEqual(
+            sharding_mod.get_param_partition_tuple("core.shortcut_down", (160, 4096, 512), 4, 2),
+            (None, "fsdp", "mp"),
+        )
+        self.assertEqual(
+            sharding_mod.get_param_partition_tuple("core.shortcut_up", (160, 4096, 512), 4, 2),
+            (None, "mp", "fsdp"),
+        )
+        self.assertEqual(
+            sharding_mod.get_param_partition_tuple("core.shortcut_router.weight", (160, 4096), 4, 2),
+            (None, None),
+        )
+
+        # 5. Model, optimizer, checkpoint, and trainer wiring verification
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as fh:
+            model_src = fh.read()
+        with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as fh:
+            opt_src = fh.read()
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as fh:
+            tpu_src = fh.read()
+
+        for sym in (
+            "def _resolve_mot_top_k(",
+            "def _compute_mot_balance_loss(",
+            "def _contract_shortcut_tracts(",
+            'params["core.shortcut_router.weight"] = jnp.zeros((T, s_dim), dtype=jnp.float32)',
+            'params["core.shortcut_down"]',
+            'params["core.shortcut_up"]',
+            "opt_loss = opt_loss + _compute_shell_balance_loss(params, config) + mot_balance_loss",
+        ):
+            self.assertIn(sym, model_src)
+        self.assertIn('"core.shortcut_down", "core.shortcut_up"', opt_src)
+        self.assertIn('"core.shortcut_router.weight"', opt_src)
+
+        tree = ast.parse(tpu_src)
+        parse_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "parse_args")
+        parse_src = ast.get_source_segment(tpu_src, parse_fn) or ""
+        for flag in ("--use-dynamic-mot", "--mot-token-top-k", "--mot-block-top-k", "--mot-balance-loss-weight", "--shortcut-rank"):
+            self.assertIn(flag, parse_src)
+        self.assertIn("mot_balance_loss_weight=0.0", tpu_src)
 
 
 if __name__ == "__main__":

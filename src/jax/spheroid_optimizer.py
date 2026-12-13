@@ -51,6 +51,8 @@ RECURRENT_KEYS: Set[str] = {
     "core.intra_shell", "core.reentrant_field", "core.shortcut_tracts",
     "volumetric_core.w_radial_in", "volumetric_core.w_radial_out", "volumetric_core.shortcut_weight",
     "core.w_radial_in", "core.w_radial_out", "core.shortcut_weight",
+    "core.shortcut_down", "core.shortcut_up",
+    "volumetric_core.shortcut_down", "volumetric_core.shortcut_up",
 }
 VOCAB_KEYS: Set[str] = {
     "sensory.embedding.weight", "sensory_dnn.embedding.weight",
@@ -63,6 +65,8 @@ VOCAB_KEYS: Set[str] = {
 NORM_KEYS: Set[str] = {
     "core.intra_norms.weight",
     "volumetric_core.intra_norms.weight",
+    "core.shortcut_router.weight",
+    "volumetric_core.shortcut_router.weight",
 }
 
 

@@ -280,7 +280,11 @@ def estimate_v5_param_count(config: Any) -> int:
     tied = bool(_cfg_field(config, "use_tied_embeddings", True))
     emb_params = (vocab * d) * (1 if tied else 2)
     sensory_params = max(1, n_sens) * (10 * d * d)
-    core_params = (k * 9 * d * d) + (n_tracts * d * d)
+    shortcut_rank = int(_cfg_field(config, "shortcut_rank", 0) or 0)
+    tract_params = (n_tracts * 2 * d * shortcut_rank) if shortcut_rank > 0 else (n_tracts * d * d)
+    if bool(_cfg_field(config, "use_dynamic_mot", True)):
+        tract_params += n_tracts * d
+    core_params = (k * 9 * d * d) + tract_params
     motor_params = 8 * d * d
     engram_params = 0
     if bool(_cfg_field(config, "use_engram", False)):

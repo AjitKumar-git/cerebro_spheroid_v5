@@ -571,7 +571,7 @@ def save_jax_cloud_bundle(
             "thinking_confidence_target_ce", "thinking_target_avg_cycles",
             "num_mtp_heads", "use_tied_embeddings",
             "use_centralized_readout", "use_shell_tap", "use_bidirectional_tracts",
-            "use_sparse_mot", "top_k_tracts", "use_laminar_transport",
+            "use_sparse_mot", "top_k_tracts", "use_dynamic_mot", "mot_token_top_k", "mot_block_top_k", "mot_balance_loss_weight", "shortcut_rank", "use_laminar_transport",
             "use_spectral_core_readout", "use_deliberation_probe", "use_adaptive_thinking",
             "use_per_token_efference", "use_swiglu",
             "use_sensory_core_coupling", "use_parallel_plan_scan", "use_sequential_cascade",
@@ -776,11 +776,17 @@ def infer_v5_config_from_checkpoint(
                 base_kwargs["num_shells"] = int(state[sh_k].shape[0])
                 break
 
-        # Infer num_shortcut_tracts
-        for tr_k in ("core.shortcut_weight", "volumetric_core.shortcut_weight", "core.shortcut_gate", "volumetric_core.shortcut_gate"):
+        # Infer num_shortcut_tracts & low-rank shortcut_rank
+        for tr_k in ("core.shortcut_weight", "volumetric_core.shortcut_weight", "core.shortcut_down", "volumetric_core.shortcut_down", "core.shortcut_gate", "volumetric_core.shortcut_gate"):
             if tr_k in state and hasattr(state[tr_k], "shape"):
                 base_kwargs["num_shortcut_tracts"] = int(state[tr_k].shape[0])
                 break
+        if "core.shortcut_down" in state and hasattr(state["core.shortcut_down"], "shape") and len(state["core.shortcut_down"].shape) == 3:
+            base_kwargs["shortcut_rank"] = int(state["core.shortcut_down"].shape[2])
+        elif "core.shortcut_weight" in state or "volumetric_core.shortcut_weight" in state:
+            base_kwargs["shortcut_rank"] = 0
+        if "core.shortcut_router.weight" in state:
+            base_kwargs["use_dynamic_mot"] = True
 
         # Infer sensory_position_steps & max_phase_steps
         for pos_k in ("sensory.pos_embed.weight", "sensory_dnn.pos_embed.weight"):
@@ -1296,11 +1302,15 @@ def adapt_and_load_checkpoint_weights(
                     buf[: v.shape[0], v.shape[1] :, :] = 0.0
                     buf[: v.shape[0], :, v.shape[2] :] = 0.0
                     buf[v.shape[0] :, :, :] = 0.0
-                elif target_k == "core.shortcut_weight" and len(t_shape) == 3:
+                elif target_k in ("core.shortcut_weight", "core.shortcut_down", "core.shortcut_up") and len(t_shape) == 3:
                     buf[: v.shape[0], : v.shape[1], : v.shape[2]] = v
                     buf[: v.shape[0], v.shape[1] :, :] = 0.0
                     buf[: v.shape[0], :, v.shape[2] :] = 0.0
                     buf[v.shape[0] :, :, :] = 0.0
+                elif target_k == "core.shortcut_router.weight" and len(t_shape) == 2:
+                    buf[: v.shape[0], : v.shape[1]] = v
+                    buf[: v.shape[0], v.shape[1] :] = 0.0
+                    buf[v.shape[0] :, :] = 0.0
                 elif target_k == "core.shortcut_gate" and len(t_shape) == 1:
                     buf[: v.shape[0]] = v
                     buf[v.shape[0] :] = -10.0
@@ -1358,6 +1368,8 @@ def adapt_and_load_checkpoint_weights(
     src_tracts = None
     if "core.shortcut_weight" in raw_state:
         src_tracts = raw_state["core.shortcut_weight"].shape[0]
+    elif "core.shortcut_down" in raw_state:
+        src_tracts = raw_state["core.shortcut_down"].shape[0]
     elif "core.shortcut_gate" in raw_state:
         src_tracts = raw_state["core.shortcut_gate"].shape[0]
 

@@ -131,6 +131,12 @@ class ModelConfigV5:
     shortcut_mix_max: float = 0.50             # Upper ceiling on core.shortcut_mix_scale (safe for mid-run resume & from-scratch)
     shell_gain_min: float = 0.20               # Minimum effective core.shell_gains so inner/middle SwiGLU shells stay awake
     shell_balance_loss_weight: float = 0.01    # Reverse-KL anti-starvation regularizer on motor.shell_score (0.0 at eval)
+    # Input-conditioned dynamic Mixture-of-Tracts (MoT) & low-rank factorized axonal tracts
+    use_dynamic_mot: bool = True               # Source-shell input-conditioned per-token axonal tract routing (zero-init drop-in)
+    mot_token_top_k: int = 0                   # Per-token active tracts (0 = auto min(top_k_tracts, max(4, top_k_tracts // 2)))
+    mot_block_top_k: int = 0                   # Block-level dense MXU candidate tract pool (0 = auto)
+    mot_balance_loss_weight: float = 0.01      # Switch-style load-balancing reg T*sum(f*P)-1 across all T tracts (0.0 at eval)
+    shortcut_rank: int = 0                     # Low-rank tract bottleneck (0 = full-rank [T,D,D]; >0 = factorized [T,D,r]+[T,r,D])
     # Engram N-Gram Conditional Memory (Single Packed TPU Table + Multiplicative-XOR Hashing)
     use_engram: bool = False                   # Enable O(1) N-gram conditional memory lookup
     engram_preset: str = "balanced"            # "balanced" (~1.50B) | "high_capacity" (~3.20B) | "test" | "custom"
@@ -233,6 +239,9 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "num_heads": 16,
         "num_sensory_layers": 6,
         "top_k_tracts": 16,
+        "mot_token_top_k": 8,
+        "shortcut_rank": 256,
+        "use_dynamic_mot": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -250,6 +259,9 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "num_heads": 24,
         "num_sensory_layers": 10,
         "top_k_tracts": 24,
+        "mot_token_top_k": 12,
+        "shortcut_rank": 384,
+        "use_dynamic_mot": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -267,6 +279,9 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "num_heads": 32,
         "num_sensory_layers": 16,
         "top_k_tracts": 32,
+        "mot_token_top_k": 16,
+        "shortcut_rank": 512,
+        "use_dynamic_mot": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -493,15 +508,23 @@ def infer_v5_config_from_state_dict(
             if shell_shape is None:
                 cfg.num_shells = conv_shape[0] + 1
 
+    tract_down_shape = _shape("core.shortcut_down") or _shape("volumetric_core.shortcut_down")
     tract_shape = (
         _shape("core.shortcut_weight")
         or _shape("volumetric_core.shortcut_weight")
+        or tract_down_shape
         or _shape("core.shortcut_gate")
         or _shape("core.tract_w1")
         or _shape("volumetric_core.tract_w1")
     )
     if tract_shape and len(tract_shape) >= 1:
         cfg.num_shortcut_tracts = tract_shape[0]
+    if tract_down_shape and len(tract_down_shape) == 3:
+        cfg.shortcut_rank = int(tract_down_shape[2])
+    elif (_shape("core.shortcut_weight") or _shape("volumetric_core.shortcut_weight")) is not None:
+        cfg.shortcut_rank = 0
+    if "core.shortcut_router.weight" in state_dict:
+        cfg.use_dynamic_mot = True
 
     # Count stacked sensory self-attention layers (JAX `extra_layers` and legacy `attn_layers`)
     extra_layer_indices = set()
