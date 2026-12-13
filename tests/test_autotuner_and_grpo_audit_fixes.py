@@ -3341,6 +3341,81 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("--shortcut-max-span", tpu_src)
 
 
+    def test_64_conditional_axonal_activation_fast_exit_reflex(self):
+        """Verifies conditional axonal activation & easy-token 1-shell fast-exit reflex across config, model, sharding, optimizer, checkpoints, and CLI."""
+        import math
+        from src.v5_config import ModelConfigV5, PRESETS_V5, infer_v5_config_from_state_dict
+
+        class _Shape:
+            def __init__(self, shape):
+                self.shape = shape
+
+        # 1. Preset matrix: frozen micro/small stay False (bit-exact checkpoint compatibility); compact/base/large enable True
+        self.assertFalse(ModelConfigV5(**PRESETS_V5["v5_micro"]).use_shortcut_fast_exit)
+        self.assertFalse(ModelConfigV5(**PRESETS_V5["v5_small"]).use_shortcut_fast_exit)
+        for name in ("v5_compact", "v5_base", "v5_large"):
+            cfg = ModelConfigV5(**PRESETS_V5[name])
+            self.assertTrue(cfg.use_shortcut_fast_exit, f"{name} must enable use_shortcut_fast_exit")
+            self.assertAlmostEqual(cfg.shortcut_fast_exit_threshold, 0.75)
+            self.assertAlmostEqual(cfg.shortcut_fast_exit_ce_pivot, 1.5)
+            self.assertAlmostEqual(cfg.shortcut_fast_exit_loss_weight, 0.05)
+            self.assertAlmostEqual(cfg.shortcut_fast_exit_max_rate, 0.50)
+
+        # 2. State-dict auto-detection recognizes fast-exit reflex probe without touching legacy state dicts
+        legacy_sd = {
+            "sensory.embedding.weight": _Shape((32000, 1024)),
+            "core.intra_norms.weight": _Shape((16, 1024)),
+            "core.shortcut_gate": _Shape((48,)),
+        }
+        self.assertFalse(infer_v5_config_from_state_dict(legacy_sd).use_shortcut_fast_exit)
+        fast_sd = dict(legacy_sd)
+        fast_sd["core.shortcut_fast_gate.weight"] = _Shape((1024,))
+        self.assertTrue(infer_v5_config_from_state_dict(fast_sd).use_shortcut_fast_exit)
+
+        # 3. Verify self-calibrated token-difficulty ease target & conservative init math:
+        # - Init bias -2.2 => sigmoid(-2.2) ≈ 0.10 (90% signal traverses deep middle shells at Step 0)
+        p_init = 1.0 / (1.0 + math.exp(2.2))
+        self.assertLess(p_init, 0.12)
+        # - Early training (CE=6.0) => y_easy ≈ 0.002 (zero premature middle-shell starvation)
+        y_early = 1.0 / (1.0 + math.exp(-(1.5 - 6.0) / 0.75))
+        self.assertLess(y_early, 0.01)
+        # - Mastered easy token (CE=0.2) => y_easy > 0.80 (unlocks 1-shell fast output)
+        y_easy = 1.0 / (1.0 + math.exp(-(1.5 - 0.2) / 0.75))
+        self.assertGreater(y_easy, 0.80)
+        # - Hard token (CE=3.5) => y_easy < 0.10 (forces full deep cascade + full cortical axonal links)
+        y_hard = 1.0 / (1.0 + math.exp(-(1.5 - 3.5) / 0.75))
+        self.assertLess(y_hard, 0.10)
+
+        # 4. Verify end-to-end wiring across v5_model, sharding, optimizer, checkpoint, and train_v5_tpu_jax
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as fh:
+            model_src = fh.read()
+        with open(os.path.join(repo_root, "src", "jax", "sharding.py"), "r", encoding="utf-8") as fh:
+            shard_src = fh.read()
+        with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as fh:
+            opt_src = fh.read()
+        with open(os.path.join(repo_root, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as fh:
+            ckpt_src = fh.read()
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as fh:
+            tpu_src = fh.read()
+
+        self.assertIn("def _compute_fast_exit_gate(", model_src)
+        self.assertIn("def _apply_fast_exit_axon(", model_src)
+        self.assertIn("def _fast_exit_skip(_):", model_src)
+        self.assertIn("allow_fast_exit_skip=True", model_src)
+        self.assertIn("cond_scale=(1.0 - p_easy_eff)", model_src)
+        self.assertIn("axon_cond_so = (1.0 - p_easy_b).astype(target_dtype)", model_src)
+        self.assertIn("lax.stop_gradient(jax.nn.sigmoid((fast_ce_pivot - ce_c) / 0.75))", model_src)
+        self.assertIn('if key == "core.shortcut_fast_down" and ndim == 2:', shard_src)
+        self.assertIn('if key == "core.shortcut_fast_up" and ndim == 2:', shard_src)
+        self.assertIn('"core.shortcut_fast_down", "core.shortcut_fast_up"', opt_src)
+        self.assertIn('"core.shortcut_fast_gate.weight"', opt_src)
+        self.assertIn('elif "shortcut_fast_gate.bias" in k:', opt_src)
+        self.assertGreaterEqual(ckpt_src.count('"use_shortcut_fast_exit"'), 3)
+        self.assertIn("--use-shortcut-fast-exit", tpu_src)
+        self.assertIn("shortcut_fast_exit_loss_weight=0.0", tpu_src)
+
+
 if __name__ == "__main__":
     unittest.main()
 

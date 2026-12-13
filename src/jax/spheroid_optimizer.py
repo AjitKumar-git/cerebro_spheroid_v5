@@ -53,6 +53,8 @@ RECURRENT_KEYS: Set[str] = {
     "core.w_radial_in", "core.w_radial_out", "core.shortcut_weight",
     "core.shortcut_down", "core.shortcut_up",
     "volumetric_core.shortcut_down", "volumetric_core.shortcut_up",
+    "core.shortcut_fast_down", "core.shortcut_fast_up",
+    "volumetric_core.shortcut_fast_down", "volumetric_core.shortcut_fast_up",
 }
 VOCAB_KEYS: Set[str] = {
     "sensory.embedding.weight", "sensory_dnn.embedding.weight",
@@ -67,6 +69,8 @@ NORM_KEYS: Set[str] = {
     "volumetric_core.intra_norms.weight",
     "core.shortcut_router.weight",
     "volumetric_core.shortcut_router.weight",
+    "core.shortcut_fast_gate.weight",
+    "volumetric_core.shortcut_fast_gate.weight",
 }
 
 
@@ -785,7 +789,7 @@ def _apply_spheroid_grads(
                 v_hat = v_new / (1.0 - jnp.power(0.95, cur_step))
                 step_dir = m_hat / (jnp.sqrt(v_hat) + 1e-6)
                 is_core_valve = k.startswith("core.") and any(
-                    t in k for t in ("shell_gains", "shortcut_gate", "laminar_", "_mix_scale", "sync_inward_alpha")
+                    t in k for t in ("shell_gains", "shortcut_gate", "shortcut_fast_gate", "laminar_", "_mix_scale", "sync_inward_alpha")
                 )
                 eff_lr_1d = base_lr if is_core_valve else lr_1d
                 p_updated = p_f32 - eff_lr_1d * step_dir
@@ -814,6 +818,8 @@ def _apply_spheroid_grads(
                     p_updated = jnp.clip(p_updated, _alpha_min, 6.0)
                 elif "sync_inward_beta" in k:
                     p_updated = jnp.clip(p_updated, -2.0, 1.2)
+                elif "shortcut_fast_gate.bias" in k:
+                    p_updated = jnp.clip(p_updated, -6.0, 4.0)
 
                 sq_diff_1d = sq_diff_1d + jnp.sum(jnp.square(p_updated - p_f32))
                 sq_norm_1d = sq_norm_1d + jnp.sum(jnp.square(p_f32))

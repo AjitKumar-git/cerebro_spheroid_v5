@@ -396,6 +396,11 @@ def parse_args(args_list=None):
     parser.add_argument("--shortcut_max_span", "--shortcut-max-span", dest="shortcut_max_span", type=int, default=None, help="Bounded-span dilated skip ceiling |src-dst| (default: preset — 4 on compact, 5 on base/large, 0 legacy on micro/small)")
     parser.add_argument("--use_convex_inward_cascade", "--use-convex-inward-cascade", dest="use_convex_inward_cascade", action=argparse.BooleanOptionalAction, default=None, help="Use O(1) variance-preserving convex inward cascade (default: preset — True on compact/base/large)")
     parser.add_argument("--use_balanced_shell_readout", "--use-balanced-shell-readout", dest="use_balanced_shell_readout", action=argparse.BooleanOptionalAction, default=None, help="Use unit-RMS balanced shell_pool projection into motor fusion (default: preset — True on compact/base/large)")
+    parser.add_argument("--use_shortcut_fast_exit", "--use-shortcut-fast-exit", dest="use_shortcut_fast_exit", action=argparse.BooleanOptionalAction, default=None, help="Enable conditional axonal activation + easy-token 1-shell fast-exit reflex (default: preset — True on compact/base/large)")
+    parser.add_argument("--shortcut_fast_exit_threshold", "--shortcut-fast-exit-threshold", dest="shortcut_fast_exit_threshold", type=float, default=0.75, help="Inference threshold p_easy >= thresh for 1-shell lax.cond fast output (default: 0.75; 0.0 disables hard skip)")
+    parser.add_argument("--shortcut_fast_exit_ce_pivot", "--shortcut-fast-exit-ce-pivot", dest="shortcut_fast_exit_ce_pivot", type=float, default=1.5, help="Detached per-token CE pivot defining easy tokens for fast-exit calibration (default: 1.5)")
+    parser.add_argument("--shortcut_fast_exit_loss_weight", "--shortcut-fast-exit-loss-weight", dest="shortcut_fast_exit_loss_weight", type=float, default=0.05, help="Self-calibrated token-ease BCE + anti-collapse budget loss weight (default: 0.05; 0.0 at eval)")
+    parser.add_argument("--shortcut_fast_exit_max_rate", "--shortcut-fast-exit-max-rate", dest="shortcut_fast_exit_max_rate", type=float, default=0.50, help="Upper safety budget on batch-mean fast-exit probability during training (default: 0.50)")
     parser.add_argument("--use_bidirectional_tracts", "--use-bidirectional-tracts", dest="use_bidirectional_tracts", action=argparse.BooleanOptionalAction, default=False, help="Enable bidirectional corticofugal small-world shortcut tracts (for new from-scratch runs; default: False)")
     parser.add_argument("--num_sensory_layers", "--num-sensory-layers", dest="num_sensory_layers", type=int, default=None, help="Causal sensory self-attention layers before KV projection (default: 4 on --from_scratch, 1 on resume)")
     parser.add_argument(
@@ -1238,6 +1243,12 @@ def main(args=None):
         cfg_kwargs["use_convex_inward_cascade"] = bool(args.use_convex_inward_cascade)
     if getattr(args, "use_balanced_shell_readout", None) is not None:
         cfg_kwargs["use_balanced_shell_readout"] = bool(args.use_balanced_shell_readout)
+    if getattr(args, "use_shortcut_fast_exit", None) is not None:
+        cfg_kwargs["use_shortcut_fast_exit"] = bool(args.use_shortcut_fast_exit)
+    cfg_kwargs["shortcut_fast_exit_threshold"] = float(getattr(args, "shortcut_fast_exit_threshold", 0.75))
+    cfg_kwargs["shortcut_fast_exit_ce_pivot"] = float(getattr(args, "shortcut_fast_exit_ce_pivot", 1.5))
+    cfg_kwargs["shortcut_fast_exit_loss_weight"] = float(getattr(args, "shortcut_fast_exit_loss_weight", 0.05))
+    cfg_kwargs["shortcut_fast_exit_max_rate"] = float(getattr(args, "shortcut_fast_exit_max_rate", 0.50))
     engram_flag = str(getattr(args, "engram", "off") or "off").strip().lower()
     engram_cartridge_path = getattr(args, "engram_cartridge", None)
     if engram_cartridge_path:
@@ -3198,7 +3209,7 @@ def main(args=None):
             print(f"⚠️ [Smart Mixture Engine] Setup notice: {e_mix}")
             smart_mixture_controller = None
 
-    eval_config = dataclasses.replace(config, use_selective_loss=False, z_loss_weight=0.0, shortcut_dropout_rate=0.0, shell_balance_loss_weight=0.0, mot_balance_loss_weight=0.0) if dataclasses.is_dataclass(config) else config
+    eval_config = dataclasses.replace(config, use_selective_loss=False, z_loss_weight=0.0, shortcut_dropout_rate=0.0, shell_balance_loss_weight=0.0, mot_balance_loss_weight=0.0, shortcut_fast_exit_loss_weight=0.0) if dataclasses.is_dataclass(config) else config
 
     if use_multi_tpu_spmd and spmd_mesh is not None:
         eval_step_loss = build_spmd_eval_step(

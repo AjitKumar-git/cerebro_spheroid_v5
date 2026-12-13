@@ -144,6 +144,11 @@ class ModelConfigV5:
     shortcut_max_span: int = 0                 # Max shell jump |src-dst| for bounded-span dilated skips (0=legacy; 4-5 on compact/base/large)
     use_convex_inward_cascade: bool = False    # O(1) variance-preserving convex inward transport (1-a)*s_in + a*(...) (True on compact/base/large)
     use_balanced_shell_readout: bool = False   # Unit-RMS balanced shell_pool projection into motor fusion (True on compact/base/large)
+    use_shortcut_fast_exit: bool = False       # Conditional axonal activation + easy-token 1-shell fast-exit reflex (True on compact/base/large)
+    shortcut_fast_exit_threshold: float = 0.75 # Inference confidence threshold p_easy >= thresh for 1-shell lax.cond fast output (0.0 = soft blend only)
+    shortcut_fast_exit_ce_pivot: float = 1.5   # Detached per-token CE pivot defining easy tokens for self-calibrated fast-exit supervision
+    shortcut_fast_exit_loss_weight: float = 0.05  # Self-calibrated token-ease BCE + anti-collapse budget loss weight (0.0 at eval)
+    shortcut_fast_exit_max_rate: float = 0.50  # Upper safety budget on batch-mean fast-exit probability during training (protects middle shells)
     # Engram N-Gram Conditional Memory (Single Packed TPU Table + Multiplicative-XOR Hashing)
     use_engram: bool = False                   # Enable O(1) N-gram conditional memory lookup
     engram_preset: str = "balanced"            # "balanced" (~1.50B) | "high_capacity" (~3.20B) | "test" | "custom"
@@ -252,6 +257,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_convex_inward_cascade": True,
         "use_balanced_shell_readout": True,
         "shortcut_max_span": 4,
+        "use_shortcut_fast_exit": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -275,6 +281,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_convex_inward_cascade": True,
         "use_balanced_shell_readout": True,
         "shortcut_max_span": 5,
+        "use_shortcut_fast_exit": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -298,6 +305,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_convex_inward_cascade": True,
         "use_balanced_shell_readout": True,
         "shortcut_max_span": 5,
+        "use_shortcut_fast_exit": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -541,6 +549,8 @@ def infer_v5_config_from_state_dict(
         cfg.shortcut_rank = 0
     if "core.shortcut_router.weight" in state_dict:
         cfg.use_dynamic_mot = True
+    if "core.shortcut_fast_gate.weight" in state_dict:
+        cfg.use_shortcut_fast_exit = True
 
     # Count stacked sensory self-attention layers (JAX `extra_layers` and legacy `attn_layers`)
     extra_layer_indices = set()

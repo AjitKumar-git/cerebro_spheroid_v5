@@ -249,6 +249,10 @@ def get_param_partition_tuple(
         return _fit_pspec_to_shape(raw, shape, fsdp_size, mp_size)
     if key == "core.shortcut_router.weight" and ndim == 2:
         return (None, None)
+    if key == "core.shortcut_fast_down" and ndim == 2:
+        return _fit_pspec_to_shape(("fsdp", "mp"), shape, fsdp_size, mp_size)
+    if key == "core.shortcut_fast_up" and ndim == 2:
+        return _fit_pspec_to_shape(("mp", "fsdp"), shape, fsdp_size, mp_size)
 
     # 5. Radial wave propagation matrices [K-1, R, R]
     if key in ("core.w_radial_in", "core.w_radial_out") and ndim == 3:

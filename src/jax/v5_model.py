@@ -417,6 +417,15 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
     if getattr(config, "use_dynamic_mot", False):
         # Zero-initialized source-shell axonal router so resumed checkpoints start with exact Step-0 parity
         params["core.shortcut_router.weight"] = jnp.zeros((T, s_dim), dtype=jnp.float32)
+    if getattr(config, "use_shortcut_fast_exit", False):
+        # Conditional easy-token axonal fast-exit reflex (Shell K-1 -> inner readout):
+        # zero-init probe & up-projection with conservative -2.2 bias (~10% initial blend) so middle shells never starve.
+        fast_rank = shortcut_rank if shortcut_rank > 0 else min(256, max(64, s_dim // 4))
+        fk_down = jax.random.fold_in(keys[11], 3)
+        params["core.shortcut_fast_gate.weight"] = jnp.zeros((s_dim,), dtype=jnp.float32)
+        params["core.shortcut_fast_gate.bias"] = jnp.array([-2.2], dtype=jnp.float32)
+        params["core.shortcut_fast_down"] = jax.random.normal(fk_down, (s_dim, fast_rank)) * (1.0 / math.sqrt(s_dim))
+        params["core.shortcut_fast_up"] = jnp.zeros((fast_rank, s_dim), dtype=jnp.float32)
 
     # 3D Tensorized Batched Intra-Shell SwiGLU across all K shells in parallel
     params["core.intra_norms.weight"] = jnp.ones((K, s_dim), dtype=jnp.float32)
@@ -935,6 +944,45 @@ def _route_dynamic_mot_simplex(
     return tok_gates, tok_mask, soft_logits, m_blk
 
 
+def _compute_fast_exit_gate(
+    h_top: jnp.ndarray,
+    params: Dict[str, jnp.ndarray],
+    config: Optional[ModelConfigV5],
+    dropout_key: Optional[jax.Array] = None,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """Computes per-token conditional easy-token activation probability p_easy in (0, 1) from outer Shell K-1.
+
+    Easy tokens drive p_easy -> 1 (activating the 1-shell fast-output reflex axon and attenuating deep cortical
+    axonal links); hard tokens keep p_easy -> 0 (forcing full K-shell cascade + full bounded-span cortical tracts).
+    During training (dropout_key is not None), randomly zeroes p_easy on a small fraction of tokens without
+    rescaling above 1.0 so deep middle shells remain calibrated on all token types.
+    """
+    d_dim = float(h_top.shape[-1])
+    w_gate = params["core.shortcut_fast_gate.weight"].astype(jnp.float32)
+    b_gate = params["core.shortcut_fast_gate.bias"].astype(jnp.float32)
+    raw_logit = (jnp.einsum("...d,d->...", h_top.astype(jnp.float32), w_gate) / math.sqrt(d_dim)) + b_gate[0]
+    logit = _softcap_shortcut_logits(raw_logit, config)
+    p_easy = jax.nn.sigmoid(logit)
+    if dropout_key is not None and config is not None:
+        drop_p = min(0.25, max(0.0, float(getattr(config, "shortcut_dropout_rate", 0.15))))
+        if 0.0 < drop_p < 1.0:
+            keep = jax.random.bernoulli(dropout_key, p=(1.0 - drop_p), shape=p_easy.shape).astype(jnp.float32)
+            p_easy = p_easy * keep
+    return p_easy, logit
+
+
+def _apply_fast_exit_axon(
+    s_top_out: jnp.ndarray,
+    h_top: jnp.ndarray,
+    params: Dict[str, jnp.ndarray],
+) -> jnp.ndarray:
+    """Low-rank 1-shell fast-output reflex axon projecting outer mantle state directly into readout space."""
+    w_down = params["core.shortcut_fast_down"]
+    w_up = params["core.shortcut_fast_up"]
+    delta = jnp.matmul(jnp.matmul(h_top, w_down), w_up)
+    return (s_top_out + delta).astype(s_top_out.dtype)
+
+
 def _project_shell_pool(
     sp_pre: jnp.ndarray,
     w_shell_t: jnp.ndarray,
@@ -1097,6 +1145,7 @@ def _apply_shortcut_tracts(
     st_dtype: Any,
     config: Optional[ModelConfigV5],
     shortcut_dropout_key: Optional[jax.Array] = None,
+    cond_scale: Optional[jnp.ndarray] = None,
 ) -> jnp.ndarray:
     """Applies small-world shortcut tracts with optional source-shell input-conditioned dynamic MoT & low-rank support."""
     t_total = int(params["core.shortcut_gate"].shape[0])
@@ -1116,6 +1165,8 @@ def _apply_shortcut_tracts(
         tok_gates, _, _, m_blk = _route_dynamic_mot_simplex(
             raw_logits_bt, config, shortcut_dropout_key, is_low_rank=is_low_rank
         )
+        if cond_scale is not None:
+            tok_gates = tok_gates * cond_scale.astype(jnp.float32)[:, None]
         if getattr(config, "use_sparse_mot", False):
             k_tok, _ = _resolve_mot_top_k(t_total, config, is_low_rank=is_low_rank)
             m_sel = k_tok if B == 1 else m_blk
@@ -1144,10 +1195,14 @@ def _apply_shortcut_tracts(
             sel_dst = dst_idx[top_idx]
             src_acts = h_rad[:, sel_src, :]
             shortcut_flux = _contract_shortcut_tracts(src_acts, params, top_idx) * top_cond[None, :, None]
+            if cond_scale is not None:
+                shortcut_flux = shortcut_flux * cond_scale.astype(st_dtype)[:, None, None]
             return state_radial.at[:, sel_dst, :].add(s_mix * shortcut_flux).astype(st_dtype)
     conductances = _cap_shortcut_conductances(cond_f32, config).astype(st_dtype)
     src_acts = h_rad[:, src_idx, :]
     shortcut_flux = _contract_shortcut_tracts(src_acts, params, None) * conductances[None, :, None]
+    if cond_scale is not None:
+        shortcut_flux = shortcut_flux * cond_scale.astype(st_dtype)[:, None, None]
     return state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
 
 
@@ -1159,6 +1214,7 @@ def deliberate_step(
     mesh: Optional[Any] = None,
     use_remat: bool = False,
     shortcut_dropout_key: Optional[jax.Array] = None,
+    allow_fast_exit_skip: bool = False,
 ) -> jnp.ndarray:
     """Executes a single subconscious deliberation step across all concentric laminae with fused 3D tensor contractions."""
     state = constrain_sharding(state, ("fsdp", None, None), mesh)
@@ -1249,6 +1305,58 @@ def deliberate_step(
             intra_w_down[:-1][::-1],
             shell_gains[:-1][::-1],
         )
+        use_fast_exit = (
+            bool(getattr(config, "use_shortcut_fast_exit", False))
+            and ("core.shortcut_fast_gate.weight" in params)
+            and ("core.shortcut_fast_down" in params)
+            and ("core.shortcut_fast_up" in params)
+        )
+        if use_fast_exit:
+            h_top = rms_norm(s_top_out, params["core.radial_norm.weight"])
+            fast_drop_key = jax.random.fold_in(shortcut_dropout_key, 777) if shortcut_dropout_key is not None else None
+            p_easy_eff, _ = _compute_fast_exit_gate(h_top, params, config, dropout_key=fast_drop_key)
+            fast_vec = _apply_fast_exit_axon(s_top_out, h_top, params)
+
+            def _deep_cascade_and_blend(_):
+                _, updated_rev = lax.scan(cascade_body, s_top_out, cascade_xs)
+                updated_inner = jnp.swapaxes(updated_rev[::-1], 0, 1)  # [B, K - 1, D]
+                work = constrain_sharding(
+                    jnp.concatenate([updated_inner, s_top_out[:, None, :]], axis=1),
+                    ("fsdp", None, None),
+                    mesh,
+                )
+                h_rad = rms_norm(work, params["core.radial_norm.weight"])
+                work_tracts = _apply_shortcut_tracts(
+                    work,
+                    h_rad,
+                    params,
+                    src_idx,
+                    dst_idx,
+                    s_mix,
+                    st_dtype,
+                    config,
+                    shortcut_dropout_key=shortcut_dropout_key,
+                    cond_scale=(1.0 - p_easy_eff),
+                )
+                p_b11 = p_easy_eff[:, None, None].astype(st_dtype)
+                blended = ((1.0 - p_b11) * work_tracts + p_b11 * fast_vec[:, None, :]).astype(st_dtype)
+                return constrain_sharding(blended, ("fsdp", None, None), mesh)
+
+            def _fast_exit_skip(_):
+                # True 1-shell fast output on easy tokens: bypasses all K-1 deep cascade shells & all T cortical tracts.
+                fast_state = jnp.broadcast_to(fast_vec[:, None, :], (B, K, D)).astype(st_dtype)
+                return constrain_sharding(fast_state, ("fsdp", None, None), mesh)
+
+            fast_thresh = float(getattr(config, "shortcut_fast_exit_threshold", 0.75)) if config is not None else 0.75
+            if allow_fast_exit_skip and (shortcut_dropout_key is None) and (fast_thresh > 0.0):
+                return lax.cond(
+                    jnp.all(p_easy_eff >= fast_thresh),
+                    _fast_exit_skip,
+                    _deep_cascade_and_blend,
+                    operand=None,
+                )
+            return _deep_cascade_and_blend(None)
+
         _, updated_rev = lax.scan(cascade_body, s_top_out, cascade_xs)
         updated_inner = jnp.swapaxes(updated_rev[::-1], 0, 1)  # [B, K - 1, D]
         work = constrain_sharding(
@@ -1765,7 +1873,7 @@ def emit_step(
             else:
                 c_mantle = coupled_s[:, -1:, :] + 0.1 * p_normed[:, None, :]
                 coupled_s = jnp.concatenate([coupled_s[:, :-1, :], c_mantle], axis=1)
-        state = deliberate_step(params, coupled_s, buffers, config=config, mesh=mesh)
+        state = deliberate_step(params, coupled_s, buffers, config=config, mesh=mesh, allow_fast_exit_skip=True)
     core = state[:, 0, :]
     surface = _extract_surface_readout_jax(
         state, config=config, encephalization_alpha=encephalization_alpha, shell_score=params.get("motor.shell_score")
@@ -2828,6 +2936,7 @@ def training_rollout(
         )
         top_k_res = getattr(config, "top_k_resonance", 0) if config is not None else 0
         mot_balance_loss = jnp.array(0.0, dtype=jnp.float32)
+        fast_exit_logits_all = None
 
         if use_core_coupling:
             # T-chunked parallel per-token concentric core coupling from teacher-forced tf_flux.
@@ -2932,6 +3041,14 @@ def training_rollout(
                     and getattr(config, "use_dynamic_mot", False)
                     and ("core.shortcut_router.weight" in params)
                 )
+                use_fast_exit_so = (
+                    config is not None
+                    and bool(getattr(config, "use_shortcut_fast_exit", False))
+                    and ("core.shortcut_fast_gate.weight" in params)
+                    and ("core.shortcut_fast_down" in params)
+                    and ("core.shortcut_fast_up" in params)
+                )
+                fast_drop_key_so = jax.random.fold_in(tf_drop_key, 777) if tf_drop_key is not None else None
                 inner_end_so = max(2, K_so // 2)
                 raw_score_so = params.get("motor.shell_score")
                 if raw_score_so is not None and raw_score_so.shape[0] >= inner_end_so:
@@ -3083,6 +3200,20 @@ def training_rollout(
                             else jnp.zeros_like(c0_base)
                         )
 
+                        if use_fast_exit_so:
+                            s_top_wk = wk_bk[:, -1, :, :]
+                            h_top_wk = rms_norm(s_top_wk, rad_norm_w_so)
+                            p_easy_b, fast_logit_b = _compute_fast_exit_gate(
+                                h_top_wk, params, config, dropout_key=fast_drop_key_so
+                            )
+                            fast_vec_b = _apply_fast_exit_axon(s_top_wk, h_top_wk, params)
+                            axon_cond_so = (1.0 - p_easy_b).astype(target_dtype)  # [B, tb]
+                        else:
+                            p_easy_b = None
+                            fast_logit_b = jnp.zeros((1,), dtype=jnp.float32)
+                            fast_vec_b = None
+                            axon_cond_so = None
+
                         if use_dyn_mot_so:
                             # Single MXU matmul over K shells -> exact per-token source-shell axonal router logits [B, tb, T]
                             h_shells = rms_norm(wk_bk, rad_norm_w_so)  # [B, K, tb, D]
@@ -3110,9 +3241,11 @@ def training_rollout(
                                 tr_tok_gates = jnp.transpose(tok_gates_so, (0, 2, 1))
                                 sel_tr_idx = None
                             h_src = h_shells[:, sel_src_so, :, :]
-                            tr_dyn_scale = (s_mix_so * tr_tok_gates.astype(target_dtype))[:, :, :, None]
+                            tr_dyn_scale = (s_mix_so * tr_tok_gates.astype(target_dtype))
+                            if axon_cond_so is not None:
+                                tr_dyn_scale = tr_dyn_scale * axon_cond_so[:, None, :]
                             flux_all = (
-                                _contract_shortcut_tracts(h_src, params, sel_tr_idx) * tr_dyn_scale
+                                _contract_shortcut_tracts(h_src, params, sel_tr_idx) * tr_dyn_scale[:, :, :, None]
                             ).astype(jnp.float32)
                             w_c0_use = c0_shell_w_so[sel_dst_so]
                             w_sf_use = sf_shell_w_so[sel_dst_so]
@@ -3123,7 +3256,10 @@ def training_rollout(
                             flux_all = (
                                 _contract_shortcut_tracts(h_src, params, tr_idx_so)
                                 * tr_scale_so[None, :, None, None]
-                            ).astype(jnp.float32)
+                            )
+                            if axon_cond_so is not None:
+                                flux_all = flux_all * axon_cond_so[:, None, :, None]
+                            flux_all = flux_all.astype(jnp.float32)
                             w_c0_use = tr_w_c0_so
                             w_sf_use = tr_w_sf_so
                             w_sp_use = tr_w_sp_so
@@ -3135,6 +3271,14 @@ def training_rollout(
                             if use_shell_tap
                             else sp_base
                         )
+                        if p_easy_b is not None and fast_vec_b is not None:
+                            p_w = p_easy_b[..., None]
+                            deep_w = 1.0 - p_w
+                            fast_f32 = fast_vec_b.astype(jnp.float32)
+                            c0_f32 = deep_w * c0_f32 + p_w * fast_f32
+                            sf_f32 = deep_w * sf_f32 + p_w * fast_f32
+                            if use_shell_tap:
+                                sp_pre_f32 = deep_w * sp_pre_f32 + p_w * fast_f32
 
                         c0_dt = c0_f32.astype(target_dtype)
                         c0_out = transform_spectral_core_jax(c0_dt, params, config) if use_cent_readout else c0_dt
@@ -3155,6 +3299,7 @@ def training_rollout(
                             constrain_sharding(sf_out, ("fsdp", None, None), mesh),
                             constrain_sharding(sp_out, ("fsdp", None, None), mesh),
                             block_mot_bal,
+                            constrain_sharding(fast_logit_b, ("fsdp", None), mesh) if use_fast_exit_so else fast_logit_b,
                         )
 
                     readout_fn = jax.checkpoint(_tracts_and_readout) if use_remat else _tracts_and_readout
@@ -3195,24 +3340,30 @@ def training_rollout(
                     )
 
                 if t_blk == T:
-                    eff_core_all, surface_all, shell_pool_all, mot_balance_loss = _run_shell_outer_block(tf_seq_dt, probe_seq)
+                    eff_core_all, surface_all, shell_pool_all, mot_balance_loss, fl_single = _run_shell_outer_block(tf_seq_dt, probe_seq)
+                    if use_fast_exit_so:
+                        fast_exit_logits_all = constrain_sharding(fl_single, ("fsdp", None), mesh)
                 else:
                     n_blk = T // t_blk
                     tf_blocks = jnp.swapaxes(tf_seq_dt.reshape(B, n_blk, t_blk, surface_dim), 0, 1)
                     if probe_seq is not None:
                         pr_blocks = jnp.swapaxes(probe_seq.reshape(B, n_blk, t_blk, surface_dim), 0, 1)
-                        _, (ec_chunks, sf_chunks, sp_chunks, mb_chunks) = lax.scan(
+                        _, (ec_chunks, sf_chunks, sp_chunks, mb_chunks, fl_chunks) = lax.scan(
                             lambda _, inp: (None, _run_shell_outer_block(inp[0], inp[1])),
                             None,
                             (tf_blocks, pr_blocks),
                         )
                     else:
-                        _, (ec_chunks, sf_chunks, sp_chunks, mb_chunks) = lax.scan(
+                        _, (ec_chunks, sf_chunks, sp_chunks, mb_chunks, fl_chunks) = lax.scan(
                             lambda _, tf_b: (None, _run_shell_outer_block(tf_b, None)),
                             None,
                             tf_blocks,
                         )
                     mot_balance_loss = jnp.mean(mb_chunks)
+                    if use_fast_exit_so:
+                        fast_exit_logits_all = constrain_sharding(
+                            jnp.swapaxes(fl_chunks, 0, 1).reshape(B, T), ("fsdp", None), mesh
+                        )
                     eff_core_all = constrain_sharding(
                         jnp.swapaxes(ec_chunks, 0, 1).reshape(B, T, surface_dim), ("fsdp", None, None), mesh
                     )
@@ -3577,7 +3728,11 @@ def training_rollout(
             else jnp.ones((B, T), dtype=jnp.float32)
         )
 
-        def _ce_loss_chunk(h_c, t_c, w_c):
+        fast_exit_w = float(getattr(config, "shortcut_fast_exit_loss_weight", 0.05)) if config is not None else 0.0
+        use_fast_exit_ce = (fast_exit_logits_all is not None) and (fast_exit_w > 0.0)
+        fast_ce_pivot = float(getattr(config, "shortcut_fast_exit_ce_pivot", 1.5)) if config is not None else 1.5
+
+        def _ce_loss_chunk(h_c, t_c, w_c, fl_c=None):
             h_c = constrain_sharding(h_c, ("fsdp", None, None), mesh)
             t_c = constrain_sharding(t_c, ("fsdp", None), mesh)
             w_c = constrain_sharding(w_c, ("fsdp", None), mesh)
@@ -3589,32 +3744,65 @@ def training_rollout(
             mask_c = (t_c >= 0).astype(jnp.float32)
             eff_w = mask_c * w_c
             loss_c, _ = _compute_token_ce_and_z_loss(ce_c, lse, mask_c, eff_w, config)
+            if fl_c is not None:
+                fl_c = constrain_sharding(fl_c.astype(jnp.float32), ("fsdp", None), mesh)
+                # Detached token-difficulty calibration: easy tokens (CE < pivot) unlock fast-exit, hard tokens stay deep.
+                y_easy_c = lax.stop_gradient(jax.nn.sigmoid((fast_ce_pivot - ce_c) / 0.75))
+                fast_bce_c = jnp.maximum(fl_c, 0.0) - fl_c * y_easy_c + jnp.log1p(jnp.exp(-jnp.abs(fl_c)))
+                fast_bce_sum_c = jnp.sum(fast_bce_c * eff_w)
+                fast_prob_sum_c = jnp.sum(jax.nn.sigmoid(fl_c) * eff_w)
+            else:
+                fast_bce_sum_c = jnp.array(0.0, dtype=jnp.float32)
+                fast_prob_sum_c = jnp.array(0.0, dtype=jnp.float32)
             return (
                 jnp.sum(loss_c),
                 jnp.sum(eff_w),
                 jnp.sum(ce_c * eff_w),
                 jnp.sum(ce_c * eff_w, axis=-1),
                 jnp.sum(eff_w, axis=-1),
+                fast_bce_sum_c,
+                fast_prob_sum_c,
             )
 
         if num_chunks == 1:
-            loss_sum, mask_sum, raw_ce_sum, sample_ce_num, sample_ce_den = _ce_loss_chunk(h_scaled_btd, targets_bt, weights_bt)
+            loss_sum, mask_sum, raw_ce_sum, sample_ce_num, sample_ce_den, fast_bce_sum, fast_prob_sum = _ce_loss_chunk(
+                h_scaled_btd, targets_bt, weights_bt, fast_exit_logits_all if use_fast_exit_ce else None
+            )
         else:
-            ce_fn = lambda _, inp: (None, _ce_loss_chunk(inp[0], inp[1], inp[2]))
-            ce_scan = jax.checkpoint(ce_fn) if (use_remat or num_chunks > 2) else ce_fn
             h_chunks = jnp.swapaxes(h_scaled_btd.reshape(B, num_chunks, chunk_t, surface_dim), 0, 1)
             t_chunks = jnp.swapaxes(targets_bt.reshape(B, num_chunks, chunk_t), 0, 1)
             w_chunks = jnp.swapaxes(weights_bt.reshape(B, num_chunks, chunk_t), 0, 1)
-            _, (chunk_losses, chunk_masks, chunk_raw_ces, chunk_s_ce, chunk_s_w) = lax.scan(ce_scan, None, (h_chunks, t_chunks, w_chunks))
+            if use_fast_exit_ce:
+                fl_ce_chunks = jnp.swapaxes(fast_exit_logits_all.reshape(B, num_chunks, chunk_t), 0, 1)
+                ce_fn = lambda _, inp: (None, _ce_loss_chunk(inp[0], inp[1], inp[2], inp[3]))
+                ce_scan = jax.checkpoint(ce_fn) if (use_remat or num_chunks > 2) else ce_fn
+                _, (chunk_losses, chunk_masks, chunk_raw_ces, chunk_s_ce, chunk_s_w, chunk_fbce, chunk_fprob) = lax.scan(
+                    ce_scan, None, (h_chunks, t_chunks, w_chunks, fl_ce_chunks)
+                )
+            else:
+                ce_fn = lambda _, inp: (None, _ce_loss_chunk(inp[0], inp[1], inp[2], None))
+                ce_scan = jax.checkpoint(ce_fn) if (use_remat or num_chunks > 2) else ce_fn
+                _, (chunk_losses, chunk_masks, chunk_raw_ces, chunk_s_ce, chunk_s_w, chunk_fbce, chunk_fprob) = lax.scan(
+                    ce_scan, None, (h_chunks, t_chunks, w_chunks)
+                )
             loss_sum = jnp.sum(chunk_losses)
             mask_sum = jnp.sum(chunk_masks)
             raw_ce_sum = jnp.sum(chunk_raw_ces)
             sample_ce_num = jnp.sum(chunk_s_ce, axis=0)
             sample_ce_den = jnp.sum(chunk_s_w, axis=0)
+            fast_bce_sum = jnp.sum(chunk_fbce)
+            fast_prob_sum = jnp.sum(chunk_fprob)
 
         mask_denom = jnp.maximum(mask_sum, 1.0)
         opt_loss = loss_sum / mask_denom
         opt_loss = opt_loss + _compute_shell_balance_loss(params, config) + mot_balance_loss
+        if use_fast_exit_ce:
+            fast_max_rate = float(getattr(config, "shortcut_fast_exit_max_rate", 0.50))
+            mean_p_easy = fast_prob_sum / mask_denom
+            rate_excess = jnp.maximum(0.0, mean_p_easy - fast_max_rate)
+            opt_loss = opt_loss + jnp.asarray(fast_exit_w, dtype=jnp.float32) * (
+                (fast_bce_sum / mask_denom) + 4.0 * rate_excess * rate_excess
+            )
         raw_ce = raw_ce_sum / mask_denom
         base_loss = opt_loss + lax.stop_gradient(raw_ce - opt_loss)
         if ponder_cost is not None and (getattr(config, "use_adaptive_thinking", False) or getattr(config, "use_confidence_thinking", False)):
