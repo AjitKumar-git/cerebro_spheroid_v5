@@ -3488,6 +3488,77 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("--use-outward-only-tracts", tpu_src)
 
 
+    def test_66_shell_gradient_bypass_diagnostic(self):
+        """Verifies per-shell gradient bypass classifier (and live JAX gradient flow when JAX is available)."""
+        from scripts.test_shell_gradients import classify_shell_gradients, run_shell_gradient_test
+
+        # 1. Healthy 16-shell gradient profile -> PASS, zero bypassed/weak/dominant shells
+        healthy = [1.0 + 0.05 * (i % 4) for i in range(16)]
+        h_res = classify_shell_gradients(healthy)
+        self.assertEqual(h_res["verdict"], "PASS")
+        self.assertEqual(h_res["bypassed_shells"], [])
+        self.assertEqual(h_res["weak_shells"], [])
+        self.assertEqual(h_res["dominant_shells"], [])
+        self.assertGreater(h_res["mid_to_edge_ratio"], 0.8)
+        self.assertLess(h_res["max_min_ratio"], 1.5)
+
+        # 2. Classic middle-shell bypass (including >50% mass collapse: 10 of 16 shells starved) -> FAIL + exact IDs
+        bypassed_mid = [1.0] * 3 + [0.005] * 10 + [1.0] * 3
+        b_res = classify_shell_gradients(bypassed_mid)
+        self.assertEqual(b_res["verdict"], "FAIL")
+        self.assertEqual(b_res["bypassed_shells"], list(range(3, 13)))
+        self.assertLess(b_res["mid_to_edge_ratio"], 0.02)
+
+        # 3. Single weak shell + single dominant shortcut shell -> WARN
+        skewed = [1.0] * 16
+        skewed[7] = 0.08
+        skewed[15] = 9.0
+        w_res = classify_shell_gradients(skewed)
+        self.assertEqual(w_res["verdict"], "WARN")
+        self.assertEqual(w_res["weak_shells"], [7])
+        self.assertEqual(w_res["dominant_shells"], [15])
+
+        # 4. Dead zero shell and NaN shell -> FAIL
+        dead_res = classify_shell_gradients([1.0, 1.0, 0.0, 1.0])
+        self.assertEqual(dead_res["verdict"], "FAIL")
+        self.assertEqual(dead_res["bypassed_shells"], [2])
+        nan_res = classify_shell_gradients([1.0, float("nan"), 1.0, 1.0])
+        self.assertEqual(nan_res["verdict"], "FAIL")
+        self.assertEqual(nan_res["non_finite_shells"], [1])
+
+        # 5. Live end-to-end JAX gradient pass when JAX is installed (e.g., TPU/GPU host)
+        try:
+            import jax  # noqa: F401
+        except Exception:
+            jax = None
+        if jax is not None:
+            from src.v5_config import ModelConfigV5
+
+            tiny_cfg = ModelConfigV5(
+                vocab_size=256,
+                surface_dim=64,
+                radial_dim=32,
+                num_shells=6,
+                num_shortcut_tracts=12,
+                num_heads=4,
+                num_sensory_layers=2,
+                top_k_tracts=6,
+                thinking_cycles=2,
+                use_outward_only_tracts=True,
+                use_engram=False,
+            )
+            live = run_shell_gradient_test(
+                config_override=tiny_cfg,
+                batch_size=2,
+                prompt_len=6,
+                seq_len=8,
+                dtype_name="float32",
+            )
+            self.assertEqual(live["summary"]["non_finite_shells"], [])
+            self.assertEqual(live["summary"]["bypassed_shells"], [])
+            self.assertGreater(live["summary"]["min_norm"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
 
