@@ -807,9 +807,32 @@ def _effective_shortcut_mix_scale(
     dtype: Any,
 ) -> jnp.ndarray:
     """Clips core.shortcut_mix_scale within [0.005, shortcut_mix_max] to prevent shortcut highway dominance."""
-    mix_max = float(getattr(config, "shortcut_mix_max", 0.50)) if config is not None else 0.50
+    mix_max = float(getattr(config, "shortcut_mix_max", 0.20)) if config is not None else 0.20
     raw_s = params.get("core.shortcut_mix_scale", jnp.array(0.05, dtype=jnp.float32)).astype(jnp.float32)
     return jnp.clip(raw_s, 0.005, max(0.01, mix_max)).astype(dtype)
+
+
+def _effective_shortcut_gate(
+    params: Dict[str, jnp.ndarray],
+    config: Optional[ModelConfigV5],
+) -> jnp.ndarray:
+    """Clips static core.shortcut_gate logits into [shortcut_gate_min, shortcut_gate_max] so tracts stay unsaturated."""
+    g_min = float(getattr(config, "shortcut_gate_min", -2.5)) if config is not None else -2.5
+    g_max = float(getattr(config, "shortcut_gate_max", 2.0)) if config is not None else 2.0
+    return jnp.clip(params["core.shortcut_gate"].astype(jnp.float32), g_min, max(g_min + 0.1, g_max))
+
+
+def _cap_shortcut_conductances(
+    gates_f32: jnp.ndarray,
+    config: Optional[ModelConfigV5],
+) -> jnp.ndarray:
+    """Caps total active shortcut conductance per token along axis -1 at shortcut_flux_cap (exact pass-through below cap)."""
+    flux_cap = float(getattr(config, "shortcut_flux_cap", 4.0)) if config is not None else 4.0
+    if flux_cap <= 0.0:
+        return gates_f32
+    total = jnp.sum(gates_f32, axis=-1, keepdims=True)
+    scale = jnp.minimum(1.0, flux_cap / jnp.maximum(total, 1e-6))
+    return gates_f32 * scale
 
 
 def _apply_shortcut_tract_dropout(
@@ -939,7 +962,8 @@ def _apply_shortcut_tracts(
         router_w = params["core.shortcut_router.weight"].astype(jnp.float32)  # [T, D]
         h_src_all = h_rad[:, src_idx, :]  # [B, T, D]
         dyn_logits = jnp.einsum("btd,td->bt", h_src_all.astype(jnp.float32), router_w) / math.sqrt(float(D))
-        logits_bt = params["core.shortcut_gate"].astype(jnp.float32)[None, :] + dyn_logits  # [B, T]
+        gate_eff = _effective_shortcut_gate(params, config)
+        logits_bt = gate_eff[None, :] + dyn_logits  # [B, T]
         cond_f32 = _apply_shortcut_tract_dropout(jax.nn.sigmoid(logits_bt), config, shortcut_dropout_key)
         if getattr(config, "use_sparse_mot", False):
             k_tok, m_blk = _resolve_mot_top_k(t_total, config, is_low_rank=is_low_rank)
@@ -949,6 +973,7 @@ def _apply_shortcut_tracts(
                 tok_gates = cond_f32 * tok_mask
             else:
                 tok_gates = cond_f32
+            tok_gates = _cap_shortcut_conductances(tok_gates, config)
             m_sel = k_tok if B == 1 else m_blk
             if m_sel < t_total:
                 _, sel_idx = lax.top_k(jnp.sum(tok_gates, axis=0), m_sel)
@@ -960,25 +985,26 @@ def _apply_shortcut_tracts(
                 return state_radial.at[:, sel_dst, :].add(s_mix * shortcut_flux).astype(st_dtype)
             shortcut_flux = _contract_shortcut_tracts(h_src_all, params, None) * tok_gates.astype(st_dtype)[:, :, None]
             return state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
-        shortcut_flux = _contract_shortcut_tracts(h_src_all, params, None) * cond_f32.astype(st_dtype)[:, :, None]
+        capped_cond = _cap_shortcut_conductances(cond_f32, config)
+        shortcut_flux = _contract_shortcut_tracts(h_src_all, params, None) * capped_cond.astype(st_dtype)[:, :, None]
         return state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
 
     cond_f32 = _apply_shortcut_tract_dropout(
-        jax.nn.sigmoid(params["core.shortcut_gate"].astype(jnp.float32)),
+        jax.nn.sigmoid(_effective_shortcut_gate(params, config)),
         config,
         shortcut_dropout_key,
     )
-    conductances = cond_f32.astype(st_dtype)
     if config is not None and getattr(config, "use_sparse_mot", False):
-        k_val = min(int(getattr(config, "top_k_tracts", 8)), conductances.shape[0])
-        if k_val < conductances.shape[0]:
+        k_val = min(int(getattr(config, "top_k_tracts", 8)), cond_f32.shape[0])
+        if k_val < cond_f32.shape[0]:
             top_cond_f32, top_idx = lax.top_k(cond_f32, k_val)
-            top_cond = top_cond_f32.astype(st_dtype)
+            top_cond = _cap_shortcut_conductances(top_cond_f32, config).astype(st_dtype)
             sel_src = src_idx[top_idx]
             sel_dst = dst_idx[top_idx]
             src_acts = h_rad[:, sel_src, :]
             shortcut_flux = _contract_shortcut_tracts(src_acts, params, top_idx) * top_cond[None, :, None]
             return state_radial.at[:, sel_dst, :].add(s_mix * shortcut_flux).astype(st_dtype)
+    conductances = _cap_shortcut_conductances(cond_f32, config).astype(st_dtype)
     src_acts = h_rad[:, src_idx, :]
     shortcut_flux = _contract_shortcut_tracts(src_acts, params, None) * conductances[None, :, None]
     return state_radial.at[:, dst_idx, :].add(s_mix * shortcut_flux).astype(st_dtype)
@@ -2768,22 +2794,23 @@ def training_rollout(
 
                 if not use_dyn_mot_so:
                     cond_so_f32 = _apply_shortcut_tract_dropout(
-                        jax.nn.sigmoid(params["core.shortcut_gate"].astype(jnp.float32)),
+                        jax.nn.sigmoid(_effective_shortcut_gate(params, config)),
                         config,
                         tf_drop_key,
                     )
-                    cond_so = cond_so_f32.astype(target_dtype)
                     if config is not None and getattr(config, "use_sparse_mot", False):
-                        k_tr_so = min(int(getattr(config, "top_k_tracts", 8)), cond_so.shape[0])
-                        if k_tr_so < cond_so.shape[0]:
+                        k_tr_so = min(int(getattr(config, "top_k_tracts", 8)), cond_so_f32.shape[0])
+                        if k_tr_so < cond_so_f32.shape[0]:
                             tr_cond_f32, tr_idx_so = lax.top_k(cond_so_f32, k_tr_so)
-                            tr_cond_so = tr_cond_f32.astype(target_dtype)
+                            tr_cond_so = _cap_shortcut_conductances(tr_cond_f32, config).astype(target_dtype)
                             tr_src_so = src_idx_so[tr_idx_so]
                             tr_dst_so = dst_idx_so[tr_idx_so]
                         else:
-                            tr_idx_so, tr_cond_so, tr_src_so, tr_dst_so = None, cond_so, src_idx_so, dst_idx_so
+                            tr_cond_so = _cap_shortcut_conductances(cond_so_f32, config).astype(target_dtype)
+                            tr_idx_so, tr_src_so, tr_dst_so = None, src_idx_so, dst_idx_so
                     else:
-                        tr_idx_so, tr_cond_so, tr_src_so, tr_dst_so = None, cond_so, src_idx_so, dst_idx_so
+                        tr_cond_so = _cap_shortcut_conductances(cond_so_f32, config).astype(target_dtype)
+                        tr_idx_so, tr_src_so, tr_dst_so = None, src_idx_so, dst_idx_so
                     tr_scale_so = (s_mix_so * tr_cond_so).astype(target_dtype)
                     tr_w_c0_so = c0_shell_w_so[tr_dst_so]
                     tr_w_sf_so = sf_shell_w_so[tr_dst_so]
@@ -2916,7 +2943,7 @@ def training_rollout(
                             )
                             tract_ar = jnp.arange(t_total_so, dtype=jnp.int32)
                             dyn_logits = all_scores[:, :, src_idx_so, tract_ar]  # [B, tb, T]
-                            logits_bmt = params["core.shortcut_gate"].astype(jnp.float32)[None, None, :] + dyn_logits
+                            logits_bmt = _effective_shortcut_gate(params, config)[None, None, :] + dyn_logits
                             cond_bmt = _apply_shortcut_tract_dropout(
                                 jax.nn.sigmoid(logits_bmt), config, tf_drop_key
                             )
@@ -2931,11 +2958,11 @@ def training_rollout(
                                     )
                                 else:
                                     tok_mask_so = jnp.ones_like(cond_bmt)
-                                tok_gates_so = cond_bmt * tok_mask_so
+                                tok_gates_so = _cap_shortcut_conductances(cond_bmt * tok_mask_so, config)
                             else:
                                 m_blk_so = t_total_so
                                 tok_mask_so = jnp.ones_like(cond_bmt)
-                                tok_gates_so = cond_bmt
+                                tok_gates_so = _cap_shortcut_conductances(cond_bmt, config)
                             block_mot_bal = _compute_mot_balance_loss(logits_bmt, tok_mask_so, config)
                             if m_blk_so < t_total_so:
                                 _, blk_idx_so = lax.top_k(jnp.sum(tok_gates_so, axis=(0, 1)), m_blk_so)

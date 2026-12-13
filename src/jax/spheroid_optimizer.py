@@ -789,14 +789,18 @@ def _apply_spheroid_grads(
                 eff_lr_1d = base_lr if is_core_valve else lr_1d
                 p_updated = p_f32 - eff_lr_1d * step_dir
 
-                # Guard structural coupling scalars, inward cascade gates, and shell gains from depth collapse
-                _s_mix_max = float(getattr(config, "shortcut_mix_max", 0.50)) if config is not None else 0.50
+                # Guard structural coupling scalars, shortcut gates, inward cascade gates, and shell gains from depth collapse
+                _s_mix_max = float(getattr(config, "shortcut_mix_max", 0.20)) if config is not None else 0.20
+                _gate_min = float(getattr(config, "shortcut_gate_min", -2.5)) if config is not None else -2.5
+                _gate_max = float(getattr(config, "shortcut_gate_max", 2.0)) if config is not None else 2.0
                 _gain_min = float(getattr(config, "shell_gain_min", 0.20)) if config is not None else 0.20
                 _alpha_min = float(getattr(config, "sync_inward_alpha_min", -0.5)) if config is not None else -0.5
                 if "radial_mix_scale" in k:
                     p_updated = jnp.clip(p_updated, 0.02, 1.0)
                 elif "shortcut_mix_scale" in k:
                     p_updated = jnp.clip(p_updated, 0.01, max(0.02, _s_mix_max))
+                elif "shortcut_gate" in k:
+                    p_updated = jnp.clip(p_updated, _gate_min, max(_gate_min + 0.1, _gate_max))
                 elif "shell_scale" in k:
                     p_updated = jnp.clip(p_updated, 0.15, 5.0)
                 elif "shell_gains" in k:

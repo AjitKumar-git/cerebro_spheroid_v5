@@ -3016,7 +3016,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         cfg = ModelConfigV5()
         self.assertAlmostEqual(cfg.sync_inward_alpha_min, -0.5, places=6)
         self.assertAlmostEqual(cfg.shortcut_dropout_rate, 0.25, places=6)
-        self.assertAlmostEqual(cfg.shortcut_mix_max, 0.50, places=6)
+        self.assertAlmostEqual(cfg.shortcut_mix_max, 0.20, places=6)
         self.assertAlmostEqual(cfg.shell_gain_min, 0.20, places=6)
         self.assertAlmostEqual(cfg.shell_balance_loss_weight, 0.01, places=6)
 
@@ -3170,6 +3170,51 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         for flag in ("--use-dynamic-mot", "--mot-token-top-k", "--mot-block-top-k", "--mot-balance-loss-weight", "--shortcut-rank"):
             self.assertIn(flag, parse_src)
         self.assertIn("mot_balance_loss_weight=0.0", tpu_src)
+
+
+    def test_61_shortcut_tract_caps(self):
+        """Verifies 3-layer shortcut tract capping: mix ceiling 0.20, gate clamp [-2.5, +2.0], and per-token flux cap 4.0."""
+        import ast
+        from src.v5_config import ModelConfigV5, PRESETS_V5
+
+        for preset_name in ("v5_micro", "v5_small", "v5_compact", "v5_base", "v5_large"):
+            cfg = ModelConfigV5(**PRESETS_V5[preset_name])
+            self.assertAlmostEqual(cfg.shortcut_mix_max, 0.20, places=6)
+            self.assertAlmostEqual(cfg.shortcut_gate_min, -2.5, places=6)
+            self.assertAlmostEqual(cfg.shortcut_gate_max, 2.0, places=6)
+            self.assertAlmostEqual(cfg.shortcut_flux_cap, 4.0, places=6)
+            # Maximum combined per-token shortcut amplitude bounded by s_mix_max * flux_cap <= 0.80
+            self.assertLessEqual(cfg.shortcut_mix_max * cfg.shortcut_flux_cap, 0.80 + 1e-6)
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as fh:
+            model_src = fh.read()
+        with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as fh:
+            opt_src = fh.read()
+        with open(os.path.join(repo_root, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as fh:
+            ckpt_src = fh.read()
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as fh:
+            tpu_src = fh.read()
+
+        for sym in (
+            "def _effective_shortcut_gate(",
+            "def _cap_shortcut_conductances(",
+            "gate_eff = _effective_shortcut_gate(params, config)",
+            "tok_gates = _cap_shortcut_conductances(tok_gates, config)",
+            "tok_gates_so = _cap_shortcut_conductances(cond_bmt * tok_mask_so, config)",
+            "tr_cond_so = _cap_shortcut_conductances(",
+        ):
+            self.assertIn(sym, model_src)
+
+        self.assertIn('elif "shortcut_gate" in k:', opt_src)
+        self.assertIn('getattr(config, "shortcut_mix_max", 0.20)', opt_src)
+        self.assertIn('"shortcut_flux_cap"', ckpt_src)
+
+        tree = ast.parse(tpu_src)
+        parse_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "parse_args")
+        parse_src = ast.get_source_segment(tpu_src, parse_fn) or ""
+        for flag in ("--shortcut-mix-max", "--shortcut-gate-min", "--shortcut-gate-max", "--shortcut-flux-cap"):
+            self.assertIn(flag, parse_src)
 
 
 if __name__ == "__main__":

@@ -128,7 +128,10 @@ class ModelConfigV5:
     # Depth-preservation & anti-shortcut-collapse guardrails (prevents middle-shell dormancy on deep K>=16 spheroids)
     sync_inward_alpha_min: float = -0.5        # Minimum logit for core.sync_inward_alpha (sigmoid(-0.5) ≈ 0.378 cascade floor)
     shortcut_dropout_rate: float = 0.25        # Per-tract inverted dropout during training so shortcuts cannot starve middle shells
-    shortcut_mix_max: float = 0.50             # Upper ceiling on core.shortcut_mix_scale (safe for mid-run resume & from-scratch)
+    shortcut_mix_max: float = 0.20             # Upper ceiling on core.shortcut_mix_scale (prevents shortcut highway dominance; safe for resume)
+    shortcut_gate_min: float = -2.5            # Lower logit clamp on core.shortcut_gate (prevents permanent tract death)
+    shortcut_gate_max: float = 2.0             # Upper logit clamp on core.shortcut_gate (prevents static bias overpowering dynamic router)
+    shortcut_flux_cap: float = 4.0             # Per-token sum cap on active shortcut conductances (bounds s_mix * sum(gates) <= 0.80)
     shell_gain_min: float = 0.20               # Minimum effective core.shell_gains so inner/middle SwiGLU shells stay awake
     shell_balance_loss_weight: float = 0.01    # Reverse-KL anti-starvation regularizer on motor.shell_score (0.0 at eval)
     # Input-conditioned dynamic Mixture-of-Tracts (MoT) & low-rank factorized axonal tracts
