@@ -790,8 +790,21 @@ def infer_v5_config_from_checkpoint(
         if "core.shortcut_fast_gate.weight" in state:
             base_kwargs["use_shortcut_fast_exit"] = True
         if "use_outward_only_tracts" not in ckpt:
-            # Legacy checkpoints saved before outward-only corticofugal tracts keep bit-exact original wiring
-            base_kwargs["use_outward_only_tracts"] = False
+            _saved_cfg_o = ckpt.get("config") if isinstance(ckpt.get("config"), dict) else {}
+            if "use_outward_only_tracts" in _saved_cfg_o:
+                base_kwargs["use_outward_only_tracts"] = bool(_saved_cfg_o["use_outward_only_tracts"])
+            elif "core.src_indices" in state and "core.dst_indices" in state:
+                _s_inf = _to_numpy(state["core.src_indices"])
+                _d_inf = _to_numpy(state["core.dst_indices"])
+                if _s_inf.size > 0 and _s_inf.shape == _d_inf.shape and bool(np.all(_s_inf < _d_inf)):
+                    base_kwargs["use_outward_only_tracts"] = True
+                else:
+                    base_kwargs["use_outward_only_tracts"] = False
+            else:
+                # Legacy checkpoints saved before outward-only corticofugal tracts keep bit-exact original wiring
+                base_kwargs["use_outward_only_tracts"] = False
+        if base_kwargs.get("use_outward_only_tracts", False):
+            base_kwargs["use_bidirectional_tracts"] = False
 
         # Infer sensory_position_steps & max_phase_steps
         for pos_k in ("sensory.pos_embed.weight", "sensory_dnn.pos_embed.weight"):
@@ -963,13 +976,22 @@ def load_jax_checkpoint(
     params, buffers = init_params_v5(jax.random.PRNGKey(seed), cfg)
     restored, buffers = adapt_and_load_checkpoint_weights(ckpt, params, target_dtype, cfg, buffers=buffers)
 
-    # Restore exact tract wiring buffers if present in checkpoint
+    # Restore exact tract wiring buffers if present in checkpoint (unless outward-only strips legacy inward bypasses like 14->3)
     raw_state = ckpt.get("model_state") or ckpt.get("params") or ckpt.get("state_dict") or ckpt
     if isinstance(raw_state, dict) and "core.src_indices" in raw_state and "core.dst_indices" in raw_state:
         src_arr = _to_numpy(raw_state["core.src_indices"])
         dst_arr = _to_numpy(raw_state["core.dst_indices"])
         if src_arr.shape == buffers[0].shape and dst_arr.shape == buffers[1].shape:
-            buffers = (jnp.asarray(src_arr, dtype=jnp.int32), jnp.asarray(dst_arr, dtype=jnp.int32))
+            _inward_cnt = int(np.sum(src_arr >= dst_arr))
+            if getattr(cfg, "use_outward_only_tracts", False) and _inward_cnt > 0:
+                print(
+                    f"✂️ [Outward-Only Rewire] Stripped {_inward_cnt}/{src_arr.size} legacy inward bypass tracts "
+                    f"(e.g. 14->3) from {os.path.basename(ckpt_path)} -> strictly outward-only (src < dst)."
+                )
+                if "core.shortcut_gate" in params:
+                    params["core.shortcut_gate"] = jnp.zeros_like(params["core.shortcut_gate"])
+            else:
+                buffers = (jnp.asarray(src_arr, dtype=jnp.int32), jnp.asarray(dst_arr, dtype=jnp.int32))
 
     fmt = ckpt.get("_checkpoint_format", "safetensors")
     print(f"✓ Loaded {restored}/{len(params)} JAX parameter arrays from {os.path.basename(ckpt_path)} [{fmt}]")

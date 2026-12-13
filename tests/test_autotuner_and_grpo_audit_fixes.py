@@ -3559,6 +3559,214 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             self.assertGreater(live["summary"]["min_norm"], 0.0)
 
 
+    def test_67_outward_only_rewire_strips_inward_bypass(self):
+        """Verifies checkpoints save use_outward_only_tracts metadata, infer from buffers, and strip legacy 14->3 inward bypasses on resume."""
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as fh:
+            tpu_src = fh.read()
+        with open(os.path.join(repo_root, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as fh:
+            ckpt_src = fh.read()
+        with open(os.path.join(repo_root, "scripts", "train_v5_small_colab_tpu.py"), "r", encoding="utf-8") as fh:
+            colab_src = fh.read()
+
+        # 1. Both meta_best and meta_latest in train_v5_tpu_jax.py save use_outward_only_tracts & clear bidirectional when outward-only
+        self.assertGreaterEqual(
+            tpu_src.count('"use_outward_only_tracts": bool(getattr(config, "use_outward_only_tracts", False))'),
+            2,
+        )
+        self.assertGreaterEqual(
+            tpu_src.count('"use_bidirectional_tracts": False if getattr(config, "use_outward_only_tracts", False) else config.use_bidirectional_tracts'),
+            2,
+        )
+        self.assertIn("✂️ [Outward-Only Rewire]", tpu_src)
+        self.assertIn("Axonal Tracts   :", tpu_src)
+
+        # 2. checkpoint.py infers outward-only from actual core.src_indices < core.dst_indices and strips legacy 14->3 on outward-only load
+        self.assertIn('np.all(_s_inf < _d_inf)', ckpt_src)
+        self.assertIn("✂️ [Outward-Only Rewire]", ckpt_src)
+        self.assertIn('params["core.shortcut_gate"] = jnp.zeros_like(params["core.shortcut_gate"])', ckpt_src)
+
+        # 3. Colab TPU script also persists top-level use_outward_only_tracts & accurate use_bidirectional_tracts
+        self.assertIn('"use_outward_only_tracts": bool(getattr(config, "use_outward_only_tracts", False))', colab_src)
+        self.assertIn("outward_only=", colab_src)
+
+
+    def test_68_autotuner_remote_and_persistent_session_cache(self):
+        """Verifies AutoTuner reuses bioflo.in exact-signature remote hits on multi-device/global-batch runs and persists cache in checkpoint_dir."""
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from autotune.cache import HardwareConfigCache
+        from autotune.engine import AutoTuner, build_cache_signature
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        fake_hw = {
+            "device_kind": "TPU v5 lite",
+            "platform": "tpu",
+            "is_tpu": True,
+            "is_gpu": False,
+            "memory_type": "HBM",
+            "total_memory_bytes": 16 * (1024 ** 3),
+            "total_gb": 16.0,
+            "hardware_signature": "TPU_v5_lite_16GB",
+            "device_count": 8,
+        }
+        expected_sig = build_cache_signature(
+            hardware_sig="TPU_v5_lite_16GB",
+            seq_len=2048,
+            prompt_len=1,
+            max_batch_size=None,
+            num_devices=8,
+            require_remat=False,
+            worst_case_seq_len=2048,
+            dtype="auto",
+            tune_objective="balanced",
+            split_by="dp",
+            opt_memory_mode="compact",
+            effective_batch_size=128,
+            dp_size=8,
+        )
+
+        # 1. Exact-signature remote hit with sync.php's minimal schema (missing num_devices/effective_batch_size/dp_size & stringified numbers)
+        # MUST be hydrated & accepted with ZERO benchmark runs!
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = HardwareConfigCache(cache_path=os.path.join(tmpdir, "hardware_configs.json"))
+            mock_bench = MagicMock()
+            tuner = AutoTuner(
+                objective="balanced",
+                cache_manager=cache,
+                benchmark_fn=mock_bench,
+                hardware_info=fake_hw,
+                use_cached_config=True,
+                upload_winner=False,
+                verbose=False,
+            )
+            minimal_bioflo_entry = {
+                "model": "v5_small",
+                "device": expected_sig,
+                "batch_size": "16",
+                "remat": "0",
+                "seq_len": "2048",
+                "dtype": "auto",
+                "tok_per_sec": "345000.0",
+                "step_ms": "760.0",
+                "vram_gb": "9.2",
+                "vram_utilization_pct": "57.5",
+                "source": "kaggle_tpu",
+            }
+            with patch("src.cloud_sync.fetch_remote_hardware_config", return_value=minimal_bioflo_entry):
+                winner = tuner.tune(
+                    preset="v5_small",
+                    seq_len=2048,
+                    prompt_len=1,
+                    dtype="auto",
+                    worst_case_seq_len=2048,
+                    num_devices=8,
+                    split_by="dp",
+                    effective_batch_size=128,
+                    dp_size=8,
+                    opt_memory_mode="compact",
+                )
+            self.assertEqual(mock_bench.call_count, 0)
+            self.assertEqual(winner["batch_size"], 16)
+            self.assertIs(winner["remat"], False)
+            self.assertEqual(winner["num_devices"], 8)
+            self.assertEqual(winner["effective_batch_size"], 128)
+            self.assertEqual(winner["dp_size"], 8)
+            self.assertEqual(winner["grad_accum"], 1)
+
+            # 2. Cached locally on first remote hit -> second session hits local cache with ZERO remote calls & ZERO benchmarks
+            with patch("src.cloud_sync.fetch_remote_hardware_config", side_effect=AssertionError("Should hit local cache first")):
+                winner2 = tuner.tune(
+                    preset="v5_small",
+                    seq_len=2048,
+                    prompt_len=1,
+                    dtype="auto",
+                    worst_case_seq_len=2048,
+                    num_devices=8,
+                    split_by="dp",
+                    effective_batch_size=128,
+                    dp_size=8,
+                    opt_memory_mode="compact",
+                )
+            self.assertEqual(winner2["batch_size"], 16)
+            self.assertEqual(mock_bench.call_count, 0)
+
+        # 3. Generic 'default' fallback from sync.php MUST NOT bypass benchmarking for a specific 8-device signature
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache = HardwareConfigCache(cache_path=os.path.join(tmpdir, "hardware_configs.json"))
+            mock_bench = MagicMock(return_value={
+                "preset": "v5_small",
+                "batch_size": 8,
+                "remat": True,
+                "seq_len": 2048,
+                "tok_per_sec": 120000.0,
+                "steps_per_sec": 1.0,
+                "step_ms": 1000.0,
+                "memory_gb": 8.0,
+                "memory_utilization_pct": 50.0,
+                "status": "PASS",
+            })
+            tuner = AutoTuner(
+                objective="balanced",
+                cache_manager=cache,
+                benchmark_fn=mock_bench,
+                hardware_info=fake_hw,
+                use_cached_config=True,
+                upload_winner=False,
+                verbose=False,
+            )
+            default_fallback = {
+                "model": "v5_small",
+                "device": "default",
+                "batch_size": 16,
+                "remat": False,
+                "seq_len": 2048,
+                "dtype": "auto",
+                "tok_per_sec": 999999.0,
+            }
+            with patch("src.cloud_sync.fetch_remote_hardware_config", return_value=default_fallback):
+                tuner.tune(
+                    preset="v5_small",
+                    seq_len=2048,
+                    prompt_len=1,
+                    dtype="auto",
+                    worst_case_seq_len=2048,
+                    num_devices=8,
+                    split_by="dp",
+                    effective_batch_size=128,
+                    dp_size=8,
+                    opt_memory_mode="compact",
+                )
+            self.assertGreater(mock_bench.call_count, 0)
+
+        # 4. Persistent CEREBRO_AUTOTUNE_CACHE_DIR mirrors & reloads across fresh repo sessions
+        with tempfile.TemporaryDirectory() as persist_dir:
+            prev_env = os.environ.get("CEREBRO_AUTOTUNE_CACHE_DIR")
+            os.environ["CEREBRO_AUTOTUNE_CACHE_DIR"] = persist_dir
+            try:
+                from autotune.cache import _write_cache_entry, load_local_hardware_config
+                persist_file = os.path.join(persist_dir, "hardware_configs.json")
+                _write_cache_entry(persist_file, ["v5_small"], "TEST_PERSIST_SIG_68", {"batch_size": 32, "tok_per_sec": 42000.0})
+                loaded = load_local_hardware_config("v5_small", "TEST_PERSIST_SIG_68")
+                self.assertIsNotNone(loaded)
+                self.assertEqual(loaded["batch_size"], 32)
+            finally:
+                if prev_env is None:
+                    os.environ.pop("CEREBRO_AUTOTUNE_CACHE_DIR", None)
+                else:
+                    os.environ["CEREBRO_AUTOTUNE_CACHE_DIR"] = prev_env
+
+        # 5. Source wiring checks for train_v5_tpu_jax.py, cloud_sync.py, and sync.php
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as fh:
+            self.assertIn('CEREBRO_AUTOTUNE_CACHE_DIR', fh.read())
+        with open(os.path.join(repo_root, "src", "cloud_sync.py"), "r", encoding="utf-8") as fh:
+            cs_src = fh.read()
+            self.assertIn('device_signature != "default" and data.get("device") == "default"', cs_src)
+            self.assertIn('"effective_batch_size"', cs_src)
+        with open(os.path.join(repo_root, "deploy", "bioflo", "sync.php"), "r", encoding="utf-8") as fh:
+            self.assertIn("'effective_batch_size'", fh.read())
+
+
 if __name__ == "__main__":
     unittest.main()
 

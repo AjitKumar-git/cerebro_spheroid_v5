@@ -884,18 +884,89 @@ class AutoTuner:
 
             # Optional remote sync (bioflo.in)
             try:
+                import re as _re_sig
                 from src.cloud_sync import fetch_remote_hardware_config
-                cached_remote = fetch_remote_hardware_config(
+
+                def _parse_remote_bool(val: Any, default_b: bool = True) -> bool:
+                    if isinstance(val, bool):
+                        return val
+                    if isinstance(val, (int, float)):
+                        return bool(val)
+                    if isinstance(val, str):
+                        s = val.strip().lower()
+                        if s in ("0", "false", "no", "off", ""):
+                            return False
+                        if s in ("1", "true", "yes", "on"):
+                            return True
+                    return default_b
+
+                def _hydrate_remote_config(raw_cfg: Optional[Dict[str, Any]], queried_sig: str, is_exact_sig: bool) -> Optional[Dict[str, Any]]:
+                    if not isinstance(raw_cfg, dict):
+                        return None
+                    sanitized_q = _re_sig.sub(r"[^a-zA-Z0-9_\-]", "_", str(queried_sig))
+                    ret_dev = raw_cfg.get("device")
+                    # Reject generic 'default' fallback when querying a specific signature
+                    if ret_dev is not None and str(ret_dev) == "default" and str(queried_sig) != "default":
+                        return None
+                    hydrated = dict(raw_cfg)
+                    # Normalize scalar types (PHP/JSON may serialize numeric or boolean fields as strings/ints)
+                    for int_k in ("batch_size", "seq_len", "num_devices", "dp_size", "effective_batch_size", "prompt_len", "worst_case_seq_len"):
+                        if hydrated.get(int_k) is not None:
+                            try:
+                                hydrated[int_k] = int(hydrated[int_k])
+                            except (TypeError, ValueError):
+                                pass
+                    for flt_k in ("tok_per_sec", "step_ms", "steps_per_sec", "vram_gb", "vram_utilization_pct", "memory_gb", "memory_utilization_pct"):
+                        if hydrated.get(flt_k) is not None:
+                            try:
+                                hydrated[flt_k] = float(hydrated[flt_k])
+                            except (TypeError, ValueError):
+                                pass
+                    if "remat" in hydrated:
+                        hydrated["remat"] = _parse_remote_bool(hydrated["remat"], default_b=True)
+                    if hydrated.get("memory_gb") is None and hydrated.get("vram_gb") is not None:
+                        hydrated["memory_gb"] = hydrated["vram_gb"]
+                    if hydrated.get("memory_utilization_pct") is None and hydrated.get("vram_utilization_pct") is not None:
+                        hydrated["memory_utilization_pct"] = hydrated["vram_utilization_pct"]
+                    if not hydrated.get("steps_per_sec") and float(hydrated.get("step_ms") or 0.0) > 0.0:
+                        hydrated["steps_per_sec"] = 1000.0 / float(hydrated["step_ms"])
+                    # When bioflo.in returns an exact cache_sig match, hydrate fields stripped by sync.php's
+                    # fixed schema (cache_sig already uniquely encodes num_devices, split_by, dp_size, gbs, etc.).
+                    exact_dev_ok = (ret_dev is None) or (str(ret_dev) in (str(queried_sig), sanitized_q))
+                    if is_exact_sig and exact_dev_ok:
+                        if hydrated.get("num_devices") is None:
+                            hydrated["num_devices"] = eff_devs
+                        if hydrated.get("split_by") is None:
+                            hydrated["split_by"] = eff_split_by
+                        if hydrated.get("opt_memory_mode") is None:
+                            hydrated["opt_memory_mode"] = eff_opt_mode
+                        if hydrated.get("prompt_len") is None:
+                            hydrated["prompt_len"] = prompt_len
+                        if hydrated.get("tune_objective") is None:
+                            hydrated["tune_objective"] = obj_name
+                        if model_hash and hydrated.get("model_hash") is None:
+                            hydrated["model_hash"] = model_hash
+                        if worst_case_seq_len is not None and hydrated.get("worst_case_seq_len") is None:
+                            hydrated["worst_case_seq_len"] = worst_case_seq_len
+                        if target_global_batch is not None and hydrated.get("effective_batch_size") is None:
+                            hydrated["effective_batch_size"] = target_global_batch
+                        if hydrated.get("dp_size") is None:
+                            hydrated["dp_size"] = eff_dp_size
+                    return hydrated
+
+                raw_remote = fetch_remote_hardware_config(
                     model=preset, device_signature=cache_sig, url=cloud_url, token=cloud_token
                 )
+                cached_remote = _hydrate_remote_config(raw_remote, cache_sig, is_exact_sig=True)
                 if cached_remote is None and cache_sig != sig and eff_devs == 1 and target_global_batch is None:
-                    fallback_remote = fetch_remote_hardware_config(
+                    fallback_raw = fetch_remote_hardware_config(
                         model=preset, device_signature=sig, url=cloud_url, token=cloud_token
                     )
+                    fallback_remote = _hydrate_remote_config(fallback_raw, sig, is_exact_sig=False)
                     if fallback_remote and _is_cache_safe(fallback_remote):
                         cached_remote = fallback_remote
-
                 if _is_cache_safe(cached_remote):
+                    _annotate_result_with_global_batch(cached_remote, target_global_batch, eff_dp_size)
                     if verbose:
                         print("=" * 80)
                         print(f"🌐 [AutoTuner] Retrieved verified optimal config from bioflo.in for [{preset}] on [{cache_sig}]:")
@@ -908,6 +979,12 @@ class AutoTuner:
                         print(f"⏩ Skipping micro-benchmarks and adopting verified parameters from website!\n" + "=" * 80)
                     self.cache_manager.save(preset, cache_sig, cached_remote)
                     return cached_remote
+                elif cached_remote is not None and verbose:
+                    print(
+                        f"ℹ️ [AutoTuner] Remote config from bioflo.in did not satisfy active constraints "
+                        f"(B={cached_remote.get('batch_size')}, seq={cached_remote.get('seq_len')}, "
+                        f"dev={cached_remote.get('num_devices')}, remat={cached_remote.get('remat')}); re-benchmarking."
+                    )
             except Exception as e:
                 if verbose:
                     print(f"ℹ️ [AutoTuner] Remote config check notice: {e}")

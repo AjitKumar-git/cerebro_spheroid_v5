@@ -1305,6 +1305,11 @@ def main(args=None):
     engram_table_params = int(params["engram.table.weight"].size) if "engram.table.weight" in params else 0
     active_compute = sum(p.size for k, p in params.items() if ("embedding" not in k and k != "engram.table.weight"))
     print(f"\nModel Config    : {args.preset} | Shells: {config.num_shells} | Surface Dim: {config.surface_dim} | Radial Dim: {config.radial_dim} | Thinking Cycles: {config.thinking_cycles}")
+    _b_src_np = np.asarray(jax.device_get(buffers[0]))
+    _b_dst_np = np.asarray(jax.device_get(buffers[1]))
+    _b_inward = int(np.sum(_b_src_np >= _b_dst_np))
+    _b_outward = int(np.sum(_b_src_np < _b_dst_np))
+    print(f"Axonal Tracts   : {config.num_shortcut_tracts} total ({_b_outward} outward, {_b_inward} inward) | outward_only={bool(getattr(config, 'use_outward_only_tracts', False))}")
     print(f"Total Parameters: {total_params:,} (~{total_params/1e6:.1f}M)")
     print(f"Active Compute  : {active_compute:,} (~{active_compute/1e6:.1f}M) ({active_compute/total_params*100:.2f}%)")
     if getattr(config, "use_engram", False) and engram_table_params > 0:
@@ -1334,6 +1339,7 @@ def main(args=None):
     os.environ["CEREBRO_SYNC_TOKEN"] = args.cloud_token
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     os.makedirs(args.scratch_dir, exist_ok=True)
+    os.environ.setdefault("CEREBRO_AUTOTUNE_CACHE_DIR", args.checkpoint_dir)
 
     ckpt_mgr = AsyncCheckpointManager(
         local_dir=args.scratch_dir,
@@ -1407,6 +1413,8 @@ def main(args=None):
             "step": 0,
             "loss": float("inf"),
             "eval_loss": float("inf"),
+            "use_bidirectional_tracts": False if getattr(config, "use_outward_only_tracts", False) else config.use_bidirectional_tracts,
+            "use_outward_only_tracts": bool(getattr(config, "use_outward_only_tracts", False)),
             "config": dataclasses.asdict(config) if dataclasses.is_dataclass(config) else config,
             "tokens_by_dataset": {},
             "lifetime_tokens": 0,
@@ -1645,6 +1653,11 @@ def main(args=None):
                 is_resuming_active = (existing_preset_step > 0 or not getattr(args, "from_scratch", False))
                 if not getattr(args, "from_scratch", False):
                     cfg_kwargs, arch_changed = resolve_checkpoint_arch_overrides(ckpt, cfg_kwargs)
+                    if getattr(args, "use_outward_only_tracts", None) is not None:
+                        _cli_out = bool(args.use_outward_only_tracts)
+                        if bool(cfg_kwargs.get("use_outward_only_tracts", False)) != _cli_out:
+                            cfg_kwargs["use_outward_only_tracts"] = _cli_out
+                            arch_changed = True
                     if arch_changed:
                         config = JAXConfigV5(**cfg_kwargs)
                         params, buffers = _init_params_host_safe(config)
@@ -1656,6 +1669,25 @@ def main(args=None):
                     restored, buffers = adapt_res
                 else:
                     restored = adapt_res
+                # Rewire/verify axonal tract buffers: strip legacy inward bypasses (e.g. 14->3) when outward_only=True
+                _ckpt_raw_st = ckpt.get("model_state") or ckpt.get("params") or ckpt.get("state_dict") or {}
+                if bool(getattr(config, "use_outward_only_tracts", False)):
+                    _cur_s = np.asarray(jax.device_get(buffers[0]))
+                    _cur_d = np.asarray(jax.device_get(buffers[1]))
+                    if int(np.sum(_cur_s >= _cur_d)) > 0:
+                        from src.jax.v5_model import generate_small_world_indices as _gen_sw_out
+                        buffers = _gen_sw_out(config.num_shells, config.num_shortcut_tracts, bidirectional=False, outward_only=True)
+                    if isinstance(_ckpt_raw_st, dict) and "core.src_indices" in _ckpt_raw_st and "core.dst_indices" in _ckpt_raw_st:
+                        _old_s = np.asarray(_ckpt_raw_st["core.src_indices"])
+                        _old_d = np.asarray(_ckpt_raw_st["core.dst_indices"])
+                        _old_inward = int(np.sum(_old_s >= _old_d))
+                        if _old_inward > 0:
+                            print(
+                                f"✂️ [Outward-Only Rewire] Stripped {_old_inward}/{_old_s.size} legacy inward bypass tracts "
+                                f"(e.g. 14->3) on resume -> strictly outward-only ({config.num_shortcut_tracts} outward, 0 inward)."
+                            )
+                            if "core.shortcut_gate" in params:
+                                params["core.shortcut_gate"] = jnp.zeros_like(params["core.shortcut_gate"])
                 params = {
                     k: (v.astype(target_dtype) if (is_manifold_operator(k, v) or k in VOCAB_KEYS) else v.astype(jnp.float32))
                     for k, v in params.items()
@@ -4550,7 +4582,14 @@ def main(args=None):
                         "num_sensory_layers": config.num_sensory_layers,
                         "use_centralized_readout": config.use_centralized_readout,
                         "use_shell_tap": config.use_shell_tap,
-                        "use_bidirectional_tracts": config.use_bidirectional_tracts,
+                        "use_bidirectional_tracts": False if getattr(config, "use_outward_only_tracts", False) else config.use_bidirectional_tracts,
+                        "use_outward_only_tracts": bool(getattr(config, "use_outward_only_tracts", False)),
+                        "shortcut_max_span": int(getattr(config, "shortcut_max_span", 0) or 0),
+                        "use_dynamic_mot": bool(getattr(config, "use_dynamic_mot", False)),
+                        "mot_token_top_k": int(getattr(config, "mot_token_top_k", 0) or 0),
+                        "use_convex_inward_cascade": bool(getattr(config, "use_convex_inward_cascade", False)),
+                        "use_balanced_shell_readout": bool(getattr(config, "use_balanced_shell_readout", False)),
+                        "use_shortcut_fast_exit": bool(getattr(config, "use_shortcut_fast_exit", False)),
                         "use_sensory_core_coupling": config.use_sensory_core_coupling,
                         "use_parallel_plan_scan": config.use_parallel_plan_scan,
                         "use_sequential_cascade": config.use_sequential_cascade,
@@ -4652,7 +4691,14 @@ def main(args=None):
                     "num_sensory_layers": config.num_sensory_layers,
                     "use_centralized_readout": config.use_centralized_readout,
                     "use_shell_tap": config.use_shell_tap,
-                    "use_bidirectional_tracts": config.use_bidirectional_tracts,
+                    "use_bidirectional_tracts": False if getattr(config, "use_outward_only_tracts", False) else config.use_bidirectional_tracts,
+                    "use_outward_only_tracts": bool(getattr(config, "use_outward_only_tracts", False)),
+                    "shortcut_max_span": int(getattr(config, "shortcut_max_span", 0) or 0),
+                    "use_dynamic_mot": bool(getattr(config, "use_dynamic_mot", False)),
+                    "mot_token_top_k": int(getattr(config, "mot_token_top_k", 0) or 0),
+                    "use_convex_inward_cascade": bool(getattr(config, "use_convex_inward_cascade", False)),
+                    "use_balanced_shell_readout": bool(getattr(config, "use_balanced_shell_readout", False)),
+                    "use_shortcut_fast_exit": bool(getattr(config, "use_shortcut_fast_exit", False)),
                     "use_sensory_core_coupling": config.use_sensory_core_coupling,
                     "use_parallel_plan_scan": config.use_parallel_plan_scan,
                     "use_sequential_cascade": config.use_sequential_cascade,

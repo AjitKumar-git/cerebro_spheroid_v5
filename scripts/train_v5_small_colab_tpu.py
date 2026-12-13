@@ -361,7 +361,7 @@ def main(args=None):
     print(f"   - Radial Dim (r):            {config.radial_dim}")
     print(f"   - Thinking Cycles:           {config.thinking_cycles}")
     print(f"   - Adaptive Thinking:         {config.use_adaptive_thinking}")
-    print(f"   - Shortcut Tracts:           {config.num_shortcut_tracts}")
+    print(f"   - Shortcut Tracts:           {config.num_shortcut_tracts} (outward_only={bool(getattr(config, 'use_outward_only_tracts', False))})")
     print(f"   - Attention Heads:           {config.num_heads}")
     print(f"   - Sensory Pos Steps:         {config.sensory_position_steps} (Full 4k learned table + RoPE)")
     print(f"   - Motor Phase Clock:         {config.max_phase_steps} (Full 4k output horizon)")
@@ -675,6 +675,8 @@ def main(args=None):
                 "loss": loss_scalar,
                 "eval_loss": loss_scalar,
                 "total_tokens": total_tokens_processed,
+                "use_outward_only_tracts": bool(getattr(config, "use_outward_only_tracts", False)),
+                "use_bidirectional_tracts": False if getattr(config, "use_outward_only_tracts", False) else bool(getattr(config, "use_bidirectional_tracts", False)),
                 "config": dataclasses.asdict(config) if hasattr(dataclasses, "asdict") else {},
                 "timestamp": time.time(),
             }

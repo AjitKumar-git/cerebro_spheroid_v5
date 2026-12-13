@@ -471,6 +471,19 @@ if ($action === 'save_config') {
         'source' => $source,
         'updated_at' => date('c'),
     ];
+    foreach (['num_devices', 'dp_size', 'effective_batch_size', 'prompt_len', 'worst_case_seq_len'] as $_ik) {
+        if (isset($payload[$_ik]) && is_numeric($payload[$_ik])) {
+            $entry[$_ik] = intval($payload[$_ik]);
+        }
+    }
+    if (isset($payload['steps_per_sec']) && is_numeric($payload['steps_per_sec'])) {
+        $entry['steps_per_sec'] = floatval($payload['steps_per_sec']);
+    }
+    foreach (['split_by', 'opt_memory_mode', 'tune_objective', 'model_hash'] as $_sk) {
+        if (isset($payload[$_sk]) && is_string($payload[$_sk]) && $payload[$_sk] !== '') {
+            $entry[$_sk] = preg_replace('/[^a-zA-Z0-9_\-]/', '', $payload[$_sk]);
+        }
+    }
 
     $configs_file = $storage_dir . '/hardware_configs.json';
     $configs = (file_exists($configs_file) && filesize($configs_file) > 2) ? json_decode(file_get_contents($configs_file), true) : [];

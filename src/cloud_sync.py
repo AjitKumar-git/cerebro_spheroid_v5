@@ -1015,6 +1015,8 @@ def fetch_remote_hardware_config(
         with _safe_urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             if data.get("status") == "found" and "config" in data:
+                if device_signature != "default" and data.get("device") == "default":
+                    return None
                 return data["config"]
     except Exception as e:
         print(f"ℹ️ [cloud_sync] Could not retrieve cached hardware config from {sync_url}: {e}")
@@ -1045,10 +1047,24 @@ def push_remote_hardware_config(
         "dtype": str(config.get("dtype", "auto")),
         "tok_per_sec": float(config.get("tok_per_sec", 0.0)),
         "step_ms": float(config.get("step_ms", 0.0)),
-        "vram_gb": float(config.get("vram_gb", 0.0)),
-        "vram_utilization_pct": float(config.get("vram_utilization_pct", 0.0)),
+        "vram_gb": float(config.get("vram_gb", config.get("memory_gb", 0.0))),
+        "vram_utilization_pct": float(config.get("vram_utilization_pct", config.get("memory_utilization_pct", 0.0))),
         "source": source,
     }
+    for _extra_k in (
+        "num_devices",
+        "split_by",
+        "dp_size",
+        "effective_batch_size",
+        "opt_memory_mode",
+        "prompt_len",
+        "tune_objective",
+        "model_hash",
+        "worst_case_seq_len",
+        "steps_per_sec",
+    ):
+        if config.get(_extra_k) is not None:
+            payload[_extra_k] = config[_extra_k]
 
     try:
         req_data = json.dumps(payload).encode("utf-8")
