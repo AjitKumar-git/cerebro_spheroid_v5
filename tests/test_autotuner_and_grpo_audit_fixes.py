@@ -3339,7 +3339,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             self.assertGreaterEqual(min(mid_in), in_deg[0])
 
         # 3. Verify init_params_v5, ai_detector, checkpoint save/restore & CLI wiring
-        self.assertIn("generate_small_world_indices(K, T, bidirectional=use_bi, max_span=max_span)", model_src)
+        self.assertIn("generate_small_world_indices(K, T, bidirectional=use_bi, max_span=max_span, outward_only=out_only)", model_src)
         with open(os.path.join(repo_root, "src", "jax", "ai_detector.py"), "r", encoding="utf-8") as fh:
             det_src = fh.read()
         with open(os.path.join(repo_root, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as fh:
@@ -3424,6 +3424,68 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertGreaterEqual(ckpt_src.count('"use_shortcut_fast_exit"'), 3)
         self.assertIn("--use-shortcut-fast-exit", tpu_src)
         self.assertIn("shortcut_fast_exit_loss_weight=0.0", tpu_src)
+
+
+    def test_65_outward_only_corticofugal_axonal_tracts(self):
+        """Verifies strictly outward-only 3-scale corticofugal axonal tracts across v5_small, v5_compact, v5_base, v5_large."""
+        import ast
+        from typing import Dict, List, Tuple
+        from src.v5_config import ModelConfigV5, PRESETS_V5
+
+        # 1. Presets: v5_micro stays False (frozen); v5_small/compact/base/large enable strictly outward-only tracts
+        self.assertFalse(ModelConfigV5(**PRESETS_V5["v5_micro"]).use_outward_only_tracts)
+        for name in ("v5_small", "tpu_v5e_1", "tpu_v6e_1", "v5_compact", "v5_base", "v5_large"):
+            self.assertTrue(ModelConfigV5(**PRESETS_V5[name]).use_outward_only_tracts, f"{name} must enable outward-only tracts")
+
+        # 2. Execute _build_outward_only_tract_pairs directly (pure-Python proof)
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as fh:
+            model_src = fh.read()
+        tree_m = ast.parse(model_src)
+        helper_fn = next(
+            n for n in tree_m.body if isinstance(n, ast.FunctionDef) and n.name == "_build_outward_only_tract_pairs"
+        )
+        ns = {"Dict": Dict, "List": List, "Tuple": Tuple}
+        exec(compile(ast.Module(body=[helper_fn], type_ignores=[]), "<outward_only>", "exec"), ns)
+        build_out = ns["_build_outward_only_tract_pairs"]
+
+        for name in ("v5_small", "v5_compact", "v5_base", "v5_large"):
+            cfg = ModelConfigV5(**PRESETS_V5[name])
+            srcs, dsts = build_out(cfg.num_shells, cfg.num_shortcut_tracts)
+            pairs = list(zip(srcs, dsts))
+            self.assertEqual(len(pairs), cfg.num_shortcut_tracts)
+            # Zero duplicate tracts
+            self.assertEqual(len(set(pairs)), cfg.num_shortcut_tracts)
+            # ZERO inward tracts (src > dst): middle-shell bypass is structurally impossible
+            inward = [(s, d) for s, d in pairs if s >= d]
+            self.assertEqual(len(inward), 0, f"{name} must have zero inward/self tracts")
+            for s, d in pairs:
+                self.assertGreaterEqual(d - s, 2)
+            # Balanced 3-scale outward coverage: local, inner->mid, and deep inner->outer (> K//2)
+            short_cut = max(3, cfg.num_shells // 4)
+            mid_cut = max(short_cut + 1, cfg.num_shells // 2)
+            n_short = sum(1 for s, d in pairs if (d - s) <= short_cut)
+            n_mid = sum(1 for s, d in pairs if short_cut < (d - s) <= mid_cut)
+            n_deep = sum(1 for s, d in pairs if (d - s) > mid_cut)
+            self.assertLessEqual(max(n_short, n_mid, n_deep) - min(n_short, n_mid, n_deep), 1)
+            # Shell 0 & 1 have 0 incoming tracts (pure cascade core); all middle & outer shells 4..K-1 >= 3
+            in_deg = [0] * cfg.num_shells
+            for _, d in pairs:
+                in_deg[d] += 1
+            self.assertEqual((in_deg[0], in_deg[1]), (0, 0))
+            self.assertGreaterEqual(min(in_deg[4:]), 3)
+
+        # 3. Verify legacy checkpoint safety, ai_detector, and CLI wiring
+        with open(os.path.join(repo_root, "src", "jax", "checkpoint.py"), "r", encoding="utf-8") as fh:
+            ckpt_src = fh.read()
+        with open(os.path.join(repo_root, "src", "jax", "ai_detector.py"), "r", encoding="utf-8") as fh:
+            det_src = fh.read()
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as fh:
+            tpu_src = fh.read()
+        self.assertGreaterEqual(ckpt_src.count('"use_outward_only_tracts"'), 3)
+        self.assertIn('base_kwargs["use_outward_only_tracts"] = False', ckpt_src)
+        self.assertIn('outward_only=bool(getattr(config, "use_outward_only_tracts", False))', det_src)
+        self.assertIn("--use-outward-only-tracts", tpu_src)
 
 
 if __name__ == "__main__":

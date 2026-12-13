@@ -571,7 +571,7 @@ def save_jax_cloud_bundle(
             "thinking_confidence_target_ce", "thinking_target_avg_cycles",
             "num_mtp_heads", "use_tied_embeddings",
             "use_centralized_readout", "use_shell_tap", "use_bidirectional_tracts",
-            "use_sparse_mot", "top_k_tracts", "use_dynamic_mot", "mot_token_top_k", "mot_block_top_k", "mot_balance_loss_weight", "shortcut_rank", "shortcut_max_span", "shortcut_logit_softcap", "shortcut_mix_max", "shortcut_gate_min", "shortcut_gate_max", "shortcut_flux_cap", "use_convex_inward_cascade", "use_balanced_shell_readout", "use_shortcut_fast_exit", "shortcut_fast_exit_threshold", "shortcut_fast_exit_ce_pivot", "shortcut_fast_exit_loss_weight", "shortcut_fast_exit_max_rate", "use_laminar_transport",
+            "use_sparse_mot", "top_k_tracts", "use_dynamic_mot", "mot_token_top_k", "mot_block_top_k", "mot_balance_loss_weight", "shortcut_rank", "shortcut_max_span", "shortcut_logit_softcap", "shortcut_mix_max", "shortcut_gate_min", "shortcut_gate_max", "shortcut_flux_cap", "use_convex_inward_cascade", "use_balanced_shell_readout", "use_shortcut_fast_exit", "shortcut_fast_exit_threshold", "shortcut_fast_exit_ce_pivot", "shortcut_fast_exit_loss_weight", "shortcut_fast_exit_max_rate", "use_outward_only_tracts", "use_laminar_transport",
             "use_spectral_core_readout", "use_deliberation_probe", "use_adaptive_thinking",
             "use_per_token_efference", "use_swiglu",
             "use_sensory_core_coupling", "use_parallel_plan_scan", "use_sequential_cascade",
@@ -731,7 +731,7 @@ def infer_v5_config_from_checkpoint(
         "thinking_confidence_target_ce", "thinking_target_avg_cycles",
         "num_mtp_heads", "use_tied_embeddings",
         "use_centralized_readout", "use_shell_tap", "use_bidirectional_tracts",
-        "use_sparse_mot", "top_k_tracts", "use_dynamic_mot", "mot_token_top_k", "mot_block_top_k", "mot_balance_loss_weight", "shortcut_rank", "shortcut_max_span", "shortcut_logit_softcap", "shortcut_mix_max", "shortcut_gate_min", "shortcut_gate_max", "shortcut_flux_cap", "use_convex_inward_cascade", "use_balanced_shell_readout", "use_shortcut_fast_exit", "shortcut_fast_exit_threshold", "shortcut_fast_exit_ce_pivot", "shortcut_fast_exit_loss_weight", "shortcut_fast_exit_max_rate", "use_laminar_transport",
+        "use_sparse_mot", "top_k_tracts", "use_dynamic_mot", "mot_token_top_k", "mot_block_top_k", "mot_balance_loss_weight", "shortcut_rank", "shortcut_max_span", "shortcut_logit_softcap", "shortcut_mix_max", "shortcut_gate_min", "shortcut_gate_max", "shortcut_flux_cap", "use_convex_inward_cascade", "use_balanced_shell_readout", "use_shortcut_fast_exit", "shortcut_fast_exit_threshold", "shortcut_fast_exit_ce_pivot", "shortcut_fast_exit_loss_weight", "shortcut_fast_exit_max_rate", "use_outward_only_tracts", "use_laminar_transport",
         "use_spectral_core_readout", "use_deliberation_probe", "use_adaptive_thinking",
         "use_per_token_efference", "use_swiglu", "use_sensory_core_coupling",
         "use_parallel_plan_scan", "use_sequential_cascade", "use_sync_inward_cascade",
@@ -789,6 +789,9 @@ def infer_v5_config_from_checkpoint(
             base_kwargs["use_dynamic_mot"] = True
         if "core.shortcut_fast_gate.weight" in state:
             base_kwargs["use_shortcut_fast_exit"] = True
+        if "use_outward_only_tracts" not in ckpt:
+            # Legacy checkpoints saved before outward-only corticofugal tracts keep bit-exact original wiring
+            base_kwargs["use_outward_only_tracts"] = False
 
         # Infer sensory_position_steps & max_phase_steps
         for pos_k in ("sensory.pos_embed.weight", "sensory_dnn.pos_embed.weight"):

@@ -142,6 +142,7 @@ class ModelConfigV5:
     shortcut_rank: int = 0                     # Low-rank tract bottleneck (0 = full-rank [T,D,D]; >0 = factorized [T,D,r]+[T,r,D])
     shortcut_logit_softcap: float = 4.0        # Smooth Gemma-2 tanh logit soft-cap for dynamic MoT simplex routing
     shortcut_max_span: int = 0                 # Max shell jump |src-dst| for bounded-span dilated skips (0=legacy; 4-5 on compact/base/large)
+    use_outward_only_tracts: bool = False      # Strictly outward (src < dst) 3-scale corticofugal feedback tracts (zero inward bypasses; True on small/compact/base/large)
     use_convex_inward_cascade: bool = False    # O(1) variance-preserving convex inward transport (1-a)*s_in + a*(...) (True on compact/base/large)
     use_balanced_shell_readout: bool = False   # Unit-RMS balanced shell_pool projection into motor fusion (True on compact/base/large)
     use_shortcut_fast_exit: bool = False       # Conditional axonal activation + easy-token 1-shell fast-exit reflex (True on compact/base/large)
@@ -186,6 +187,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "num_heads": 8,
         "num_sensory_layers": 6,
         "top_k_tracts": 16,
+        "use_outward_only_tracts": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -202,6 +204,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "num_heads": 8,
         "num_sensory_layers": 6,
         "top_k_tracts": 16,
+        "use_outward_only_tracts": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -218,6 +221,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "num_heads": 8,
         "num_sensory_layers": 6,
         "top_k_tracts": 16,
+        "use_outward_only_tracts": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -234,6 +238,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "num_heads": 8,
         "num_sensory_layers": 6,
         "top_k_tracts": 16,
+        "use_outward_only_tracts": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -258,6 +263,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_balanced_shell_readout": True,
         "shortcut_max_span": 4,
         "use_shortcut_fast_exit": True,
+        "use_outward_only_tracts": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -282,6 +288,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_balanced_shell_readout": True,
         "shortcut_max_span": 5,
         "use_shortcut_fast_exit": True,
+        "use_outward_only_tracts": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,
@@ -306,6 +313,7 @@ PRESETS_V5: Dict[str, Dict[str, Any]] = {
         "use_balanced_shell_readout": True,
         "shortcut_max_span": 5,
         "use_shortcut_fast_exit": True,
+        "use_outward_only_tracts": True,
         "thinking_cycles": 4,
         "phase_scale": 2.0,
         "use_sensory_self_attn": True,

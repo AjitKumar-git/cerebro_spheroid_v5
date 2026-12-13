@@ -274,18 +274,81 @@ def _build_bounded_span_tract_pairs(
     return srcs, dsts
 
 
+def _build_outward_only_tract_pairs(
+    num_shells: int,
+    num_tracts: int,
+) -> Tuple[List[int], List[int]]:
+    """Builds deterministic, duplicate-free strictly outward (src < dst, span >= 2) 3-scale corticofugal tracts.
+
+    Eliminates all inward axonal bypasses so every token must traverse the inward K-1 -> 0 cascade through the
+    middle shells before any axonal feedback fires, while evenly distributing local, inner->mid, and deep
+    inner->outer recurrent feedback across shells 2..K-1.
+    """
+    k = max(1, int(num_shells))
+    t = max(0, int(num_tracts))
+    if t == 0 or k <= 1:
+        return [0] * t, [0] * t
+    if k == 2:
+        return [0] * t, [1] * t
+
+    outward_cands: List[Tuple[int, int]] = [
+        (s, d) for s in range(k) for d in range(k) if (d - s) >= 2
+    ]
+    short_cut = max(3, k // 4)
+    mid_cut = max(short_cut + 1, k // 2)
+    buckets: Dict[int, List[Tuple[int, int]]] = {0: [], 1: [], 2: []}
+    for s, d in outward_cands:
+        sp = d - s
+        b_id = 0 if sp <= short_cut else (1 if sp <= mid_cut else 2)
+        buckets[b_id].append((s, d))
+
+    in_deg = [0] * k
+    out_deg = [0] * k
+    used: Dict[Tuple[int, int], int] = {}
+    bucket_cnt: Dict[int, int] = {0: 0, 1: 0, 2: 0}
+    scale_order = (2, 1, 0)
+    srcs: List[int] = []
+    dsts: List[int] = []
+
+    for _ in range(min(t, len(outward_cands))):
+        avail_scales = [b for b in scale_order if any(p not in used for p in buckets[b])]
+        if not avail_scales:
+            break
+        b_sel = min(avail_scales, key=lambda b: (bucket_cnt[b], scale_order.index(b)))
+        best_pair = min(
+            (p for p in buckets[b_sel] if p not in used),
+            key=lambda p: (in_deg[p[1]], out_deg[p[0]], -(p[1] - p[0]), p[0], p[1]),
+        )
+        srcs.append(best_pair[0])
+        dsts.append(best_pair[1])
+        used[best_pair] = 1
+        out_deg[best_pair[0]] += 1
+        in_deg[best_pair[1]] += 1
+        bucket_cnt[b_sel] += 1
+
+    while len(srcs) < t:
+        s_fb, d_fb = outward_cands[len(srcs) % len(outward_cands)]
+        srcs.append(s_fb)
+        dsts.append(d_fb)
+    return srcs, dsts
+
+
 def generate_small_world_indices(
     num_shells: int,
     num_tracts: int,
     bidirectional: bool = False,
     max_span: int = 0,
+    outward_only: bool = False,
 ) -> Tuple[jnp.ndarray, jnp.ndarray]:
-    """Generates deterministic small-world or bounded-span dilated axonal shortcut wiring in JAX.
+    """Generates deterministic axonal tract wiring in JAX.
 
-    max_span > 0 enables degree-balanced, duplicate-free dilated cortical skips (2 <= |src - dst| <= max_span),
-    preventing full-radius outer->inner bypasses (e.g., 14->1) on deep K>=16 spheroids.
-    max_span == 0 with bidirectional=False restores the canonical baseline wiring for frozen checkpoints.
+    - outward_only=True: strictly outward (src < dst, span >= 2) 3-scale corticofugal feedback (zero inward bypasses).
+    - max_span > 0: asymmetric bounded-span inward skips + multi-scale outward feedback.
+    - outward_only=False & max_span == 0: canonical legacy wiring for frozen checkpoints.
     """
+    if outward_only:
+        o_srcs, o_dsts = _build_outward_only_tract_pairs(num_shells, num_tracts)
+        return jnp.array(o_srcs, dtype=jnp.int32), jnp.array(o_dsts, dtype=jnp.int32)
     if int(max_span or 0) > 0:
         b_srcs, b_dsts = _build_bounded_span_tract_pairs(
             num_shells, num_tracts, bidirectional=bidirectional, max_span=int(max_span)
@@ -544,7 +607,8 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
 
     use_bi = bool(getattr(config, "use_bidirectional_tracts", False))
     max_span = int(getattr(config, "shortcut_max_span", 0) or 0)
-    src_idx, dst_idx = generate_small_world_indices(K, T, bidirectional=use_bi, max_span=max_span)
+    out_only = bool(getattr(config, "use_outward_only_tracts", False))
+    src_idx, dst_idx = generate_small_world_indices(K, T, bidirectional=use_bi, max_span=max_span, outward_only=out_only)
     buffers = (src_idx, dst_idx)
     return params, buffers
 

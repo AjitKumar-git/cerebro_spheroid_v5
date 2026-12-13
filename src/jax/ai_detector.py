@@ -587,6 +587,7 @@ def zero_shot_lm_curvature_features_jax(
             int(getattr(config, "num_shortcut_tracts", getattr(config, "num_tracts", 48))),
             bidirectional=bool(getattr(config, "use_bidirectional_tracts", True)),
             max_span=int(getattr(config, "shortcut_max_span", 0) or 0),
+            outward_only=bool(getattr(config, "use_outward_only_tracts", False)),
         )
 
     flux, (k_sens, v_sens) = encode_sensory(
