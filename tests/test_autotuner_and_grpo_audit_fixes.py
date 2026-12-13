@@ -3315,10 +3315,20 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             self.assertEqual(len(pairs), cfg.num_shortcut_tracts)
             # Zero duplicate (src, dst) expressways (unlike legacy duplicate 14->1)
             self.assertEqual(len(set(pairs)), cfg.num_shortcut_tracts)
-            # Every tract strictly satisfies 2 <= |src - dst| <= shortcut_max_span
-            for s, d in pairs:
-                self.assertGreaterEqual(abs(s - d), 2)
-                self.assertLessEqual(abs(s - d), cfg.shortcut_max_span)
+            # Asymmetric corticofugal invariant:
+            # - Every inward tract (s > d) strictly satisfies 2 <= s - d <= shortcut_max_span (zero 14->1 bypasses)
+            # - Outward tracts (s < d) preserve multi-scale cross-cycle feedback (including long inner->mid/outer > max_span)
+            inward_pairs = [(s, d) for s, d in pairs if s > d]
+            outward_pairs = [(s, d) for s, d in pairs if s < d]
+            self.assertGreater(len(inward_pairs), 0)
+            self.assertGreater(len(outward_pairs), 0)
+            for s, d in inward_pairs:
+                self.assertGreaterEqual(s - d, 2)
+                self.assertLessEqual(s - d, cfg.shortcut_max_span)
+            long_outward = [(s, d) for s, d in outward_pairs if (d - s) > cfg.shortcut_max_span]
+            for s, d in outward_pairs:
+                self.assertGreaterEqual(d - s, 2)
+            self.assertGreaterEqual(len(long_outward), len(outward_pairs) // 3)
             # Balanced per-shell incoming degree: every shell >= 3 and interior middle shells balanced within ±1
             in_deg = [0] * cfg.num_shells
             for _, d in pairs:
@@ -3326,7 +3336,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             self.assertGreaterEqual(min(in_deg), 3)
             mid_in = in_deg[4 : cfg.num_shells - 4]
             self.assertLessEqual(max(mid_in) - min(mid_in), 1)
-            self.assertGreaterEqual(min(mid_in), max(in_deg[0], in_deg[-1]))
+            self.assertGreaterEqual(min(mid_in), in_deg[0])
 
         # 3. Verify init_params_v5, ai_detector, checkpoint save/restore & CLI wiring
         self.assertIn("generate_small_world_indices(K, T, bidirectional=use_bi, max_span=max_span)", model_src)

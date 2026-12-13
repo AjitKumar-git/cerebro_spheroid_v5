@@ -190,44 +190,87 @@ def _build_bounded_span_tract_pairs(
         return srcs, dsts
 
     eff_max = min(max(2, int(max_span)), k - 1)
-    candidates: List[Tuple[int, int, int, int]] = []
-    # (src, dst, direction_priority [0=inward, 1=outward], span)
-    for span in range(2, eff_max + 1):
-        for s in range(k):
-            if s - span >= 0:
-                candidates.append((s, s - span, 0, span))
-            if bidirectional and (s + span < k):
-                candidates.append((s, s + span, 1, span))
-    if not bidirectional:
-        # Allow outward bounded-span skips only after all distinct inward pairs are used
-        for span in range(2, eff_max + 1):
-            for s in range(k):
-                if s + span < k:
-                    candidates.append((s, s + span, 1, span))
+    # Asymmetric corticofugal topology:
+    # 1. Inward (src > dst): strictly bounded-span dilated skips (2 <= src - dst <= eff_max) so no full-radius
+    #    outer->inner bypass (e.g. 14->1) can short-circuit the top-down cascade and starve middle shells.
+    # 2. Outward (src < dst): multi-scale corticofugal feedback (2 <= dst - src <= K-1) spanning local,
+    #    inner->mid, and deep inner->outer cross-cycle recurrence (cannot bypass the initial K-1->0 cascade).
+    inward_cands: List[Tuple[int, int]] = [
+        (s, d) for s in range(k) for d in range(k)
+        if s > d and 2 <= (s - d) <= eff_max
+    ]
+    outward_cands: List[Tuple[int, int]] = [
+        (s, d) for s in range(k) for d in range(k)
+        if bidirectional and d > s and (d - s) >= 2
+    ]
+    if not inward_cands:
+        inward_cands = [(s, d) for s in range(k) for d in range(k) if s != d]
 
     in_deg = [0] * k
     out_deg = [0] * k
-    use_cnt: Dict[Tuple[int, int], int] = {}
+    used: Dict[Tuple[int, int], int] = {}
     srcs: List[int] = []
     dsts: List[int] = []
-    for _ in range(t):
-        best_s, best_d, _, _ = min(
-            candidates,
-            key=lambda c: (
-                use_cnt.get((c[0], c[1]), 0),
-                in_deg[c[1]] + out_deg[c[0]],
-                in_deg[c[1]],
-                out_deg[c[0]],
-                c[2],
-                c[3],
-                c[0],
+
+    if bidirectional and outward_cands:
+        t_in = min(len(inward_cands), (t + 1) // 2)
+        t_out = t - t_in
+    else:
+        t_in = min(len(inward_cands), t)
+        t_out = 0
+
+    in_span_cnt: Dict[int, int] = {}
+    for _ in range(t_in):
+        best_pair = min(
+            (p for p in inward_cands if p not in used),
+            key=lambda p: (in_deg[p[1]], out_deg[p[0]], in_span_cnt.get(p[0] - p[1], 0), p[0] - p[1], p[0], p[1]),
+        )
+        srcs.append(best_pair[0])
+        dsts.append(best_pair[1])
+        used[best_pair] = 1
+        out_deg[best_pair[0]] += 1
+        in_deg[best_pair[1]] += 1
+        sp = best_pair[0] - best_pair[1]
+        in_span_cnt[sp] = in_span_cnt.get(sp, 0) + 1
+
+    out_bucket_cnt: Dict[int, int] = {0: 0, 1: 0, 2: 0}
+    mid_cut = max(eff_max + 1, k // 2)
+
+    def _out_bucket(span_val: int) -> int:
+        if span_val <= eff_max:
+            return 0
+        if span_val <= mid_cut:
+            return 1
+        return 2
+
+    for _ in range(t_out):
+        rem_out = [p for p in outward_cands if p not in used]
+        if not rem_out:
+            break
+        best_pair = min(
+            rem_out,
+            key=lambda p: (
+                in_deg[p[1]],
+                out_deg[p[0]],
+                out_bucket_cnt[_out_bucket(p[1] - p[0])],
+                -(p[1] - p[0]),
+                p[0],
+                p[1],
             ),
         )
-        srcs.append(best_s)
-        dsts.append(best_d)
-        in_deg[best_d] += 1
-        out_deg[best_s] += 1
-        use_cnt[(best_s, best_d)] = use_cnt.get((best_s, best_d), 0) + 1
+        srcs.append(best_pair[0])
+        dsts.append(best_pair[1])
+        used[best_pair] = 1
+        out_deg[best_pair[0]] += 1
+        in_deg[best_pair[1]] += 1
+        b_id = _out_bucket(best_pair[1] - best_pair[0])
+        out_bucket_cnt[b_id] += 1
+
+    all_cands = inward_cands + outward_cands
+    while len(srcs) < t:
+        s_fb, d_fb = all_cands[len(srcs) % len(all_cands)]
+        srcs.append(s_fb)
+        dsts.append(d_fb)
     return srcs, dsts
 
 
