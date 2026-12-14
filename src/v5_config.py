@@ -89,7 +89,7 @@ class ModelConfigV5:
     deliberation_oscillation_halt: bool = True # Detect limit cycle / oscillation in deliberation
     use_laminar_transport: bool = True         # Learned depth-dependent inter-shell laminar transport gates
     # Frontier 2026 Architectural Upgrades
-    use_adaptive_thinking: bool = True         # Dynamic halting gate during subconscious deliberation
+    use_adaptive_thinking: bool = False        # Dynamic halting gate during subconscious deliberation (enable in SFT/reasoning)
     min_thinking_cycles: int = 1               # Minimum deliberation cycles before confidence early-exit
     max_thinking_cycles: int = 8               # Upper bound for adaptive deliberation
     thinking_halt_threshold: float = 0.75      # Halting confidence threshold
