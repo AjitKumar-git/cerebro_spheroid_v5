@@ -53,7 +53,7 @@ def parse_args():
         type=str,
         default="pretrain",
         choices=["pretrain", "rectified_pretrain", "clean_pretrain", "autonomous", "v5_base", "reasoning_anneal", "tri_pillar", "dense_edu", "consolidation", "conversation_sft", "local"],
-        help="Pretraining dataset stream: 'pretrain' for 85% FineWeb (10BT) + 15% Code (The Stack v2) (default: pretrain)",
+        help="Pretraining dataset stream: 'pretrain' for 85%% FineWeb (10BT) + 15%% Code (The Stack v2) (default: pretrain)",
     )
     parser.add_argument(
         "--total-steps",

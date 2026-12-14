@@ -11,8 +11,19 @@ from autotune.auto_tuner import get_hardware_info
 def test_jax_deliberation_rollout_and_pitfall():
     """Verifies that JAX training_rollout with sampling_p < 1.0 and pitfall_prob > 0.0 produces valid finite loss."""
     cfg = dict(PRESETS_V5["v5_small"])
-    cfg["vocab_size"] = 500
-    cfg["num_shells"] = 4
+    cfg.update(
+        vocab_size=500,
+        num_shells=4,
+        surface_dim=128,
+        radial_dim=64,
+        num_heads=4,
+        num_sensory_layers=2,
+        num_shortcut_tracts=12,
+        top_k_tracts=4,
+        max_phase_steps=128,
+        sensory_position_steps=128,
+        enable_multimodal=False,
+    )
     config = JAXConfigV5(**cfg)
 
     key = jax.random.PRNGKey(42)
@@ -118,8 +129,19 @@ def test_workload_hyperparameters_cli_and_model_parity():
 def test_jax_alternating_deliberation_modes():
     """Verifies that JAX training_rollout supports interleaved, dual_pass, and predictive_coding with valid gradients."""
     cfg = dict(PRESETS_V5["v5_small"])
-    cfg["vocab_size"] = 500
-    cfg["num_shells"] = 4
+    cfg.update(
+        vocab_size=500,
+        num_shells=4,
+        surface_dim=128,
+        radial_dim=64,
+        num_heads=4,
+        num_sensory_layers=2,
+        num_shortcut_tracts=12,
+        top_k_tracts=4,
+        max_phase_steps=128,
+        sensory_position_steps=128,
+        enable_multimodal=False,
+    )
     config = JAXConfigV5(**cfg)
 
     key = jax.random.PRNGKey(42)

@@ -3945,6 +3945,37 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn('dest="confidence_thinking",\n        action=argparse.BooleanOptionalAction,\n        default=False,', run_sft_src)
 
 
+    def test_72_argparse_help_escaping_and_strict_act_alias(self):
+        """Verifies argparse help strings are Python 3.14 %-safe, <act> aliases <tool_call>, and v5_model avoids local sharding shadowing."""
+        import ast as _ast
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        for rel in (
+            os.path.join("training", "train_v5_tpu_jax.py"),
+            os.path.join("scripts", "run_autonomous_training.py"),
+        ):
+            with open(os.path.join(repo_root, rel), "r", encoding="utf-8") as fh:
+                tree = _ast.parse(fh.read(), filename=rel)
+            for node in _ast.walk(tree):
+                if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Attribute) and node.func.attr == "add_argument":
+                    for kw in node.keywords:
+                        if kw.arg == "help" and isinstance(kw.value, _ast.Constant) and isinstance(kw.value.value, str):
+                            _ = kw.value.value % {"prog": "test", "default": "x"}
+
+        with open(os.path.join(repo_root, "src", "corpus.py"), "r", encoding="utf-8") as fh:
+            corpus_src = fh.read()
+        self.assertIn('if result.get("act") is None and result.get("tool_call") is not None:', corpus_src)
+        self.assertIn('{t for t in (bio_ids.get("tool_call"), bio_ids.get("act")) if t is not None}', corpus_src)
+
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as fh:
+            v5_src = fh.read()
+        self.assertNotIn("from .sharding import get_mesh_axis_sizes\n                fsdp_size", v5_src)
+
+        with open(os.path.join(repo_root, "tests", "test_deliberation_and_seq_transition.py"), "r", encoding="utf-8") as fh:
+            delib_test_src = fh.read()
+        self.assertIn("surface_dim=128,", delib_test_src)
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -28,19 +28,19 @@ import jax.numpy as jnp
 try:
     import pyarrow.parquet as pq
     HAS_PYARROW = True
-except ImportError:
+except Exception:
     HAS_PYARROW = False
 
 try:
     from transformers import AutoTokenizer
     HAS_TRANSFORMERS = True
-except ImportError:
+except Exception:
     HAS_TRANSFORMERS = False
 
 try:
     from datasets import load_dataset
     HAS_DATASETS = True
-except ImportError:
+except Exception:
     HAS_DATASETS = False
 
 from src.corpus import format_stimulus_prompt, format_motor_response

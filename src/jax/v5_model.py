@@ -3185,7 +3185,6 @@ def training_rollout(
             tf_seq_dt = constrain_sharding(tf_flux.astype(target_dtype), ("fsdp", None, None), mesh)
             fsdp_size = 1
             if mesh is not None:
-                from .sharding import get_mesh_axis_sizes
                 fsdp_size, _ = get_mesh_axis_sizes(mesh)
             local_b = max(1, B // max(1, fsdp_size))
             max_local_bt = 512 if num_shells >= 32 else (1024 if num_shells >= 16 else 2048)

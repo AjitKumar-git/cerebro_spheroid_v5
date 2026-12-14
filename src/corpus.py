@@ -736,21 +736,31 @@ def extract_strict_act_tokens(
     """
     if bio_ids is None and tokenizer is not None:
         bio_ids = get_bio_token_ids(tokenizer)
-    act_id = bio_ids.get("tool_call") or bio_ids.get("act", 33) if bio_ids else 33
-    act_end_id = bio_ids.get("tool_call_end") or bio_ids.get("act_end", 34) if bio_ids else 34
+    start_ids = (
+        {t for t in (bio_ids.get("tool_call"), bio_ids.get("act")) if t is not None}
+        if bio_ids
+        else {31, 33}
+    )
+    if not start_ids:
+        start_ids = {31, 33}
     eos_id = getattr(tokenizer, "eos_token_id", 2) if tokenizer is not None else 2
-
-    stop_ids = {t for t in (eos_id, act_end_id) if t is not None}
+    end_candidates = (
+        (eos_id, bio_ids.get("tool_call_end"), bio_ids.get("act_end"))
+        if bio_ids
+        else (eos_id, 32, 34)
+    )
+    stop_ids = {t for t in end_candidates if t is not None}
 
     token_list = list(tokens)
     if not token_list:
         return []
 
-    # Find start: if act_id is present, start right after it; otherwise start at 0
-    if act_id in token_list:
-        start_idx = token_list.index(act_id) + 1
-    else:
-        start_idx = 0
+    # Find start: if any start delimiter is present, start right after its first occurrence; otherwise start at 0
+    start_idx = 0
+    for idx, tok_id in enumerate(token_list):
+        if tok_id in start_ids:
+            start_idx = idx + 1
+            break
 
     # Find end: stop at the first occurrence of any stop_id after start_idx
     end_idx = len(token_list)
@@ -1001,6 +1011,11 @@ def get_special_token_ids(tokenizer, include_thinking: bool = True) -> Dict[str,
             continue
         if len(ids) == 1 and int(ids[0]) != unk_id:
             result[key] = int(ids[0])
+    # Alias legacy <act>/<act_end> keys to <tool_call>/<tool_call_end> when distinct <act> tokens are absent
+    if result.get("act") is None and result.get("tool_call") is not None:
+        result["act"] = result["tool_call"]
+    if result.get("act_end") is None and result.get("tool_call_end") is not None:
+        result["act_end"] = result["tool_call_end"]
     return result
 
 

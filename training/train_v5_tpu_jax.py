@@ -104,7 +104,7 @@ os.environ.setdefault("PJRT_DEVICE", "CPU")
 try:
     import optax
     HAS_OPTAX = True
-except ImportError:
+except Exception:
     optax = None
     HAS_OPTAX = False
 
@@ -436,7 +436,7 @@ def parse_args(args_list=None):
         dest="freeze_engram_table",
         action="store_true",
         default=False,
-        help="Keep engram.table.weight 100% frozen across all steps so one shared modular Engram cartridge serves the entire V5 lineup while each model trains only its lightweight adapter + backbone",
+        help="Keep engram.table.weight 100%% frozen across all steps so one shared modular Engram cartridge serves the entire V5 lineup while each model trains only its lightweight adapter + backbone",
     )
     parser.add_argument(
         "--engram_always_project",
@@ -647,7 +647,7 @@ def build_data_stream(
     try:
         from datasets import load_dataset
         HAS_DATASETS = True
-    except ImportError:
+    except Exception:
         pass
 
     # 100% Loss-Bearing Rectified Contiguous Pretraining Streamer (AjitKumar-Bio Deep datasets)
