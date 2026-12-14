@@ -302,7 +302,11 @@ class TestMasterKVBankStore(unittest.TestCase):
                     server.server_close()
 
     def test_jax_generate_supports_memory_keys_pre_rotated(self):
-        jax_src = (REPO_ROOT / "src" / "jax" / "v5_model.py").read_text(encoding="utf-8")
+        jax_src = (
+            (REPO_ROOT / "src" / "jax" / "v5_model.py").read_text(encoding="utf-8")
+            + "\n"
+            + (REPO_ROOT / "src" / "jax" / "kv_generation.py").read_text(encoding="utf-8")
+        )
         self.assertIn("memory_keys_pre_rotated: bool = False", jax_src)
         self.assertIn("delib_keys_pre_rotated", jax_src)
         self.assertIn("keys_pre_rotated=delib_keys_pre_rotated", jax_src)

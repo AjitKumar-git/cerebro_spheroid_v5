@@ -177,6 +177,14 @@ from src.elastic_window import (
     get_default_elastic_buckets,
 )
 from src.jax.data_streamer import LinguisticDataStreamer
+from src.jax.oom_recovery import (
+    assert_live_donated_buffers as _assert_live_donated_buffers,
+    build_oom_stash_payload,
+    clear_compiled_executables,
+    rebuild_single_device_step_pair,
+    rebuild_spmd_step_pair,
+    restore_donated_state_or_assert,
+)
 from autotune import (
     run_auto_tuner,
     resolve_jax_compute_dtype,
@@ -1072,27 +1080,7 @@ def resolve_resumed_cumulative_tokens(
     return resolved, source
 
 
-# Shared donated-buffer OOM guard used by both SPMD and single-device loops:
-def _assert_live_donated_buffers(
-    params: Any,
-    opt_state: Any,
-    orig_exc: Exception,
-    total_params: int,
-    loop_label: str = "SPMD",
-) -> None:
-    """Raise an explicit RuntimeError when XLA buffer donation freed device buffers without a host backup."""
-    def _is_leaf_deleted(leaf: Any) -> bool:
-        attr = getattr(leaf, "is_deleted", None)
-        if attr is None:
-            return False
-        return bool(attr() if callable(attr) else attr)
-
-    if any(_is_leaf_deleted(x) for x in jax.tree_util.tree_leaves((params, opt_state))):
-        raise RuntimeError(
-            f"{loop_label} OOM occurred after donated input buffers were deleted and no host recovery backup "
-            f"was captured (total_params={total_params:,}). Reduce --batch_size or pass "
-            f"--remat True. Original OOM: {orig_exc}"
-        ) from orig_exc
+# Shared donated-buffer OOM guard imported from `src.jax.oom_recovery` as `_assert_live_donated_buffers`.
 
 
 def main(args=None):
@@ -2834,19 +2822,22 @@ def main(args=None):
                 step_index_batch_size = args.batch_size if use_multi_tpu_local_sgd else eff_batch_size
                 remat_choice = oom_handler.remat
                 oom_handler.update_streamer(elastic_batcher or local_streamer)
-                spmd_train_step_anneal = build_spmd_train_step_spheroid(
-                    config,
-                    buffers,
-                    spmd_mesh,
-                    params,
-                    opt_state,
+                clear_compiled_executables(spmd_train_step_anneal, spmd_train_step_frozen)
+                spmd_train_step_anneal, spmd_train_step_frozen = rebuild_spmd_step_pair(
+                    build_spmd_train_step_spheroid,
+                    config=config,
+                    buffers=buffers,
+                    mesh=spmd_mesh,
+                    params=params,
+                    opt_state=opt_state,
+                    phase2_param_masks=phase2_param_masks,
+                    param_masks=param_masks,
                     pad_id=pad_id,
                     weight_decay=args.weight_decay,
                     repetition_penalty=args.repetition_penalty,
                     remat=remat_choice,
                     grad_accum=grad_accum,
                     deliberation_mode=args.deliberation_mode,
-                    param_masks=phase2_param_masks,
                     scmer_lambda=eff_scmer_lambda,
                     scmer_subsample=eff_scmer_subsample,
                     scmer_interval=eff_scmer_interval,
@@ -2856,28 +2847,6 @@ def main(args=None):
                     replicated_params=use_replicated_dp_spmd,
                     replicated_opt=use_replicated_opt_spmd,
                 )
-                spmd_train_step_frozen = build_spmd_train_step_spheroid(
-                    config,
-                    buffers,
-                    spmd_mesh,
-                    params,
-                    opt_state,
-                    pad_id=pad_id,
-                    weight_decay=args.weight_decay,
-                    repetition_penalty=args.repetition_penalty,
-                    remat=remat_choice,
-                    grad_accum=grad_accum,
-                    deliberation_mode=args.deliberation_mode,
-                    param_masks=param_masks,
-                    scmer_lambda=eff_scmer_lambda,
-                    scmer_subsample=eff_scmer_subsample,
-                    scmer_interval=eff_scmer_interval,
-                    scmer_margin=eff_scmer_margin,
-                    scmer_pair_samples=eff_scmer_pairs,
-                    donate=True,
-                    replicated_params=use_replicated_dp_spmd,
-                    replicated_opt=use_replicated_opt_spmd,
-                ) if param_masks is not None else spmd_train_step_anneal
     elif use_multi_tpu_local_sgd:
         dummy_prompts = np.zeros((eff_num_devices, eff_local_steps, args.batch_size, dummy_prompt_len), dtype=np.int32)
         dummy_targets = np.zeros((eff_num_devices, eff_local_steps, args.batch_size, dummy_target_len), dtype=np.int32)
@@ -3017,27 +2986,28 @@ def main(args=None):
                 step_index_batch_size = args.batch_size if use_multi_tpu_local_sgd else eff_batch_size
                 oom_handler.update_streamer(elastic_batcher or local_streamer)
                 if compute_grad_step is None:
-                    for _old_fn in (train_step_fn_anneal, train_step_fn_frozen):
-                        if _old_fn is not None and hasattr(_old_fn, "clear_compiled"):
-                            _old_fn.clear_compiled()
-                    train_step_fn_anneal = build_train_step_spheroid(
-                        config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
-                        repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                        deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
-                        scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
-                        scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
+                    clear_compiled_executables(train_step_fn_anneal, train_step_fn_frozen, clear_jax_caches=False, run_gc=False)
+                    train_step_fn_anneal, train_step_fn_frozen, _, _, _ = rebuild_single_device_step_pair(
+                        build_train_step_spheroid,
+                        None,
+                        compute_grad_step=None,
+                        config=config,
+                        buffers=buffers,
+                        phase2_param_masks=phase2_param_masks,
+                        param_masks=param_masks,
+                        grad_accum=grad_accum,
+                        pad_id=pad_id,
+                        weight_decay=args.weight_decay,
+                        repetition_penalty=args.repetition_penalty,
+                        remat=remat_choice,
+                        deliberation_mode=args.deliberation_mode,
+                        scmer_lambda=eff_scmer_lambda,
+                        scmer_subsample=eff_scmer_subsample,
+                        scmer_interval=eff_scmer_interval,
+                        scmer_margin=eff_scmer_margin,
                         scmer_pair_samples=eff_scmer_pairs,
-                        donate=True, grad_accum=grad_accum,
+                        donate=True,
                     )
-                    train_step_fn_frozen = build_train_step_spheroid(
-                        config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
-                        repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                        deliberation_mode=args.deliberation_mode, param_masks=param_masks,
-                        scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
-                        scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
-                        scmer_pair_samples=eff_scmer_pairs,
-                        donate=True, grad_accum=grad_accum,
-                    ) if param_masks is not None else train_step_fn_anneal
                     train_step_fn = train_step_fn_anneal
     if start_step > 0 and math.isfinite(best_eval_loss):
         print(f"✓ XLA Compilation complete in {time.time() - t0_compile:.2f}s! Baseline Restored Loss: {best_eval_loss:.4f} (Tracer init: {init_loss_val:.2f})")
@@ -4048,8 +4018,13 @@ def main(args=None):
                 except Exception as e_step:
                     if not is_oom_error(e_step) or (args.batch_size <= 1 and remat_choice):
                         raise
-                    failed_batches_to_stash = consumed_micro_batches if consumed_micro_batches else (
-                        [(prompt_b, target_b, feedback_b, weights_b)] if weights_b is not None else ([(prompt_b, target_b, feedback_b)] if prompt_b is not None else None)
+                    failed_batches_to_stash = build_oom_stash_payload(
+                        consumed_micro_batches,
+                        prompt_b=prompt_b,
+                        target_b=target_b,
+                        feedback_b=feedback_b,
+                        weights_b=weights_b,
+                        as_list=True,
                     )
                     with _spmd_build_lock:
                         args.batch_size, grad_accum = oom_handler.handle_oom(
@@ -4064,44 +4039,42 @@ def main(args=None):
                         _flush_spmd_prefetch()
                     if use_multi_tpu_spmd:
                         # Release failed donated buffers & old XLA executables before restoring clean state
-                        if spmd_train_step_anneal is not None and hasattr(spmd_train_step_anneal, "clear_compiled"):
-                            spmd_train_step_anneal.clear_compiled()
-                        if spmd_train_step_frozen is not None and hasattr(spmd_train_step_frozen, "clear_compiled"):
-                            spmd_train_step_frozen.clear_compiled()
+                        clear_compiled_executables(
+                            spmd_train_step_anneal,
+                            spmd_train_step_frozen,
+                            clear_jax_caches=False,
+                            run_gc=False,
+                        )
                         spmd_train_step_anneal = None
                         spmd_train_step_frozen = None
                         next_params, next_opt_state, next_loss = None, None, None
-                        if _spmd_recovery_backup is not None:
-                            params = None
-                            opt_state = None
-                            jax.clear_caches()
-                            gc.collect()
-                            _bk_p, _bk_opt = _spmd_recovery_backup
-                            params = shard_params(_bk_p, spmd_mesh, replicated_params=use_replicated_dp_spmd)
-                            opt_state = shard_opt_state(_bk_opt, spmd_mesh, replicated_params=use_replicated_opt_spmd)
-                        else:
-                            jax.clear_caches()
-                            gc.collect()
-                            _assert_live_donated_buffers(
-                                params,
-                                opt_state,
-                                e_step,
-                                total_param_count_spmd,
-                                loop_label="SPMD",
-                            )
-                        spmd_train_step_anneal = build_spmd_train_step_spheroid(
-                            config,
-                            buffers,
-                            spmd_mesh,
+                        params, opt_state = restore_donated_state_or_assert(
+                            _spmd_recovery_backup,
                             params,
                             opt_state,
+                            e_step,
+                            total_param_count_spmd,
+                            restore_fn=lambda _bk_p, _bk_opt: (
+                                shard_params(_bk_p, spmd_mesh, replicated_params=use_replicated_dp_spmd),
+                                shard_opt_state(_bk_opt, spmd_mesh, replicated_params=use_replicated_opt_spmd),
+                            ),
+                            loop_label="SPMD",
+                        )
+                        spmd_train_step_anneal, spmd_train_step_frozen = rebuild_spmd_step_pair(
+                            build_spmd_train_step_spheroid,
+                            config=config,
+                            buffers=buffers,
+                            mesh=spmd_mesh,
+                            params=params,
+                            opt_state=opt_state,
+                            phase2_param_masks=phase2_param_masks,
+                            param_masks=param_masks,
                             pad_id=pad_id,
                             weight_decay=args.weight_decay,
                             repetition_penalty=args.repetition_penalty,
                             remat=remat_choice,
                             grad_accum=grad_accum,
                             deliberation_mode=args.deliberation_mode,
-                            param_masks=phase2_param_masks,
                             scmer_lambda=eff_scmer_lambda,
                             scmer_subsample=eff_scmer_subsample,
                             scmer_interval=eff_scmer_interval,
@@ -4111,28 +4084,6 @@ def main(args=None):
                             replicated_params=use_replicated_dp_spmd,
                             replicated_opt=use_replicated_opt_spmd,
                         )
-                        spmd_train_step_frozen = build_spmd_train_step_spheroid(
-                            config,
-                            buffers,
-                            spmd_mesh,
-                            params,
-                            opt_state,
-                            pad_id=pad_id,
-                            weight_decay=args.weight_decay,
-                            repetition_penalty=args.repetition_penalty,
-                            remat=remat_choice,
-                            grad_accum=grad_accum,
-                            deliberation_mode=args.deliberation_mode,
-                            param_masks=param_masks,
-                            scmer_lambda=eff_scmer_lambda,
-                            scmer_subsample=eff_scmer_subsample,
-                            scmer_interval=eff_scmer_interval,
-                            scmer_margin=eff_scmer_margin,
-                            scmer_pair_samples=eff_scmer_pairs,
-                            donate=True,
-                            replicated_params=use_replicated_dp_spmd,
-                            replicated_opt=use_replicated_opt_spmd,
-                        ) if param_masks is not None else spmd_train_step_anneal
                     elif use_multi_tpu_local_sgd:
                         if "_multi_tpu_queue" in locals() and _multi_tpu_queue is not None:
                             while not _multi_tpu_queue.empty():
@@ -4163,67 +4114,55 @@ def main(args=None):
                         if host_opt is not None:
                             rep_opt_state = replicate_for_pmap(host_opt, devices)
                     else:
-                        if _single_recovery_backup is not None:
-                            params = None
-                            opt_state = None
-                            jax.clear_caches()
-                            gc.collect()
-                            _bk_p, _bk_opt = _single_recovery_backup
-                            params = jax.tree_util.tree_map(lambda x: jax.device_put(x, devices[0]), _bk_p)
-                            opt_state = jax.tree_util.tree_map(lambda x: jax.device_put(x, devices[0]), _bk_opt)
-                        else:
-                            jax.clear_caches()
-                            gc.collect()
-                            _assert_live_donated_buffers(
-                                params,
-                                opt_state,
-                                e_step,
-                                total_param_count_spmd,
-                                loop_label="Single-device",
-                            )
+                        params, opt_state = restore_donated_state_or_assert(
+                            _single_recovery_backup,
+                            params,
+                            opt_state,
+                            e_step,
+                            total_param_count_spmd,
+                            restore_fn=lambda _bk_p, _bk_opt: (
+                                jax.tree_util.tree_map(lambda x: jax.device_put(x, devices[0]), _bk_p),
+                                jax.tree_util.tree_map(lambda x: jax.device_put(x, devices[0]), _bk_opt),
+                            ),
+                            loop_label="Single-device",
+                        )
                         if compute_grad_step is None or remat_changed:
-                            for _old_fn in (train_step_fn_anneal, train_step_fn_frozen, apply_opt_step_anneal, apply_opt_step_frozen):
-                                if _old_fn is not None and hasattr(_old_fn, "clear_compiled"):
-                                    _old_fn.clear_compiled()
-                            jax.clear_caches()
-                            gc.collect()
-                            if compute_grad_step is not None:
-                                compute_grad_step, apply_opt_step_anneal = build_spheroid_train_engine(
-                                    config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
-                                    repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                                    deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
-                                    scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
-                                    scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
-                                    scmer_pair_samples=eff_scmer_pairs,
-                                    donate=True,
-                                )
-                                _, apply_opt_step_frozen = build_spheroid_train_engine(
-                                    config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
-                                    repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                                    deliberation_mode=args.deliberation_mode, param_masks=param_masks,
-                                    scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
-                                    scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
-                                    scmer_pair_samples=eff_scmer_pairs,
-                                    donate=True,
-                                ) if param_masks is not None else (None, apply_opt_step_anneal)
-                            train_step_fn_anneal = build_train_step_spheroid(
-                                config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
-                                repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                                deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
-                                scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
-                                scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
-                                scmer_pair_samples=eff_scmer_pairs,
-                                donate=True, grad_accum=grad_accum,
+                            clear_compiled_executables(
+                                train_step_fn_anneal,
+                                train_step_fn_frozen,
+                                apply_opt_step_anneal,
+                                apply_opt_step_frozen,
                             )
-                            train_step_fn_frozen = build_train_step_spheroid(
-                                config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
-                                repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                                deliberation_mode=args.deliberation_mode, param_masks=param_masks,
-                                scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
-                                scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
+                            (
+                                train_step_fn_anneal,
+                                train_step_fn_frozen,
+                                compute_grad_step,
+                                _new_apply_anneal,
+                                _new_apply_frozen,
+                            ) = rebuild_single_device_step_pair(
+                                build_train_step_spheroid,
+                                build_spheroid_train_engine,
+                                compute_grad_step=compute_grad_step,
+                                config=config,
+                                buffers=buffers,
+                                phase2_param_masks=phase2_param_masks,
+                                param_masks=param_masks,
+                                grad_accum=grad_accum,
+                                pad_id=pad_id,
+                                weight_decay=args.weight_decay,
+                                repetition_penalty=args.repetition_penalty,
+                                remat=remat_choice,
+                                deliberation_mode=args.deliberation_mode,
+                                scmer_lambda=eff_scmer_lambda,
+                                scmer_subsample=eff_scmer_subsample,
+                                scmer_interval=eff_scmer_interval,
+                                scmer_margin=eff_scmer_margin,
                                 scmer_pair_samples=eff_scmer_pairs,
-                                donate=True, grad_accum=grad_accum,
-                            ) if param_masks is not None else train_step_fn_anneal
+                                donate=True,
+                            )
+                            if _new_apply_anneal is not None:
+                                apply_opt_step_anneal = _new_apply_anneal
+                                apply_opt_step_frozen = _new_apply_frozen
                             train_step_fn = train_step_fn_anneal
 
             steps_since_shape_change += 1

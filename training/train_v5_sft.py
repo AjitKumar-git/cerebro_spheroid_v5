@@ -87,6 +87,7 @@ from autotune import (
     is_oom_error,
     TrainingOOMHandler,
 )
+from src.jax.oom_recovery import build_oom_stash_payload
 from src.jax.data_streamer import LinguisticDataStreamer
 from src.jax.spheroid_optimizer import init_spheroid_opt_state, build_spheroid_train_engine
 from src.elastic_window import (
@@ -928,7 +929,13 @@ def main(args=None):
                 except Exception as e_sft:
                     if not is_oom_error(e_sft) or args.batch_size <= 1:
                         raise
-                    failed_tup = (prompt_b, target_b, feedback_b, memory_b) if memory_b is not None else ((prompt_b, target_b, feedback_b) if prompt_b is not None else None)
+                    failed_tup = build_oom_stash_payload(
+                        prompt_b=prompt_b,
+                        target_b=target_b,
+                        feedback_b=feedback_b,
+                        memory_b=memory_b,
+                        as_list=False,
+                    )
                     args.batch_size, args.grad_accum = oom_handler.handle_oom(
                         e_sft, step=step, failed_batch=failed_tup
                     )

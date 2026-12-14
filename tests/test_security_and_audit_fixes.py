@@ -1515,6 +1515,8 @@ class TestSecurityAndAuditFixes(unittest.TestCase):
         # 4. JAX double-RoPE guard, KV test import, and GRPO KL clamp + masked metrics
         with open(os.path.join(REPO_ROOT, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
             jax_src = f.read()
+        with open(os.path.join(REPO_ROOT, "src", "jax", "kv_generation.py"), "r", encoding="utf-8") as f:
+            jax_src = jax_src + "\n" + f.read()
         self.assertGreaterEqual(jax_src.count("memory_keys_pre_rotated=memory_keys_pre_rotated"), 2)
         self.assertIn("keys_pre_rotated=delib_keys_pre_rotated", jax_src)
         self.assertIn("if (delib_keys_pre_rotated or config is None or not config.use_rope)", jax_src)

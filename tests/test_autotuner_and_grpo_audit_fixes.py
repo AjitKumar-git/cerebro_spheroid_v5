@@ -816,10 +816,13 @@ class TestEndToEndAuditFixes(unittest.TestCase):
 
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
-            v5_src = f.read()
+            v5_core_src = f.read()
+        with open(os.path.join(repo_root, "src", "jax", "kv_generation.py"), "r", encoding="utf-8") as f:
+            kv_gen_src = f.read()
+        v5_src = v5_core_src + "\n" + kv_gen_src
 
-        # 2. Extract and execute pure-Python answer & skeleton helpers directly from v5_model.py AST
-        tree = ast.parse(v5_src)
+        # 2. Extract and execute pure-Python answer & skeleton helpers directly from kv_generation.py AST
+        tree = ast.parse(kv_gen_src)
         ns = {"re": _re, "List": _List}
         for node in tree.body:
             if isinstance(node, ast.FunctionDef) and node.name in (
@@ -1067,6 +1070,8 @@ class TestEndToEndAuditFixes(unittest.TestCase):
 
         with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as f:
             v5_src = f.read()
+        with open(os.path.join(repo_root, "src", "jax", "kv_generation.py"), "r", encoding="utf-8") as f:
+            v5_src = v5_src + "\n" + f.read()
         # _emit_gen preserves clean refractory trace during prompt prefill
         self.assertIn("nxt_t = jnp.where(is_pf_1d[:, None], cur_trace, nxt_t)", v5_src)
         # RoPE query_position matches training distance (dist 1 to BOS at t=0, dist 0 to prev token at t>=1)
@@ -1896,7 +1901,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         # TPU guard on multi-GB _spmd_recovery_backup (must NOT block <=500M compact Engram on 2x T4 GPU)
         self.assertIn('and ("TPU" not in backend)', trainer_src)
         self.assertNotIn("and (engram_param_count_spmd == 0)", trainer_src)
-        self.assertIn("def _assert_live_donated_buffers(", trainer_src)
+        self.assertIn("assert_live_donated_buffers as _assert_live_donated_buffers", trainer_src)
         self.assertIn('loop_label="SPMD"', trainer_src)
 
         with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as f:
@@ -2185,7 +2190,8 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn('"--engram_freeze_backbone_steps"', tpu_src)
         self.assertIn('param_masks = {k: (1.0 if k.startswith("engram.") else 0.0) for k in params.keys()}', tpu_src)
         self.assertIn("_aot_spmd_step = (", tpu_src)
-        self.assertIn("spmd_train_step_frozen.clear_compiled()", tpu_src)
+        self.assertIn("clear_compiled_executables(", tpu_src)
+        self.assertIn("spmd_train_step_frozen", tpu_src)
         self.assertIn("unfreeze_ramp = 0.20 + 0.80 * (float(unfreeze_elapsed) / 100.0)", tpu_src)
         self.assertIn('phase_tag = " [ENGRAM_ADAPTER_WARMUP]" if freeze_engram_table else " [ENGRAM_WARMUP]"', tpu_src)
         self.assertIn('phase_tag = " [CARTRIDGE_FROZEN]" if freeze_engram_table else " [ALL_TRAINABLE]"', tpu_src)
@@ -2637,9 +2643,11 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             trn_src = fh.read()
         self.assertIn("_single_recovery_backup: Optional[Tuple[Any, Any]] = None", trn_src)
         self.assertIn("_single_recovery_backup = (jax.device_get(params), jax.device_get(opt_state))", trn_src)
-        self.assertIn("def _assert_live_donated_buffers(", trn_src)
+        self.assertIn("assert_live_donated_buffers as _assert_live_donated_buffers", trn_src)
         self.assertIn('loop_label="Single-device"', trn_src)
-        self.assertIn("OOM occurred after donated input buffers were deleted", trn_src)
+        with open(os.path.join(repo_root, "src", "jax", "oom_recovery.py"), "r", encoding="utf-8") as fh_oom:
+            oom_src = fh_oom.read()
+        self.assertIn("OOM occurred after donated input buffers were deleted", oom_src)
 
         # --- DEE-02: FP32 master weights alongside BF16 active params in detector trainer ---
         with open(os.path.join(repo_root, "scripts", "train_dee_ai_detector.py"), "r", encoding="utf-8") as fh:
@@ -2721,9 +2729,9 @@ class TestEndToEndAuditFixes(unittest.TestCase):
 
 
     def test_55_shared_donated_buffer_oom_guard(self):
-        """Verifies shared _assert_live_donated_buffers guard across SPMD and single-device loops."""
-        import ast
+        """Verifies shared assert_live_donated_buffers guard across SPMD and single-device loops."""
         from types import SimpleNamespace
+        from src.jax.oom_recovery import assert_live_donated_buffers
 
         repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         trn_path = os.path.join(repo_root, "training", "train_v5_tpu_jax.py")
@@ -2732,13 +2740,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
 
         self.assertIn('loop_label="SPMD"', trn_src)
         self.assertIn('loop_label="Single-device"', trn_src)
-
-        tree = ast.parse(trn_src, filename=trn_path)
-        fn_node = next(
-            (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_assert_live_donated_buffers"),
-            None,
-        )
-        self.assertIsNotNone(fn_node, "_assert_live_donated_buffers missing at module scope")
+        self.assertIn("from src.jax.oom_recovery import (", trn_src)
 
         def _fake_leaves(tree_obj):
             if isinstance(tree_obj, (tuple, list)):
@@ -2753,14 +2755,10 @@ class TestEndToEndAuditFixes(unittest.TestCase):
                 return out
             return [] if tree_obj is None else [tree_obj]
 
-        ns = {
-            "Any": object,
-            "jax": SimpleNamespace(tree_util=SimpleNamespace(tree_leaves=_fake_leaves)),
-        }
-        mod = ast.Module(body=[fn_node], type_ignores=[])
-        ast.fix_missing_locations(mod)
-        exec(compile(mod, trn_path, "exec"), ns)
-        guard_fn = ns["_assert_live_donated_buffers"]
+        fake_jax = SimpleNamespace(tree_util=SimpleNamespace(tree_leaves=_fake_leaves))
+        guard_fn = lambda p, o, e, n, loop_label="SPMD": assert_live_donated_buffers(
+            p, o, e, n, loop_label=loop_label, jax_module=fake_jax
+        )
 
         orig_oom = MemoryError("RESOURCE_EXHAUSTED: out of memory")
         live_callable = SimpleNamespace(is_deleted=lambda: False)
@@ -4077,6 +4075,129 @@ class TestEndToEndAuditFixes(unittest.TestCase):
                             if "surface_dim" not in seg:
                                 unbounded_tests.append(f"{p.name}::{fn.name} ({preset})")
         self.assertEqual(unbounded_tests, [], f"Unbounded production preset JAX tests: {unbounded_tests}")
+
+
+    def test_74_arc01_modular_kv_generation_and_oom_recovery(self):
+        """ARC-01: Verifies KV-cache generation & shared OOM recovery extraction, lazy re-exports, and unit behavior."""
+        import ast as _ast
+        import pathlib as _pathlib
+        from types import SimpleNamespace
+        from src.jax.oom_recovery import (
+            assert_live_donated_buffers,
+            build_oom_stash_payload,
+            clear_compiled_executables,
+            rebuild_single_device_step_pair,
+            rebuild_spmd_step_pair,
+            restore_donated_state_or_assert,
+        )
+
+        repo_root = _pathlib.Path(__file__).resolve().parent.parent
+        v5_path = repo_root / "src" / "jax" / "v5_model.py"
+        kv_path = repo_root / "src" / "jax" / "kv_generation.py"
+        oom_path = repo_root / "src" / "jax" / "oom_recovery.py"
+
+        self.assertTrue(kv_path.is_file(), "Missing extracted src/jax/kv_generation.py")
+        self.assertTrue(oom_path.is_file(), "Missing extracted src/jax/oom_recovery.py")
+
+        v5_text = v5_path.read_text(encoding="utf-8")
+        kv_text = kv_path.read_text(encoding="utf-8")
+        v5_tree = _ast.parse(v5_text, filename=str(v5_path))
+        kv_tree = _ast.parse(kv_text, filename=str(kv_path))
+
+        v5_defs = {n.name for n in v5_tree.body if isinstance(n, _ast.FunctionDef)}
+        kv_defs = {n.name for n in kv_tree.body if isinstance(n, _ast.FunctionDef)}
+
+        expected_kv_fns = {
+            "generate_causal_prefill_jax",
+            "generate_best_of_n_speculative_jax",
+            "generate_skeleton_of_thought_jax",
+            "build_fast_generate_fn",
+            "generate_text_jax",
+            "generate_closed_loop_tool_jax",
+            "generate_tri_stream_jax",
+        }
+        self.assertTrue(expected_kv_fns.issubset(kv_defs), f"Missing KV functions in kv_generation.py: {expected_kv_fns - kv_defs}")
+        self.assertEqual(expected_kv_fns & v5_defs, set(), "KV generation functions should not remain duplicated in v5_model.py")
+        self.assertIn("_KV_GENERATION_EXPORTS", v5_text)
+        self.assertIn("def __getattr__(name: str)", v5_text)
+        self.assertLess(len(v5_text.splitlines()), 4600, "v5_model.py should stay slimmed down after extraction")
+
+        # Unit-test clear_compiled_executables (deduplicates shared references & calls clear_caches)
+        calls = []
+        fn_a = SimpleNamespace(clear_compiled=lambda: calls.append("a"))
+        fn_b = SimpleNamespace(clear_compiled=lambda: calls.append("b"))
+        fake_jax = SimpleNamespace(
+            clear_caches=lambda: calls.append("clear_caches"),
+            tree_util=SimpleNamespace(tree_leaves=lambda t: [x for sub in t for x in (sub.values() if isinstance(sub, dict) else [sub])]),
+        )
+        cleared = clear_compiled_executables(fn_a, fn_a, fn_b, None, jax_module=fake_jax)
+        self.assertEqual(cleared, 2)
+        self.assertEqual(calls, ["a", "b", "clear_caches"])
+
+        # Unit-test restore_donated_state_or_assert: backup path restores via restore_fn
+        restored = restore_donated_state_or_assert(
+            ({"w": 1}, {"m": 2}),
+            {"w": "stale"},
+            {"m": "stale"},
+            MemoryError("OOM"),
+            1_000,
+            restore_fn=lambda p, o: ({"w": p["w"] + 10}, {"m": o["m"] + 20}),
+            loop_label="SPMD",
+            jax_module=fake_jax,
+        )
+        self.assertEqual(restored, ({"w": 11}, {"m": 22}))
+
+        # Unit-test restore_donated_state_or_assert: no-backup path fails fast on deleted donated buffer
+        dead = SimpleNamespace(is_deleted=lambda: True)
+        with self.assertRaises(RuntimeError):
+            restore_donated_state_or_assert(
+                None,
+                {"w": dead},
+                {"m": SimpleNamespace(is_deleted=False)},
+                MemoryError("RESOURCE_EXHAUSTED"),
+                42,
+                restore_fn=lambda p, o: (p, o),
+                loop_label="Single-device",
+                jax_module=fake_jax,
+            )
+
+        # Unit-test build_oom_stash_payload for TPU list & SFT tuple modes
+        self.assertEqual(build_oom_stash_payload(consumed_micro_batches=[("p", "t")]), [("p", "t")])
+        self.assertEqual(build_oom_stash_payload(prompt_b="p", target_b="t", feedback_b="f", weights_b="w", as_list=True), [("p", "t", "f", "w")])
+        self.assertEqual(build_oom_stash_payload(prompt_b="p", target_b="t", feedback_b="f", memory_b="m", as_list=False), ("p", "t", "f", "m"))
+        self.assertIsNone(build_oom_stash_payload())
+
+        # Unit-test rebuild_spmd_step_pair & rebuild_single_device_step_pair
+        built_masks = []
+        a_step, f_step = rebuild_spmd_step_pair(
+            lambda *a, **kw: built_masks.append(kw["param_masks"]) or f"step:{kw['param_masks']}",
+            config="cfg", buffers="buf", mesh="mesh", params="p", opt_state="o",
+            phase2_param_masks={"a": 1.0}, param_masks={"e": 1.0}, remat=True,
+        )
+        self.assertEqual(a_step, "step:{'a': 1.0}")
+        self.assertEqual(f_step, "step:{'e': 1.0}")
+        a_same, f_same = rebuild_spmd_step_pair(
+            lambda *a, **kw: ("same", kw["param_masks"]),
+            config="cfg", buffers="buf", mesh="mesh", params="p", opt_state="o",
+            phase2_param_masks=None, param_masks=None,
+        )
+        self.assertIs(a_same, f_same)
+
+        ta, tf, cg, aa, af = rebuild_single_device_step_pair(
+            lambda *a, **kw: ("train", kw["param_masks"], kw["grad_accum"]),
+            lambda *a, **kw: ("grad_fn", ("apply", kw["param_masks"])),
+            compute_grad_step="existing", config="cfg", buffers="buf",
+            phase2_param_masks=None, param_masks={"e": 1.0}, grad_accum=4,
+        )
+        self.assertEqual(ta, ("train", None, 4))
+        self.assertEqual(tf, ("train", {"e": 1.0}, 4))
+        self.assertEqual(cg, "grad_fn")
+        self.assertEqual(aa, ("apply", None))
+        self.assertEqual(af, ("apply", {"e": 1.0}))
+
+        # Verify both trainers wire src.jax.oom_recovery
+        sft_text = (repo_root / "training" / "train_v5_sft.py").read_text(encoding="utf-8")
+        self.assertIn("from src.jax.oom_recovery import build_oom_stash_payload", sft_text)
 
 
 if __name__ == "__main__":
