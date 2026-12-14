@@ -962,8 +962,6 @@ def build_online_dataset_iterator(
         # Seamlessly supports local JSONL / Parquet or streaming from Hugging Face Hub:
         # AjitKumar-Bio/cerebro-spheroid-v5-frontier-reasoning-tools-100k
         def _frontier_dataset_gen():
-            import json, random, time
-
             # 1. Resolve local candidates
             local_candidates = []
             if source == "local_dataset":
@@ -1045,7 +1043,6 @@ def build_online_dataset_iterator(
                 print(f"Notice auto-generating chat thinking dataset: {e}")
 
         def _chat_thinking_gen():
-            import json, os, time, random
             while True:
                 if os.path.exists(chat_thinking_path):
                     with open(chat_thinking_path, "r", encoding="utf-8") as f:
@@ -1078,7 +1075,6 @@ def build_online_dataset_iterator(
         layman_it: Optional[Iterator[Any]] = None
 
         def _open_local_cyclic_jsonl(filepath: str) -> Iterator[Dict[str, Any]]:
-            import json, os, time
             if not os.path.exists(filepath) and "layman_conversational_cot" in filepath:
                 try:
                     from scripts.build_layman_sft_dataset import build_layman_dataset

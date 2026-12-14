@@ -571,7 +571,20 @@ class TestAuditRemediations(unittest.TestCase):
         import jax.numpy as jnp
         from src.jax.v5_model import ModelConfigV5, PRESETS_V5, init_params_v5, training_rollout
 
-        cfg = ModelConfigV5(**PRESETS_V5["v5_small"])
+        cfg_dict = dict(PRESETS_V5["v5_small"])
+        cfg_dict.update(
+            vocab_size=500,
+            surface_dim=128,
+            radial_dim=64,
+            num_heads=4,
+            num_sensory_layers=2,
+            num_shortcut_tracts=16,
+            top_k_tracts=4,
+            max_phase_steps=128,
+            sensory_position_steps=128,
+            enable_multimodal=False,
+        )
+        cfg = ModelConfigV5(**cfg_dict)
         params, buffers = init_params_v5(jax.random.PRNGKey(42), cfg)
         prompts = jnp.array([[2, 3, 4, 5, 6, 7]], dtype=jnp.int32)
         targets = jnp.array([[8, 9, 10, 11]], dtype=jnp.int32)

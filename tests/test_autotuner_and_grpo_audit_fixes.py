@@ -3976,6 +3976,109 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("surface_dim=128,", delib_test_src)
 
 
+    def test_73_ci_workflow_and_repo_wide_guardrails(self):
+        """Enforces CI workflow coverage, repo-wide Python 3.14 argparse %-safety, zero conditional import shadowing, and bounded JAX test presets."""
+        import ast as _ast
+        import pathlib as _pathlib
+        import re as _re
+
+        repo_root = _pathlib.Path(__file__).resolve().parent.parent
+
+        # 1. GitHub Actions CI workflow exists and covers Py 3.11 + 3.14, ruff F823, CLI --help & CPU pytest
+        ci_path = repo_root / ".github" / "workflows" / "ci.yml"
+        self.assertTrue(ci_path.is_file(), "Missing .github/workflows/ci.yml")
+        ci_text = ci_path.read_text(encoding="utf-8")
+        for needle in ('"3.11"', '"3.14"', "ruff check --select E9,F823", "--help", "pytest -q"):
+            self.assertIn(needle, ci_text)
+
+        # 2. Every argparse add_argument(help=...) across the entire repo must be Python 3.14 %-safe
+        bad_help = []
+        for folder in ("src", "training", "scripts", "autotune"):
+            base = repo_root / folder
+            if not base.exists():
+                continue
+            for p in sorted(base.rglob("*.py")):
+                src = p.read_text(encoding="utf-8", errors="ignore")
+                if "add_argument" not in src:
+                    continue
+                tree = _ast.parse(src, filename=str(p))
+                for node in _ast.walk(tree):
+                    if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Attribute) and node.func.attr == "add_argument":
+                        for kw in node.keywords:
+                            if kw.arg == "help" and isinstance(kw.value, _ast.Constant) and isinstance(kw.value.value, str):
+                                s = kw.value.value
+                                try:
+                                    s % {"prog": "test", "default": "x"}
+                                except Exception as exc:
+                                    bad_help.append(f"{p.relative_to(repo_root)}:{kw.lineno} ({exc})")
+                                else:
+                                    # Reject unescaped single % not part of %(...)s argparse template
+                                    if _re.search(r"(?<!%)%(?![%(])", s):
+                                        bad_help.append(f"{p.relative_to(repo_root)}:{kw.lineno} (unescaped %)")
+        self.assertEqual(bad_help, [], f"Unsafe argparse help strings: {bad_help}")
+
+        # 3. Zero same-scope conditional local imports shadowing module-level symbols
+        def _walk_same_scope(node, in_cond=False):
+            for child in _ast.iter_child_nodes(node):
+                if isinstance(child, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef, _ast.Lambda)):
+                    continue
+                next_cond = in_cond or isinstance(
+                    child, (_ast.If, _ast.For, _ast.AsyncFor, _ast.While, _ast.Try, _ast.With, _ast.AsyncWith)
+                )
+                if next_cond and isinstance(child, (_ast.Import, _ast.ImportFrom)):
+                    yield child
+                yield from _walk_same_scope(child, next_cond)
+
+        shadows = []
+        for folder in ("src", "training", "scripts", "autotune"):
+            base = repo_root / folder
+            if not base.exists():
+                continue
+            for p in sorted(base.rglob("*.py")):
+                tree = _ast.parse(p.read_text(encoding="utf-8", errors="ignore"), filename=str(p))
+                top_names = set()
+                for top in tree.body:
+                    if isinstance(top, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+                        top_names.add(top.name)
+                    elif isinstance(top, _ast.ImportFrom):
+                        for a in top.names:
+                            top_names.add(a.asname or a.name)
+                    elif isinstance(top, _ast.Import):
+                        for a in top.names:
+                            top_names.add(a.asname or a.name.split(".")[0])
+                for fn in _ast.walk(tree):
+                    if isinstance(fn, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+                        for imp in _walk_same_scope(fn, False):
+                            names = (
+                                [a.asname or a.name for a in imp.names]
+                                if isinstance(imp, _ast.ImportFrom)
+                                else [a.asname or a.name.split(".")[0] for a in imp.names]
+                            )
+                            for n in names:
+                                if n in top_names:
+                                    shadows.append(f"{p.relative_to(repo_root)}:{imp.lineno} in {fn.name}(): {n}")
+        self.assertEqual(shadows, [], f"Conditional local import shadowing detected: {shadows}")
+
+        # 4. Functional JAX init_params_v5 tests must not instantiate unbounded production presets
+        large_presets = ("v5_small", "v5_compact", "v5_base", "v5_large")
+        unbounded_tests = []
+        for p in sorted((repo_root / "tests").glob("test_*.py")):
+            src = p.read_text(encoding="utf-8", errors="ignore")
+            if "init_params_v5(" not in src:
+                continue
+            tree = _ast.parse(src, filename=str(p))
+            for fn in _ast.walk(tree):
+                if isinstance(fn, _ast.FunctionDef) and fn.name.startswith("test_"):
+                    seg = _ast.get_source_segment(src, fn) or ""
+                    if "init_params_v5(" not in seg:
+                        continue
+                    for preset in large_presets:
+                        if f'PRESETS_V5["{preset}"]' in seg or f"PRESETS_V5['{preset}']" in seg:
+                            if "surface_dim" not in seg:
+                                unbounded_tests.append(f"{p.name}::{fn.name} ({preset})")
+        self.assertEqual(unbounded_tests, [], f"Unbounded production preset JAX tests: {unbounded_tests}")
+
+
 if __name__ == "__main__":
     unittest.main()
 

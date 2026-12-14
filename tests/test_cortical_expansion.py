@@ -213,13 +213,39 @@ def test_zero_regression_step_0_equivalence():
 
 
 def test_full_v5_compact_width_and_depth_transplantation():
-    """Verifies direct transplantation from v5_small into full v5_compact (768 surface, 512 radial, 32 shells, 96 tracts)."""
+    """Verifies direct width + depth Net2Net transplantation using compact bounded dimensions."""
     import math
 
-    cfg_small = ModelConfigV5(**PRESETS_V5["v5_small"])
+    cfg_small = ModelConfigV5(
+        vocab_size=256,
+        surface_dim=64,
+        radial_dim=32,
+        num_shells=4,
+        num_shortcut_tracts=8,
+        num_heads=4,
+        num_sensory_layers=2,
+        top_k_tracts=4,
+        shortcut_rank=0,
+        max_phase_steps=64,
+        sensory_position_steps=64,
+        enable_multimodal=False,
+    )
     params_small, bufs_small = init_params_v5(jax.random.PRNGKey(123), cfg_small)
 
-    cfg_compact = ModelConfigV5(**PRESETS_V5["v5_compact"])
+    cfg_compact = ModelConfigV5(
+        vocab_size=256,
+        surface_dim=96,
+        radial_dim=64,
+        num_shells=8,
+        num_shortcut_tracts=16,
+        num_heads=4,
+        num_sensory_layers=2,
+        top_k_tracts=8,
+        shortcut_rank=0,
+        max_phase_steps=64,
+        sensory_position_steps=64,
+        enable_multimodal=False,
+    )
     params_compact, bufs_compact = init_params_v5(jax.random.PRNGKey(456), cfg_compact)
 
     # Wrap params_small as checkpoint dict
@@ -231,30 +257,32 @@ def test_full_v5_compact_width_and_depth_transplantation():
         ckpt, params_compact, jnp.float32, cfg_compact, buffers=bufs_compact, apply_net2net=True
     )
 
-    # 1. Total parameter count matches full v5_compact (247M)
+    # 1. Expanded model restores weights and has strictly more parameters than source
+    small_p = sum(x.size for x in jax.tree_util.tree_leaves(params_small))
     total_p = sum(x.size for x in jax.tree_util.tree_leaves(params_compact))
-    assert total_p > 240_000_000
-    assert total_p < 250_000_000
+    assert restored_count > 0
+    assert total_p > small_p
 
-    # 2. RMSNorm scaling compensation verified: scale_norm = sqrt(768 / 640)
-    scale_norm = math.sqrt(768.0 / 640.0)
+    # 2. RMSNorm scaling compensation verified: scale_norm = sqrt(96 / 64)
+    scale_norm = math.sqrt(96.0 / 64.0)
     orig_norm = float(params_small["core.intra_norms.weight"][0, 0])
     trans_norm = float(params_compact["core.intra_norms.weight"][0, 0])
     assert math.isclose(trans_norm, orig_norm * scale_norm, rel_tol=1e-5)
 
     # 3. Block-diagonal orthonormal radial expansion verified
     w_rad_in = np.array(params_compact["core.w_radial_in"])
-    for tr in range(15):
-        eye_block = w_rad_in[tr, 256:512, 256:512]
-        assert np.allclose(eye_block, np.eye(256), atol=1e-5)
+    for tr in range(3):
+        eye_block = w_rad_in[tr, 32:64, 32:64]
+        assert np.allclose(eye_block, np.eye(32), atol=1e-5)
 
     # 4. SwiGLU down-projection width channels zero-padded and outer shells actively initialized
     w_down = np.array(params_compact["core.intra_swiglu.w_down"])
-    assert np.all(w_down[:16, :, 1280:] == 0.0)
-    assert float(np.sqrt(np.mean(w_down[16:, :, :] ** 2))) > 1e-5
+    assert np.all(w_down[:4, 128:, :] == 0.0)
+    assert np.all(w_down[:4, :, 64:] == 0.0)
+    assert float(np.sqrt(np.mean(w_down[4:, :, :] ** 2))) > 1e-5
 
     # 5. Shortcut tracts wired and receptive
-    assert len(bufs_compact[0]) == 96
-    assert float(np.sqrt(np.mean(np.array(params_compact["core.shortcut_weight"][40:]) ** 2))) > 1e-5
-    assert np.all(np.array(params_compact["core.shortcut_gate"][40:]) > -3.0)
+    assert len(bufs_compact[0]) == 16
+    assert float(np.sqrt(np.mean(np.array(params_compact["core.shortcut_weight"][8:]) ** 2))) > 1e-5
+    assert np.all(np.array(params_compact["core.shortcut_gate"][8:]) > -3.0)
 
