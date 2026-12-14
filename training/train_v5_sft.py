@@ -146,7 +146,7 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument("--sampling_p", "--sampling-p", dest="sampling_p", type=float, default=1.0, help="Sampling probability for deliberation (1.0 for teacher forcing, 0.5 for scheduled deliberation)")
     parser.add_argument("--deliberation_mode", dest="deliberation_mode", type=str, default="teacher_forcing", choices=["teacher_forcing", "scheduled", "pitfall_recovery", "internal"], help="Deliberation mode")
-    parser.add_argument("--confidence_thinking", "--confidence-thinking", dest="confidence_thinking", action=argparse.BooleanOptionalAction, default=True, help="Enable calibrated confidence-gated adaptive thinking cycles for SFT & dynamic early-exit inference (default: True)")
+    parser.add_argument("--confidence_thinking", "--confidence-thinking", dest="confidence_thinking", action=argparse.BooleanOptionalAction, default=False, help="Enable calibrated confidence-gated adaptive thinking cycles for SFT & dynamic early-exit inference (default: False)")
     parser.add_argument("--min_thinking_cycles", "--min-thinking-cycles", dest="min_thinking_cycles", type=int, default=1, help="Minimum deliberation cycles before confidence early-exit can trigger (default: 1)")
     parser.add_argument("--max_thinking_cycles", "--max-thinking-cycles", dest="max_thinking_cycles", type=int, default=6, help="Maximum deliberation cycles for confidence-gated SFT thinking (default: 6; raise to 8 for deep reasoning)")
     parser.add_argument("--thinking_halt_threshold", "--thinking-halt-threshold", dest="thinking_halt_threshold", type=float, default=0.80, help="Confidence threshold for dynamic early exit during inference (default: 0.80)")
@@ -410,7 +410,7 @@ def main(args=None):
     print(f"  Context Budget      : Prompt={args.prompt_len} tok | Target={args.seq_len} tok")
     print(f"  Deliberation Policy : Mode={args.deliberation_mode} | Sampling P={args.sampling_p:.2f}")
     print(f"  Speculative MTP     : num_mtp_heads={max(1, int(args.num_mtp_heads))} (loss_weight={args.mtp_loss_weight:g})")
-    if getattr(args, "confidence_thinking", True):
+    if getattr(args, "confidence_thinking", False):
         print(
             f"  Confidence Thinking : ENABLED | Cycles={args.min_thinking_cycles}..{args.max_thinking_cycles} "
             f"(target_avg={args.thinking_target_cycles:g}, halt_thresh={args.thinking_halt_threshold:.2f}, "
@@ -429,7 +429,7 @@ def main(args=None):
     config_dict = PRESETS_V5.get(base_preset, PRESETS_V5["v5_small"]).copy()
     config_dict["num_mtp_heads"] = max(1, int(args.num_mtp_heads))
     config_dict["mtp_loss_weight"] = float(args.mtp_loss_weight)
-    if getattr(args, "confidence_thinking", True):
+    if getattr(args, "confidence_thinking", False):
         min_c = max(1, int(getattr(args, "min_thinking_cycles", 1)))
         max_c = max(min_c, int(getattr(args, "max_thinking_cycles", 6)))
         config_dict["use_adaptive_thinking"] = True

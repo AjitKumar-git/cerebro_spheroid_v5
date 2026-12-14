@@ -96,7 +96,7 @@ def main() -> None:
 
     cfg = ModelConfigV5(**{
         **PRESETS_V5[args.preset],
-        "use_adaptive_thinking": True,
+        "use_adaptive_thinking": False,
         "sensory_position_steps": 2048,
         "max_phase_steps": 2048,
         "max_seq_len": 2048,

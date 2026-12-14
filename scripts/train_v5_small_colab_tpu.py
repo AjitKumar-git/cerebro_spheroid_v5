@@ -519,8 +519,9 @@ def main(args=None):
         )
         train_step_fn = None
     else:
-        print(f"🚀 Compiling Single-Device JIT execution kernel...")
+        print(f"🚀 Compiling Single-Device JIT execution kernel (donate=True, grad_accum={max(1, int(args.grad_accum))})...")
         rep_params, rep_opt_state, pmap_train_step = None, None, None
+        eff_colab_ga = max(1, int(args.grad_accum))
         train_step_fn = build_train_step_spheroid(
             config=config,
             buffers=buffers,
@@ -534,6 +535,8 @@ def main(args=None):
             scmer_interval=args.scmer_interval,
             scmer_margin=args.scmer_margin,
             scmer_pair_samples=args.scmer_pair_samples,
+            donate=True,
+            grad_accum=eff_colab_ga,
         )
 
     # 8. Training Loop
@@ -593,29 +596,98 @@ def main(args=None):
                 )
                 loss_scalar = float(loss_val)
         else:
-            tokens_in_batch = prompts.shape[0] * (prompts.shape[1] + targets.shape[1])
+            _cur_ga = max(1, int(args.grad_accum))
+            _q_list, _r_list = [np.asarray(prompts)], [np.asarray(targets)]
+            _fb_list = [np.asarray(fb_tokens)] if fb_tokens is not None else []
+            _wt_list = [np.asarray(weights)] if weights is not None else []
+            for _ga_i in range(1, _cur_ga):
+                try:
+                    _b_ga = next(prefetched_stream)
+                except StopIteration:
+                    break
+                if isinstance(_b_ga, dict):
+                    _gq, _gr, _gfb, _gwt = _b_ga["prompt"], _b_ga["target"], _b_ga.get("feedback_tokens", None), _b_ga.get("weights", None)
+                elif isinstance(_b_ga, (tuple, list)):
+                    _gq, _gr = _b_ga[0], _b_ga[1]
+                    _gfb = _b_ga[2] if len(_b_ga) > 2 else None
+                    _gwt = _b_ga[3] if len(_b_ga) > 3 else None
+                else:
+                    _gq, _gr, _gfb, _gwt = _b_ga, _b_ga, None, None
+                _q_list.append(np.asarray(_gq))
+                _r_list.append(np.asarray(_gr))
+                if _gfb is not None:
+                    _fb_list.append(np.asarray(_gfb))
+                if _gwt is not None:
+                    _wt_list.append(np.asarray(_gwt))
+
+            tokens_in_batch = sum(q.shape[0] * (q.shape[1] + r.shape[1]) for q, r in zip(_q_list, _r_list))
             try:
-                params, opt_state, loss_val = train_step_fn(
-                    params, opt_state, prompts, targets, cur_lr, fb_tokens, 1.0, target_weights=weights
-                )
-                loss_scalar = float(loss_val)
+                if _cur_ga > 1 and len(_q_list) == _cur_ga:
+                    step_q = np.stack(_q_list, axis=0)
+                    step_r = np.stack(_r_list, axis=0)
+                    step_fb = np.stack(_fb_list, axis=0) if len(_fb_list) == _cur_ga else None
+                    step_wt = np.stack(_wt_list, axis=0) if len(_wt_list) == _cur_ga else None
+                    params, opt_state, loss_val = train_step_fn(
+                        params, opt_state, step_q, step_r, cur_lr, step_fb, 1.0, target_weights=step_wt
+                    )
+                    loss_scalar = float(loss_val)
+                else:
+                    if _cur_ga > 1 and len(_q_list) < _cur_ga:
+                        if hasattr(train_step_fn, "clear_compiled"):
+                            train_step_fn.clear_compiled()
+                        train_step_fn = build_train_step_spheroid(
+                            config=config, buffers=buffers, pad_id=0,
+                            weight_decay=args.weight_decay, repetition_penalty=args.repetition_penalty,
+                            remat=args.remat, deliberation_mode=args.deliberation_mode,
+                            scmer_lambda=args.scmer_lambda, scmer_subsample=args.scmer_subsample,
+                            scmer_interval=args.scmer_interval, scmer_margin=args.scmer_margin,
+                            scmer_pair_samples=args.scmer_pair_samples, donate=True, grad_accum=1,
+                        )
+                    _acc_losses = []
+                    for _qi, _ri, _fbi, _wti in zip(
+                        _q_list,
+                        _r_list,
+                        _fb_list if len(_fb_list) == len(_q_list) else [None] * len(_q_list),
+                        _wt_list if len(_wt_list) == len(_q_list) else [None] * len(_q_list),
+                    ):
+                        params, opt_state, _lv = train_step_fn(
+                            params, opt_state, _qi, _ri, cur_lr, _fbi, 1.0, target_weights=_wti
+                        )
+                        _acc_losses.append(float(_lv))
+                    loss_scalar = float(np.mean(_acc_losses))
             except Exception as e_train:
                 if not is_oom_error(e_train) or prompts.shape[0] <= 1:
                     raise
                 old_bs = prompts.shape[0]
                 new_bs = compute_fallback_batch_size(old_bs)
                 print(f"\n⚠️ [OOM Fallback] Out-Of-Memory detected at Step {step}! Falling back micro-batch {old_bs} -> {new_bs}...")
-                num_chunks = int(math.ceil(old_bs / new_bs))
+                if hasattr(train_step_fn, "clear_compiled"):
+                    train_step_fn.clear_compiled()
+                train_step_fn = build_train_step_spheroid(
+                    config=config, buffers=buffers, pad_id=0,
+                    weight_decay=args.weight_decay, repetition_penalty=args.repetition_penalty,
+                    remat=args.remat, deliberation_mode=args.deliberation_mode,
+                    scmer_lambda=args.scmer_lambda, scmer_subsample=args.scmer_subsample,
+                    scmer_interval=args.scmer_interval, scmer_margin=args.scmer_margin,
+                    scmer_pair_samples=args.scmer_pair_samples, donate=True, grad_accum=1,
+                )
                 losses = []
-                for c_idx in range(num_chunks):
-                    c_p = prompts[c_idx * new_bs : (c_idx + 1) * new_bs]
-                    c_t = targets[c_idx * new_bs : (c_idx + 1) * new_bs]
-                    c_fb = fb_tokens[c_idx * new_bs : (c_idx + 1) * new_bs] if fb_tokens is not None else None
-                    c_w = weights[c_idx * new_bs : (c_idx + 1) * new_bs] if weights is not None else None
-                    params, opt_state, loss_c = train_step_fn(
-                        params, opt_state, c_p, c_t, cur_lr, c_fb, 1.0, target_weights=c_w
-                    )
-                    losses.append(float(loss_c))
+                for _qi, _ri, _fbi, _wti in zip(
+                    _q_list,
+                    _r_list,
+                    _fb_list if len(_fb_list) == len(_q_list) else [None] * len(_q_list),
+                    _wt_list if len(_wt_list) == len(_q_list) else [None] * len(_q_list),
+                ):
+                    num_chunks = int(math.ceil(_qi.shape[0] / new_bs))
+                    for c_idx in range(num_chunks):
+                        c_p = _qi[c_idx * new_bs : (c_idx + 1) * new_bs]
+                        c_t = _ri[c_idx * new_bs : (c_idx + 1) * new_bs]
+                        c_fb = _fbi[c_idx * new_bs : (c_idx + 1) * new_bs] if _fbi is not None else None
+                        c_w = _wti[c_idx * new_bs : (c_idx + 1) * new_bs] if _wti is not None else None
+                        params, opt_state, loss_c = train_step_fn(
+                            params, opt_state, c_p, c_t, cur_lr, c_fb, 1.0, target_weights=c_w
+                        )
+                        losses.append(float(loss_c))
                 loss_scalar = float(np.mean(losses))
 
         total_tokens_processed += tokens_in_batch

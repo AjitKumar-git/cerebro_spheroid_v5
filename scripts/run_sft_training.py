@@ -270,8 +270,8 @@ def parse_args():
         "--confidence_thinking",
         dest="confidence_thinking",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Enable calibrated confidence-gated adaptive thinking cycles for SFT (default: True)",
+        default=False,
+        help="Enable calibrated confidence-gated adaptive thinking cycles for SFT (default: False)",
     )
     parser.add_argument(
         "--min-thinking-cycles",

@@ -90,11 +90,23 @@ def rms_norm(x: jnp.ndarray, weight: jnp.ndarray, eps: float = 1e-6) -> jnp.ndar
     return (normed * weight.astype(jnp.float32)).astype(orig_dtype)
 
 
-def swiglu(x: jnp.ndarray, w_gate: jnp.ndarray, w_val: jnp.ndarray, w_down: jnp.ndarray, use_swiglu: bool = True) -> jnp.ndarray:
-    """Swish Gated Linear Unit in JAX with optional non-gated SiLU bypass."""
-    g = jax.nn.silu(jnp.matmul(x, w_gate.T))
+def swiglu(
+    x: jnp.ndarray,
+    w_gate: jnp.ndarray,
+    w_val: jnp.ndarray,
+    w_down: jnp.ndarray,
+    use_swiglu: bool = True,
+    fuse_gv: bool = False,
+) -> jnp.ndarray:
+    """Swish Gated Linear Unit in JAX with optional non-gated SiLU bypass and fused gate+val MXU projection."""
     if not use_swiglu:
+        g = jax.nn.silu(jnp.matmul(x, w_gate.T))
         return jnp.matmul(g, w_down.T)
+    if fuse_gv and w_gate.shape == w_val.shape:
+        w_gv_t = jnp.concatenate([w_gate, w_val], axis=0).T
+        g_raw, v = jnp.split(jnp.matmul(x, w_gv_t), 2, axis=-1)
+        return jnp.matmul(jax.nn.silu(g_raw) * v, w_down.T)
+    g = jax.nn.silu(jnp.matmul(x, w_gate.T))
     v = jnp.matmul(x, w_val.T)
     return jnp.matmul(g * v, w_down.T)
 
@@ -703,22 +715,33 @@ def _chunked_mha_jax(
         isinstance(query_pos_offset, int) and query_pos_offset == 0 and Q_len == K_len
     )
     # Keep offset-causal explicit-mask DPA restricted to short aligned sequences (<= 1024);
-    # for long/odd-length sequences (e.g. pretrain Q=2048, K=2049), always use query-chunked
-    # attention so peak HBM stays O(chunk_size * K_len) and XLA:TPU never lowers large
-    # non-aligned 4D bool masks inside dot_product_attention (avoids TPU emitter layout crashes).
+    # for long/offset sequences (e.g. SFT Q=1792, K=2048 or shifted pretrain Q=2048, K=2049),
+    # left-pad Q by query_pos_offset (and right-pad to 128 when needed) so dot_product_attention
+    # runs natively with is_causal=True and ZERO 4D bool masks on TPU FlashAttention!
     max_offset_dpa_len = 1024
+    is_left_pad_causal_dpa = (
+        is_causal
+        and (not is_std_causal_or_bi)
+        and isinstance(query_pos_offset, int)
+        and (query_pos_offset > 0)
+        and (K_len == query_pos_offset + Q_len)
+        and (K_len >= 128 or K_len > max_offset_dpa_len)
+    )
     is_offset_causal_dpa = (
         is_causal
         and _DPA_SUPPORTS_MASK
         and (not is_std_causal_or_bi)
+        and (not is_left_pad_causal_dpa)
         and Q_len <= max_offset_dpa_len
         and K_len <= max_offset_dpa_len
         and (K_len % 8 == 0 or K_len <= 256)
     )
-    if top_k_res == 0 and hasattr(jax.nn, "dot_product_attention") and can_use_dpa_mask and (is_std_causal_or_bi or is_offset_causal_dpa):
+    if top_k_res == 0 and hasattr(jax.nn, "dot_product_attention") and can_use_dpa_mask and (is_std_causal_or_bi or is_left_pad_causal_dpa or is_offset_causal_dpa):
         q_bthd = jnp.swapaxes(q, 1, 2)
         k_bthd = jnp.swapaxes(k, 1, 2)
         v_bthd = jnp.swapaxes(v, 1, 2)
+        # FlashAttention already uses O(N) custom VJP HBM; only checkpoint huge long-context calls.
+        _remat_dpa = bool(use_remat and (B * max(Q_len, K_len) > 65536))
         if is_std_causal_or_bi:
             def _run_std_dpa(qb, kb, vb):
                 dpa_kwargs: Dict[str, Any] = {"is_causal": is_causal}
@@ -726,7 +749,38 @@ def _chunked_mha_jax(
                     dpa_kwargs["mask"] = attn_mask.astype(jnp.bool_)
                 return jax.nn.dot_product_attention(qb, kb, vb, **dpa_kwargs)
 
-            out_bthd = (jax.checkpoint(_run_std_dpa) if use_remat else _run_std_dpa)(q_bthd, k_bthd, v_bthd)
+            out_bthd = (jax.checkpoint(_run_std_dpa) if _remat_dpa else _run_std_dpa)(q_bthd, k_bthd, v_bthd)
+        elif is_left_pad_causal_dpa:
+            q_off = int(query_pos_offset)
+            pad_tail = (128 - (K_len % 128)) % 128 if K_len >= 128 else 0
+            q_pad = jnp.concatenate(
+                [
+                    jnp.zeros((B, q_off, H, Dh), dtype=q_bthd.dtype),
+                    q_bthd,
+                    jnp.zeros((B, pad_tail, H, Dh), dtype=q_bthd.dtype),
+                ],
+                axis=1,
+            ) if pad_tail > 0 else jnp.concatenate([jnp.zeros((B, q_off, H, Dh), dtype=q_bthd.dtype), q_bthd], axis=1)
+            k_pad = jnp.concatenate([k_bthd, jnp.zeros((B, pad_tail, H, Dh), dtype=k_bthd.dtype)], axis=1) if pad_tail > 0 else k_bthd
+            v_pad = jnp.concatenate([v_bthd, jnp.zeros((B, pad_tail, H, Dh), dtype=v_bthd.dtype)], axis=1) if pad_tail > 0 else v_bthd
+            if attn_mask is not None:
+                m_base = attn_mask.astype(jnp.bool_)
+                m_pad = (
+                    jnp.concatenate([m_base, jnp.zeros((m_base.shape[0], 1, 1, pad_tail), dtype=jnp.bool_)], axis=-1)
+                    if pad_tail > 0
+                    else m_base
+                )
+            else:
+                m_pad = None
+
+            def _run_left_pad_dpa(qb, kb, vb):
+                dpa_kwargs: Dict[str, Any] = {"is_causal": True}
+                if m_pad is not None:
+                    dpa_kwargs["mask"] = m_pad
+                return jax.nn.dot_product_attention(qb, kb, vb, **dpa_kwargs)
+
+            out_full = (jax.checkpoint(_run_left_pad_dpa) if _remat_dpa else _run_left_pad_dpa)(q_pad, k_pad, v_pad)
+            out_bthd = out_full[:, q_off : q_off + Q_len, :, :]
         else:
             def _run_offset_dpa(qb, kb, vb):
                 q_pos = query_pos_offset + jnp.arange(Q_len, dtype=jnp.int32)
@@ -830,6 +884,8 @@ def encode_sensory(
             pos_enc = pos_enc[None, :, :]
         x = x + pos_enc.astype(x.dtype)
 
+    _mp_sens = get_mesh_axis_sizes(mesh)[1] if mesh is not None else 1
+    _fuse_sens = _mp_sens <= 1
     h = rms_norm(x, params["sensory.norm_in.weight"])
     h_swiglu = swiglu(
         h,
@@ -837,6 +893,7 @@ def encode_sensory(
         params["sensory.swiglu.fc_val.weight"],
         params["sensory.swiglu.fc_down.weight"],
         use_swiglu=getattr(config, "use_swiglu", True),
+        fuse_gv=_fuse_sens,
     )
     flux = constrain_sharding(rms_norm(x + h_swiglu, params["sensory.norm_out.weight"]), ("fsdp", None, None), mesh)
 
@@ -847,12 +904,22 @@ def encode_sensory(
     # Contextual Inter-Token Multi-Head Self-Attention (zero-init residual)
     if run_self_attn and "sensory.out_self.weight" in params and getattr(config, "use_sensory_self_attn", True):
         h_ctx = rms_norm(flux, params["sensory.ctx_norm.weight"])
-        q_s = jnp.matmul(h_ctx, params["sensory.q_self.weight"].T).reshape(B, L, num_heads, head_dim)
-        q_s = constrain_sharding(jnp.swapaxes(q_s, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
-        k_s = jnp.matmul(h_ctx, params["sensory.k_self.weight"].T).reshape(B, L, num_heads, head_dim)
-        k_s = constrain_sharding(jnp.swapaxes(k_s, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
-        v_s = jnp.matmul(h_ctx, params["sensory.v_self.weight"].T).reshape(B, L, num_heads, head_dim)
-        v_s = constrain_sharding(jnp.swapaxes(v_s, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
+        if _fuse_sens:
+            w_qkv_s = jnp.concatenate(
+                [params["sensory.q_self.weight"], params["sensory.k_self.weight"], params["sensory.v_self.weight"]],
+                axis=0,
+            ).T
+            qkv_s = jnp.matmul(h_ctx, w_qkv_s).reshape(B, L, 3, num_heads, head_dim)
+            q_s = constrain_sharding(jnp.swapaxes(qkv_s[:, :, 0], 1, 2), ("fsdp", "mp", None, None), mesh)
+            k_s = constrain_sharding(jnp.swapaxes(qkv_s[:, :, 1], 1, 2), ("fsdp", "mp", None, None), mesh)
+            v_s = constrain_sharding(jnp.swapaxes(qkv_s[:, :, 2], 1, 2), ("fsdp", "mp", None, None), mesh)
+        else:
+            q_s = jnp.matmul(h_ctx, params["sensory.q_self.weight"].T).reshape(B, L, num_heads, head_dim)
+            q_s = constrain_sharding(jnp.swapaxes(q_s, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
+            k_s = jnp.matmul(h_ctx, params["sensory.k_self.weight"].T).reshape(B, L, num_heads, head_dim)
+            k_s = constrain_sharding(jnp.swapaxes(k_s, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
+            v_s = jnp.matmul(h_ctx, params["sensory.v_self.weight"].T).reshape(B, L, num_heads, head_dim)
+            v_s = constrain_sharding(jnp.swapaxes(v_s, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
 
         if config is not None and getattr(config, "use_rope", True):
             q_s = apply_rope(q_s, sens_pos, theta=config.rope_theta)
@@ -908,12 +975,22 @@ def encode_sensory(
             if f"{pfx}norm1.weight" in params:
                 def _extra_layer(flx, _pfx=pfx):
                     h_l = rms_norm(flx, params[f"{_pfx}norm1.weight"])
-                    q_l = jnp.matmul(h_l, params[f"{_pfx}q_proj.weight"].T).reshape(B, L, num_heads, head_dim)
-                    q_l = constrain_sharding(jnp.swapaxes(q_l, 1, 2), ("fsdp", "mp", None, None), mesh)
-                    k_l = jnp.matmul(h_l, params[f"{_pfx}k_proj.weight"].T).reshape(B, L, num_heads, head_dim)
-                    k_l = constrain_sharding(jnp.swapaxes(k_l, 1, 2), ("fsdp", "mp", None, None), mesh)
-                    v_l = jnp.matmul(h_l, params[f"{_pfx}v_proj.weight"].T).reshape(B, L, num_heads, head_dim)
-                    v_l = constrain_sharding(jnp.swapaxes(v_l, 1, 2), ("fsdp", "mp", None, None), mesh)
+                    if _fuse_sens:
+                        w_qkv_l = jnp.concatenate(
+                            [params[f"{_pfx}q_proj.weight"], params[f"{_pfx}k_proj.weight"], params[f"{_pfx}v_proj.weight"]],
+                            axis=0,
+                        ).T
+                        qkv_l = jnp.matmul(h_l, w_qkv_l).reshape(B, L, 3, num_heads, head_dim)
+                        q_l = constrain_sharding(jnp.swapaxes(qkv_l[:, :, 0], 1, 2), ("fsdp", "mp", None, None), mesh)
+                        k_l = constrain_sharding(jnp.swapaxes(qkv_l[:, :, 1], 1, 2), ("fsdp", "mp", None, None), mesh)
+                        v_l = constrain_sharding(jnp.swapaxes(qkv_l[:, :, 2], 1, 2), ("fsdp", "mp", None, None), mesh)
+                    else:
+                        q_l = jnp.matmul(h_l, params[f"{_pfx}q_proj.weight"].T).reshape(B, L, num_heads, head_dim)
+                        q_l = constrain_sharding(jnp.swapaxes(q_l, 1, 2), ("fsdp", "mp", None, None), mesh)
+                        k_l = jnp.matmul(h_l, params[f"{_pfx}k_proj.weight"].T).reshape(B, L, num_heads, head_dim)
+                        k_l = constrain_sharding(jnp.swapaxes(k_l, 1, 2), ("fsdp", "mp", None, None), mesh)
+                        v_l = jnp.matmul(h_l, params[f"{_pfx}v_proj.weight"].T).reshape(B, L, num_heads, head_dim)
+                        v_l = constrain_sharding(jnp.swapaxes(v_l, 1, 2), ("fsdp", "mp", None, None), mesh)
 
                     if use_rope_extra:
                         q_l = apply_rope(q_l, sens_pos, theta=rope_theta_extra)
@@ -937,6 +1014,7 @@ def encode_sensory(
                         params[f"{_pfx}swiglu.fc_val.weight"],
                         params[f"{_pfx}swiglu.fc_down.weight"],
                         use_swiglu=use_swiglu_extra,
+                        fuse_gv=_fuse_sens,
                     )
                     out_flx = constrain_sharding(flx + h2_swiglu, ("fsdp", None, None), mesh)
                     if return_layer_kv:
@@ -955,10 +1033,16 @@ def encode_sensory(
                 layer_vs.append(z_kv)
         flux = rms_norm(flux, params["sensory.norm_out.weight"])
 
-    k = jnp.matmul(flux, params["sensory.k_proj.weight"].T).reshape(B, L, num_heads, head_dim)
-    k = constrain_sharding(jnp.swapaxes(k, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
-    v = jnp.matmul(flux, params["sensory.v_proj.weight"].T).reshape(B, L, num_heads, head_dim)
-    v = constrain_sharding(jnp.swapaxes(v, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
+    if _fuse_sens:
+        w_kv_out = jnp.concatenate([params["sensory.k_proj.weight"], params["sensory.v_proj.weight"]], axis=0).T
+        kv_out = jnp.matmul(flux, w_kv_out).reshape(B, L, 2, num_heads, head_dim)
+        k = constrain_sharding(jnp.swapaxes(kv_out[:, :, 0], 1, 2), ("fsdp", "mp", None, None), mesh)
+        v = constrain_sharding(jnp.swapaxes(kv_out[:, :, 1], 1, 2), ("fsdp", "mp", None, None), mesh)
+    else:
+        k = jnp.matmul(flux, params["sensory.k_proj.weight"].T).reshape(B, L, num_heads, head_dim)
+        k = constrain_sharding(jnp.swapaxes(k, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
+        v = jnp.matmul(flux, params["sensory.v_proj.weight"].T).reshape(B, L, num_heads, head_dim)
+        v = constrain_sharding(jnp.swapaxes(v, 1, 2), ("fsdp", "mp", None, None), mesh)  # [B, H, L, head_dim]
 
     if is_2d:
         flux = flux.squeeze(1)
@@ -1065,9 +1149,9 @@ def _compute_fast_exit_gate(
     rescaling above 1.0 so deep middle shells remain calibrated on all token types.
     """
     d_dim = float(h_top.shape[-1])
-    w_gate = params["core.shortcut_fast_gate.weight"].astype(jnp.float32)
+    w_gate = params["core.shortcut_fast_gate.weight"].astype(h_top.dtype)
     b_gate = params["core.shortcut_fast_gate.bias"].astype(jnp.float32)
-    raw_logit = (jnp.einsum("...d,d->...", h_top.astype(jnp.float32), w_gate) / math.sqrt(d_dim)) + b_gate[0]
+    raw_logit = (jnp.einsum("...d,d->...", h_top, w_gate, preferred_element_type=jnp.float32) / math.sqrt(d_dim)) + b_gate[0]
     logit = _softcap_shortcut_logits(raw_logit, config)
     p_easy = jax.nn.sigmoid(logit)
     if dropout_key is not None and config is not None:
@@ -1206,17 +1290,24 @@ def _contract_shortcut_tracts(
     src_acts: jnp.ndarray,
     params: Dict[str, jnp.ndarray],
     tract_idx: Optional[jnp.ndarray] = None,
+    token_major: bool = False,
 ) -> jnp.ndarray:
-    """Contracts shortcut tracts using either low-rank [T,D,r]+[T,r,D] or canonical full-rank [T,D,D] weights."""
+    """Contracts shortcut tracts using either low-rank [T,D,r]+[T,r,D] or canonical full-rank [T,D,D] weights.
+    When `token_major=True`, expects `src_acts` of shape `[M, N_tok, D]` and lowers directly to M batched
+    contiguous `[N_tok, D] @ [D, E]` MXU matmuls with zero 4D HBM transposes."""
     if "core.shortcut_down" in params and "core.shortcut_up" in params:
         w_down = params["core.shortcut_down"] if tract_idx is None else params["core.shortcut_down"][tract_idx]
         w_up = params["core.shortcut_up"] if tract_idx is None else params["core.shortcut_up"][tract_idx]
+        if token_major:
+            return jnp.matmul(jnp.matmul(src_acts, w_down), w_up)
         if src_acts.ndim == 4:
             mid = jnp.einsum("bmtd,mdr->bmtr", src_acts, w_down)
             return jnp.einsum("bmtr,mrd->bmtd", mid, w_up)
         mid = jnp.einsum("btd,tdr->btr", src_acts, w_down)
         return jnp.einsum("btr,trd->btd", mid, w_up)
     w_full = params["core.shortcut_weight"] if tract_idx is None else params["core.shortcut_weight"][tract_idx]
+    if token_major:
+        return jnp.matmul(src_acts, w_full)
     if src_acts.ndim == 4:
         return jnp.einsum("bmtd,mde->bmte", src_acts, w_full)
     return jnp.einsum("btd,tde->bte", src_acts, w_full)
@@ -2663,13 +2754,22 @@ def training_rollout(
             if (prompts is not None and prompts.ndim == 2 and prompts.dtype in (jnp.int32, jnp.int64))
             else None
         )
+        _tail_len = target_len - 1
+        _pad_tail = (128 - (_tail_len % 128)) % 128 if _tail_len >= 127 else 0
         if feedback_tokens is None or (not feedback_is_shifted):
             # Slot 0 is statically -100 (silence). Encoding safe_feed[:, 1:] with attn_mask=None
             # prevents slot-0 contamination while preserving fused zero-HBM TPU dot_product_attention.
+            # When _tail_len >= 127 (e.g. 2047 -> 2048), pad trailing dummy slot for 128-aligned MXU/FlashAttention;
+            # both causal attention and causal Engram strictly ignore trailing dummy positions.
             if target_len > 1:
+                _tail_in = (
+                    jnp.concatenate([safe_feed[:, 1:], jnp.zeros((B, _pad_tail), dtype=safe_feed.dtype)], axis=1)
+                    if _pad_tail > 0
+                    else safe_feed[:, 1:]
+                )
                 tf_flux_tail, (tf_k_tail, tf_v_tail) = encode_sensory(
                     params,
-                    safe_feed[:, 1:],
+                    _tail_in,
                     config=config,
                     pos_offset=resp_pos_offset + 1,
                     is_causal=True,
@@ -2678,6 +2778,10 @@ def training_rollout(
                     mesh=mesh,
                     prefix_tokens=eg_prefix_toks,
                 )
+                if _pad_tail > 0:
+                    tf_flux_tail = tf_flux_tail[:, :_tail_len, :]
+                    tf_k_tail = tf_k_tail[:, :, :_tail_len, :]
+                    tf_v_tail = tf_v_tail[:, :, :_tail_len, :]
                 tf_flux = jnp.concatenate([jnp.zeros((B, 1, surface_dim), dtype=tf_flux_tail.dtype), tf_flux_tail], axis=1)
                 tf_k = jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=tf_k_tail.dtype), tf_k_tail], axis=2)
                 tf_v = jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=tf_v_tail.dtype), tf_v_tail], axis=2)
@@ -2689,17 +2793,32 @@ def training_rollout(
             # Shifted feedback (e.g. SFT / continuation chunks): slot 0 is silence (-100), so encode safe_feed[:, 1:]
             # and mask any trailing invalid keys without slot-0 dummy-token contamination.
             if target_len > 1:
+                _tail_in = (
+                    jnp.concatenate([safe_feed[:, 1:], jnp.zeros((B, _pad_tail), dtype=safe_feed.dtype)], axis=1)
+                    if _pad_tail > 0
+                    else safe_feed[:, 1:]
+                )
+                _tail_mask_base = target_valid[:, :, :, 1:].at[:, :, :, 0].set(True)
+                _tail_mask = (
+                    jnp.concatenate([_tail_mask_base, jnp.zeros((B, 1, 1, _pad_tail), dtype=jnp.bool_)], axis=-1)
+                    if _pad_tail > 0
+                    else _tail_mask_base
+                )
                 tf_flux_tail, (tf_k_tail, tf_v_tail) = encode_sensory(
                     params,
-                    safe_feed[:, 1:],
+                    _tail_in,
                     config=config,
                     pos_offset=resp_pos_offset + 1,
                     is_causal=True,
-                    attn_mask=target_valid[:, :, :, 1:].at[:, :, :, 0].set(True),
+                    attn_mask=_tail_mask,
                     use_remat=use_remat,
                     mesh=mesh,
                     prefix_tokens=eg_prefix_toks,
                 )
+                if _pad_tail > 0:
+                    tf_flux_tail = tf_flux_tail[:, :_tail_len, :]
+                    tf_k_tail = tf_k_tail[:, :, :_tail_len, :]
+                    tf_v_tail = tf_v_tail[:, :, :_tail_len, :]
                 tf_flux = jnp.concatenate([jnp.zeros((B, 1, surface_dim), dtype=tf_flux_tail.dtype), tf_flux_tail], axis=1)
                 tf_k = jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=tf_k_tail.dtype), tf_k_tail], axis=2)
                 tf_v = jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=tf_v_tail.dtype), tf_v_tail], axis=2)
@@ -3042,6 +3161,19 @@ def training_rollout(
             else apply_rope(causal_keys, jnp.arange(total_len, dtype=jnp.int32), theta=config.rope_theta)
         )
         top_k_res = getattr(config, "top_k_resonance", 0) if config is not None else 0
+        # When total_prompt_L == 1 and slot total_prompt_L (prev_tokens[:, 0] == -100) is statically False,
+        # drop that single dead KV slot after RoPE alignment so Q_len == K_len == T (e.g. 2048 == 2048)
+        # with query_pos_offset == 0 -> exact 128-aligned zero-pad TPU FlashAttention in probe & resonance!
+        if (prev_tokens is not None) and (feedback_tokens is None or (not feedback_is_shifted)) and (total_prompt_L == 1) and (total_len > 1):
+            dpa_keys = jnp.concatenate([keys_att[:, :, :1, :], keys_att[:, :, 2:, :]], axis=2)
+            dpa_values = jnp.concatenate([causal_values[:, :, :1, :], causal_values[:, :, 2:, :]], axis=2)
+            dpa_valid = jnp.concatenate([all_valid[:, :, :, :1], all_valid[:, :, :, 2:]], axis=-1)
+            dpa_q_offset = 0
+        else:
+            dpa_keys = keys_att
+            dpa_values = causal_values
+            dpa_valid = all_valid
+            dpa_q_offset = total_prompt_L
         mot_balance_loss = jnp.array(0.0, dtype=jnp.float32)
         fast_exit_logits_all = None
 
@@ -3092,11 +3224,11 @@ def training_rollout(
                         qp_all = apply_rope(qp_all, total_prompt_L + jnp.arange(T, dtype=jnp.int32), theta=config.rope_theta)
                     p_heads = _chunked_mha_jax(
                         qp_all,
-                        keys_att,
-                        causal_values,
-                        attn_mask=all_valid,
+                        dpa_keys,
+                        dpa_values,
+                        attn_mask=dpa_valid,
                         is_causal=True,
-                        query_pos_offset=total_prompt_L,
+                        query_pos_offset=dpa_q_offset,
                         top_k_res=top_k_res,
                         chunk_size=512,
                         use_remat=use_remat,
@@ -3198,6 +3330,15 @@ def training_rollout(
                     beta_core_val * ev_scale_val,
                     0.0,
                 ).astype(target_dtype)
+                _mp_so = get_mesh_axis_sizes(mesh)[1] if mesh is not None else 1
+                _fuse_so_gv = (_mp_so <= 1) and use_swiglu_so
+                phi_gv_so = jnp.concatenate([phi_g_so, phi_v_so], axis=-1) if _fuse_so_gv else phi_g_so
+                intra_gv_so = jnp.concatenate([intra_g_so, intra_v_so], axis=-1) if _fuse_so_gv else intra_g_so
+                sf_shell_w_dt = sf_shell_w_so.astype(target_dtype)
+                sp_shell_w_dt = sp_shell_w_so.astype(target_dtype)
+                router_w_so_dt = params["core.shortcut_router.weight"].astype(target_dtype) if use_dyn_mot_so else None
+                tract_ar_so = jnp.arange(t_total_so, dtype=jnp.int32)
+
                 # Stream reversed per-shell weights through lax.scan xs (axis 0 unsharded in FSDP)
                 # so XLA pipelines 1-shell AllGathers behind compute and eliminates dynamic scatter-add grads.
                 shell_scan_xs_so = (
@@ -3206,36 +3347,43 @@ def training_rollout(
                     core_ev_scale_rev_so,
                     alphas_so[::-1],
                     betas_so[::-1],
-                    phi_g_so[::-1],
+                    phi_gv_so[::-1],
                     phi_v_so[::-1],
                     phi_d_so[::-1],
                     intra_n_so[:-1][::-1],
-                    intra_g_so[:-1][::-1],
+                    intra_gv_so[:-1][::-1],
                     intra_v_so[:-1][::-1],
                     intra_d_so[:-1][::-1],
                     gains_so[:-1][::-1],
                 )
 
                 def _run_shell_outer_block(tf_b, pr_b):
+                    tb_so = int(tf_b.shape[1])
+                    n_tok_so = B * tb_so
+
                     def _top_shell_step(tf_in, pr_in):
-                        s_top = state[:, None, K_so - 1, :] + (0.1 * rad_prof[0, K_so - 1, 0]) * tf_in
+                        s_top_bt = state[:, None, K_so - 1, :] + (0.1 * rad_prof[0, K_so - 1, 0]) * tf_in
                         if use_delib_probe_cpl and pr_in is not None:
                             m_scale = ev_scale_val if use_dual_ground else 0.1
-                            s_top = s_top + m_scale * pr_in
-                        s_top = constrain_sharding(s_top, ("fsdp", None, None), mesh)
+                            s_top_bt = s_top_bt + m_scale * pr_in
+                        s_top = constrain_sharding(s_top_bt.reshape(n_tok_so, surface_dim), ("fsdp", None), mesh)
                         s_top_f32 = s_top.astype(jnp.float32)
                         v_top = jnp.mean(jnp.square(s_top_f32), axis=-1, keepdims=True)
-                        h_top = (s_top_f32 * jax.lax.rsqrt(v_top + 1e-6) * intra_n_so[K_so - 1][None, None, :].astype(jnp.float32)).astype(target_dtype)
-                        g_top = constrain_sharding(jax.nn.silu(jnp.matmul(h_top, intra_g_so[K_so - 1])), ("fsdp", None, "mp"), mesh)
-                        if use_swiglu_so:
-                            val_top = constrain_sharding(jnp.matmul(h_top, intra_v_so[K_so - 1]), ("fsdp", None, "mp"), mesh)
-                            down_top = jnp.matmul(g_top * val_top, intra_d_so[K_so - 1])
+                        h_top = (s_top_f32 * jax.lax.rsqrt(v_top + 1e-6) * intra_n_so[K_so - 1][None, :].astype(jnp.float32)).astype(target_dtype)
+                        if _fuse_so_gv:
+                            g_top_raw, val_top = jnp.split(jnp.matmul(h_top, intra_gv_so[K_so - 1]), 2, axis=-1)
+                            down_top = jnp.matmul(jax.nn.silu(g_top_raw) * val_top, intra_d_so[K_so - 1])
                         else:
-                            down_top = jnp.matmul(g_top, intra_d_so[K_so - 1])
-                        return constrain_sharding(s_top + down_top * gains_so[K_so - 1], ("fsdp", None, None), mesh)
+                            g_top = constrain_sharding(jax.nn.silu(jnp.matmul(h_top, intra_g_so[K_so - 1])), ("fsdp", "mp"), mesh)
+                            if use_swiglu_so:
+                                val_top = constrain_sharding(jnp.matmul(h_top, intra_v_so[K_so - 1]), ("fsdp", "mp"), mesh)
+                                down_top = jnp.matmul(g_top * val_top, intra_d_so[K_so - 1])
+                            else:
+                                down_top = jnp.matmul(g_top, intra_d_so[K_so - 1])
+                        return constrain_sharding(s_top + down_top * gains_so[K_so - 1], ("fsdp", None), mesh)
 
                     top_fn = jax.checkpoint(_top_shell_step) if use_remat else _top_shell_step
-                    s_top_out = top_fn(tf_b, pr_b)
+                    s_top_out = top_fn(tf_b, pr_b)  # [N_tok, D]
 
                     def _shell_outer_step(x_kp1, xs):
                         (
@@ -3244,63 +3392,71 @@ def training_rollout(
                             core_ev_k,
                             a_k,
                             b_k,
-                            phi_g_k,
+                            phi_g_or_gv_k,
                             phi_v_k,
                             phi_d_k,
                             intra_n_k,
-                            intra_g_k,
+                            intra_g_or_gv_k,
                             intra_v_k,
                             intra_d_k,
                             gain_k,
                         ) = xs
-                        x_kp1 = constrain_sharding(x_kp1, ("fsdp", None, None), mesh)
-                        s_k_in = st_k[:, None, :] + (0.1 * rad_k) * tf_b
+                        x_kp1 = constrain_sharding(x_kp1, ("fsdp", None), mesh)
+                        s_k_bt = st_k[:, None, :] + (0.1 * rad_k) * tf_b
                         if use_delib_probe_cpl and pr_b is not None and use_dual_ground:
-                            s_k_in = s_k_in + core_ev_k * pr_b
-                        s_k_in = constrain_sharding(s_k_in, ("fsdp", None, None), mesh)
+                            s_k_bt = s_k_bt + core_ev_k * pr_b
+                        s_k_in = constrain_sharding(s_k_bt.reshape(n_tok_so, surface_dim), ("fsdp", None), mesh)
 
                         normed_kp1 = rms_norm(x_kp1, sync_norm_w_so)
-                        phi_g = constrain_sharding(jax.nn.silu(jnp.matmul(normed_kp1, phi_g_k)), ("fsdp", None, "mp"), mesh)
-                        phi_v = constrain_sharding(jnp.matmul(normed_kp1, phi_v_k), ("fsdp", None, "mp"), mesh)
-                        phi_k = jnp.matmul(phi_g * phi_v, phi_d_k)
+                        if _fuse_so_gv:
+                            phi_g_raw, phi_v = jnp.split(jnp.matmul(normed_kp1, phi_g_or_gv_k), 2, axis=-1)
+                            phi_k = jnp.matmul(jax.nn.silu(phi_g_raw) * phi_v, phi_d_k)
+                        else:
+                            phi_g = constrain_sharding(jax.nn.silu(jnp.matmul(normed_kp1, phi_g_or_gv_k)), ("fsdp", "mp"), mesh)
+                            phi_v = constrain_sharding(jnp.matmul(normed_kp1, phi_v_k), ("fsdp", "mp"), mesh)
+                            phi_k = jnp.matmul(phi_g * phi_v, phi_d_k)
                         msg_k = a_k * (b_k * x_kp1 + (1.0 - b_k) * phi_k)
                         s_k = ((1.0 - a_k) * s_k_in + msg_k) if use_convex_inward_so else (s_k_in + msg_k)
 
                         s_f32 = s_k.astype(jnp.float32)
                         v_k = jnp.mean(jnp.square(s_f32), axis=-1, keepdims=True)
-                        h_k = (s_f32 * jax.lax.rsqrt(v_k + 1e-6) * intra_n_k[None, None, :].astype(jnp.float32)).astype(target_dtype)
-                        g_k = constrain_sharding(jax.nn.silu(jnp.matmul(h_k, intra_g_k)), ("fsdp", None, "mp"), mesh)
-                        if use_swiglu_so:
-                            val_k = constrain_sharding(jnp.matmul(h_k, intra_v_k), ("fsdp", None, "mp"), mesh)
-                            down_k = jnp.matmul(g_k * val_k, intra_d_k)
+                        h_k = (s_f32 * jax.lax.rsqrt(v_k + 1e-6) * intra_n_k[None, :].astype(jnp.float32)).astype(target_dtype)
+                        if _fuse_so_gv:
+                            g_k_raw, val_k = jnp.split(jnp.matmul(h_k, intra_g_or_gv_k), 2, axis=-1)
+                            down_k = jnp.matmul(jax.nn.silu(g_k_raw) * val_k, intra_d_k)
                         else:
-                            down_k = jnp.matmul(g_k, intra_d_k)
-                        s_k_out = constrain_sharding(s_k + down_k * gain_k, ("fsdp", None, None), mesh)
+                            g_k = constrain_sharding(jax.nn.silu(jnp.matmul(h_k, intra_g_or_gv_k)), ("fsdp", "mp"), mesh)
+                            if use_swiglu_so:
+                                val_k = constrain_sharding(jnp.matmul(h_k, intra_v_k), ("fsdp", "mp"), mesh)
+                                down_k = jnp.matmul(g_k * val_k, intra_d_k)
+                            else:
+                                down_k = jnp.matmul(g_k, intra_d_k)
+                        s_k_out = constrain_sharding(s_k + down_k * gain_k, ("fsdp", None), mesh)
                         return s_k_out, s_k_out
 
                     shell_body = jax.checkpoint(_shell_outer_step) if use_remat else _shell_outer_step
                     _, updated_rev = lax.scan(shell_body, s_top_out, shell_scan_xs_so)
-                    updated_inner = jnp.swapaxes(updated_rev[::-1], 0, 1)  # [B, K-1, tb, D]
-                    work_bk = constrain_sharding(
-                        jnp.concatenate([updated_inner, s_top_out[:, None, :, :]], axis=1),
-                        ("fsdp", None, None, None),
+                    # Keep native [K, N_tok, D] layout directly from lax.scan (zero swapaxes copy!)
+                    work_kn = constrain_sharding(
+                        jnp.concatenate([updated_rev[::-1], s_top_out[None, :, :]], axis=0),
+                        (None, "fsdp", None),
                         mesh,
                     )
 
-                    def _tracts_and_readout(wk_bk):
-                        wk_bk = constrain_sharding(wk_bk, ("fsdp", None, None, None), mesh)
-                        c0_base = wk_bk[:, 0, :, :].astype(jnp.float32)
+                    def _tracts_and_readout(wk_kn):
+                        wk_kn = constrain_sharding(wk_kn, (None, "fsdp", None), mesh)
+                        c0_base = wk_kn[0].astype(jnp.float32)
                         sf_base = jnp.einsum(
-                            "k,bktd->btd",
-                            sf_shell_w_so,
-                            wk_bk,
+                            "k,knd->nd",
+                            sf_shell_w_dt,
+                            wk_kn,
                             preferred_element_type=jnp.float32,
                         )
                         sp_base = (
                             jnp.einsum(
-                                "k,bktd->btd",
-                                sp_shell_w_so,
-                                wk_bk,
+                                "k,knd->nd",
+                                sp_shell_w_dt,
+                                wk_kn,
                                 preferred_element_type=jnp.float32,
                             )
                             if use_shell_tap
@@ -3308,13 +3464,13 @@ def training_rollout(
                         )
 
                         if use_fast_exit_so:
-                            s_top_wk = wk_bk[:, -1, :, :]
+                            s_top_wk = wk_kn[-1]
                             h_top_wk = rms_norm(s_top_wk, rad_norm_w_so)
                             p_easy_b, fast_logit_b = _compute_fast_exit_gate(
                                 h_top_wk, params, config, dropout_key=fast_drop_key_so
                             )
                             fast_vec_b = _apply_fast_exit_axon(s_top_wk, h_top_wk, params)
-                            axon_cond_so = (1.0 - p_easy_b).astype(target_dtype)  # [B, tb]
+                            axon_cond_so = (1.0 - p_easy_b).astype(target_dtype)  # [N_tok]
                         else:
                             p_easy_b = None
                             fast_logit_b = jnp.zeros((1,), dtype=jnp.float32)
@@ -3322,62 +3478,56 @@ def training_rollout(
                             axon_cond_so = None
 
                         if use_dyn_mot_so:
-                            # Single MXU matmul over K shells -> exact per-token source-shell axonal router logits [B, tb, T]
-                            h_shells = rms_norm(wk_bk, rad_norm_w_so)  # [B, K, tb, D]
-                            router_w_so = params["core.shortcut_router.weight"].astype(jnp.float32)  # [T, D]
+                            # BF16 MXU matmul with FP32 accumulation -> exact per-token source-shell axonal router logits [N_tok, T]
+                            # Zero FP32 cast of [K, N_tok, D] and zero 4D transpose of [B, M, tb, D].
+                            h_shells = rms_norm(wk_kn, rad_norm_w_so)  # [K, N_tok, D]
                             all_scores = (
-                                jnp.einsum("bktd,md->btkm", h_shells.astype(jnp.float32), router_w_so)
+                                jnp.einsum("knd,md->nkm", h_shells, router_w_so_dt, preferred_element_type=jnp.float32)
                                 / math.sqrt(float(surface_dim))
-                            )
-                            tract_ar = jnp.arange(t_total_so, dtype=jnp.int32)
-                            dyn_logits = all_scores[:, :, src_idx_so, tract_ar]  # [B, tb, T]
-                            raw_logits_bmt = params["core.shortcut_gate"].astype(jnp.float32)[None, None, :] + dyn_logits
+                            )  # [N_tok, K, T]
+                            dyn_logits = all_scores[:, src_idx_so, tract_ar_so]  # [N_tok, T]
+                            raw_logits_bmt = params["core.shortcut_gate"].astype(jnp.float32)[None, :] + dyn_logits
                             tok_gates_so, tok_mask_so, soft_logits_bmt, m_blk_so = _route_dynamic_mot_simplex(
                                 raw_logits_bmt, config, tf_drop_key, is_low_rank=is_low_rank_so
                             )
                             block_mot_bal = _compute_mot_balance_loss(soft_logits_bmt, tok_mask_so, config)
                             if m_blk_so < t_total_so:
-                                _, blk_idx_so = lax.top_k(jnp.sum(tok_gates_so, axis=(0, 1)), m_blk_so)
+                                _, blk_idx_so = lax.top_k(jnp.sum(tok_gates_so, axis=0), m_blk_so)
                                 sel_src_so = src_idx_so[blk_idx_so]
                                 sel_dst_so = dst_idx_so[blk_idx_so]
-                                tr_tok_gates = jnp.transpose(tok_gates_so[:, :, blk_idx_so], (0, 2, 1))
+                                tr_tok_gates = jnp.swapaxes(tok_gates_so[:, blk_idx_so], 0, 1)  # [M, N_tok]
                                 sel_tr_idx = blk_idx_so
                             else:
                                 sel_src_so = src_idx_so
                                 sel_dst_so = dst_idx_so
-                                tr_tok_gates = jnp.transpose(tok_gates_so, (0, 2, 1))
+                                tr_tok_gates = jnp.swapaxes(tok_gates_so, 0, 1)  # [M, N_tok]
                                 sel_tr_idx = None
-                            h_src = h_shells[:, sel_src_so, :, :]
-                            tr_dyn_scale = (s_mix_so * tr_tok_gates.astype(target_dtype))
+                            h_src = h_shells[sel_src_so]  # [M, N_tok, D]
+                            tr_dyn_scale = s_mix_so * tr_tok_gates.astype(target_dtype)
                             if axon_cond_so is not None:
-                                tr_dyn_scale = tr_dyn_scale * axon_cond_so[:, None, :]
-                            flux_all = (
-                                _contract_shortcut_tracts(h_src, params, sel_tr_idx) * tr_dyn_scale[:, :, :, None]
-                            ).astype(jnp.float32)
+                                tr_dyn_scale = tr_dyn_scale * axon_cond_so[None, :]
+                            flux_raw = _contract_shortcut_tracts(h_src, params, sel_tr_idx, token_major=True)
                             w_c0_use = c0_shell_w_so[sel_dst_so]
                             w_sf_use = sf_shell_w_so[sel_dst_so]
                             w_sp_use = sp_shell_w_so[sel_dst_so]
+                            w_ro_stack = jnp.stack([w_c0_use, w_sf_use, w_sp_use] if use_shell_tap else [w_c0_use, w_sf_use], axis=0)
+                            eff_ro_mn = (w_ro_stack[:, :, None] * tr_dyn_scale[None, :, :].astype(jnp.float32)).astype(target_dtype)
+                            ro_deltas = jnp.einsum("rmn,mnd->rnd", eff_ro_mn, flux_raw, preferred_element_type=jnp.float32)
                         else:
                             block_mot_bal = jnp.array(0.0, dtype=jnp.float32)
-                            h_src = rms_norm(wk_bk[:, tr_src_so, :, :], rad_norm_w_so)
-                            flux_all = (
-                                _contract_shortcut_tracts(h_src, params, tr_idx_so)
-                                * tr_scale_so[None, :, None, None]
-                            )
+                            h_src = rms_norm(wk_kn[tr_src_so], rad_norm_w_so)  # [M, N_tok, D]
+                            flux_raw = _contract_shortcut_tracts(h_src, params, tr_idx_so, token_major=True)
+                            w_ro_stack = jnp.stack([tr_w_c0_so, tr_w_sf_so, tr_w_sp_so] if use_shell_tap else [tr_w_c0_so, tr_w_sf_so], axis=0)
+                            eff_ro_m = w_ro_stack * tr_scale_so[None, :].astype(jnp.float32)
                             if axon_cond_so is not None:
-                                flux_all = flux_all * axon_cond_so[:, None, :, None]
-                            flux_all = flux_all.astype(jnp.float32)
-                            w_c0_use = tr_w_c0_so
-                            w_sf_use = tr_w_sf_so
-                            w_sp_use = tr_w_sp_so
+                                eff_ro_mn = (eff_ro_m[:, :, None] * axon_cond_so[None, None, :].astype(jnp.float32)).astype(target_dtype)
+                                ro_deltas = jnp.einsum("rmn,mnd->rnd", eff_ro_mn, flux_raw, preferred_element_type=jnp.float32)
+                            else:
+                                ro_deltas = jnp.einsum("rm,mnd->rnd", eff_ro_m.astype(target_dtype), flux_raw, preferred_element_type=jnp.float32)
 
-                        c0_f32 = c0_base + jnp.einsum("m,bmtd->btd", w_c0_use, flux_all)
-                        sf_f32 = sf_base + jnp.einsum("m,bmtd->btd", w_sf_use, flux_all)
-                        sp_pre_f32 = (
-                            sp_base + jnp.einsum("m,bmtd->btd", w_sp_use, flux_all)
-                            if use_shell_tap
-                            else sp_base
-                        )
+                        c0_f32 = c0_base + ro_deltas[0]
+                        sf_f32 = sf_base + ro_deltas[1]
+                        sp_pre_f32 = (sp_base + ro_deltas[2]) if use_shell_tap else sp_base
                         if p_easy_b is not None and fast_vec_b is not None:
                             p_w = p_easy_b[..., None]
                             deep_w = 1.0 - p_w
@@ -3388,9 +3538,9 @@ def training_rollout(
                                 sp_pre_f32 = deep_w * sp_pre_f32 + p_w * fast_f32
 
                         c0_dt = c0_f32.astype(target_dtype)
-                        c0_out = transform_spectral_core_jax(c0_dt, params, config) if use_cent_readout else c0_dt
-                        sf_out = sf_f32.astype(target_dtype)
-                        sp_out = (
+                        c0_out_n = transform_spectral_core_jax(c0_dt, params, config) if use_cent_readout else c0_dt
+                        sf_out_n = sf_f32.astype(target_dtype)
+                        sp_out_n = (
                             _project_shell_pool(
                                 sp_pre_f32.astype(target_dtype),
                                 w_shell_t,
@@ -3401,6 +3551,10 @@ def training_rollout(
                             if use_shell_tap
                             else jnp.zeros_like(c0_dt)
                         )
+                        c0_out = c0_out_n.reshape(B, tb_so, surface_dim)
+                        sf_out = sf_out_n.reshape(B, tb_so, surface_dim)
+                        sp_out = sp_out_n.reshape(B, tb_so, surface_dim)
+                        fast_logit_b = fast_logit_b.reshape(B, tb_so) if use_fast_exit_so else fast_logit_b
                         return (
                             constrain_sharding(c0_out, ("fsdp", None, None), mesh),
                             constrain_sharding(sf_out, ("fsdp", None, None), mesh),
@@ -3410,7 +3564,7 @@ def training_rollout(
                         )
 
                     readout_fn = jax.checkpoint(_tracts_and_readout) if use_remat else _tracts_and_readout
-                    return readout_fn(work_bk)
+                    return readout_fn(work_kn)
 
                 shell_dim_prod = int(num_shells) * int(surface_dim)
                 if use_remat:
@@ -3431,7 +3585,7 @@ def training_rollout(
                         shell_outer_max_bt = 1024
                     elif shell_dim_prod >= 24000:
                         shell_outer_max_bt = 2048
-                    elif shell_dim_prod >= 8000:
+                    elif shell_dim_prod >= 20000:
                         shell_outer_max_bt = 4096
                     else:
                         shell_outer_max_bt = 8192
@@ -3587,11 +3741,11 @@ def training_rollout(
                 q_all = apply_rope(q_all, total_prompt_L + jnp.arange(T, dtype=jnp.int32), theta=config.rope_theta)
             res_heads = _chunked_mha_jax(
                 q_all,
-                keys_att,
-                causal_values,
-                attn_mask=all_valid,
+                dpa_keys,
+                dpa_values,
+                attn_mask=dpa_valid,
                 is_causal=True,
-                query_pos_offset=total_prompt_L,
+                query_pos_offset=dpa_q_offset,
                 top_k_res=top_k_res,
                 chunk_size=512,
                 use_remat=use_remat,
@@ -3703,6 +3857,9 @@ def training_rollout(
             else:
                 sp_all = shell_pool_all
 
+            _mp_motor = get_mesh_axis_sizes(mesh)[1] if mesh is not None else 1
+            _fuse_motor_gv = _mp_motor <= 1
+
             def _par_plan_motor(ms_all, ec_all, res_all, sp_in, init_plan):
                 fused_par = jnp.concatenate([
                     ig[0] * ms_all,
@@ -3712,14 +3869,26 @@ def training_rollout(
                     jnp.zeros((B, T, surface_dim), dtype=target_dtype),
                 ], axis=-1)
                 h_pre = rms_norm(
-                    swiglu(rms_norm(fused_par, fused_norm_w), fc_gate_w, fc_val_w, fc_down_w, use_swiglu=use_swiglu_motor),
+                    swiglu(
+                        rms_norm(fused_par, fused_norm_w),
+                        fc_gate_w,
+                        fc_val_w,
+                        fc_down_w,
+                        use_swiglu=use_swiglu_motor,
+                        fuse_gv=_fuse_motor_gv,
+                    ),
                     norm_mid_w,
                 )
                 if use_plan:
                     phase_bt = jnp.broadcast_to(p_scaled_all[None, :, :], (B, T, surface_dim))
                     plan_in = jnp.concatenate([h_pre, phase_bt], axis=-1)
-                    p_gate = jax.nn.sigmoid(jnp.matmul(plan_in, plan_gate_w_t) + plan_gate_b)
-                    p_upd = jnp.matmul(plan_in, plan_update_w_t)
+                    if _fuse_motor_gv:
+                        plan_gv_w_t = jnp.concatenate([plan_gate_w_t, plan_update_w_t], axis=-1)
+                        p_gate_raw, p_upd = jnp.split(jnp.matmul(plan_in, plan_gv_w_t), 2, axis=-1)
+                        p_gate = jax.nn.sigmoid(p_gate_raw + plan_gate_b)
+                    else:
+                        p_gate = jax.nn.sigmoid(jnp.matmul(plan_in, plan_gate_w_t) + plan_gate_b)
+                        p_upd = jnp.matmul(plan_in, plan_update_w_t)
                     b_seq = (plan_write * p_gate * p_upd).astype(jnp.float32)
                     a_seq = jnp.broadcast_to(plan_decay.astype(jnp.float32), b_seq.shape)
                     # Fold plan_decay * init_plan into step 0 so associative_scan preserves persona/initial plan across all steps
@@ -3843,7 +4012,7 @@ def training_rollout(
             h_c = constrain_sharding(h_c, ("fsdp", None, None), mesh)
             t_c = constrain_sharding(t_c, ("fsdp", None), mesh)
             w_c = constrain_sharding(w_c, ("fsdp", None), mesh)
-            logits_c = constrain_sharding(jnp.matmul(h_c, w_emb_t).astype(jnp.float32), ("fsdp", None, "mp"), mesh)
+            logits_c = constrain_sharding(jnp.matmul(h_c, w_emb_t, preferred_element_type=jnp.float32), ("fsdp", None, "mp"), mesh)
             safe_t = jnp.maximum(t_c, 0)
             tgt_logits = jnp.take_along_axis(logits_c, safe_t[..., None], axis=-1).squeeze(-1)
             lse = jax.nn.logsumexp(logits_c, axis=-1)
@@ -3959,7 +4128,7 @@ def training_rollout(
                         hc = constrain_sharding(hc, ("fsdp", None, None), mesh)
                         tc = constrain_sharding(tc, ("fsdp", None), mesh)
                         wc = constrain_sharding(wc, ("fsdp", None), mesh)
-                        lg_c = constrain_sharding(jnp.matmul(hc, w_emb_t).astype(jnp.float32), ("fsdp", None, "mp"), mesh)
+                        lg_c = constrain_sharding(jnp.matmul(hc, w_emb_t, preferred_element_type=jnp.float32), ("fsdp", None, "mp"), mesh)
                         st_c = jnp.maximum(tc, 0)
                         tl_c = jnp.take_along_axis(lg_c, st_c[..., None], axis=-1).squeeze(-1)
                         lse_c = jax.nn.logsumexp(lg_c, axis=-1)

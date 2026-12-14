@@ -195,7 +195,7 @@ def main() -> None:
     parser.add_argument("--val_jsonl", type=str, default=None, help="Optional held-out JSONL validation dataset")
     parser.add_argument("--probe_prompt", type=str, default=None, help="Optional custom user prompt for post-SFT probe")
     parser.add_argument("--bucket_prompts", type=str, default=None, help="Comma-separated prompt length buckets (e.g. '48,72,104') to minimize pad_id offset")
-    parser.add_argument("--confidence_thinking", "--confidence-thinking", dest="confidence_thinking", action=argparse.BooleanOptionalAction, default=True, help="Enable calibrated confidence-gated adaptive thinking cycles for SFT (default: True)")
+    parser.add_argument("--confidence_thinking", "--confidence-thinking", dest="confidence_thinking", action=argparse.BooleanOptionalAction, default=False, help="Enable calibrated confidence-gated adaptive thinking cycles for SFT (default: False)")
     parser.add_argument("--min_thinking_cycles", "--min-thinking-cycles", dest="min_thinking_cycles", type=int, default=1, help="Minimum deliberation cycles before confidence early-exit (default: 1)")
     parser.add_argument("--max_thinking_cycles", "--max-thinking-cycles", dest="max_thinking_cycles", type=int, default=6, help="Maximum deliberation cycles for confidence-gated SFT (default: 6)")
     parser.add_argument("--thinking_halt_threshold", "--thinking-halt-threshold", dest="thinking_halt_threshold", type=float, default=0.80, help="Confidence threshold for early exit during inference (default: 0.80)")
@@ -212,7 +212,7 @@ def main() -> None:
         **PRESETS_V5["v5_micro"],
         "num_mtp_heads": max(1, int(args.num_mtp_heads)),
     }
-    if getattr(args, "confidence_thinking", True):
+    if getattr(args, "confidence_thinking", False):
         min_c = max(1, int(args.min_thinking_cycles))
         max_c = max(min_c, int(args.max_thinking_cycles))
         cfg_kwargs.update({

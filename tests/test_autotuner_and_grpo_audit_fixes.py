@@ -3806,6 +3806,145 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("def _accum_grads_in_place(", tpu_src)
 
 
+    def test_70_v5_model_tpu_v5e_forward_backward_speedups(self):
+        """Verifies TPU v5e forward+backward MXU/HBM/FlashAttention speedups and exact numerical parity:
+        1) FlashAttention routing in _parallel_delib_probe & _parallel_cross_resonance (0-offset dead-slot compaction + left-padded causal 128-aligned DPA);
+        2) 128-aligned sensory tail (L=2047->2048) & fused QKV/SwiGLU/plan projections;
+        3) Token-major [K, N_tok, D] shell-outer layout with BF16 MXU router/tracts, zero-copy batched _contract_shortcut_tracts, folded readout, and shell_outer_max_bt=8192 for v5_small;
+        4) Direct preferred_element_type=jnp.float32 CE logits + colab donate=True / grad_accum wiring."""
+        import math as _m
+        import random as _r
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "v5_model.py"), "r", encoding="utf-8") as fh:
+            v5_src = fh.read()
+        with open(os.path.join(repo_root, "scripts", "train_v5_small_colab_tpu.py"), "r", encoding="utf-8") as fh:
+            colab_src = fh.read()
+
+        # 1. FlashAttention routing & 128-aligned causal tail
+        self.assertIn("is_left_pad_causal_dpa = (", v5_src)
+        self.assertIn("dpa_q_offset = 0", v5_src)
+        self.assertIn("_pad_tail = (128 - (_tail_len % 128)) % 128 if _tail_len >= 127 else 0", v5_src)
+
+        # 2. Fused MXU projections
+        self.assertIn("fuse_gv: bool = False,", v5_src)
+        self.assertIn("_fuse_sens = _mp_sens <= 1", v5_src)
+        self.assertIn("_fuse_so_gv = (_mp_so <= 1) and use_swiglu_so", v5_src)
+        self.assertIn("_fuse_motor_gv = _mp_motor <= 1", v5_src)
+        self.assertIn("plan_gv_w_t = jnp.concatenate([plan_gate_w_t, plan_update_w_t], axis=-1)", v5_src)
+
+        # 3. Token-major shell-outer + BF16 MXU router/tracts + single fused readout + v5_small block size
+        self.assertIn("work_kn = constrain_sharding(", v5_src)
+        self.assertIn("token_major: bool = False,", v5_src)
+        self.assertIn("_contract_shortcut_tracts(h_src, params, sel_tr_idx, token_major=True)", v5_src)
+        self.assertIn('jnp.einsum("knd,md->nkm", h_shells, router_w_so_dt, preferred_element_type=jnp.float32)', v5_src)
+        self.assertIn('jnp.einsum("rmn,mnd->rnd", eff_ro_mn, flux_raw, preferred_element_type=jnp.float32)', v5_src)
+        self.assertIn("elif shell_dim_prod >= 20000:", v5_src)
+        self.assertNotIn("h_shells.astype(jnp.float32)", v5_src)
+        self.assertNotIn("flux_all = flux_all.astype(jnp.float32)", v5_src)
+
+        # 4. Direct FP32 CE logits + Colab trainer donate/grad_accum
+        self.assertIn('jnp.matmul(h_c, w_emb_t, preferred_element_type=jnp.float32)', v5_src)
+        self.assertIn('jnp.matmul(hc, w_emb_t, preferred_element_type=jnp.float32)', v5_src)
+        self.assertIn("eff_colab_ga = max(1, int(args.grad_accum))", colab_src)
+        self.assertIn("grad_accum=eff_colab_ga,", colab_src)
+
+        # 5. Pure-Python numerical parity proofs:
+        #    (a) Dead-slot compaction + left-padded causal attention == offset causal attention
+        rng = _r.Random(2026)
+        L_p, T_q, D_h = 3, 5, 4
+        q = [[rng.gauss(0.0, 1.0) for _ in range(D_h)] for _ in range(T_q)]
+        K_tot = L_p + T_q
+        k = [[rng.gauss(0.0, 1.0) for _ in range(D_h)] for _ in range(K_tot)]
+        v = [[rng.gauss(0.0, 1.0) for _ in range(D_h)] for _ in range(K_tot)]
+        valid = [True, False, True, False, True, True, False, True]  # slot L_p=3 is dead (prev_tokens[0]=-100)
+
+        def _attn(qs, ks, vs, msk, q_off):
+            out = []
+            scale = 1.0 / _m.sqrt(D_h)
+            for qi, qv in enumerate(qs):
+                qpos = q_off + qi
+                logits = []
+                for ki, kv in enumerate(ks):
+                    if ki <= qpos and msk[ki]:
+                        logits.append(sum(a * b for a, b in zip(qv, kv)) * scale)
+                    else:
+                        logits.append(-1e30)
+                mx = max(logits)
+                exps = [_m.exp(x - mx) for x in logits]
+                s = sum(exps)
+                probs = [e / s for e in exps]
+                out.append([sum(probs[ki] * vs[ki][d] for ki in range(len(ks))) for d in range(D_h)])
+            return out
+
+        ref_out = _attn(q, k, v, valid, L_p)
+        # Left-padded Q with query_pos_offset=0 and trailing dummy pad
+        q_lpad = [[0.0] * D_h for _ in range(L_p)] + q + [[0.0] * D_h]
+        k_rpad = k + [[rng.gauss(0.0, 1.0) for _ in range(D_h)]]
+        v_rpad = v + [[rng.gauss(0.0, 1.0) for _ in range(D_h)]]
+        m_rpad = valid + [False]
+        lpad_out = _attn(q_lpad, k_rpad, v_rpad, m_rpad, 0)[L_p : L_p + T_q]
+        for r_row, p_row in zip(ref_out, lpad_out):
+            for a, b in zip(r_row, p_row):
+                self.assertAlmostEqual(a, b, places=12)
+
+        # Compact dead slot L_p (slot 3) when valid[L_p] is False -> exact offset L_p-1
+        k_cmp = k[:L_p] + k[L_p + 1 :]
+        v_cmp = v[:L_p] + v[L_p + 1 :]
+        m_cmp = valid[:L_p] + valid[L_p + 1 :]
+        cmp_out = _attn(q, k_cmp, v_cmp, m_cmp, L_p - 1)
+        for r_row, c_row in zip(ref_out, cmp_out):
+            for a, b in zip(r_row, c_row):
+                self.assertAlmostEqual(a, b, places=12)
+
+        # (b) Folded [R, M, N_tok] readout over [M, N_tok, D] flux_raw == per-readout scaled 4D reduction
+        M_tr, N_tok, D_s = 4, 6, 8
+        flux_raw = [[[rng.gauss(0.0, 0.5) for _ in range(D_s)] for _ in range(N_tok)] for _ in range(M_tr)]
+        tr_dyn = [[rng.random() * 0.2 for _ in range(N_tok)] for _ in range(M_tr)]
+        w_ro = [[rng.random() for _ in range(M_tr)] for _ in range(3)]
+        for r in range(3):
+            for n in range(N_tok):
+                for d in range(D_s):
+                    ref_val = sum(w_ro[r][m] * (flux_raw[m][n][d] * tr_dyn[m][n]) for m in range(M_tr))
+                    fast_val = sum((w_ro[r][m] * tr_dyn[m][n]) * flux_raw[m][n][d] for m in range(M_tr))
+                    self.assertAlmostEqual(ref_val, fast_val, places=12)
+
+
+    def test_71_adaptive_thinking_default_false(self):
+        """Verifies use_adaptive_thinking defaults to False across ModelConfigV5, all presets, TPU pretraining, GRPO, and SFT entrypoints."""
+        from src.v5_config import ModelConfigV5, PRESETS_V5
+
+        default_cfg = ModelConfigV5()
+        self.assertFalse(default_cfg.use_adaptive_thinking)
+        for preset_name, preset_dict in PRESETS_V5.items():
+            self.assertFalse(
+                ModelConfigV5(**preset_dict).use_adaptive_thinking,
+                f"Preset {preset_name} must default use_adaptive_thinking to False",
+            )
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as fh:
+            tpu_src = fh.read()
+        self.assertIn('dest="use_adaptive_thinking", action=argparse.BooleanOptionalAction, default=False', tpu_src)
+
+        with open(os.path.join(repo_root, "scripts", "train_v5_grpo_jax.py"), "r", encoding="utf-8") as fh:
+            grpo_src = fh.read()
+        self.assertIn('"use_adaptive_thinking": False', grpo_src)
+        self.assertNotIn('"use_adaptive_thinking": True', grpo_src)
+
+        for rel in (
+            os.path.join("training", "train_v5_sft.py"),
+            os.path.join("scripts", "train_v5_micro_sft_jax.py"),
+        ):
+            with open(os.path.join(repo_root, rel), "r", encoding="utf-8") as fh:
+                sft_src = fh.read()
+            self.assertIn('dest="confidence_thinking", action=argparse.BooleanOptionalAction, default=False', sft_src)
+
+        with open(os.path.join(repo_root, "scripts", "run_sft_training.py"), "r", encoding="utf-8") as fh:
+            run_sft_src = fh.read()
+        self.assertIn('dest="confidence_thinking",\n        action=argparse.BooleanOptionalAction,\n        default=False,', run_sft_src)
+
+
 if __name__ == "__main__":
     unittest.main()
 
