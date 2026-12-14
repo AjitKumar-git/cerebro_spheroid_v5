@@ -2362,7 +2362,9 @@ def main(args=None):
             rep_params = replicate_for_pmap(params, devices)
             rep_opt_state = replicate_for_pmap(opt_state, devices)
             compute_grad_step, apply_opt_step, train_step_fn = None, None, None
-        elif grad_accum <= 1:
+        else:
+            # Always use single fused XLA executable (lax.scan micro-batch accumulation when grad_accum > 1)
+            # instead of 2*grad_accum+1 separate Python-dispatched XLA launches on single-device TPU/GPU.
             train_step_fn_anneal = build_train_step_spheroid(
                 config,
                 buffers,
@@ -2378,6 +2380,7 @@ def main(args=None):
                 scmer_margin=eff_scmer_margin,
                 scmer_pair_samples=eff_scmer_pairs,
                 donate=True,
+                grad_accum=grad_accum,
             )
             train_step_fn_frozen = build_train_step_spheroid(
                 config,
@@ -2394,55 +2397,10 @@ def main(args=None):
                 scmer_margin=eff_scmer_margin,
                 scmer_pair_samples=eff_scmer_pairs,
                 donate=True,
+                grad_accum=grad_accum,
             ) if param_masks is not None else train_step_fn_anneal
             train_step_fn = train_step_fn_anneal
             compute_grad_step, apply_opt_step = None, None
-        else:
-            compute_grad_step, apply_opt_step_anneal = build_spheroid_train_engine(
-                config,
-                buffers,
-                pad_id=pad_id,
-                weight_decay=args.weight_decay,
-                repetition_penalty=args.repetition_penalty,
-                remat=remat_choice,
-                deliberation_mode=args.deliberation_mode,
-                param_masks=phase2_param_masks,
-                scmer_lambda=eff_scmer_lambda,
-                scmer_subsample=eff_scmer_subsample,
-                scmer_interval=eff_scmer_interval,
-                scmer_margin=eff_scmer_margin,
-                scmer_pair_samples=eff_scmer_pairs,
-                donate=True,
-            )
-            _, apply_opt_step_frozen = build_spheroid_train_engine(
-                config,
-                buffers,
-                pad_id=pad_id,
-                weight_decay=args.weight_decay,
-                repetition_penalty=args.repetition_penalty,
-                remat=remat_choice,
-                deliberation_mode=args.deliberation_mode,
-                param_masks=param_masks,
-                scmer_lambda=eff_scmer_lambda,
-                scmer_subsample=eff_scmer_subsample,
-                scmer_interval=eff_scmer_interval,
-                scmer_margin=eff_scmer_margin,
-                scmer_pair_samples=eff_scmer_pairs,
-                donate=True,
-            ) if param_masks is not None else (None, apply_opt_step_anneal)
-            apply_opt_step = apply_opt_step_anneal
-
-            def train_step_fn(p, opt_s, q_batch, r_batch, cur_lr, feedback_tokens=None, sampling_p=1.0, encephalization_alpha=1.0, target_weights=None):
-                loss_val, grads = compute_grad_step(
-                    p, q_batch, r_batch,
-                    feedback_tokens=feedback_tokens,
-                    sampling_p=sampling_p,
-                    deliberation_mode=args.deliberation_mode,
-                    encephalization_alpha=encephalization_alpha,
-                    target_weights=target_weights,
-                )
-                new_p, new_opt_s = apply_opt_step(p, opt_s, grads, cur_lr)
-                return new_p, new_opt_s, loss_val
 
     else:
         if not HAS_OPTAX:
@@ -2990,15 +2948,17 @@ def main(args=None):
                 del _warm_p, _warm_opt
     else:
         while True:
-            dummy_prompts = jnp.zeros((args.batch_size, dummy_prompt_len), dtype=jnp.int32)
-            dummy_targets = jnp.zeros((args.batch_size, dummy_target_len), dtype=jnp.int32)
+            _fused_single_accum = (compute_grad_step is None) and (grad_accum > 1)
+            _dummy_lead = (grad_accum, args.batch_size) if _fused_single_accum else (args.batch_size,)
+            dummy_prompts = jnp.zeros((*_dummy_lead, dummy_prompt_len), dtype=jnp.int32)
+            dummy_targets = jnp.zeros((*_dummy_lead, dummy_target_len), dtype=jnp.int32)
             dummy_feedback = (
-                jnp.full((args.batch_size, dummy_target_len), dummy_fb_fill, dtype=jnp.int32)
+                jnp.full((*_dummy_lead, dummy_target_len), dummy_fb_fill, dtype=jnp.int32)
                 if (elastic_batcher is not None)
                 else None
             )
             dummy_weights = (
-                jnp.ones((args.batch_size, dummy_target_len), dtype=jnp.float32)
+                jnp.ones((*_dummy_lead, dummy_target_len), dtype=jnp.float32)
                 if is_pretrain_source
                 else None
             )
@@ -3056,25 +3016,29 @@ def main(args=None):
                 eff_batch_size = args.batch_size * spmd_dp * grad_accum
                 step_index_batch_size = args.batch_size if use_multi_tpu_local_sgd else eff_batch_size
                 oom_handler.update_streamer(elastic_batcher or local_streamer)
-                if grad_accum > 1 and compute_grad_step is None:
-                    compute_grad_step, apply_opt_step_anneal = build_spheroid_train_engine(
+                if compute_grad_step is None:
+                    for _old_fn in (train_step_fn_anneal, train_step_fn_frozen):
+                        if _old_fn is not None and hasattr(_old_fn, "clear_compiled"):
+                            _old_fn.clear_compiled()
+                    train_step_fn_anneal = build_train_step_spheroid(
                         config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
                         repetition_penalty=args.repetition_penalty, remat=remat_choice,
                         deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
                         scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                         scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                         scmer_pair_samples=eff_scmer_pairs,
-                        donate=True,
+                        donate=True, grad_accum=grad_accum,
                     )
-                    _, apply_opt_step_frozen = build_spheroid_train_engine(
+                    train_step_fn_frozen = build_train_step_spheroid(
                         config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
                         repetition_penalty=args.repetition_penalty, remat=remat_choice,
                         deliberation_mode=args.deliberation_mode, param_masks=param_masks,
                         scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                         scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                         scmer_pair_samples=eff_scmer_pairs,
-                        donate=True,
-                    ) if param_masks is not None else (None, apply_opt_step_anneal)
+                        donate=True, grad_accum=grad_accum,
+                    ) if param_masks is not None else train_step_fn_anneal
+                    train_step_fn = train_step_fn_anneal
     if start_step > 0 and math.isfinite(best_eval_loss):
         print(f"✓ XLA Compilation complete in {time.time() - t0_compile:.2f}s! Baseline Restored Loss: {best_eval_loss:.4f} (Tracer init: {init_loss_val:.2f})")
     else:
@@ -4025,13 +3989,41 @@ def main(args=None):
                             params, opt_state = cur_apply_opt(params, opt_state, acc_grads, cur_lr)
                             del acc_grads
                         else:
-                            batch_data = oom_handler.slicer.get_micro_batch(args.batch_size, _next_batch)
-                            consumed_micro_batches.append(batch_data)
-                            if len(batch_data) == 4:
-                                prompt_b, target_b, feedback_b, weights_b = batch_data
+                            if grad_accum > 1:
+                                q_mbs, r_mbs, fb_mbs, wt_mbs = [], [], [], []
+                                step_tokens, step_prompt, step_loss, step_pad = 0, 0, 0, 0
+                                for _ in range(grad_accum):
+                                    batch_data = oom_handler.slicer.get_micro_batch(args.batch_size, _next_batch)
+                                    consumed_micro_batches.append(batch_data)
+                                    if len(batch_data) == 4:
+                                        pq, pr, pfb, pwt = batch_data
+                                    else:
+                                        pq, pr, pfb = batch_data
+                                        pwt = None
+                                    q_mbs.append(np.asarray(pq))
+                                    r_mbs.append(np.asarray(pr))
+                                    if pfb is not None:
+                                        fb_mbs.append(np.asarray(pfb))
+                                    if pwt is not None:
+                                        wt_mbs.append(np.asarray(pwt))
+                                    m_tok, m_p, m_l, m_pad = _count_real_tokens(pq, pr)
+                                    step_tokens += m_tok
+                                    step_prompt += m_p
+                                    step_loss += m_l
+                                    step_pad += m_pad
+                                prompt_b = np.stack(q_mbs, axis=0)
+                                target_b = np.stack(r_mbs, axis=0)
+                                feedback_b = np.stack(fb_mbs, axis=0) if len(fb_mbs) == grad_accum else None
+                                weights_b = np.stack(wt_mbs, axis=0) if len(wt_mbs) == grad_accum else None
                             else:
-                                prompt_b, target_b, feedback_b = batch_data
-                                weights_b = None
+                                batch_data = oom_handler.slicer.get_micro_batch(args.batch_size, _next_batch)
+                                consumed_micro_batches.append(batch_data)
+                                if len(batch_data) == 4:
+                                    prompt_b, target_b, feedback_b, weights_b = batch_data
+                                else:
+                                    prompt_b, target_b, feedback_b = batch_data
+                                    weights_b = None
+                                step_tokens, step_prompt, step_loss, step_pad = _count_real_tokens(prompt_b, target_b)
                             cur_train_step = train_step_fn_anneal if (not is_frozen_active or is_anneal or param_masks is None) else (train_step_fn_frozen or train_step_fn_anneal)
                             params, opt_state, loss = cur_train_step(
                                 params,
@@ -4044,7 +4036,6 @@ def main(args=None):
                                 encephalization_alpha=enc_alpha,
                                 target_weights=weights_b,
                             )
-                            step_tokens, step_prompt, step_loss, step_pad = _count_real_tokens(prompt_b, target_b)
                         # Synchronize device execution on initial shape steps (for OOM catching) and log/eval/save steps;
                         # otherwise allow XLA async dispatch to overlap TPU execution with host batch prep.
                         if need_host_sync:
@@ -4196,24 +4187,25 @@ def main(args=None):
                                     _old_fn.clear_compiled()
                             jax.clear_caches()
                             gc.collect()
-                            compute_grad_step, apply_opt_step_anneal = build_spheroid_train_engine(
-                                config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
-                                repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                                deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
-                                scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
-                                scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
-                                scmer_pair_samples=eff_scmer_pairs,
-                                donate=True,
-                            )
-                            _, apply_opt_step_frozen = build_spheroid_train_engine(
-                                config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
-                                repetition_penalty=args.repetition_penalty, remat=remat_choice,
-                                deliberation_mode=args.deliberation_mode, param_masks=param_masks,
-                                scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
-                                scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
-                                scmer_pair_samples=eff_scmer_pairs,
-                                donate=True,
-                            ) if param_masks is not None else (None, apply_opt_step_anneal)
+                            if compute_grad_step is not None:
+                                compute_grad_step, apply_opt_step_anneal = build_spheroid_train_engine(
+                                    config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
+                                    repetition_penalty=args.repetition_penalty, remat=remat_choice,
+                                    deliberation_mode=args.deliberation_mode, param_masks=phase2_param_masks,
+                                    scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
+                                    scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
+                                    scmer_pair_samples=eff_scmer_pairs,
+                                    donate=True,
+                                )
+                                _, apply_opt_step_frozen = build_spheroid_train_engine(
+                                    config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
+                                    repetition_penalty=args.repetition_penalty, remat=remat_choice,
+                                    deliberation_mode=args.deliberation_mode, param_masks=param_masks,
+                                    scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
+                                    scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
+                                    scmer_pair_samples=eff_scmer_pairs,
+                                    donate=True,
+                                ) if param_masks is not None else (None, apply_opt_step_anneal)
                             train_step_fn_anneal = build_train_step_spheroid(
                                 config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
                                 repetition_penalty=args.repetition_penalty, remat=remat_choice,
@@ -4221,7 +4213,7 @@ def main(args=None):
                                 scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                                 scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                                 scmer_pair_samples=eff_scmer_pairs,
-                                donate=True,
+                                donate=True, grad_accum=grad_accum,
                             )
                             train_step_fn_frozen = build_train_step_spheroid(
                                 config, buffers, pad_id=pad_id, weight_decay=args.weight_decay,
@@ -4230,8 +4222,9 @@ def main(args=None):
                                 scmer_lambda=eff_scmer_lambda, scmer_subsample=eff_scmer_subsample,
                                 scmer_interval=eff_scmer_interval, scmer_margin=eff_scmer_margin,
                                 scmer_pair_samples=eff_scmer_pairs,
-                                donate=True,
+                                donate=True, grad_accum=grad_accum,
                             ) if param_masks is not None else train_step_fn_anneal
+                            train_step_fn = train_step_fn_anneal
 
             steps_since_shape_change += 1
             if need_host_sync:

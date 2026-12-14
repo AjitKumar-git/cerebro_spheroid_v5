@@ -83,50 +83,64 @@ def is_manifold_operator(k: str, p: jnp.ndarray) -> bool:
 
 def zeropower_via_newtonschulz5_jax(G: jnp.ndarray, steps: int = 2, eps: float = 1e-7) -> jnp.ndarray:
     """Vectorized Quintic Newton-Schulz iteration mapping update matrices to the orthogonal manifold.
-    Runs strictly in float32 to prevent half-precision exponent overflow.
+    Computes Frobenius normalization & slice trust scaling in float32, then runs the Muon quintic
+    matmuls natively in bfloat16 on TPU/BF16 MXU (full 197 TFLOP/s v5e throughput, 2x less VMEM/HBM)
+    when `G.dtype == jnp.bfloat16`, while keeping float32 for FP32/FP16 inputs to avoid FP16 overflow.
     For batched 3D tensors (e.g. concentric shell stacks), applies slice-relative trust scaling
     to prevent noisy, low-gradient slices from taking disproportionately massive updates."""
     orig_dtype = G.dtype
-    G_f32 = G.astype(jnp.float32)
-    orig_shape = G_f32.shape
-    if G_f32.ndim > 2:
-        G_mat = G_f32.reshape(-1, orig_shape[-2], orig_shape[-1])
+    ns_dtype = jnp.bfloat16 if orig_dtype == jnp.bfloat16 else jnp.float32
+    orig_shape = G.shape
+    if G.ndim > 2:
+        G_mat = G.reshape(-1, orig_shape[-2], orig_shape[-1])
     else:
-        G_mat = G_f32[None, ...]
+        G_mat = G[None, ...]
 
     rows, cols = G_mat.shape[-2], G_mat.shape[-1]
     transposed = rows > cols
     if transposed:
         G_mat = jnp.swapaxes(G_mat, -2, -1)
 
-    slice_norms = jnp.sqrt(jnp.sum(jnp.square(G_mat), axis=(-2, -1), keepdims=True) + eps)
+    G_f32 = G_mat.astype(jnp.float32)
+    slice_norms = jnp.sqrt(jnp.sum(jnp.square(G_f32), axis=(-2, -1), keepdims=True) + eps)
     # If 3D batched tensor with multiple slices, scale polar update by relative slice confidence
-    if G_f32.ndim > 2 and orig_shape[0] > 1:
+    if G.ndim > 2 and orig_shape[0] > 1:
         max_slice_norm = jnp.maximum(jnp.max(slice_norms), 1e-6)
         # Only suppress numerical-zero / masked-out slices (1e-4 floor) so quiet middle shells keep full polar updates
         slice_scale = jnp.clip(slice_norms / (1e-4 * max_slice_norm + eps), 0.0, 1.0)
     else:
-        slice_scale = 1.0
+        slice_scale = None
 
-    X = G_mat / slice_norms
+    X = (G_f32 / slice_norms).astype(ns_dtype)
 
-    # Quintic Newton-Schulz polynomial coefficients (static unroll improves XLA pipelining)
-    a, b, c = 3.4445, -4.7750, 2.0315
+    # Quintic Newton-Schulz polynomial coefficients (Muon BF16-calibrated; static unroll for XLA MXU pipelining)
+    a = jnp.asarray(3.4445, dtype=ns_dtype)
+    b = jnp.asarray(-4.7750, dtype=ns_dtype)
+    c = jnp.asarray(2.0315, dtype=ns_dtype)
     for _ in range(int(steps)):
-        A = jnp.matmul(X, jnp.swapaxes(X, -2, -1))
-        B = b * A + c * jnp.matmul(A, A)
-        X = a * X + jnp.matmul(B, X)
+        A = jnp.matmul(X, jnp.swapaxes(X, -2, -1), precision=lax.Precision.DEFAULT)
+        B = b * A + c * jnp.matmul(A, A, precision=lax.Precision.DEFAULT)
+        X = a * X + jnp.matmul(B, X, precision=lax.Precision.DEFAULT)
 
-    X = X * slice_scale
+    if slice_scale is not None:
+        X = X * slice_scale.astype(ns_dtype)
     if transposed:
         X = jnp.swapaxes(X, -2, -1)
     return X.reshape(orig_shape).astype(orig_dtype)
 
 
 def clamp_spectral_norm_jax(
-    W: jnp.ndarray, v: jnp.ndarray, max_spec_norm: float = 1.0, power_steps: int = 3, eps: float = 1e-6
+    W: jnp.ndarray,
+    v: jnp.ndarray,
+    max_spec_norm: float = 1.0,
+    power_steps: int = 3,
+    eps: float = 1e-6,
+    compute_dtype: Optional[jnp.dtype] = None,
 ) -> Tuple[jnp.ndarray, jnp.ndarray]:
-    """Contractive spectral guard via persistent power iteration. Enforces sigma_max <= 1.0."""
+    """Contractive spectral guard via persistent power iteration. Enforces sigma_max <= 1.0.
+    Uses v_norm = ||W^T u|| from the final power step directly as sigma (strictly tighter than ||W v||,
+    eliminating the redundant trailing W @ v sweep) and runs power matvecs in BF16 when requested
+    while applying the final contractive scale in float32."""
     orig_dtype = W.dtype
     W_f32 = W.astype(jnp.float32)
     v_f32 = v.astype(jnp.float32)
@@ -138,18 +152,22 @@ def clamp_spectral_norm_jax(
     else:
         W_mat = W_f32
 
+    mat_dtype = jnp.bfloat16 if compute_dtype == jnp.bfloat16 else jnp.float32
+    W_mv = W_mat.astype(mat_dtype) if mat_dtype != jnp.float32 else W_mat
+    W_mv_t = jnp.swapaxes(W_mv, -2, -1)
+
     v_final = v_f32
-    for _ in range(int(power_steps)):
-        u = jnp.matmul(W_mat, v_final)
+    n_steps = max(1, int(power_steps))
+    sigma = jnp.ones((W_mat.shape[0], 1, 1), dtype=jnp.float32)
+    for _ in range(n_steps):
+        u = jnp.matmul(W_mv, v_final.astype(mat_dtype), precision=lax.Precision.DEFAULT).astype(jnp.float32)
         u_norm = jnp.sqrt(jnp.sum(jnp.square(u), axis=1, keepdims=True) + eps)
         u = u / u_norm
-        v_next = jnp.matmul(jnp.swapaxes(W_mat, -2, -1), u)
-        v_norm = jnp.sqrt(jnp.sum(jnp.square(v_next), axis=1, keepdims=True) + eps)
-        v_final = v_next / v_norm
+        v_next = jnp.matmul(W_mv_t, u.astype(mat_dtype), precision=lax.Precision.DEFAULT).astype(jnp.float32)
+        sigma = jnp.sqrt(jnp.sum(jnp.square(v_next), axis=1, keepdims=True) + eps)
+        v_final = v_next / sigma
 
-    u_final = jnp.matmul(W_mat, v_final)
-    sigma = jnp.sqrt(jnp.sum(jnp.square(u_final), axis=1, keepdims=True) + eps)
-    # Calibrated 1.05 safety factor accounts for power iteration underestimation of exact SVD
+    # Calibrated 1.05 safety factor accounts for finite-step power iteration underestimation of exact SVD
     scale = jnp.minimum(1.0, max_spec_norm / (sigma * 1.05 + eps))
     W_clamped = (W_mat * scale).reshape(orig_shape).astype(orig_dtype)
     return W_clamped, v_final.astype(v.dtype)
@@ -167,7 +185,8 @@ def _spmd_local_newtonschulz5_jax(
     sharded across an FSDP/MP SPMD mesh.
 
     For 2D tensors (<=33M elements), gathers ONCE to `PartitionSpec()`, runs all 3 quintic
-    iterations locally on MXU, and re-applies the parameter PartitionSpec.
+    iterations locally on MXU (natively in BF16 when G is BF16, halving AllGather ICI traffic),
+    and re-applies the parameter PartitionSpec.
     For 3D/4D stacked tensors (e.g. [K, D, E] shell stacks or [T_tracts, D, D]), computes the
     exact global `slice_norms` and `slice_scale` first, then processes slices in bounded chunks
     (<=16M elements/chunk) with 1 AllGather per chunk and 0 collectives inside the NS-5 loop.
@@ -201,11 +220,12 @@ def _spmd_local_newtonschulz5_jax(
         return zeropower_via_newtonschulz5_jax(G, steps=steps, eps=eps).astype(jnp.float32)
 
     orig_shape = G.shape
-    g_mat = G.astype(jnp.float32).reshape(-1, orig_shape[-2], orig_shape[-1])
+    ns_dtype = jnp.bfloat16 if G.dtype == jnp.bfloat16 else jnp.float32
+    g_mat = G.astype(ns_dtype).reshape(-1, orig_shape[-2], orig_shape[-1])
     n_slices, rows, cols = g_mat.shape
     transposed = rows > cols
 
-    slice_norms = jnp.sqrt(jnp.sum(jnp.square(g_mat), axis=(-2, -1), keepdims=True) + eps)
+    slice_norms = jnp.sqrt(jnp.sum(jnp.square(g_mat.astype(jnp.float32)), axis=(-2, -1), keepdims=True) + eps)
     if orig_shape[0] > 1:
         max_slice_norm = jnp.maximum(jnp.max(slice_norms), 1e-6)
         slice_scale = jnp.clip(slice_norms / (1e-4 * max_slice_norm + eps), 0.0, 1.0)
@@ -216,19 +236,22 @@ def _spmd_local_newtonschulz5_jax(
     slice_elems = max(1, int(rows) * int(cols))
     chunk_sz = max(1, min(int(n_slices), max_chunk_elems // slice_elems))
 
+    a_c = jnp.asarray(3.4445, dtype=ns_dtype)
+    b_c = jnp.asarray(-4.7750, dtype=ns_dtype)
+    c_c = jnp.asarray(2.0315, dtype=ns_dtype)
+
     if chunk_sz >= n_slices:
         g_rep = jax.lax.with_sharding_constraint(g_mat, rep_sharding)
         norm_rep = jax.lax.with_sharding_constraint(slice_norms, rep_sharding)
         scale_rep = jax.lax.with_sharding_constraint(slice_scale, rep_sharding)
         if transposed:
             g_rep = jnp.swapaxes(g_rep, -2, -1)
-        X = g_rep / norm_rep
-        a, b, c = 3.4445, -4.7750, 2.0315
+        X = (g_rep.astype(jnp.float32) / norm_rep).astype(ns_dtype)
         for _ in range(int(steps)):
-            A = jnp.matmul(X, jnp.swapaxes(X, -2, -1))
-            B = b * A + c * jnp.matmul(A, A)
-            X = a * X + jnp.matmul(B, X)
-        X = X * scale_rep
+            A = jnp.matmul(X, jnp.swapaxes(X, -2, -1), precision=lax.Precision.DEFAULT)
+            B = b_c * A + c_c * jnp.matmul(A, A, precision=lax.Precision.DEFAULT)
+            X = a_c * X + jnp.matmul(B, X, precision=lax.Precision.DEFAULT)
+        X = X * scale_rep.astype(ns_dtype)
         if transposed:
             X = jnp.swapaxes(X, -2, -1)
         out = X.reshape(orig_shape).astype(jnp.float32)
@@ -237,7 +260,7 @@ def _spmd_local_newtonschulz5_jax(
     n_chunks = (int(n_slices) + chunk_sz - 1) // chunk_sz
     pad_n = n_chunks * chunk_sz - int(n_slices)
     if pad_n > 0:
-        g_pad = jnp.concatenate([g_mat, jnp.zeros((pad_n, rows, cols), dtype=jnp.float32)], axis=0)
+        g_pad = jnp.concatenate([g_mat, jnp.zeros((pad_n, rows, cols), dtype=ns_dtype)], axis=0)
         n_pad = jnp.concatenate([slice_norms, jnp.ones((pad_n, 1, 1), dtype=jnp.float32)], axis=0)
         s_pad = jnp.concatenate([slice_scale, jnp.zeros((pad_n, 1, 1), dtype=jnp.float32)], axis=0)
     else:
@@ -254,13 +277,12 @@ def _spmd_local_newtonschulz5_jax(
         chk_s = jax.lax.with_sharding_constraint(chk_s, rep_sharding)
         if transposed:
             chk_g = jnp.swapaxes(chk_g, -2, -1)
-        x_c = chk_g / chk_n
-        a, b, c = 3.4445, -4.7750, 2.0315
+        x_c = (chk_g.astype(jnp.float32) / chk_n).astype(ns_dtype)
         for _ in range(int(steps)):
-            A = jnp.matmul(x_c, jnp.swapaxes(x_c, -2, -1))
-            B = b * A + c * jnp.matmul(A, A)
-            x_c = a * x_c + jnp.matmul(B, x_c)
-        x_c = x_c * chk_s
+            A = jnp.matmul(x_c, jnp.swapaxes(x_c, -2, -1), precision=lax.Precision.DEFAULT)
+            B = b_c * A + c_c * jnp.matmul(A, A, precision=lax.Precision.DEFAULT)
+            x_c = a_c * x_c + jnp.matmul(B, x_c, precision=lax.Precision.DEFAULT)
+        x_c = x_c * chk_s.astype(ns_dtype)
         if transposed:
             x_c = jnp.swapaxes(x_c, -2, -1)
         return None, jax.lax.with_sharding_constraint(x_c, rep_sharding)
@@ -279,13 +301,16 @@ def _spmd_local_clamp_spectral_norm_jax(
     eps: float = 1e-6,
     mesh: Optional[Any] = None,
     param_key: str = "",
+    compute_dtype: Optional[jnp.dtype] = None,
 ) -> Tuple[jnp.ndarray, jnp.ndarray]:
     """
     Runs `clamp_spectral_norm_jax` without cross-chip ICI power-iteration collectives when `W`
     is sharded across an FSDP/MP SPMD mesh.
     """
     if mesh is None:
-        return clamp_spectral_norm_jax(W, v, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps)
+        return clamp_spectral_norm_jax(
+            W, v, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps, compute_dtype=compute_dtype
+        )
 
     from jax.sharding import NamedSharding, PartitionSpec
     try:
@@ -295,11 +320,15 @@ def _spmd_local_clamp_spectral_norm_jax(
 
     fsdp_size, mp_size = get_mesh_axis_sizes(mesh)
     if fsdp_size <= 1 and mp_size <= 1:
-        return clamp_spectral_norm_jax(W, v, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps)
+        return clamp_spectral_norm_jax(
+            W, v, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps, compute_dtype=compute_dtype
+        )
 
     ptup = get_param_partition_tuple(param_key, tuple(W.shape), fsdp_size=fsdp_size, mp_size=mp_size) if param_key else tuple(None for _ in W.shape)
     if all(ax is None for ax in ptup):
-        return clamp_spectral_norm_jax(W, v, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps)
+        return clamp_spectral_norm_jax(
+            W, v, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps, compute_dtype=compute_dtype
+        )
 
     rep_sharding = NamedSharding(mesh, PartitionSpec())
     out_sharding = NamedSharding(mesh, PartitionSpec(*ptup))
@@ -309,7 +338,7 @@ def _spmd_local_clamp_spectral_norm_jax(
         w_rep = jax.lax.with_sharding_constraint(W, rep_sharding)
         v_rep = jax.lax.with_sharding_constraint(v, rep_sharding)
         w_clamped, v_next = clamp_spectral_norm_jax(
-            w_rep, v_rep, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps
+            w_rep, v_rep, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps, compute_dtype=compute_dtype
         )
         return jax.lax.with_sharding_constraint(w_clamped, out_sharding), jax.lax.with_sharding_constraint(v_next, rep_sharding)
 
@@ -334,7 +363,7 @@ def _spmd_local_clamp_spectral_norm_jax(
         chk_w = jax.lax.with_sharding_constraint(chk_w, rep_sharding)
         chk_v = jax.lax.with_sharding_constraint(chk_v, rep_sharding)
         wc, vn = clamp_spectral_norm_jax(
-            chk_w, chk_v, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps
+            chk_w, chk_v, max_spec_norm=max_spec_norm, power_steps=power_steps, eps=eps, compute_dtype=compute_dtype
         )
         return None, (jax.lax.with_sharding_constraint(wc, rep_sharding), jax.lax.with_sharding_constraint(vn, rep_sharding))
 
@@ -370,7 +399,8 @@ def _stochastic_round_bf16(x_f32: jnp.ndarray, rng_key: jax.Array) -> jnp.ndarra
     """Unbiased IEEE-754 float32 -> bfloat16 stochastic rounding (zero bias down to tiny LRs)."""
     x32 = x_f32.astype(jnp.float32)
     bits = lax.bitcast_convert_type(x32, jnp.uint32)
-    rand_u16 = jax.random.bits(rng_key, shape=x32.shape, dtype=jnp.uint32) & jnp.uint32(0xFFFF)
+    # Generate 16 random bits/element directly (2x fewer Threefry2x32 PRNG rounds on TPU VPU)
+    rand_u16 = jax.random.bits(rng_key, shape=x32.shape, dtype=jnp.uint16).astype(jnp.uint32)
     # Guard against inf/NaN and max-finite overflow (0x7F7F0000 is max finite BF16 magnitude)
     safe_round = (bits & jnp.uint32(0x7FFFFFFF)) < jnp.uint32(0x7F7F0000)
     rounded_bits = (bits + rand_u16) & jnp.uint32(0xFFFF0000)
@@ -566,8 +596,8 @@ def _scmer_grad(
         dummy_grad = jnp.zeros((sample_size, width), dtype=jnp.float32)
         return dummy_ids, dummy_grad, zero
 
-    table = opt_s.get("master_p", {}).get(key, p[key]).astype(jnp.float32)
-    vocab_size, width = table.shape
+    raw_table = opt_s.get("master_p", {}).get(key, p[key])
+    vocab_size, width = raw_table.shape
     actual_sample_size = min(max(2, int(sample_size)), int(vocab_size))
     dummy_ids = jnp.zeros((actual_sample_size,), dtype=jnp.int32)
     dummy_grad = jnp.zeros((actual_sample_size, width), dtype=jnp.float32)
@@ -584,6 +614,8 @@ def _scmer_grad(
     sampling_key = jax.random.fold_in(jax.random.fold_in(base_key, next_step), reg_event)
 
     def _apply(_):
+        # Cast embedding table to FP32 lazily inside _apply so non-SCMER steps pay zero HBM cast overhead
+        table = raw_table.astype(jnp.float32)
         token_ids, grad_rows, reg_loss = compute_scmer_step(
             table=table,
             step_key=sampling_key,
@@ -623,8 +655,10 @@ def _apply_spheroid_grads(
     lr_1d_scale: float = 0.2,
     mesh: Optional[Any] = None,
     config: Optional[ModelConfigV5] = None,
+    ns_steps: int = 3,
+    spectral_power_steps: int = 1,
 ) -> Tuple[Dict[str, jnp.ndarray], Dict[str, Any]]:
-    """Applies Polar Newton-Schulz, recurrent spectral clamp, and float32 master-weight AdamW."""
+    """Applies Polar Newton-Schulz, recurrent spectral clamp, and AdamW with zero-barrier in-place donation."""
     eff_lambda = neg_cov_lambda if neg_cov_lambda is not None else scmer_lambda
     eff_subsample = neg_cov_subsample if neg_cov_subsample is not None else scmer_subsample
     eff_interval = neg_cov_interval if neg_cov_interval is not None else scmer_interval
@@ -637,40 +671,23 @@ def _apply_spheroid_grads(
             for k, g in grads.items()
         }
 
-    # Clip task gradients first so periodic SCMER updates never attenuate shell/attention updates
+    # Clip task gradients first so periodic SCMER updates never attenuate shell/attention updates.
+    # Pre-validate BOTH grad_norm and base_lr before entering _apply_step so non-finite LR/grads
+    # short-circuit cleanly via _skip_step without requiring a post-loop full-model HBM rollback scan.
     grad_norm = jnp.sqrt(
         sum(jnp.sum(jnp.square(g.astype(jnp.float32))) for g in grads.values() if jnp.issubdtype(g.dtype, jnp.inexact))
     )
-    is_finite = jnp.isfinite(grad_norm)
+    lr_f32 = jnp.asarray(base_lr, dtype=jnp.float32)
+    is_finite = jnp.isfinite(grad_norm) & jnp.isfinite(lr_f32)
     clip_scale = jnp.where(is_finite, jnp.minimum(1.0, grad_clip_norm / (grad_norm + 1e-6)), 0.0)
-    # Keep clipped gradients in each parameter's native dtype (e.g., BF16 for large Engram tables)
-    # so we do not materialize full FP32 gradient buffers across the lax.cond boundary.
-    clipped_grads = jax.tree_util.tree_map(
-        lambda g: (g * clip_scale.astype(g.dtype)) if jnp.issubdtype(g.dtype, jnp.inexact) else g,
-        grads,
-    )
 
-    scmer_token_ids, scmer_grad_rows, scmer_loss = _scmer_grad(
-        p,
-        opt_s,
-        eff_lambda,
-        sample_size=eff_subsample,
-        interval=eff_interval,
-        margin=eff_margin,
-        pair_samples=eff_pairs,
-    )
-    if eff_lambda > 0.0 and "sensory.embedding.weight" in clipped_grads:
-        clipped_grads = dict(clipped_grads)
-        k = "sensory.embedding.weight"
-        safe_scmer_rows = jnp.where(is_finite, scmer_grad_rows, 0.0)
-        updated_emb_grad = clipped_grads[k].astype(jnp.float32).at[scmer_token_ids].add(safe_scmer_rows)
-        # Anchor global vocabulary centroid mu_V -> 0 so uncentered tied logits don't collapse onto a common cone
-        emb_table = opt_s.get("master_p", {}).get(k, p[k]).astype(jnp.float32)
-        mu_v = jnp.mean(emb_table, axis=0, keepdims=True)
-        updated_emb_grad = updated_emb_grad + jnp.where(is_finite, eff_lambda * mu_v, 0.0)
-        if param_masks is not None and k in param_masks:
-            updated_emb_grad = updated_emb_grad * param_masks[k]
-        clipped_grads[k] = updated_emb_grad
+    # Hoist static config guard thresholds outside the per-parameter update loop
+    _s_mix_max = float(getattr(config, "shortcut_mix_max", 0.20)) if config is not None else 0.20
+    _gate_min = float(getattr(config, "shortcut_gate_min", -2.5)) if config is not None else -2.5
+    _gate_max = float(getattr(config, "shortcut_gate_max", 2.0)) if config is not None else 2.0
+    _gain_min = float(getattr(config, "shell_gain_min", 0.20)) if config is not None else 0.20
+    _alpha_min = float(getattr(config, "sync_inward_alpha_min", -0.5)) if config is not None else -0.5
+    _use_dyn_mot = (config is not None) and bool(getattr(config, "use_dynamic_mot", True))
 
     def _apply_step():
         cur_step = opt_s["step"] + 1
@@ -686,8 +703,22 @@ def _apply_spheroid_grads(
         new_master_low16 = {}
         new_power_v = dict(opt_s["power_v"])
 
-        lr_1d = lr_1d_scale * base_lr
-        lr_vocab = jnp.minimum(base_lr, 6.0e-4)
+        scmer_token_ids, scmer_grad_rows, scmer_loss = _scmer_grad(
+            p,
+            opt_s,
+            eff_lambda,
+            sample_size=eff_subsample,
+            interval=eff_interval,
+            margin=eff_margin,
+            pair_samples=eff_pairs,
+        )
+
+        lr_1d = lr_1d_scale * lr_f32
+        lr_vocab = jnp.minimum(lr_f32, 6.0e-4)
+        lr_vocab_decay = 1.0 - lr_vocab * weight_decay
+        lr_manifold_decay = 1.0 - lr_f32 * weight_decay
+        inv_bc1 = 1.0 / (1.0 - jnp.power(0.9, cur_step))
+        inv_bc2 = 1.0 / (1.0 - jnp.power(0.95, cur_step))
 
         # Track squared update and parameter norms per group for diagnostic logging
         sq_diff_m = 0.0
@@ -702,7 +733,9 @@ def _apply_spheroid_grads(
                 new_params[k] = param
                 continue
 
-            g = clipped_grads[k].astype(jnp.float32)
+            # Fuse clip scaling directly per parameter in native dtype (no pre-materialized clipped_grads buffer)
+            g = grads[k]
+            g = (g * clip_scale.astype(g.dtype)).astype(jnp.float32)
             m_prev = opt_s["m"][k].astype(jnp.float32)
             has_k_master = has_master and (k in opt_master_dict)
             has_k_low16 = has_low16 and (k in opt_low16_dict) and (param.dtype == jnp.bfloat16)
@@ -713,23 +746,38 @@ def _apply_spheroid_grads(
             else:
                 p_f32 = param.astype(jnp.float32)
 
+            if eff_lambda > 0.0 and k == "sensory.embedding.weight":
+                g = g.at[scmer_token_ids].add(scmer_grad_rows)
+                # Anchor global vocabulary centroid mu_V -> 0 reusing already-loaded p_f32 (saves 98 MB cast)
+                mu_v = jnp.mean(p_f32, axis=0, keepdims=True)
+                g = g + eff_lambda * mu_v
+                if param_masks is not None and k in param_masks:
+                    g = g * param_masks[k]
+
             if is_manifold_operator(k, param):
                 m_new = 0.95 * m_prev + 0.05 * g
                 new_m[k] = m_new.astype(opt_s["m"][k].dtype)
 
                 # Recurrent manifold weights are bounded by contractive spectral clamp; exempt from weight decay
-                decay_factor = 0.0 if k in RECURRENT_KEYS else weight_decay
-                p_decayed = p_f32 * (1.0 - base_lr * decay_factor)
-                O = _spmd_local_newtonschulz5_jax(m_new, steps=3, mesh=mesh, param_key=k).astype(jnp.float32)
+                p_decayed = p_f32 if k in RECURRENT_KEYS else (p_f32 * lr_manifold_decay)
+                # Run quintic NS-5 natively in BF16 MXU for BF16 manifold weights (FP32 for FP32/FP16)
+                m_ns = m_new.astype(jnp.bfloat16) if param.dtype == jnp.bfloat16 else m_new
+                O = _spmd_local_newtonschulz5_jax(m_ns, steps=ns_steps, mesh=mesh, param_key=k).astype(jnp.float32)
 
                 rows = param.shape[-2]
                 cols = param.shape[-1]
                 aspect_scale = math.sqrt(max(1.0, float(rows) / float(cols)))
-                p_updated = p_decayed - (base_lr * aspect_scale) * O
+                p_updated = p_decayed - (lr_f32 * aspect_scale) * O
 
                 if k in RECURRENT_KEYS:
                     p_updated, v_next = _spmd_local_clamp_spectral_norm_jax(
-                        p_updated, opt_s["power_v"][k], max_spec_norm=1.0, mesh=mesh, param_key=k
+                        p_updated,
+                        opt_s["power_v"][k],
+                        max_spec_norm=1.0,
+                        power_steps=spectral_power_steps,
+                        mesh=mesh,
+                        param_key=k,
+                        compute_dtype=param.dtype,
                     )
                     new_power_v[k] = v_next
 
@@ -756,10 +804,10 @@ def _apply_spheroid_grads(
                 new_m[k] = m_new.astype(opt_s["m"][k].dtype)
                 new_v[k] = v_new.astype(opt_s["v"][k].dtype)
 
-                m_hat = m_new / (1.0 - jnp.power(0.9, cur_step))
-                v_hat = v_new / (1.0 - jnp.power(0.95, cur_step))
+                m_hat = m_new * inv_bc1
+                v_hat = v_new * inv_bc2
                 step_dir = m_hat / (jnp.sqrt(v_hat) + 1e-6)
-                p_decayed = p_f32 * (1.0 - lr_vocab * weight_decay)
+                p_decayed = p_f32 * lr_vocab_decay
                 p_updated = p_decayed - lr_vocab * step_dir
 
                 sq_diff_v = sq_diff_v + jnp.sum(jnp.square(p_updated - p_f32))
@@ -785,27 +833,22 @@ def _apply_spheroid_grads(
                 new_m[k] = m_new.astype(opt_s["m"][k].dtype)
                 new_v[k] = v_new.astype(opt_s["v"][k].dtype)
 
-                m_hat = m_new / (1.0 - jnp.power(0.9, cur_step))
-                v_hat = v_new / (1.0 - jnp.power(0.95, cur_step))
+                m_hat = m_new * inv_bc1
+                v_hat = v_new * inv_bc2
                 step_dir = m_hat / (jnp.sqrt(v_hat) + 1e-6)
                 is_core_valve = k.startswith("core.") and any(
                     t in k for t in ("shell_gains", "shortcut_gate", "shortcut_fast_gate", "laminar_", "_mix_scale", "sync_inward_alpha")
                 )
-                eff_lr_1d = base_lr if is_core_valve else lr_1d
+                eff_lr_1d = lr_f32 if is_core_valve else lr_1d
                 p_updated = p_f32 - eff_lr_1d * step_dir
 
                 # Guard structural coupling scalars, shortcut gates, inward cascade gates, and shell gains from depth collapse
-                _s_mix_max = float(getattr(config, "shortcut_mix_max", 0.20)) if config is not None else 0.20
-                _gate_min = float(getattr(config, "shortcut_gate_min", -2.5)) if config is not None else -2.5
-                _gate_max = float(getattr(config, "shortcut_gate_max", 2.0)) if config is not None else 2.0
-                _gain_min = float(getattr(config, "shell_gain_min", 0.20)) if config is not None else 0.20
-                _alpha_min = float(getattr(config, "sync_inward_alpha_min", -0.5)) if config is not None else -0.5
                 if "radial_mix_scale" in k:
                     p_updated = jnp.clip(p_updated, 0.02, 1.0)
                 elif "shortcut_mix_scale" in k:
                     p_updated = jnp.clip(p_updated, 0.01, max(0.02, _s_mix_max))
                 elif "shortcut_gate" in k:
-                    if config is not None and bool(getattr(config, "use_dynamic_mot", True)):
+                    if _use_dyn_mot:
                         # Dynamic MoT uses smooth tanh logit soft-capping + shift-invariant softmax simplex; keep wide float guard only
                         p_updated = jnp.clip(p_updated, -8.0, 8.0)
                     else:
@@ -847,13 +890,9 @@ def _apply_spheroid_grads(
                 else:
                     new_params[k] = jnp.where(mask > 0.0, new_params[k], param)
 
-        params_finite = jnp.all(jnp.array([jnp.all(jnp.isfinite(np_)) for np_ in new_params.values()]))
-        safe_params = jax.tree_util.tree_map(lambda np_, op: jnp.where(params_finite, np_, op), new_params, p)
-        safe_m = jax.tree_util.tree_map(lambda nm, om: jnp.where(params_finite, nm, om), new_m, opt_s["m"])
-        safe_v = jax.tree_util.tree_map(lambda nv, ov: jnp.where(params_finite, nv, ov), new_v, opt_s["v"])
-        safe_power_v = jax.tree_util.tree_map(lambda npv, opv: jnp.where(params_finite, npv, opv), new_power_v, opt_s["power_v"])
-        safe_step = jnp.where(params_finite, cur_step, opt_s["step"])
-
+        # O(1) scalar finiteness check + direct return of new buffers (no full-model HBM barrier or old/new copy)
+        # so XLA streams every parameter & moment update strictly in-place into donated buffers.
+        params_finite = jnp.isfinite(sq_diff_m + sq_diff_v + sq_diff_1d)
         u_ratio_m = jnp.sqrt(sq_diff_m / (sq_norm_m + 1e-8))
         u_ratio_v = jnp.sqrt(sq_diff_v / (sq_norm_v + 1e-8))
         u_ratio_1d = jnp.sqrt(sq_diff_1d / (sq_norm_1d + 1e-8))
@@ -874,23 +913,20 @@ def _apply_spheroid_grads(
 
         new_opt_state = dict(opt_s)
         new_opt_state.update({
-            "step": safe_step,
-            "m": safe_m,
-            "v": safe_v,
-            "power_v": safe_power_v,
+            "step": cur_step,
+            "m": new_m,
+            "v": new_v,
+            "power_v": new_power_v,
             "diag": step_diag,
         })
         if has_master and new_master_p:
-            new_opt_state["master_p"] = jax.tree_util.tree_map(
-                lambda nmp, omp: jnp.where(params_finite, nmp, omp), new_master_p, opt_master_dict
-            )
+            new_opt_state["master_p"] = new_master_p
         if has_low16 and new_master_low16:
-            new_opt_state["master_low16"] = jax.tree_util.tree_map(
-                lambda nl, ol: jnp.where(params_finite, nl, ol), new_master_low16, opt_low16_dict
-            )
-        return safe_params, new_opt_state
+            new_opt_state["master_low16"] = new_master_low16
+        return new_params, new_opt_state
 
     def _skip_step():
+        zero_scmer = jnp.array(0.0, dtype=jnp.float32)
         skip_diag = {
             "grad_norm": jnp.where(is_finite, grad_norm, jnp.array(-1.0, dtype=jnp.float32)),
             "was_clipped": jnp.array(0.0, dtype=jnp.float32),
@@ -899,8 +935,8 @@ def _apply_spheroid_grads(
             "u_ratio_vocab": jnp.array(0.0, dtype=jnp.float32),
             "u_ratio_1d": jnp.array(0.0, dtype=jnp.float32),
             "replica_drift": jnp.array(0.0, dtype=jnp.float32),
-            "scmer_loss": scmer_loss,
-            "neg_cov_loss": scmer_loss,
+            "scmer_loss": zero_scmer,
+            "neg_cov_loss": zero_scmer,
         }
         skip_opt_state = dict(opt_s)
         skip_opt_state["diag"] = skip_diag
@@ -1028,11 +1064,16 @@ def build_train_step_spheroid(
     grad_clip_norm: float = 1.0,
     lr_1d_scale: float = 0.2,
     donate: bool = False,
+    grad_accum: int = 1,
 ) -> Callable:
-    """Builds a single fused JIT-compiled train_step combining forward, backward, and SpheroidOptimizer.
+    """Builds a single fused JIT-compiled train_step combining forward, backward, optional
+    lax.scan micro-batch gradient accumulation, and SpheroidOptimizer in ONE XLA executable.
 
     When `donate=True`, `(params, opt_state)` are donated in-place (`donate_argnums=(0, 1)`),
     halving peak HBM/VRAM on single-device TPUs and GPUs (especially with 246M+ Engram tables).
+    When `grad_accum > 1`, `q_batch`/`r_batch` (and optional `feedback_tokens`/`target_weights`)
+    have leading axis `(grad_accum, B, seq)` and execute via fused `lax.scan` with zero Python
+    dispatch overhead between micro-batches.
     Exposes `.aot_compile(...)` and `.clear_compiled()` for zero-mutation AOT warmup.
     """
     eff_lambda = neg_cov_lambda if neg_cov_lambda is not None else scmer_lambda
@@ -1040,6 +1081,7 @@ def build_train_step_spheroid(
     eff_interval = neg_cov_interval if neg_cov_interval is not None else scmer_interval
     eff_margin = neg_cov_margin if neg_cov_margin is not None else scmer_margin
     eff_pairs = neg_cov_pair_samples if neg_cov_pair_samples is not None else scmer_pair_samples
+    n_accum = max(1, int(grad_accum))
 
     compiled_variants: Dict[Tuple[bool, str, bool], Callable] = {}
     aot_compiled: Dict[Tuple[Any, ...], Any] = {}
@@ -1056,9 +1098,74 @@ def build_train_step_spheroid(
                 if float(getattr(config, "shortcut_dropout_rate", 0.0)) > 0.0
                 else None
             )
-            loss_val, grads = _compute_loss_and_grads(
-                p, q_batch, r_batch, buffers, config, pad_id, repetition_penalty, remat, feedback_tokens, sampling_p, pure_tf, deliberation_mode=d_mode, encephalization_alpha=encephalization_alpha, target_weights=target_weights, dropout_key=step_drop_key
-            )
+            if n_accum == 1:
+                loss_val, grads = _compute_loss_and_grads(
+                    p, q_batch, r_batch, buffers, config, pad_id, repetition_penalty, remat, feedback_tokens, sampling_p, pure_tf, deliberation_mode=d_mode, encephalization_alpha=encephalization_alpha, target_weights=target_weights, dropout_key=step_drop_key
+                )
+            else:
+                zero_grads = jax.tree_util.tree_map(
+                    lambda x: jnp.zeros(
+                        x.shape,
+                        dtype=(jnp.float32 if getattr(x, "dtype", None) == jnp.float16 else x.dtype),
+                    ),
+                    p,
+                )
+                has_fb = feedback_tokens is not None
+                has_wt = target_weights is not None
+
+                def _accum_body(carry, mb):
+                    g_acc, l_acc, mb_idx = carry
+                    if has_fb and has_wt:
+                        qb, rb, fbb, wtb = mb
+                    elif has_fb:
+                        qb, rb, fbb = mb
+                        wtb = None
+                    elif has_wt:
+                        qb, rb, wtb = mb
+                        fbb = None
+                    else:
+                        qb, rb = mb
+                        fbb, wtb = None, None
+                    mb_drop_key = jax.random.fold_in(step_drop_key, mb_idx) if step_drop_key is not None else None
+                    mb_loss, mb_grads = _compute_loss_and_grads(
+                        p,
+                        qb,
+                        rb,
+                        buffers,
+                        config,
+                        pad_id,
+                        repetition_penalty,
+                        remat,
+                        fbb,
+                        sampling_p,
+                        pure_tf,
+                        deliberation_mode=d_mode,
+                        encephalization_alpha=encephalization_alpha,
+                        target_weights=wtb,
+                        dropout_key=mb_drop_key,
+                    )
+                    nxt_g = jax.tree_util.tree_map(lambda a, b: a + b, g_acc, mb_grads)
+                    return (nxt_g, l_acc + mb_loss, mb_idx + jnp.int32(1)), None
+
+                if has_fb and has_wt:
+                    scan_xs = (q_batch, r_batch, feedback_tokens, target_weights)
+                elif has_fb:
+                    scan_xs = (q_batch, r_batch, feedback_tokens)
+                elif has_wt:
+                    scan_xs = (q_batch, r_batch, target_weights)
+                else:
+                    scan_xs = (q_batch, r_batch)
+
+                (sum_grads, sum_loss, _), _ = lax.scan(
+                    _accum_body, (zero_grads, jnp.array(0.0, dtype=jnp.float32), jnp.int32(0)), scan_xs
+                )
+                inv_n = jnp.asarray(1.0 / float(n_accum), dtype=jnp.float32)
+                grads = jax.tree_util.tree_map(
+                    lambda g: (g * inv_n.astype(g.dtype)) if jnp.issubdtype(g.dtype, jnp.inexact) else g,
+                    sum_grads,
+                )
+                loss_val = sum_loss * inv_n
+
             new_params, new_opt_s = _apply_spheroid_grads(
                 p, opt_s, grads, base_lr, weight_decay, param_masks=param_masks,
                 scmer_lambda=eff_lambda, scmer_subsample=eff_subsample,

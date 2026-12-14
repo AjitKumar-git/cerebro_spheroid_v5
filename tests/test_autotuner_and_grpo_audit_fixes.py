@@ -3767,6 +3767,45 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             self.assertIn("'effective_batch_size'", fh.read())
 
 
+    def test_69_spheroid_optimizer_tpu_v5e_speed_optimizations(self):
+        """Verifies TPU v5e MXU/HBM optimizer speedups: BF16 NS-5, 1-step BF16 spectral clamp without trailing sweep, 16-bit SR, lazy SCMER cast, zero-barrier donation, and fused single-device grad_accum scan."""
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(repo_root, "src", "jax", "spheroid_optimizer.py"), "r", encoding="utf-8") as fh:
+            opt_src = fh.read()
+        with open(os.path.join(repo_root, "training", "train_v5_tpu_jax.py"), "r", encoding="utf-8") as fh:
+            tpu_src = fh.read()
+
+        # 1. Native BF16 MXU Newton-Schulz with FP32 norm/scale
+        self.assertIn("ns_dtype = jnp.bfloat16 if orig_dtype == jnp.bfloat16 else jnp.float32", opt_src)
+        self.assertIn("precision=lax.Precision.DEFAULT", opt_src)
+        self.assertIn("m_ns = m_new.astype(jnp.bfloat16) if param.dtype == jnp.bfloat16 else m_new", opt_src)
+
+        # 2. Trailing-matmul-free spectral clamp with optional BF16 matvecs & 1-step warm-started default
+        self.assertIn("compute_dtype: Optional[jnp.dtype] = None", opt_src)
+        self.assertIn("spectral_power_steps: int = 1", opt_src)
+        self.assertNotIn("u_final = jnp.matmul(W_mat, v_final)", opt_src)
+
+        # 3. 16-bit Threefry2x32 PRNG in _stochastic_round_bf16
+        self.assertIn("jax.random.bits(rng_key, shape=x32.shape, dtype=jnp.uint16).astype(jnp.uint32)", opt_src)
+
+        # 4. Lazy FP32 embedding cast inside _scmer_grad._apply
+        self.assertIn('raw_table = opt_s.get("master_p", {}).get(key, p[key])', opt_src)
+
+        # 5. Zero-barrier _apply_spheroid_grads: pre-validate lr_f32 + grad_norm, fuse clip_scale & mu_v,
+        #    hoist inv_bc1/inv_bc2, and eliminate full-model params_finite/jnp.where HBM barrier
+        self.assertIn("is_finite = jnp.isfinite(grad_norm) & jnp.isfinite(lr_f32)", opt_src)
+        self.assertIn("g * clip_scale.astype(g.dtype)", opt_src)
+        self.assertIn("inv_bc1 = 1.0 / (1.0 - jnp.power(0.9, cur_step))", opt_src)
+        self.assertIn("params_finite = jnp.isfinite(sq_diff_m + sq_diff_v + sq_diff_1d)", opt_src)
+        self.assertNotIn("safe_params = jax.tree_util.tree_map(", opt_src)
+
+        # 6. Fused single-device grad_accum via lax.scan in build_train_step_spheroid & train_v5_tpu_jax.py
+        self.assertIn("grad_accum: int = 1,", opt_src)
+        self.assertIn("grad_accum=grad_accum", tpu_src)
+        self.assertIn("q_mbs, r_mbs, fb_mbs, wt_mbs = [], [], [], []", tpu_src)
+        self.assertIn("def _accum_grads_in_place(", tpu_src)
+
+
 if __name__ == "__main__":
     unittest.main()
 
