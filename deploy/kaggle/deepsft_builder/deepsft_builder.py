@@ -62,10 +62,11 @@ FRONTIER_SFT_SOURCES: list[tuple[str, str, str, str, float, int]] = [
     ("simplescaling/s1K-1.1", "default", "train", "reasoning", 1.3, 2_000),
 
     # --- Software Engineering & Algorithmic Coding ---
-    ("nvidia/Nemotron-SFT-SWE-v3", "default", "train", "coding", 1.5, 90_000),
-    ("nvidia/OpenCodeReasoning", "split_0", "split_0", "coding", 1.3, 70_000),
-    ("m-a-p/CodeFeedback-Filtered-Instruction", "default", "train", "coding", 0.9, 50_000),
-    ("HuggingFaceTB/smoltalk", "self-oss-instruct", "train", "coding", 0.8, 40_000),
+    ("nvidia/Nemotron-SFT-SWE-v3", "default", "train", "coding", 1.5, 120_000),
+    ("nvidia/OpenCodeReasoning", "split_0", "split_0", "coding", 1.4, 120_000),
+    ("m-a-p/CodeFeedback-Filtered-Instruction", "default", "train", "coding", 1.0, 80_000),
+    ("ise-uiuc/Magicoder-Evol-Instruct-110K", "default", "train", "coding", 0.9, 80_000),
+    ("HuggingFaceTB/smoltalk", "self-oss-instruct", "train", "coding", 0.9, 60_000),
 
     # --- Verified Mathematics (CoT + Tool-Integrated Reasoning) ---
     ("nvidia/Nemotron-SFT-Math-v4", "default", "train", "math", 1.5, 100_000),
@@ -88,13 +89,24 @@ FRONTIER_SFT_SOURCES: list[tuple[str, str, str, str, float, int]] = [
     ("HuggingFaceTB/smoltalk", "all", "train", "general_chat", 1.0, 80_000),
 
     # --- Anti-Sycophancy & Epistemic Honesty (External HF Sources Only) ---
-    ("DataCreatorAI/Anti-Sycophancy-DPO", "default", "train", "anti_sycophancy", 0.8, 30_000),
-    ("Hooshaai/aegis-anti-sycophancy", "default", "train", "anti_sycophancy", 0.8, 30_000),
-    ("kashishgupta/anti-sycophancy-dpo-cleaned", "default", "train", "anti_sycophancy", 0.8, 30_000),
-    ("praneethd7/gsm8k_sycophancy", "default", "train_SFT", "anti_sycophancy", 0.7, 20_000),
+    ("DataCreatorAI/Anti-Sycophancy-DPO", "default", "train", "anti_sycophancy", 1.0, 50_000),
+    ("Hooshaai/aegis-anti-sycophancy", "default", "train", "anti_sycophancy", 0.9, 50_000),
+    ("kashishgupta/anti-sycophancy-dpo-cleaned", "default", "train", "anti_sycophancy", 1.0, 50_000),
+    ("praneethd7/gsm8k_sycophancy", "default", "train_SFT", "anti_sycophancy", 0.9, 30_000),
+    ("zake7749/Qwen4-Max-Agentic-Trajectories", "decline-irrelevance-flatten", "train", "anti_sycophancy", 1.1, 40_000),
 ]
 
 DOMAINS = ("reasoning", "coding", "math", "agentic", "general_chat", "anti_sycophancy")
+
+COMPACT_SFT_SOURCES: list[tuple[str, str, str, str, float, int]] = [
+    ("HuggingFaceTB/smol-smoltalk", "default", "train", "general_chat", 1.5, 100_000),
+    ("databricks/databricks-dolly-15k", "default", "train", "general_chat", 1.2, 15_000),
+    ("HuggingFaceTB/smoltalk", "everyday-conversations", "train", "general_chat", 1.2, 40_000),
+    ("HuggingFaceTB/smoltalk", "self-oss-instruct", "train", "coding", 1.0, 30_000),
+    ("openai/gsm8k", "main", "train", "math", 1.0, 7_500),
+    ("teknium/OpenHermes-2.5", "default", "train", "general_chat", 0.9, 40_000),
+    ("Salesforce/xlam-function-calling-60k", "default", "train", "agentic", 0.8, 20_000),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -294,7 +306,8 @@ def validate_code_blocks(text: str, require_clean_python: bool = False) -> tuple
         if lang_norm in ("python", "py", "python3"):
             detected_lang = "python"
             try:
-                ast.parse(code)
+                tree = ast.parse(code)
+                compile(tree, "<sft_code>", "exec")
             except SyntaxError:
                 # Allow short interactive/snippet examples only if not purely broken
                 if len(code.splitlines()) >= 4:
@@ -303,6 +316,52 @@ def validate_code_blocks(text: str, require_clean_python: bool = False) -> tuple
             detected_lang = lang_norm
 
     return True, detected_lang
+
+
+def _extract_last_boxed(text: str) -> str:
+    """Extracts the last \\boxed{...} expression handling nested braces."""
+    idx = text.rfind("\\boxed{")
+    if idx == -1:
+        return ""
+    depth = 0
+    start = idx + len("\\boxed{")
+    for i in range(start, len(text)):
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            if depth == 0:
+                return text[start:i].strip()
+            depth -= 1
+    return ""
+
+
+def verify_math_expected_answer(item: dict, assistant_text: str) -> tuple[bool, bool]:
+    """
+    If upstream provides `expected_answer`, checks consistency with `\\boxed{...}` when present.
+    Returns: (is_consistent, is_verified)
+    """
+    expected = str(item.get("expected_answer") or "").strip()
+    if not expected:
+        return True, False
+    boxed = _extract_last_boxed(assistant_text)
+    if not boxed:
+        return True, False
+    norm = lambda s: re.sub(r"\s+|\\(?:left|right|,|;|\s)|^\$|^\(|^\)|^\$|\$$", "", s).strip("$() ")
+    if norm(boxed) == norm(expected):
+        return True, True
+    # Only reject on clear mismatch of pure numeric answers
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", norm(boxed)) and re.fullmatch(r"-?\d+(?:\.\d+)?", norm(expected)):
+        return False, False
+    return True, False
+
+
+RESEARCH_ONLY_SOURCES = ("a-m-team/AM-DeepSeek-R1-0528-Distilled",)
+
+
+def get_license_tier(source: str) -> str:
+    """Tags each row with `research_only` or `permissive` for downstream license filtering."""
+    return "research_only" if any(s in source for s in RESEARCH_ONLY_SOURCES) else "permissive"
 
 
 def validate_math_formatting(text: str) -> bool:
@@ -692,7 +751,7 @@ def clean_and_format_sample(
             if has_excessive_repetition(content):
                 return None
             if domain == "coding" or "```" in content:
-                ok_code, lang = validate_code_blocks(content, require_clean_python=(domain == "coding"))
+                ok_code, lang = validate_code_blocks(content, require_clean_python=False)
                 if not ok_code:
                     return None
                 if lang != "unknown":
@@ -713,9 +772,17 @@ def clean_and_format_sample(
     if domain == "agentic" and not has_tool_calls and "openthoughts-agent" not in source.lower():
         return None
 
+    # Verify math answer consistency if upstream provides expected_answer
+    last_asst = next((m["content"] for m in reversed(cleaned_msgs) if m["role"] == "assistant"), "")
+    math_ok, math_verified = verify_math_expected_answer(item, last_asst)
+    if not math_ok:
+        return None
+
     quality_score, difficulty = score_sample_quality(
         cleaned_msgs, domain, has_thinking, has_tool_calls, total_words
     )
+    if math_verified:
+        quality_score = round(min(1.0, quality_score + 0.08), 4)
     if quality_score < min_quality:
         return None
 
@@ -734,6 +801,7 @@ def clean_and_format_sample(
         "text": chatml_text,
         "tools": json.dumps(tools, ensure_ascii=False) if tools else "",
         "source": source,
+        "license_tier": get_license_tier(source),
         "domain": domain,
         "language": detected_lang,
         "difficulty": difficulty,
@@ -859,6 +927,7 @@ def iter_weighted_sources(
 def main():
     parser = argparse.ArgumentParser(description="DeepSFT Frontier Dataset Builder v2.0")
     parser.add_argument("--max-documents", type=int, default=0, help="Max clean SFT examples (0 = full mixture)")
+    parser.add_argument("--domains", type=str, default="", help="Optional comma-separated domain filter (e.g. coding,anti_sycophancy)")
     parser.add_argument("--min-quality", type=float, default=0.65, help="Minimum composite quality score [0.0-1.0]")
     parser.add_argument("--max-words", type=int, default=64000, help="Maximum word count per example for long-context training")
     parser.add_argument("--target-shard-mb", type=float, default=100.0, help="Target uncompressed MB per train shard")
@@ -873,7 +942,11 @@ def main():
     parser.add_argument("--disk-limit-gb", type=float, default=18.5)
     parser.add_argument("--min-free-gb", type=float, default=1.5)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--compact-mode", action="store_true", help="Build compact no_think SFT split (max 450 words) for sub-150M models")
     args = parser.parse_args()
+
+    if args.compact_mode and args.max_words > 450:
+        args.max_words = 450
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     train_root = args.output_dir / "data"
@@ -967,10 +1040,18 @@ def main():
                 for p in local_files:
                     p.unlink(missing_ok=True)
 
-    for item, repo, domain in iter_weighted_sources(FRONTIER_SFT_SOURCES, hf_token, seed=args.seed):
+    selected_sources = COMPACT_SFT_SOURCES if args.compact_mode else FRONTIER_SFT_SOURCES
+    if args.domains.strip():
+        allowed = {d.strip() for d in args.domains.split(",") if d.strip()}
+        selected_sources = [s for s in selected_sources if s[3] in allowed]
+        print(f"Domain filter active: {sorted(allowed)} ({len(selected_sources)} sources)")
+
+    for item, repo, domain in iter_weighted_sources(selected_sources, hf_token, seed=args.seed):
         total_seen += 1
         cleaned = clean_and_format_sample(item, repo, domain, min_quality=args.min_quality, max_words=args.max_words)
         if cleaned is None:
+            continue
+        if args.compact_mode and "<think>" in cleaned.get("text", "").lower():
             continue
 
         sig = cleaned.pop("_sig")

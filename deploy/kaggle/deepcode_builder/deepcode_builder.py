@@ -32,6 +32,9 @@ DEFAULT_ENRICHED_SOURCES = [
     ("ajibawa-2023/Python-Code-Large", "default", "train"),
     ("nickrosh/Evol-Instruct-Code-80k-v1", "default", "train"),
     ("bigcode/the-stack-dedup", "default", "train"),
+    ("bigcode/the-stack-smol", "sql", "train"),
+    ("bigcode/the-stack-smol", "shell", "train"),
+    ("bigcode/commitpackft", "python", "train"),
 ]
 
 

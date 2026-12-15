@@ -22,11 +22,10 @@ import pandas as pd
 
 
 DEFAULT_ENRICHED_SOURCES = [
-    ("bespokelabs/Bespoke-Stratos-17k", "default", "train"),
     ("HuggingFaceTB/cosmopedia", "openstax", "train"),
+    ("HuggingFaceTB/cosmopedia", "wikihow", "train"),
+    ("HuggingFaceTB/cosmopedia", "khanacademy", "train"),
     ("HuggingFaceTB/smollm-corpus", "cosmopedia-v2", "train"),
-    ("HuggingFaceTB/cosmopedia-v2", "cosmopedia-v2", "train"),
-    ("open-thoughts/OpenThoughts-114k", "default", "train"),
 ]
 
 

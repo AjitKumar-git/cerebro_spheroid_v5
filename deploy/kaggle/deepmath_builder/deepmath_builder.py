@@ -23,6 +23,8 @@ import pandas as pd
 
 
 DEFAULT_ENRICHED_SOURCES = [
+    ("openai/gsm8k", "main", "train"),
+    ("HuggingFaceTB/finemath", "finemath-3plus", "train"),
     ("nvidia/OpenMathInstruct-2", "default", "train"),
     ("AI-MO/NuminaMath-CoT", "default", "train"),
     ("meta-math/MetaMathQA", "default", "train"),
@@ -129,10 +131,12 @@ def has_mathematical_content(text: str) -> bool:
 
 
 def extract_math_text(item: dict) -> str:
-    """Extracts math problem/solution or raw mathematical document text."""
+    """Extracts math problem/solution, text_list, or raw mathematical document text."""
     text = item.get("text", "") or item.get("content", "")
     if text:
         return text
+    if isinstance(item.get("text_list"), list):
+        return "\n".join(str(x) for x in item["text_list"] if x)
     if "problem" in item and "generated_solution" in item:
         return f"# Problem\n{item['problem']}\n\n# Solution\n{item['generated_solution']}"
     if "problem" in item and "solution" in item:

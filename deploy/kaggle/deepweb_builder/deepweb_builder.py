@@ -27,7 +27,7 @@ DEFAULT_ENRICHED_SOURCES = [
     ("HuggingFaceFW/fineweb-edu", "sample-100BT", "train"),
     ("wikimedia/wikipedia", "20231101.en", "train"),
     ("HuggingFaceTB/smollm-corpus", "fineweb-edu-dedup", "train"),
-    ("HuggingFaceFW/fineweb-edu", "sample-10BT", "train"),
+    ("HuggingFaceFW/fineweb", "sample-10BT", "train"),
 ]
 
 
