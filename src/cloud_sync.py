@@ -397,10 +397,16 @@ def select_highest_step_slot(
 
     for m in lookup_models:
         named_entry = manifest.get(f"{m}_{target_type}")
-        if not named_entry and m in models_block:
-            named_entry = models_block[m].get(f"{target_type}_manifest")
+        model_info = models_block.get(m) if isinstance(models_block.get(m), dict) else {}
+        if not named_entry and model_info:
+            named_entry = model_info.get(f"{target_type}_manifest")
         if isinstance(named_entry, dict) and int(named_entry.get("step", 0)) > 0:
             candidates.append((m, int(named_entry.get("step", 0)), float(named_entry.get("loss", float("inf")))))
+        elif model_info.get(f"has_{target_type}") and int(model_info.get(f"{target_type}_size", 0) or 0) > 0:
+            # Manifest metadata can be null on bioflo.in even when the .pt file exists; recover step from token_tracker or >=1
+            tracker = manifest.get(f"token_tracker_{m}")
+            tracker_step = int(tracker.get("step", 0)) if isinstance(tracker, dict) else 0
+            candidates.append((m, max(1, tracker_step), float("inf")))
 
     # Root slot fallback is strictly for v5_small or unassigned root models, never for compact/base tiers
     allow_root = (norm_model is None or norm_model in ("v5_small", "root", "") or norm_model in TPU_PRESET_ALIASES)
