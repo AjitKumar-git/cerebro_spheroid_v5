@@ -378,6 +378,7 @@ if ($action === 'status') {
         'best_size' => $best_size,
         'models' => $model_status,
         'manifest' => $manifest,
+        'disk_free_bytes' => @disk_free_space($storage_dir),
         'server_time' => date('c'),
     ]);
     exit;
@@ -1701,19 +1702,21 @@ if ($action === 'upload_chunk') {
     header('Content-Type: application/json');
 
     $model = isset($_POST['model']) ? trim($_POST['model']) : (isset($_GET['model']) ? trim($_GET['model']) : '');
-    $type = (isset($_POST['type']) && $_POST['type'] === 'best') ? 'best' : 'latest';
+    $raw_type = $_POST['type'] ?? $_GET['type'] ?? 'latest';
+    $type = ($raw_type === 'best') ? 'best' : 'latest';
     $target_filename = get_model_filename($model, $type);
 
-    $chunk_index = isset($_POST['chunk_index']) ? intval($_POST['chunk_index']) : 0;
-    $total_chunks = isset($_POST['total_chunks']) ? intval($_POST['total_chunks']) : 1;
+    $chunk_index = isset($_POST['chunk_index']) ? intval($_POST['chunk_index']) : (isset($_GET['chunk_index']) ? intval($_GET['chunk_index']) : 0);
+    $total_chunks = isset($_POST['total_chunks']) ? intval($_POST['total_chunks']) : (isset($_GET['total_chunks']) ? intval($_GET['total_chunks']) : 1);
     if ($total_chunks < 1 || $total_chunks > 2000 || $chunk_index < 0 || $chunk_index >= $total_chunks) {
         http_response_code(400);
         echo json_encode(['error' => 'Invalid chunk_index or total_chunks range']);
         exit;
     }
-    $step = isset($_POST['step']) ? intval($_POST['step']) : 0;
-    $loss = isset($_POST['loss']) ? floatval($_POST['loss']) : 0.0;
-    $source = isset($_POST['source']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '', $_POST['source']) : 'unknown';
+    $step = isset($_POST['step']) ? intval($_POST['step']) : (isset($_GET['step']) ? intval($_GET['step']) : 0);
+    $loss = isset($_POST['loss']) ? floatval($_POST['loss']) : (isset($_GET['loss']) ? floatval($_GET['loss']) : 0.0);
+    $raw_source = $_POST['source'] ?? $_GET['source'] ?? 'unknown';
+    $source = preg_replace('/[^a-zA-Z0-9_\-]/', '', $raw_source);
 
     $upload_id = isset($_POST['upload_id']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '', $_POST['upload_id']) : (isset($_GET['upload_id']) ? preg_replace('/[^a-zA-Z0-9_\-]/', '', $_GET['upload_id']) : '');
     if (empty($upload_id)) {
@@ -1736,7 +1739,14 @@ if ($action === 'upload_chunk') {
         $chunk_reused = true;
     } else {
         $tmp_chunk = $chunk_file . '.tmp.' . getmypid() . '.' . bin2hex(random_bytes(4));
-        if (isset($_FILES['chunk']) && is_uploaded_file($_FILES['chunk']['tmp_name'])) {
+        if (isset($_FILES['chunk'])) {
+            $upload_err = intval($_FILES['chunk']['error'] ?? UPLOAD_ERR_OK);
+            if ($upload_err !== UPLOAD_ERR_OK || !is_uploaded_file($_FILES['chunk']['tmp_name'])) {
+                @unlink($tmp_chunk);
+                http_response_code(500);
+                echo json_encode(['error' => 'PHP multipart upload failed (likely /tmp full or upload_max_filesize)', 'php_upload_error' => $upload_err]);
+                exit;
+            }
             if (!move_uploaded_file($_FILES['chunk']['tmp_name'], $tmp_chunk)) {
                 @unlink($tmp_chunk);
                 http_response_code(500);
@@ -1819,6 +1829,18 @@ if ($action === 'upload_chunk') {
         foreach ($stale_dones as $sdone) {
             if ($now - @filemtime($sdone) > 1800) {
                 @unlink($sdone);
+            }
+        }
+    }
+    // Prune orphaned chunk bins and .part files older than 60 minutes from failed uploads
+    foreach ([$parts_dir . '/*_chunk_*.bin', $storage_dir . '/*.part'] as $orphan_glob) {
+        $orphans = @glob($orphan_glob);
+        if (is_array($orphans)) {
+            $now = time();
+            foreach ($orphans as $orph) {
+                if ($now - @filemtime($orph) > 3600) {
+                    @unlink($orph);
+                }
             }
         }
     }
@@ -1937,12 +1959,29 @@ if ($action === 'upload_chunk') {
             }
         }
         if (!$is_valid_zip) {
+            // Also accept raw SafeTensors payloads (8-byte LE header length + '{' JSON header)
+            $part_size = @filesize($part_file);
+            $fh = @fopen($part_file, 'rb');
+            if ($fh && $part_size >= 16) {
+                $hdr = fread($fh, 9);
+                fclose($fh);
+                if (strlen($hdr) === 9) {
+                    $hdr_len = unpack('P', substr($hdr, 0, 8))[1];
+                    if ($hdr_len > 0 && $hdr_len < 10485760 && (8 + $hdr_len) <= $part_size && $hdr[8] === '{') {
+                        $is_valid_zip = true;
+                    }
+                }
+            } elseif ($fh) {
+                fclose($fh);
+            }
+        }
+        if (!$is_valid_zip) {
             @unlink($part_file);
             flock($lock_fp, LOCK_UN);
             fclose($lock_fp);
             @unlink($assembly_lock);
             http_response_code(400);
-            echo json_encode(['error' => 'Corrupted checkpoint upload: failed zip integrity check']);
+            echo json_encode(['error' => 'Corrupted checkpoint upload: failed zip/safetensors integrity check']);
             exit;
         }
 

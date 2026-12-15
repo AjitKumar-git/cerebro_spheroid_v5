@@ -482,7 +482,7 @@ def parse_args(args_list=None):
     parser.add_argument("--tokenizer_name", type=str, default="llama", help="Tokenizer model name or path (default: 'llama' -> data/tokenizer)")
 
     # Checkpoint & Cloud Sync
-    parser.add_argument("--checkpoint-dir", "--ckpt-dir", dest="checkpoint_dir", type=str, default="/content/checkpoints" if os.path.exists("/content") else "checkpoints/tpu_jax", help="Checkpoint directory")
+    parser.add_argument("--checkpoint-dir", "--ckpt-dir", dest="checkpoint_dir", type=str, default="/kaggle/working/checkpoints" if os.path.exists("/kaggle/working") else ("/content/checkpoints" if os.path.exists("/content") else "checkpoints/tpu_jax"), help="Checkpoint directory")
     parser.add_argument("--scratch_dir", type=str, default="/tmp/cerebro_v5_ckpts", help="Fast local disk for staging")
     parser.add_argument("--save-interval", "--save-every", dest="save_interval", type=int, default=250, help="Steps between local checkpoint saves (default: 250)")
     parser.add_argument("--periodic_every", type=int, default=5000, help="Steps between milestone archive saves (default: 5000)")
