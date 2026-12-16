@@ -4200,6 +4200,222 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("from src.jax.oom_recovery import build_oom_stash_payload", sft_text)
 
 
+    def test_75_chatml_sft_alignment_and_snr_teacher(self):
+        '''Verifies ChatML SFT unification, elastic midtrain transition, and EMA-frozen SNR teacher ReST-EM & GRPO hooks.'''
+        import importlib.util as _iu
+        import json as _json
+        import pathlib as _pathlib
+        import tempfile as _tempfile
+        from src.snr_teacher import (
+            SNRContext,
+            build_snr_verification_prompt,
+            compare_candidates_pairwise_swapped,
+            evaluate_think_hygiene,
+            filter_rest_em_trajectories,
+            format_chatml_prompt as _snr_format_chatml_prompt,
+            format_chatml_turn as _snr_format_chatml_turn,
+            parse_snr_filter_args,
+            score_group_with_snr_teacher,
+            update_ema_teacher_params,
+        )
+
+        # 1. ChatML formatting idempotency & Document:\n raw pretraining bypass
+        repo_root = _pathlib.Path(__file__).resolve().parent.parent
+        corpus_py = (repo_root / "src" / "corpus.py").read_text(encoding="utf-8")
+        self.assertIn("def format_chatml_turn(", corpus_py)
+        self.assertIn("def format_chatml_prompt(", corpus_py)
+        if _iu.find_spec("pyarrow") is not None:
+            from src.corpus import format_chatml_prompt as _fmt_p, format_chatml_turn as _fmt_t
+        else:
+            _fmt_p, _fmt_t = _snr_format_chatml_prompt, _snr_format_chatml_turn
+        p1 = _fmt_p("What is 2+2?")
+        self.assertEqual(p1, "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n")
+        self.assertEqual(_fmt_p(p1), p1)
+        self.assertEqual(_fmt_p("Document:\n"), "Document:\n")
+        self.assertIn("<|im_start|>system\nYou are helpful.<|im_end|>\n", _fmt_p("Hi", system="You are helpful."))
+        self.assertEqual(_fmt_t("user", "Hello"), "<|im_start|>user\nHello<|im_end|>\n")
+
+        # 2-3. When numpy is installed, exercise ElasticBucketBatcher & extract_prompt_response_pair runtime paths
+        ew_py = (repo_root / "src" / "elastic_window.py").read_text(encoding="utf-8")
+        self.assertIn("def extract_prompt_response_pair(row: Any, chatml: bool = True)", ew_py)
+        self.assertIn("self.chatml_prompts =", ew_py)
+        self.assertIn("format_chatml_prompt(q_txt) if self.chatml_prompts", ew_py)
+        if _iu.find_spec("numpy") is not None:
+            from src.elastic_window import ElasticBucketBatcher, extract_prompt_response_pair
+            q_conv, a_conv = extract_prompt_response_pair({
+                "conversations": [
+                    {"from": "system", "value": "Be concise."},
+                    {"from": "human", "value": "Hi"},
+                    {"from": "gpt", "value": "Hello!"},
+                    {"from": "human", "value": "What is 6*7?"},
+                    {"from": "gpt", "value": "<think>6*7=42</think>42"},
+                ]
+            })
+            self.assertTrue(q_conv.startswith("<|im_start|>system\nBe concise.<|im_end|>"))
+            self.assertTrue(q_conv.endswith("<|im_start|>assistant\n"))
+            self.assertIn("<|im_start|>user\nWhat is 6*7?<|im_end|>", q_conv)
+            self.assertIn("42", a_conv)
+
+            q_ds, a_ds = extract_prompt_response_pair({
+                "tools": '[{"type":"function","function":{"name":"calc"}}]',
+                "messages": [
+                    {"role": "user", "content": "Compute 9*9"},
+                    {"role": "assistant", "content": "<tool_call>calc(9*9)</tool_call>"},
+                ],
+            })
+            self.assertIn("Available tools:\n[", q_ds)
+            self.assertNotIn('\"[', q_ds)
+            self.assertIn("<tool_call>calc(9*9)</tool_call>", a_ds)
+
+            q_txt_c, a_txt_c = extract_prompt_response_pair({
+                "text": "<|im_start|>user\nExplain gravity\n<|im_end|>\n<|im_start|>assistant\nGravity attracts mass.<|im_end|>\n"
+            })
+            self.assertTrue(q_txt_c.endswith("<|im_start|>assistant\n"))
+            self.assertEqual(a_txt_c, "Gravity attracts mass.")
+
+            class _WordTok:
+                pad_token_id = 0
+                eos_token_id = 2
+                def encode(self, txt, max_length=None):
+                    toks = [abs(hash(w)) % 1000 + 10 for w in txt.split()]
+                    return toks[:max_length] if max_length else toks
+            wt = _WordTok()
+            sft_batcher = ElasticBucketBatcher(
+                wt,
+                iter([{"problem": "Solve 3+4", "solution": "7"}] * 4),
+                batch_size=2,
+                total_window=64,
+                buckets=[("b", 32, 32)],
+                framework="numpy",
+                target_pad_id=-100,
+            )
+            self.assertTrue(sft_batcher.chatml_prompts)
+            _, _, q_b, _ = sft_batcher.next_batch()
+            chatml_tok0 = wt.encode("<|im_start|>user\nSolve")[0]
+            self.assertEqual(int(q_b[0, 0]), int(chatml_tok0))
+
+        # 4. train_v5_sft.py & run_sft_training.py docstring, probe, elastic & ReST-EM wiring
+        sft_py = (repo_root / "training" / "train_v5_sft.py").read_text(encoding="utf-8")
+        self.assertNotIn("(<stim>...</stim>)", sft_py)
+        self.assertIn("format_chatml_prompt(p_text)", sft_py)
+        self.assertIn("--elastic_window", sft_py)
+        self.assertIn("--rest_em_jsonl", sft_py)
+        run_sft_py = (repo_root / "scripts" / "run_sft_training.py").read_text(encoding="utf-8")
+        self.assertIn("elastic_window=args.elastic_window", run_sft_py)
+        self.assertIn("rest_em_jsonl=args.rest_em_jsonl", run_sft_py)
+
+        # 5. EMA-frozen teacher update isolates references & tracks exponential average (pure-Python + NumPy)
+        t_py = {"w": [1.0, 2.0]}
+        s_py = {"w": [5.0, 6.0]}
+        upd_py = update_ema_teacher_params(t_py, s_py, decay=0.9)
+        self.assertAlmostEqual(upd_py["w"][0], 1.4, places=5)
+        self.assertAlmostEqual(upd_py["w"][1], 2.4, places=5)
+        self.assertIsNot(upd_py["w"], s_py["w"])
+        if _iu.find_spec("numpy") is not None:
+            import numpy as _np
+            t_p = {"w": _np.array([1.0, 2.0], dtype=_np.float32)}
+            s_p = {"w": _np.array([5.0, 6.0], dtype=_np.float32)}
+            upd = update_ema_teacher_params(t_p, s_p, decay=0.9)
+            _np.testing.assert_allclose(upd["w"], _np.array([1.4, 2.4], dtype=_np.float32), atol=1e-5)
+            self.assertIsNot(upd["w"], s_p["w"])
+
+        # 6. Privileged SNR requirement (blind self-scoring rejected)
+        with self.assertRaises(ValueError):
+            build_snr_verification_prompt("Who wrote Hamlet?", "Shakespeare.", SNRContext(), require_snr=True)
+        snr = SNRContext(ground_truth="42", task_category="multi_step_math")
+        ver_p = build_snr_verification_prompt("What is 6*7?", "42", snr)
+        self.assertIn("Ground Truth Reference: 42", ver_p)
+        self.assertTrue(ver_p.endswith("VERDICT:"))
+
+        # 7. Position-swapped pairwise comparison rejects positional bias -> TIE (0.5, 0.5)
+        biased_res = compare_candidates_pairwise_swapped("Q", "Good", "Bad", snr, lambda _p: "WINNER: A")
+        self.assertFalse(biased_res["consistent"])
+        self.assertEqual(biased_res["winner"], "TIE")
+        self.assertEqual(biased_res["score_a"], 0.5)
+        cons_res = compare_candidates_pairwise_swapped(
+            "Q",
+            "Answer: 42",
+            "Answer: 99",
+            snr,
+            lambda p: "WINNER: A" if p.index("Answer: 42") < p.index("Answer: 99") else "WINNER: B",
+        )
+        self.assertTrue(cons_res["consistent"])
+        self.assertEqual(cons_res["winner"], "A")
+        self.assertEqual(cons_res["score_a"], 1.0)
+
+        # 8. <think> anti-degeneration hygiene penalizes bloated/repetitive scratchpads & unclosed tags
+        bloated = "<think> " + "repeat step " * 90 + " </think> 42"
+        hyg_bad = evaluate_think_hygiene(bloated, max_think_tokens=64)
+        hyg_good = evaluate_think_hygiene("<think> Multiply 6 by 7. </think>\nAnswer: 42", max_think_tokens=64)
+        self.assertGreater(hyg_bad["think_penalty"], hyg_good["think_penalty"])
+        hyg_unclosed = evaluate_think_hygiene("<think> never closes", max_think_tokens=64)
+        self.assertEqual(hyg_unclosed["has_balanced_think"], 0.0)
+
+        # 9. ReST-EM rejection filter + GRPO tie-break + CLI parsing
+        with _tempfile.TemporaryDirectory() as td:
+            out_path = _pathlib.Path(td) / "rest_em.jsonl"
+            kept = filter_rest_em_trajectories(
+                records=[{
+                    "prompt": "What is 15 + 27?",
+                    "ground_truth": "42",
+                    "category": "multi_step_math",
+                    "candidates": [
+                        {"text": "<think>15 + 27 = 42</think>\nAnswer: 42"},
+                        {"text": "<think> " + "loop step " * 80 + "</think>\nAnswer: 42"},
+                        {"text": "<think>wrong</think>\nAnswer: 19"},
+                    ],
+                }],
+                teacher_scorer=lambda p: {"prob": 0.95} if "Answer: 42" in p and "loop step" not in p else (
+                    "A" if p.endswith("WINNER:") else {"prob": 0.10}
+                ),
+                min_outcome=0.5,
+                max_think_tokens=48,
+                out_jsonl_path=str(out_path),
+            )
+            self.assertEqual(len(kept), 1)
+            self.assertIn("<|im_start|>user", kept[0]["prompt"])
+            self.assertIn("15 + 27 = 42", kept[0]["response"])
+            self.assertTrue(out_path.is_file())
+            loaded_row = _json.loads(out_path.read_text(encoding="utf-8").strip())
+            self.assertEqual(loaded_row["_dataset"], "rest_em_snr_sft")
+
+        # 10. Tied open-ended group gets broken cleanly by SNR teacher without corrupting hard verifier precedence
+        tied_scored = [
+            {"total_reward": 0.5, "outcome_reward": 0.0, "details": {}},
+            {"total_reward": 0.5, "outcome_reward": 0.0, "details": {}},
+        ]
+        cands = [
+            {"text": "<think>concise</think>\nThe capital is Paris.", "tokens": [10, 11, 12, 13, 14]},
+            {"text": "<think>bad</think>\nThe capital is Lyon.", "tokens": [20, 21, 22, 23, 24]},
+        ]
+        upd_scored, upd_adv = score_group_with_snr_teacher(
+            user_prompt="What is the capital of France?",
+            candidates=cands,
+            scored=tied_scored,
+            snr=SNRContext(ground_truth="Paris", task_category="open_ended"),
+            teacher_scorer=lambda p: (
+                "A" if p.endswith("WINNER:") and p.index("Paris.") < p.index("Lyon.")
+                else ("B" if p.endswith("WINNER:") else (0.95 if "Paris." in p else 0.05))
+            ),
+            task_category="open_ended",
+        )
+        self.assertGreater(upd_scored[0]["total_reward"], upd_scored[1]["total_reward"])
+        self.assertGreater(float(upd_adv[0]), float(upd_adv[1]))
+
+        from src.snr_teacher import parse_snr_filter_args
+        rem_cli = parse_snr_filter_args(["--input-jsonl", "in.jsonl", "--output-jsonl", "out.jsonl"])
+        self.assertEqual(rem_cli.max_think_tokens, 384)
+        grpo_py = (repo_root / "scripts" / "train_v5_grpo_jax.py").read_text(encoding="utf-8")
+        self.assertIn("def parse_grpo_args(", grpo_py)
+        self.assertIn("--use-snr-teacher", grpo_py)
+        self.assertIn("update_ema_teacher_params(", grpo_py)
+        if _iu.find_spec("jax") is not None:
+            from scripts.train_v5_grpo_jax import parse_grpo_args
+            grpo_args = parse_grpo_args(["--use-snr-teacher", "--snr-teacher-ema-decay", "0.995"])
+            self.assertTrue(grpo_args.use_snr_teacher)
+            self.assertAlmostEqual(grpo_args.snr_teacher_ema_decay, 0.995, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()
 

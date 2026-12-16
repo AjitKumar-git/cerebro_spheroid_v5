@@ -29,7 +29,7 @@ import numpy as np
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-from src.corpus import encode_no_special
+from src.corpus import encode_no_special, format_chatml_prompt, format_stimulus_prompt
 
 try:
     from src.identity_sanitizer import is_identity_contaminated
@@ -222,7 +222,7 @@ def _format_trl_assistant_content(msg: Dict[str, Any]) -> str:
     return f"{tc_str}\n{val}".strip() if val else tc_str
 
 
-def extract_prompt_response_pair(row: Any) -> Tuple[str, str]:
+def extract_prompt_response_pair(row: Any, chatml: bool = True) -> Tuple[str, str]:
     """Extract `(prompt, response)` strings from HF/Parquet/tuple dataset records."""
     if isinstance(row, (tuple, list)):
         if len(row) == 3:
@@ -266,15 +266,24 @@ def extract_prompt_response_pair(row: Any) -> Tuple[str, str]:
             if turns and turns[-1][0] == "assistant":
                 last_response = turns[-1][1]
                 history_turns = turns[:-1]
-                parts = []
-                if sys_txt:
-                    parts.append(f"System: {sys_txt}")
-                for r, text in history_turns:
-                    prefix = "User" if r == "user" else "Assistant"
-                    parts.append(f"{prefix}: {text}")
-                q_txt = "\n\n".join(parts)
-                if not q_txt:
-                    q_txt = "User: Please assist with the following task."
+                if chatml:
+                    parts = []
+                    if sys_txt:
+                        parts.append(f"<|im_start|>system\n{sys_txt}<|im_end|>\n")
+                    for r, text in history_turns:
+                        role_tag = "user" if r == "user" else "assistant"
+                        parts.append(f"<|im_start|>{role_tag}\n{text}<|im_end|>\n")
+                    if not parts:
+                        parts.append("<|im_start|>user\nPlease assist with the following task.<|im_end|>\n")
+                    q_txt = "".join(parts) + "<|im_start|>assistant\n"
+                else:
+                    parts = []
+                    if sys_txt:
+                        parts.append(f"System: {sys_txt}")
+                    for r, text in history_turns:
+                        prefix = "User" if r == "user" else "Assistant"
+                        parts.append(f"{prefix}: {text}")
+                    q_txt = "\n\n".join(parts) or "User: Please assist with the following task."
                 return str(q_txt), _normalize_3tier_response(str(last_response), str(q_txt))
 
         # 2. SmolTalk / UltraChat / ChatML / TRL Tool-Calling format (Preserving Complete Multi-Turn History)
@@ -300,19 +309,37 @@ def extract_prompt_response_pair(row: Any) -> Tuple[str, str]:
             if turns and turns[-1][0] == "assistant":
                 last_response = turns[-1][1]
                 history_turns = turns[:-1]
-                parts = []
+                tools_json = ""
                 if tools_schema:
-                    tools_json = json.dumps(tools_schema, ensure_ascii=False)
-                    sys_prefix = f"{sys_txt}\n\n" if sys_txt else ""
-                    parts.append(f"System: {sys_prefix}Available tools:\n{tools_json}")
-                elif sys_txt:
-                    parts.append(f"System: {sys_txt}")
-                for r, text in history_turns:
-                    prefix = "User" if r == "user" else ("Tool" if r == "tool" else "Assistant")
-                    parts.append(f"{prefix}: {text}")
-                q_txt = "\n\n".join(parts)
-                if not q_txt:
-                    q_txt = "User: Please assist with the following task."
+                    if isinstance(tools_schema, str):
+                        t_s = tools_schema.strip()
+                        tools_json = t_s if (t_s and t_s != "[]") else ""
+                    else:
+                        tools_json = json.dumps(tools_schema, ensure_ascii=False)
+                if chatml:
+                    parts = []
+                    if tools_json:
+                        sys_prefix = f"{sys_txt}\n\n" if sys_txt else ""
+                        parts.append(f"<|im_start|>system\n{sys_prefix}Available tools:\n{tools_json}<|im_end|>\n")
+                    elif sys_txt:
+                        parts.append(f"<|im_start|>system\n{sys_txt}<|im_end|>\n")
+                    for r, text in history_turns:
+                        role_tag = "user" if r == "user" else ("tool" if r == "tool" else "assistant")
+                        parts.append(f"<|im_start|>{role_tag}\n{text}<|im_end|>\n")
+                    if not parts:
+                        parts.append("<|im_start|>user\nPlease assist with the following task.<|im_end|>\n")
+                    q_txt = "".join(parts) + "<|im_start|>assistant\n"
+                else:
+                    parts = []
+                    if tools_json:
+                        sys_prefix = f"{sys_txt}\n\n" if sys_txt else ""
+                        parts.append(f"System: {sys_prefix}Available tools:\n{tools_json}")
+                    elif sys_txt:
+                        parts.append(f"System: {sys_txt}")
+                    for r, text in history_turns:
+                        prefix = "User" if r == "user" else ("Tool" if r == "tool" else "Assistant")
+                        parts.append(f"{prefix}: {text}")
+                    q_txt = "\n\n".join(parts) or "User: Please assist with the following task."
                 return str(q_txt), _normalize_3tier_response(str(last_response), str(q_txt))
 
         # 3. Frontier Reasoning / Math / CoT / Q&A format
@@ -345,9 +372,16 @@ def extract_prompt_response_pair(row: Any) -> Tuple[str, str]:
                     return p, r
                 return "# Python source code:", raw_c
 
-        # 5. Raw Text Corpora (FineWeb, FineWeb-Edu, Reference Documents)
+        # 5. Serialized ChatML transcripts vs Raw Text Corpora
         if not q_val and "text" in row:
             raw_t = str(row["text"]).strip()
+            asst_marker = "<|im_start|>assistant\n"
+            if "<|im_start|>" in raw_t and asst_marker in raw_t:
+                split_idx = raw_t.rfind(asst_marker)
+                q_part = raw_t[: split_idx + len(asst_marker)]
+                r_part = raw_t[split_idx + len(asst_marker) :].strip()
+                if q_part and r_part:
+                    return q_part, _normalize_3tier_response(r_part, q_part)
             # Keep the whole document loss-bearing. Splitting its first paragraph
             # into the prompt silently excluded that text from next-token loss.
             # Raw corpus content must also bypass chat/math response rewriting.
@@ -1553,6 +1587,7 @@ class ElasticBucketBatcher:
         rng: Optional[random.Random] = None,
         tail_probability: float = 0.25,
         memory_len: int = 0,
+        chatml_prompts: Optional[bool] = None,
     ):
         self.tokenizer = tokenizer
         self.data_iter = data_iterator
@@ -1569,6 +1604,8 @@ class ElasticBucketBatcher:
         self.pad_id = tokenizer.pad_token_id if (hasattr(tokenizer, "pad_token_id") and tokenizer.pad_token_id is not None) else 0
         # Pretraining Invariant: default target padding to pad_id (100% loss-bearing tokens), reserving -100 strictly for SFT
         self.target_pad_id = target_pad_id if target_pad_id is not None else self.pad_id
+        # SFT Mode (target_pad_id == -100) aligns prompts with canonical ChatML unless explicitly disabled
+        self.chatml_prompts = bool(chatml_prompts) if chatml_prompts is not None else (self.target_pad_id == -100)
         # Queues per bucket index with bounded capacity
         self.queues: Dict[int, collections.deque] = {i: collections.deque(maxlen=self.max_queue_size) for i in range(len(self.buckets))}
         self.tokens_by_dataset: Dict[str, int] = collections.defaultdict(int)
@@ -1691,16 +1728,10 @@ class ElasticBucketBatcher:
                 ds_name = row.get("_dataset", "corpus") if isinstance(row, dict) else "corpus"
                 mem_txt = (row.get("memory_text", "") or "") if (self.memory_len > 0 and isinstance(row, dict)) else ""
 
-                # Format prompt: clean prompt text without non-standard <stim> wrapping
-                try:
-                    from src.corpus import format_stimulus_prompt
-                    q_txt = format_stimulus_prompt(q_txt)
-                except Exception:
-                    q_txt = q_txt.strip()
-                    if q_txt.startswith("<stim>"):
-                        q_txt = q_txt[6:].strip()
-                    if q_txt.endswith("</stim>"):
-                        q_txt = q_txt[:-7].strip()
+                # Format prompt: canonical ChatML for SFT rows, clean plain prompt otherwise (never wrap Document:\n prose)
+                is_raw_doc = q_txt.startswith("Document:\n") or q_txt == "Document:\n"
+                if not is_raw_doc:
+                    q_txt = format_chatml_prompt(q_txt) if self.chatml_prompts else format_stimulus_prompt(q_txt)
 
                 # 3-Tier Cognitive Formatting for Response:
                 # 1. If response already contains <tool_call> or <think>, preserve exact structured boundaries.
@@ -1946,8 +1977,6 @@ def build_canonical_eval_split(
       (eval_batches, domain_labels)
       where each batch is (prompt_batch, target_batch, feedback_batch) as static int32 numpy arrays.
     """
-    from src.corpus import format_stimulus_prompt
-
     # Pre-curated authentic held-out reference exemplars per domain (used as instantaneous zero-stall fallback)
     domain_fallbacks: Dict[str, List[Tuple[str, str]]] = {
         "fineweb_edu": [
@@ -2142,7 +2171,7 @@ def build_canonical_eval_split(
             eos_id = 2
 
         for q_txt, r_txt in rows[:batch_size]:
-            q_fmt = format_stimulus_prompt(q_txt)
+            q_fmt = format_chatml_prompt(q_txt) if target_pad_id == -100 else format_stimulus_prompt(q_txt)
             r_fmt = _normalize_3tier_response(r_txt.strip(), q_txt)
             if "<tool_call>" not in r_fmt and "<act>" not in r_fmt:
                 if "calculator" in ds_tag.lower():

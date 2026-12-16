@@ -4,8 +4,8 @@
 =====================================================================================
 Specialized instruction-tuning and conversational alignment engine for CerebroSpheroid V5:
   • Base Checkpoint Loading : Automatically initializes from the 900k pre-trained champion weights.
-  • Instruction Loss Masking: Strict -100 target padding on sensory stimuli (<stim>...</stim>);
-                              loss is backpropagated solely on motor articulations (<act>...</act>).
+  • Instruction Loss Masking: Strict -100 target padding on ChatML prompts (<|im_start|>...<|im_end|>);
+                              loss is backpropagated solely on assistant targets (<think>/<tool_call>/answer).
   • Hardware Auto-Tuning    : Full TPU v5e/v6e MXU hardware optimization, auto-adopting verified batch
                               ladder parameters (Batch 128 @ 390k tok/s) and effective batch scaling.
   • Gradient Accumulation   : Multi-micro-step gradient accumulation for target effective batch size (256/128).
@@ -55,7 +55,7 @@ REPO_ROOT = os.path.dirname(SCRIPT_DIR)
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from src.corpus import build_tokenizer, format_stimulus_prompt, format_motor_response, encode_no_special
+from src.corpus import build_tokenizer, format_chatml_prompt, format_stimulus_prompt, format_motor_response, encode_no_special
 from src.v5_config import PRESETS_V5
 from src.cloud_sync import (
     get_sync_token,
@@ -173,6 +173,10 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--opt_memory_mode", "--opt-memory-mode", dest="opt_memory_mode", type=str, default="compact", choices=["compact", "exact", "fp32"], help="Optimizer memory mode: compact (BF16 m + stochastic rounding, default), exact (BF16 m + uint16 low-bit residual), or fp32")
     parser.add_argument("--num_mtp_heads", "--num-mtp-heads", dest="num_mtp_heads", type=int, default=1, help="Multi-Token Prediction (MTP) heads for native speculative decoding (default: 1 = off; set 2..4 during SFT)")
     parser.add_argument("--mtp_loss_weight", "--mtp-loss-weight", dest="mtp_loss_weight", type=float, default=0.3, help="Auxiliary loss weight for MTP speculative heads when --num_mtp_heads > 1 (default: 0.3)")
+    parser.add_argument("--chatml_prompts", "--chatml-prompts", dest="chatml_prompts", action=argparse.BooleanOptionalAction, default=True, help="Format SFT prompts and live probes in canonical ChatML (default: True)")
+    parser.add_argument("--elastic_window", "--elastic-window", dest="elastic_window", action=argparse.BooleanOptionalAction, default=False, help="Enable multi-bucket elastic prompt/target shapes for L > 1 midtrain-to-SFT transition (default: False)")
+    parser.add_argument("--rest_em_jsonl", "--rest-em-jsonl", dest="rest_em_jsonl", type=str, default=None, help="Optional SNR-teacher ReST-EM filtered JSONL file to mix into SFT")
+    parser.add_argument("--rest_em_ratio", "--rest-em-ratio", dest="rest_em_ratio", type=float, default=0.25, help="Sampling ratio [0.0, 1.0] for --rest_em_jsonl trajectories mixed into SFT (default: 0.25)")
 
     parsed = parser.parse_args(args_list)
     raw_args = args_list if args_list is not None else sys.argv[1:]
@@ -208,6 +212,7 @@ def run_live_probe(
     tokenizer: Any,
     prompt_len: int,
     gen_len: int = 512,
+    chatml_prompts: bool = True,
 ):
     """Executes live greedy autoregressive rollout on test prompts to inspect conversational alignment."""
     print("\n" + "-" * 76)
@@ -215,7 +220,7 @@ def run_live_probe(
     print("-" * 76)
 
     for idx, p_text in enumerate(SFT_PROBE_PROMPTS, 1):
-        formatted_prompt = format_stimulus_prompt(p_text)
+        formatted_prompt = format_chatml_prompt(p_text) if chatml_prompts else format_stimulus_prompt(p_text)
         if hasattr(tokenizer, "encode"):
             raw_ids = encode_no_special(tokenizer, formatted_prompt)
         else:
@@ -1063,6 +1068,7 @@ def main(args=None):
                     tokenizer=tokenizer,
                     prompt_len=args.prompt_len,
                     gen_len=128,
+                    chatml_prompts=bool(getattr(args, "chatml_prompts", True)),
                 )
 
             # Checkpoint Saving & Remote Token Telemetry

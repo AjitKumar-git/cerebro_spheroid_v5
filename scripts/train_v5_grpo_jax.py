@@ -26,8 +26,14 @@ WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if WORKSPACE_ROOT not in sys.path:
     sys.path.insert(0, WORKSPACE_ROOT)
 
-from src.corpus import build_tokenizer, encode_no_special
+from src.corpus import build_tokenizer, encode_no_special, format_chatml_prompt
 from src.grpo_verifiers import AdaptiveCurriculumSampler
+from src.snr_teacher import (
+    build_snr_context_from_sample,
+    make_jax_snr_teacher_scorer,
+    score_group_with_snr_teacher,
+    update_ema_teacher_params,
+)
 from src.jax.checkpoint import (
     adapt_and_load_checkpoint_weights,
     load_raw_checkpoint_dict,
@@ -68,7 +74,7 @@ def load_grpo_prompts(dataset_path: str, tasks: Optional[List[str]] = None) -> L
     return records
 
 
-def main() -> None:
+def parse_grpo_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Pure-JAX GRPO / RLVR Trainer for CerebroSpheroid V5")
     parser.add_argument("--preset", type=str, default="v5_micro")
     parser.add_argument("--model_path", type=str, default="checkpoints/v5_micro_sft/v5_micro_gsm8k_sft_jax.safetensors")
@@ -87,7 +93,16 @@ def main() -> None:
     parser.add_argument("--curriculum_mode", type=str, default="adaptive", choices=["adaptive", "uniform"])
     parser.add_argument("--tasks", type=str, default="", help="Comma-separated category filter")
     parser.add_argument("--opt_memory_mode", type=str, default="compact", choices=["compact", "exact", "fp32"])
-    args = parser.parse_args()
+    parser.add_argument("--use_snr_teacher", "--use-snr-teacher", dest="use_snr_teacher", action=argparse.BooleanOptionalAction, default=False, help="Enable EMA-frozen same-model privileged-SNR teacher-judge for tie-breaking & open-ended rewards (default: False)")
+    parser.add_argument("--snr_teacher_ema_decay", "--snr-teacher-ema-decay", dest="snr_teacher_ema_decay", type=float, default=0.999, help="EMA decay factor for frozen SNR teacher weights (default: 0.999)")
+    parser.add_argument("--snr_teacher_weight", "--snr-teacher-weight", dest="snr_teacher_weight", type=float, default=0.35, help="Reward weight for privileged-SNR teacher score alongside deterministic verifiers (default: 0.35)")
+    parser.add_argument("--snr_max_think_tokens", "--snr-max-think-tokens", dest="snr_max_think_tokens", type=int, default=384, help="Maximum <think> token budget before anti-degeneration length penalty (default: 384)")
+    parser.add_argument("--snr_pairwise_tiebreak", "--snr-pairwise-tiebreak", dest="snr_pairwise_tiebreak", action=argparse.BooleanOptionalAction, default=True, help="Enable position-swapped pairwise comparison when deterministic rollouts tie (default: True)")
+    return parser.parse_args(args_list)
+
+
+def main() -> None:
+    args = parse_grpo_args()
 
     tok_dir = os.path.join(WORKSPACE_ROOT, "data", "tokenizer")
     tokenizer = build_tokenizer(tok_dir if os.path.exists(tok_dir) else "llama")
@@ -111,7 +126,24 @@ def main() -> None:
         params,
     )
     ref_params = jax.tree_util.tree_map(lambda x: x.copy() if hasattr(x, "copy") else x, params)
-    print(f"✓ Loaded {loaded} JAX parameter arrays | Frozen ref policy ready.")
+    use_snr = bool(getattr(args, "use_snr_teacher", False))
+    teacher_params = (
+        jax.tree_util.tree_map(lambda x: x.copy() if hasattr(x, "copy") else x, params)
+        if use_snr
+        else None
+    )
+    snr_scorer = (
+        make_jax_snr_teacher_scorer(
+            buffers=buffers,
+            config=cfg,
+            tokenizer=tokenizer,
+            max_prompt_len=max(256, args.prompt_len + args.max_new_tokens + 160),
+        )
+        if use_snr
+        else None
+    )
+    snr_status = f"Enabled (EMA={args.snr_teacher_ema_decay:.4f}, w={args.snr_teacher_weight:.2f})" if use_snr else "Disabled"
+    print(f"✓ Loaded {loaded} JAX parameter arrays | Frozen ref policy ready | SNR Teacher: {snr_status}.")
 
     task_list = [t.strip() for t in args.tasks.split(",") if t.strip()] if args.tasks else None
     prompts_data = load_grpo_prompts(args.dataset_path, tasks=task_list)
@@ -191,7 +223,7 @@ def main() -> None:
         t0 = time.time()
         sample = sampler.sample() if sampler is not None else random.choice(prompts_data)
         raw_prompt = sample["prompt"]
-        fmt_p = sample.get("formatted_input") or f"<|im_start|>user\n{raw_prompt}<|im_end|>\n<|im_start|>assistant\n"
+        fmt_p = format_chatml_prompt(sample.get("formatted_input") or raw_prompt)
         p_ids = encode_no_special(tokenizer, fmt_p)[-args.prompt_len:]
 
         p_arr = np.full((args.group_size, args.prompt_len), pad_id, dtype=np.int32)
@@ -229,6 +261,21 @@ def main() -> None:
             verifier_spec=sample.get("verifier_spec"),
             difficulty=diff_lvl,
         )
+        if teacher_params is not None and snr_scorer is not None:
+            snr_ctx = build_snr_context_from_sample(sample, candidates=candidates, scored=scored)
+            if snr_ctx.has_privileged_snr():
+                scored, adv = score_group_with_snr_teacher(
+                    user_prompt=raw_prompt,
+                    candidates=candidates,
+                    scored=scored,
+                    snr=snr_ctx,
+                    teacher_scorer=snr_scorer.bind(teacher_params),
+                    tokenizer=tokenizer,
+                    teacher_weight=float(args.snr_teacher_weight),
+                    max_think_tokens=int(args.snr_max_think_tokens),
+                    pairwise_tiebreak=bool(args.snr_pairwise_tiebreak),
+                    task_category=task_cat,
+                )
 
         mean_out = float(np.mean([s["outcome_reward"] for s in scored]))
         mean_rew = float(np.mean([s["total_reward"] for s in scored]))
@@ -263,6 +310,13 @@ def main() -> None:
             )
             loss_v = float(l_val)
             kl_v = float(metrics["kl_div"])
+
+        if teacher_params is not None:
+            teacher_params = update_ema_teacher_params(
+                teacher_params,
+                params,
+                decay=float(args.snr_teacher_ema_decay),
+            )
 
         print(f"Step {step:03d}/{args.num_steps} [{time.time()-t0:.2f}s] [{task_cat}:d{diff_lvl}] | Out: {mean_out:.2f} | R: {mean_rew:.3f} | Loss: {loss_v:.4f} | KL: {kl_v:.4f}", flush=True)
         if step == 1 or step % 10 == 0:

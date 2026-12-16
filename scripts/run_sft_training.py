@@ -344,6 +344,38 @@ def parse_args():
         default=False,
         help="Force re-benchmarking ladder (default: False)",
     )
+    parser.add_argument(
+        "--chatml-prompts",
+        "--chatml_prompts",
+        dest="chatml_prompts",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Format SFT prompts and live probes in canonical ChatML (default: True)",
+    )
+    parser.add_argument(
+        "--elastic-window",
+        "--elastic_window",
+        dest="elastic_window",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Enable multi-bucket elastic L > 1 prompt/target shapes for midtrain-to-SFT transition (default: False)",
+    )
+    parser.add_argument(
+        "--rest-em-jsonl",
+        "--rest_em_jsonl",
+        dest="rest_em_jsonl",
+        type=str,
+        default=None,
+        help="Optional ReST-EM SNR-teacher filtered JSONL dataset to mix into SFT",
+    )
+    parser.add_argument(
+        "--rest-em-ratio",
+        "--rest_em_ratio",
+        dest="rest_em_ratio",
+        type=float,
+        default=0.25,
+        help="Sampling ratio [0.0, 1.0] for --rest-em-jsonl trajectories mixed into SFT (default: 0.25)",
+    )
     return parser.parse_args()
 
 
@@ -468,6 +500,10 @@ def main():
         probe_interval=args.probe_interval,
         target_eval_loss=args.target_eval_loss,
         consistent_eval_threshold=args.consistent_eval_threshold,
+        chatml_prompts=args.chatml_prompts,
+        elastic_window=args.elastic_window,
+        rest_em_jsonl=args.rest_em_jsonl,
+        rest_em_ratio=args.rest_em_ratio,
         cloud_sync=args.cloud_sync,
         checkpoint_dir=args.checkpoint_dir,
     )

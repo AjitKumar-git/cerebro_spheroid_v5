@@ -605,6 +605,40 @@ def format_stimulus_prompt(prompt: str) -> str:
     return p
 
 
+def format_chatml_turn(role: str, content: str) -> str:
+    """Formats a single ChatML turn (<|im_start|>role\ncontent<|im_end|>\n)."""
+    r = str(role or "user").strip().lower()
+    c = str(content or "").strip()
+    return f"<|im_start|>{r}\n{c}<|im_end|>\n"
+
+
+def format_chatml_prompt(prompt: str, system: Optional[str] = None) -> str:
+    """
+    Formats a single-turn or multi-turn prompt in canonical ChatML ending with
+    '<|im_start|>assistant\n', matching chat/eval/GRPO inference 1:1.
+    Leaves 'Document:\n' raw pretraining prompts untouched and is idempotent.
+    """
+    raw_p = str(prompt or "")
+    if raw_p.startswith("Document:\n"):
+        return raw_p
+    p = format_stimulus_prompt(raw_p)
+    if not p or p == "Document:":
+        return raw_p if p == "Document:" else p
+    if "<|im_start|>" in p:
+        if p.endswith("<|im_start|>assistant\n"):
+            return p
+        if p.rstrip().endswith("<|im_start|>assistant"):
+            return p.rstrip() + "\n"
+        if p.endswith("<|im_end|>\n"):
+            return p + "<|im_start|>assistant\n"
+        if p.rstrip().endswith("<|im_end|>"):
+            return p.rstrip() + "\n<|im_start|>assistant\n"
+        return p.rstrip() + "<|im_end|>\n<|im_start|>assistant\n"
+    sys_block = format_chatml_turn("system", system) if (system and str(system).strip()) else ""
+    return f"{sys_block}{format_chatml_turn('user', p)}<|im_start|>assistant\n"
+
+
+
 def format_tool_action(action: str) -> str:
     """Encloses external tool execution in industry-standard <tool_call> ... </tool_call> delimiters."""
     a = str(action or "").strip()
