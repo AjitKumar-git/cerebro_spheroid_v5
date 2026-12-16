@@ -162,6 +162,8 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--target_eval_loss", "--target-eval-loss", dest="target_eval_loss", type=float, default=0.60, help="Target held-out evaluation loss for convergence (default: 0.60)")
     parser.add_argument("--consistent_eval_threshold", "--consistent-eval-threshold", dest="consistent_eval_threshold", type=int, default=3, help="Consecutive evaluations required <= target-eval-loss to confirm convergence (default: 3)")
     parser.add_argument("--dataset_source", "--data-source", dest="dataset_source", type=str, default="conversational_sft", help="SFT streaming dataset mixture ('conversational_sft' for AjitKumar-Bio frontier/agentic/anti-sycophancy + DeepWeb/DeepSynth replay, or 'chat_thinking' for local offline 15k CoT)")
+    parser.add_argument("--inject_retrieval", "--inject-retrieval", dest="inject_retrieval", action=argparse.BooleanOptionalAction, default=False, help="Mix ~10%% long-context retrieval curriculum samples from data/retrieval_curriculum_data.jsonl into SFT")
+    parser.add_argument("--elastic_buckets", "--elastic-buckets", dest="elastic_buckets", action=argparse.BooleanOptionalAction, default=False, help="Use multi-bucket elastic SFT windows up to (prompt_len, seq_len) so short chats are not padded to full long-context length")
     parser.add_argument("--procedural_parquet", "--procedural-parquet", dest="procedural_parquet", type=str, default=None, help="Optional local Parquet/JSONL file (e.g. world_knowledge_procedural_sft.parquet) to mix into SFT with memory_text -> memory_ids grounding")
     parser.add_argument("--procedural_ratio", "--procedural-ratio", dest="procedural_ratio", type=float, default=0.25, help="Sampling ratio [0.0, 1.0] for --procedural_parquet rows mixed with --dataset_source")
     parser.add_argument("--memory_len", "--memory-len", dest="memory_len", type=int, default=0, help="Fixed token length for memory_text -> memory_ids sensory_kv injection (defaults to 128 when --procedural_parquet is set)")
@@ -699,7 +701,12 @@ def main(args=None):
         print(f"🧠 [Memory Guard] Host RAM={host_ram_gb:.1f}GB <= 32GB -> enabling single-stream low_memory mode & queue_size=2")
 
     print(f"\n📦 Initializing Curated Reasoning & Conversational SFT Streamer (Source: {args.dataset_source})...")
-    sft_data_iter = build_online_dataset_iterator(dataset_source=args.dataset_source, total_steps=args.total_steps, low_memory=low_mem_mode)
+    sft_data_iter = build_online_dataset_iterator(
+        dataset_source=args.dataset_source,
+        total_steps=args.total_steps,
+        inject_retrieval=bool(getattr(args, "inject_retrieval", False)),
+        low_memory=low_mem_mode,
+    )
     if args.procedural_parquet:
         if args.memory_len <= 0:
             args.memory_len = 128
@@ -757,7 +764,17 @@ def main(args=None):
     except StopIteration:
         sft_chain_iter = sft_data_iter
 
-    buckets = [("sft_static", args.prompt_len, args.seq_len)]
+    if getattr(args, "elastic_buckets", False) and (args.prompt_len + args.seq_len) > 2048:
+        buckets = []
+        for b_name, bp, bs in [
+            ("sft_short", min(512, args.prompt_len), min(512, args.seq_len)),
+            ("sft_mid", min(1024, args.prompt_len), min(1024, args.seq_len)),
+            ("sft_long", args.prompt_len, args.seq_len),
+        ]:
+            if not any(p == bp and s == bs for _, p, s in buckets):
+                buckets.append((b_name, bp, bs))
+    else:
+        buckets = [("sft_static", args.prompt_len, args.seq_len)]
     # Strictly mask trailing SFT target padding and slot-0 feedback with -100 so loss only backprops on real response tokens
     batcher = ElasticBucketBatcher(
         tokenizer,
