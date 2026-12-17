@@ -684,7 +684,7 @@ def build_data_stream(
         if single_deep is not None:
             print(f"   • Data Mixture (Static)     : 100% {single_deep[1]} [Contiguous Pretraining]")
         elif is_mid:
-            print("   • Data Mixture (Static)     : 40% DeepWeb | 30% DeepMath | 15% DeepSynth | 15% DeepCode [ZERO SFT]")
+            print("   • Data Mixture (Midtrain)   : 20%->10% DeepWeb | 30% DeepMath | 25% DeepSynth | 15% DeepCode | 10%->20% DeepSFT (ChatML+<think>)")
         else:
             tgt_tok_val = float(target_tokens or 41_400_000_000)
             cur_tok_val = float(tokens_getter()) if tokens_getter is not None else 0.0

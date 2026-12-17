@@ -63,6 +63,7 @@ DEEP_DATASETS: Dict[str, str] = {
     "code": "AjitKumar-Bio/DeepCode",
     "math": "AjitKumar-Bio/DeepMath",
     "cosmopedia": "AjitKumar-Bio/DeepSynth",
+    "deepsft": "AjitKumar-Bio/DeepSFT",
 }
 
 DEEP_PHASE_CONFIGS: Tuple[str, str, str, str] = (
@@ -354,11 +355,20 @@ class RectifiedContiguousPretrainStreamer:
     def _smollm2_shares(self) -> Dict[str, float]:
         """Return the SmolLM2 developmental mixture scaled proportionally to self.target_tokens."""
         if getattr(self, "stage", "pretrain") in ("deep_reasoning", "reasoning", "midtrain", "midtraining"):
+            cur_tokens = 0.0
+            if getattr(self, "tokens_getter", None) is not None:
+                try:
+                    cur_tokens = max(0.0, float(self.tokens_getter()))
+                except Exception:
+                    cur_tokens = 0.0
+            tgt = max(1.0, float(getattr(self, "target_tokens", 4_000_000_000) or 4_000_000_000))
+            in_cooldown = (cur_tokens / tgt) >= 0.75
             return {
-                "edu_academic": 0.40,
+                "edu_academic": 0.10 if in_cooldown else 0.20,
                 "math": 0.30,
-                "cosmopedia": 0.15,
+                "cosmopedia": 0.25,
                 "code": 0.15,
+                "deepsft": 0.20 if in_cooldown else 0.10,
             }
 
         # 4-phase pretraining schedule scaled proportionally to self.target_tokens
@@ -556,6 +566,62 @@ class RectifiedContiguousPretrainStreamer:
     def _open_cosmopedia_stream(self) -> Iterator[str]:
         """Streams synthetic textbook text exclusively from AjitKumar-Bio/DeepSynth."""
         return self._stream_deep_repo(DEEP_DATASETS["cosmopedia"], domain="cosmopedia", min_chars=150, emoji="🧪")
+
+    def _open_deepsft_midtrain_stream(self) -> Iterator[str]:
+        """Streams ChatML+<think> conversational/reasoning samples from AjitKumar-Bio/DeepSFT for midtraining."""
+        from datasets import load_dataset
+        from src.hf_utils import get_hf_token
+
+        repo_id = DEEP_DATASETS["deepsft"]
+        print(f"💬 [Streamer] Connecting to {repo_id} (ChatML+<think> midtraining)...", flush=True)
+        epoch = 0
+        consecutive_failures = 0
+        while self.running:
+            try:
+                hf_tok = get_hf_token()
+                kw: Dict[str, Any] = {"split": "train", "streaming": True}
+                if hf_tok:
+                    kw["token"] = hf_tok
+                ds = load_dataset(repo_id, **kw)
+                if self.shuffle_buffer > 0 and hasattr(ds, "shuffle"):
+                    seed_val = (self.shuffle_seed + 4242 + epoch * 7919 + consecutive_failures * 313) & 0x7FFFFFFF
+                    try:
+                        ds = ds.shuffle(seed=seed_val, buffer_size=self.shuffle_buffer)
+                    except Exception:
+                        pass
+                yielded_any = False
+                for row in ds:
+                    if not self.running:
+                        return
+                    if not isinstance(row, dict):
+                        continue
+                    if row.get("has_tool_calls") or str(row.get("domain", "")).lower() == "agentic":
+                        continue
+                    text = str(row.get("text", "")).strip()
+                    if not text or "<|im_start|>" not in text:
+                        msgs = row.get("messages")
+                        if isinstance(msgs, list) and msgs:
+                            parts = []
+                            for m in msgs:
+                                if isinstance(m, dict):
+                                    role = str(m.get("role", "user")).strip().lower()
+                                    content = str(m.get("content", "")).strip()
+                                    if content:
+                                        parts.append(f"<|im_start|>{role}\n{content}<|im_end|>")
+                            text = "\n".join(parts)
+                    if text and len(text) > 150:
+                        consecutive_failures = 0
+                        yielded_any = True
+                        yield text
+                epoch += 1
+                if not yielded_any:
+                    consecutive_failures += 1
+                    time.sleep(min(15.0, 1.5 * consecutive_failures))
+            except Exception as e:
+                consecutive_failures += 1
+                if consecutive_failures >= 15:
+                    raise RuntimeError(f"❌ [Streamer Fatal] deepsft midtrain stream failed: {e}") from e
+                time.sleep(min(30.0, 2.0 ** min(5, consecutive_failures - 1)))
 
     def _open_retrieval_stream(self) -> Iterator[str]:
         """Generates continuous long-context associative retrieval documents."""
@@ -795,6 +861,7 @@ class RectifiedContiguousPretrainStreamer:
             "edu_academic": self._open_edu_stream,
             "math": self._open_math_stream,
             "cosmopedia": self._open_cosmopedia_stream,
+            "deepsft": self._open_deepsft_midtrain_stream,
             "retrieval": self._open_retrieval_stream,
         }
         try:
