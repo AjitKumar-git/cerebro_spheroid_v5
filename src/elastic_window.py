@@ -1334,12 +1334,15 @@ def build_online_dataset_iterator(
         return _wrap_with_retrieval_injection(_conv_gen())
 
     if source == "reasoning_anneal":
-        # Mid-training / Deep Reasoning Mixture: STRICTLY ZERO SFT CONTAMINATION
-        # Exclusively streams AjitKumar-Bio Deep datasets: 40% DeepWeb, 30% DeepMath, 15% DeepSynth, 15% DeepCode
+        # Mid-training / Deep Reasoning & Long-Context Mixture (SmolLM3 / OLMo-2 style):
+        #   Phase 1-2 (<75%):  20% DeepWeb, 30% DeepMath, 25% DeepSynth, 15% DeepCode, 10% DeepSFT (ChatML + <think>)
+        #   Phase 3 (>=75%):   10% DeepWeb, 30% DeepMath, 25% DeepSynth, 15% DeepCode, 20% DeepSFT (ChatML + <think>)
+        # Raw document corpora remain plain text; DeepSFT preserves atomic <|im_start|>, <|im_end|>, <think>, </think>.
         deepmath_it: Optional[Iterator[Any]] = None
         deepsynth_it: Optional[Iterator[Any]] = None
         deepcode_it: Optional[Iterator[Any]] = None
         deepweb_it: Optional[Iterator[Any]] = None
+        deepsft_mid_it: Optional[Iterator[Any]] = None
 
         def _open_midtrain_math():
             return _open_hf_stream("AjitKumar-Bio/DeepMath", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
@@ -1353,27 +1356,72 @@ def build_online_dataset_iterator(
         def _open_midtrain_web():
             return _open_hf_stream("AjitKumar-Bio/DeepWeb", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
 
+        def _open_midtrain_sft():
+            return _open_hf_stream("AjitKumar-Bio/DeepSFT", None, rank=rank, world_size=world_size, shuffle_buffer=1000)
+
+        def _deepsft_to_midtrain_chatml(r: Any) -> Optional[str]:
+            if not isinstance(r, dict):
+                return None
+            if r.get("has_tool_calls") or str(r.get("domain", "")).lower() == "agentic":
+                return None
+            txt = str(r.get("text", "")).strip()
+            if txt and "<|im_start|>" in txt:
+                return txt
+            msgs = r.get("messages")
+            if isinstance(msgs, list) and msgs:
+                parts = []
+                for m in msgs:
+                    if not isinstance(m, dict):
+                        continue
+                    role = str(m.get("role", "user")).strip().lower()
+                    content = str(m.get("content", "")).strip()
+                    if content:
+                        parts.append(f"<|im_start|>{role}\n{content}<|im_end|>")
+                return "\n".join(parts) if parts else None
+            return None
+
         def _reason_gen():
-            nonlocal deepmath_it, deepsynth_it, deepcode_it, deepweb_it
+            nonlocal deepmath_it, deepsynth_it, deepcode_it, deepweb_it, deepsft_mid_it
             turn = 0
             consecutive_errors = 0
             while True:
-                # 40% DeepWeb, 30% DeepMath, 15% DeepSynth, 15% DeepCode (Cycle of 20: 8 Web, 6 Math, 3 Synth, 3 Code)
+                cur_step = step_getter() if callable(step_getter) else 0
+                prog = float(cur_step) / max(1.0, float(total_steps))
+                in_cooldown = prog >= 0.75
+                # Cycle of 20:
+                #   <75%:  4 Web (20%), 6 Math (30%), 5 Synth (25%), 3 Code (15%), 2 DeepSFT ChatML+<think> (10%)
+                #   >=75%: 2 Web (10%), 6 Math (30%), 5 Synth (25%), 3 Code (15%), 4 DeepSFT ChatML+<think> (20%)
+                web_cut = 2 if in_cooldown else 4
+                math_cut = web_cut + 6
+                synth_cut = math_cut + 5
+                code_cut = synth_cut + 3
                 mod20 = turn % 20
                 try:
-                    if mod20 < 8:
+                    if mod20 < web_cut:
                         row, deepweb_it = _next_or_reopen(deepweb_it, _open_midtrain_web)
                         ds_tag = "deepweb"
-                    elif mod20 < 14:
+                    elif mod20 < math_cut:
                         row, deepmath_it = _next_or_reopen(deepmath_it, _open_midtrain_math)
                         ds_tag = "deepmath"
-                    elif mod20 < 17:
+                    elif mod20 < synth_cut:
                         row, deepsynth_it = _next_or_reopen(deepsynth_it, _open_midtrain_synth)
                         ds_tag = "deepsynth"
-                    else:
+                    elif mod20 < code_cut:
                         row, deepcode_it = _next_or_reopen(deepcode_it, _open_midtrain_code)
                         ds_tag = "deepcode"
+                    else:
+                        row, deepsft_mid_it = _next_or_reopen(deepsft_mid_it, _open_midtrain_sft)
+                        chat_txt = _deepsft_to_midtrain_chatml(row)
+                        if not chat_txt:
+                            turn += 1
+                            continue
+                        row = {"text": chat_txt}
+                        ds_tag = "deepsft_midtrain"
                     consecutive_errors = 0
+                    txt = str(row.get("text", "") if isinstance(row, dict) else row)
+                    if not _is_valid_doc(txt, min_chars=400):
+                        turn += 1
+                        continue
                     if _should_skip_train_row(row, ds_tag):
                         turn += 1
                         continue

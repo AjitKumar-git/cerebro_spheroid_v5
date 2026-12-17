@@ -3238,6 +3238,23 @@ def main(args=None):
             ratio = min(1.0, float(elapsed) / float(session_len))
             coeff = 0.5 * (1.0 + math.cos(math.pi * ratio))
             return float(min_lr + (peak_lr - min_lr) * coeff)
+        elif args.lr_schedule == "anneal":
+            # 3-Phase Re-Warmup & Annealing Schedule:
+            #   Phase 1 (0 .. warmup_s): Linear 0 -> peak_lr (handled above)
+            #   Phase 2 (.. 75% budget): Gentle Cosine peak_lr -> min_lr
+            #   Phase 3 (75% .. 100%):   Linear Decay min_lr -> 0.0
+            if cur_tokens is not None and target_toks is not None and float(target_toks) > 0.0:
+                prog = min(1.0, max(0.0, float(cur_tokens) / float(target_toks)))
+            else:
+                prog = min(1.0, max(0.0, float(step_idx - warmup_s) / max(1.0, float(total_s - warmup_s))))
+            cooldown_start = 0.75
+            if prog < cooldown_start:
+                p2 = prog / cooldown_start
+                coeff = 0.5 * (1.0 + math.cos(math.pi * p2))
+                return float(min_lr + (peak_lr - min_lr) * coeff)
+            else:
+                p3 = (prog - cooldown_start) / (1.0 - cooldown_start)
+                return float(max(0.0, min_lr * (1.0 - p3)))
         else:  # cosine (token-progress when token budget is active, step-progress fallback otherwise)
             if cur_tokens is not None and target_toks is not None and float(target_toks) > 0.0:
                 ratio = min(1.0, max(0.0, float(cur_tokens) / float(target_toks)))
