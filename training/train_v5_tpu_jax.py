@@ -3029,7 +3029,7 @@ def main(args=None):
         "ajitkumar-bio/deepsynth": ("cosmopedia", "DeepSynth 100% (AjitKumar-Bio/DeepSynth)"),
     }
     _ds_lower = getattr(args, "dataset_source", "").lower()
-    is_pretrain_source = args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain") or (_ds_lower in _single_deep_eval_map)
+    is_pretrain_source = args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain", "midtrain", "midtraining") or (_ds_lower in _single_deep_eval_map)
 
     def generate_held_out_split(stage_name: str, target_length: int):
         nonlocal eval_batches, eval_domains, eval_weights
@@ -3106,8 +3106,8 @@ def main(args=None):
             print(f"⚠️ Pretrain validation setup notice ({stage_name}): {e}. Keeping current validation set.")
 
     if is_pretrain_source:
-        # Pretraining Step 1 only tests FineWeb and The Stack Code
-        generate_held_out_split("pretrain", args.total_window)
+        _init_eval_stage = "midtrain" if _ds_lower in ("midtrain", "midtraining") else "pretrain"
+        generate_held_out_split(_init_eval_stage, args.total_window)
     else:
         try:
             from src.elastic_window import build_canonical_eval_split
