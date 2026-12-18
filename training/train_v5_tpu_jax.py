@@ -1018,6 +1018,11 @@ def resolve_resumed_cumulative_tokens(
                 # `loss_plus_prompt` only recorded tokens after a Colab resume from a bare bundle
                 ckpt_tok = local_sgd_est + loss_plus_prompt
             repaired_contamination = True
+        elif loss_plus_prompt > 0 and ckpt_tok > int(loss_plus_prompt * 1.10) and loss_plus_prompt >= int(local_sgd_est * 0.5):
+            # Repair checkpoints whose cumulative_tokens was inflated >10% above Loss+Prompt
+            # (e.g. from prior remote_tracker overrides on disconnected runs)
+            ckpt_tok = loss_plus_prompt
+            repaired_contamination = True
         elif loss_plus_prompt == 0 and ckpt_tok >= inflated_floor and per_idx > 32_768:
             ckpt_tok = local_sgd_est
             repaired_contamination = True
