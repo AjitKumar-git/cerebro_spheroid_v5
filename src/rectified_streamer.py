@@ -579,10 +579,18 @@ class RectifiedContiguousPretrainStreamer:
         while self.running:
             try:
                 hf_tok = get_hf_token()
-                kw: Dict[str, Any] = {"split": "train", "streaming": True}
+                kw: Dict[str, Any] = {
+                    "split": "train",
+                    "streaming": True,
+                    "columns": ["text", "messages", "has_tool_calls", "domain"],
+                }
                 if hf_tok:
                     kw["token"] = hf_tok
-                ds = load_dataset(repo_id, **kw)
+                try:
+                    ds = load_dataset(repo_id, **kw)
+                except TypeError:
+                    kw.pop("columns", None)
+                    ds = load_dataset(repo_id, **kw)
                 if self.shuffle_buffer > 0 and hasattr(ds, "shuffle"):
                     seed_val = (self.shuffle_seed + 4242 + epoch * 7919 + consecutive_failures * 313) & 0x7FFFFFFF
                     try:
