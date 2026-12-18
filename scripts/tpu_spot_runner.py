@@ -30,6 +30,8 @@ from pathlib import Path
 from typing import List, Optional, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 DEFAULT_ZONES_BY_ACCEL = {
     "v6e-8": ["us-east1-d", "us-east5-a", "europe-west4-a", "us-south1-a", "us-central1-b", "asia-east1-c"],
@@ -55,15 +57,30 @@ class RunnerConfig:
     branch: str
     sync_local: bool
     preset: str
+    sync_model: Optional[str]
+    midtrain: bool
     target_tokens: int
+    per_chip_batch_size: int
     effective_batch_size: int
     dataset_source: str
     max_hours: float
     poll_interval: int
     retry_interval: int
+    resume_target: str
+    resume_warmup_steps: int
+    require_resume: bool
+    attach_running: bool
     delete_on_exit: bool
     dry_run: bool
     extra_train_args: List[str]
+
+
+def chips_for_accelerator(accelerator: str) -> int:
+    """Extracts chip count from accelerator type (e.g. v6e-8 -> 8, v6e-4 -> 4)."""
+    try:
+        return max(1, int(accelerator.rsplit("-", 1)[-1]))
+    except (ValueError, IndexError):
+        return 1
 
 
 def runtime_version_for(accelerator: str) -> str:
@@ -128,7 +145,15 @@ def create_tpu_vm(name: str, zone: str, accelerator: str, version: str, spot: bo
         print(f"   [dry-run] {' '.join(cmd)}")
         return True
 
-    res = run_cmd(cmd, capture=True, timeout=600)
+    try:
+        res = run_cmd(cmd, capture=True, timeout=900)
+    except subprocess.TimeoutExpired:
+        state = get_tpu_state(name, zone)
+        if state == "READY":
+            print(f"✅ Provisioned '{name}' in {zone} (after wait)!")
+            return True
+        print(f"⚠️  Create timed out in {zone} (state={state}); moving to next zone.")
+        return False
     if res.returncode == 0:
         print(f"✅ Provisioned '{name}' in {zone}!")
         return True
@@ -156,6 +181,18 @@ def hunt_spot_tpu(cfg: RunnerConfig, stop_flag: List[bool]) -> Optional[str]:
             if state == "READY":
                 print(f"✅ Reusing existing READY TPU '{cfg.name}' in {zone}.")
                 return zone
+            if state == "CREATING":
+                print(f"⏳ '{cfg.name}' is CREATING in {zone}; waiting up to 180s...")
+                for _ in range(18):
+                    if stop_flag[0]:
+                        return None
+                    time.sleep(10)
+                    state = get_tpu_state(cfg.name, zone)
+                    if state == "READY":
+                        print(f"✅ '{cfg.name}' in {zone} is now READY!")
+                        return zone
+                    if state != "CREATING":
+                        break
             if state == "DELETING":
                 print(f"⏳ '{cfg.name}' is still DELETING in {zone}; skipping for now.")
                 continue
@@ -267,7 +304,15 @@ def sync_and_setup_tpu(cfg: RunnerConfig, zone: str) -> bool:
         "  pip install -q transformers datasets sentencepiece optax pyarrow huggingface_hub && "
         "python3 -c 'import jax; print(\"JAX:\", jax.__version__, \"Devices:\", len(jax.devices()))'"
     )
-    print("🔧 Syncing from GitHub & verifying JAX TPU environment...")
+    print("🔧 Waiting for SSH & syncing from GitHub + verifying JAX TPU environment...")
+    res = None
+    for attempt in range(1, 4):
+        probe = ssh_tpu(cfg.name, zone, "echo SSH_READY", timeout=60)
+        if probe.returncode == 0 and "SSH_READY" in (probe.stdout or ""):
+            break
+        if attempt < 3:
+            print(f"⏳ SSH not ready yet (attempt {attempt}/3); waiting 15s for key propagation...")
+            time.sleep(15)
     res = ssh_tpu(cfg.name, zone, setup_cmd, timeout=600)
     if res.returncode != 0:
         print(f"❌ Remote setup failed:\n{res.stderr}\n{res.stdout}")
@@ -276,29 +321,78 @@ def sync_and_setup_tpu(cfg: RunnerConfig, zone: str) -> bool:
     return True
 
 
+def verify_cloud_checkpoint_ready(cfg: RunnerConfig) -> bool:
+    """Checks bioflo.in before provisioning when --require-resume is enabled."""
+    if not cfg.require_resume:
+        return True
+    from src.cloud_sync import check_remote_manifest, select_highest_step_slot
+
+    cloud_model = cfg.sync_model or cfg.preset
+    resp = check_remote_manifest(model=cloud_model)
+    slot_model, step, loss = select_highest_step_slot(resp, cloud_model, cfg.resume_target)
+    if step <= 0:
+        print(
+            f"❌ [require-resume] No existing '{cfg.resume_target}' checkpoint found on bioflo.in for '{cloud_model}' "
+            f"(status={resp.get('status')}). Refusing to start silently from Step 0."
+        )
+        return False
+    print(f"✅ [require-resume] Verified '{cloud_model}' {cfg.resume_target}.pt on bioflo.in (slot={slot_model}, step={step:,}, loss={loss}).")
+    return True
+
+
 def build_train_command(cfg: RunnerConfig, remaining_hours: float) -> str:
-    """Constructs the remote training command string."""
+    """Constructs the remote training command string matching Colab TPU JAX recipe."""
+    cloud_model = cfg.sync_model or cfg.preset
+    window_flags = (
+        [
+            "--lr", "8.0e-5",
+            "--min_lr", "3.0e-5",
+            "--warmup_steps", "250",
+            "--lr_schedule", "anneal",
+            "--no-elastic_window",
+            "--min-context-window", "2048",
+            "--total_window", "4096",
+            "--sensory-position-steps", "4096",
+            "--max-phase-steps", "4096",
+            "--max_seq_len", "8192",
+            "--rope_theta", "500000.0",
+            "--thinking_cycles", "4",
+            "--no_adaptive_thinking",
+            "--eval_interval", "1000",
+        ]
+        if cfg.midtrain
+        else [
+            "--no-elastic_window",
+            "--min-context-window", "2048",
+            "--total_window", "2048",
+            "--sensory-position-steps", "2048",
+            "--max-phase-steps", "2048",
+            "--eval_interval", "5000",
+        ]
+    )
     args = [
         "python3", "-u", "training/train_v5_tpu_jax.py",
         "--preset", cfg.preset,
+        "--sync_model", cloud_model,
         "--auto_tune",
+        "--batch-size", str(cfg.per_chip_batch_size),
+        "--max_batch_size", str(cfg.per_chip_batch_size),
         "--effective-batch-size", str(cfg.effective_batch_size),
         "--target-tokens", str(cfg.target_tokens),
         "--max_hours", f"{max(0.05, remaining_hours):.3f}",
         "--dataset_source", cfg.dataset_source,
-        "--no-elastic_window",
-        "--min-context-window", "2048",
-        "--total_window", "2048",
-        "--sensory-position-steps", "2048",
-        "--max-phase-steps", "2048",
+        *window_flags,
         "--selective_loss",
         "--z_loss_weight", "1e-4",
-        "--checkpoint-dir", f"checkpoints/{cfg.preset}_scratch",
+        "--checkpoint-dir", f"checkpoints/{cloud_model}_scratch",
         "--scratch_dir", "/tmp/cerebro_v5_ckpts",
         "--cloud-sync",
-        "--resume_target", "latest",
+        "--cloud_weights_only",
+        "--save_optimizer_state",
+        "--cloud_sync_interval", "500",
+        "--resume_target", cfg.resume_target,
+        "--resume_warmup_steps", str(cfg.resume_warmup_steps),
         "--save-interval", "250",
-        "--eval_interval", "1000",
         "--log-every", "50",
     ] + cfg.extra_train_args
     quoted = " ".join(shlex.quote(a) for a in args)
@@ -329,10 +423,16 @@ def monitor_remote_run(cfg: RunnerConfig, zone: str, deadline_ts: float, stop_fl
 
         res = ssh_tpu(
             cfg.name, zone,
-            f"ps -eo pid,etime,%cpu,%mem,cmd | grep '[p]ython3.*train_v5_tpu_jax' || echo 'DONE'; tail -n 5 ~/train_{cfg.preset}.log 2>/dev/null || true",
+            f"ps -eo pid,etime,%cpu,%mem,cmd | grep '[p]ython3.*train_v5_tpu_jax' || echo 'DONE'; "
+            f"grep -q 'Resuming Step 0' ~/train_{cfg.preset}.log 2>/dev/null && echo 'SILENT_STEP0' || true; "
+            f"tail -n 5 ~/train_{cfg.preset}.log 2>/dev/null || true",
             timeout=45,
         )
         out = res.stdout or ""
+        if cfg.require_resume and "SILENT_STEP0" in out:
+            print("❌ [require-resume] Remote trainer fell back to Step 0! Aborting to protect bioflo.in.")
+            ssh_tpu(cfg.name, zone, "pkill -9 -f '[p]ython3.*train_v5_tpu_jax' || true", timeout=30)
+            return "failed"
         if "DONE" in out and res.returncode == 0:
             print("🎉 Remote training process exited.")
             print("\n".join(out.splitlines()[-6:]))
@@ -361,12 +461,19 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> RunnerConfig:
     parser.add_argument("--branch", type=str, default="main", help="Git branch to clone/pull (default: main)")
     parser.add_argument("--sync-local", action="store_true", default=False, help="SCP local workspace instead of cloning GitHub")
     parser.add_argument("--preset", type=str, default="v5_small", choices=["v5_micro", "v5_small", "v5_compact", "v5_base"], help="Model preset")
+    parser.add_argument("--sync-model", type=str, default=None, help="Cloud sync model namespace override (e.g. v5_small_midtrain)")
+    parser.add_argument("--midtrain", action="store_true", default=False, help="Use 4B 4096-context midtraining recipe from Colab midtrain notebook")
     parser.add_argument("--target-tokens", type=int, default=25_000_000_000, help="Target token budget (default: 25B)")
-    parser.add_argument("--effective-batch-size", type=int, default=64, help="Global effective batch size (default: 64)")
+    parser.add_argument("--per-chip-batch-size", type=int, default=16, help="Target micro-batch size per TPU chip (default: 16; 32 reserves 26.91G > 26.58G on v6e)")
+    parser.add_argument("--effective-batch-size", type=int, default=None, help="Global effective batch size (default: 64 * num_chips via grad_accum)")
     parser.add_argument("--dataset-source", type=str, default="pretrain", help="Dataset stream (default: pretrain)")
     parser.add_argument("--max-hours", type=float, default=6.0, help="Hard wall-clock budget cap in hours (default: 6.0)")
     parser.add_argument("--poll-interval", type=int, default=60, help="Seconds between health/progress checks (default: 60)")
     parser.add_argument("--retry-interval", type=int, default=60, help="Seconds to sleep after all zones fail capacity (default: 60)")
+    parser.add_argument("--resume-target", type=str, default="latest", choices=["latest", "best"], help="Cloud checkpoint slot to resume from (default: latest)")
+    parser.add_argument("--resume-warmup-steps", type=int, default=500, help="Smooth LR warmup steps on weights-only resume (default: 500)")
+    parser.add_argument("--require-resume", action=argparse.BooleanOptionalAction, default=True, help="Fail loudly instead of silently starting at Step 0 if cloud checkpoint is missing (default: True)")
+    parser.add_argument("--attach-running", action="store_true", default=False, help="Attach to an already-running training process on an existing READY TPU VM without relaunching")
     parser.add_argument("--no-delete-on-exit", action="store_true", default=False, help="Keep TPU VM alive on exit (not recommended)")
     parser.add_argument("--dry-run", action="store_true", default=False, help="Print actions without provisioning or SSH")
     parsed, unknown = parser.parse_known_args(argv)
@@ -374,6 +481,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> RunnerConfig:
     zones = [z.strip() for z in parsed.zones.split(",") if z.strip()] if parsed.zones else list(
         DEFAULT_ZONES_BY_ACCEL.get(parsed.accelerator, ["us-east1-d", "us-east5-a", "europe-west4-a", "us-south1-a"])
     )
+    num_chips = chips_for_accelerator(parsed.accelerator)
+    eff_bs = parsed.effective_batch_size if parsed.effective_batch_size is not None else (64 * num_chips)
     return RunnerConfig(
         name=parsed.name,
         accelerator=parsed.accelerator,
@@ -384,12 +493,19 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> RunnerConfig:
         branch=parsed.branch,
         sync_local=parsed.sync_local,
         preset=parsed.preset,
+        sync_model=parsed.sync_model or ("v5_small_midtrain" if parsed.midtrain and parsed.preset == "v5_small" else None),
+        midtrain=parsed.midtrain,
         target_tokens=parsed.target_tokens,
-        effective_batch_size=parsed.effective_batch_size,
+        per_chip_batch_size=parsed.per_chip_batch_size,
+        effective_batch_size=eff_bs,
         dataset_source=parsed.dataset_source,
         max_hours=parsed.max_hours,
         poll_interval=parsed.poll_interval,
         retry_interval=parsed.retry_interval,
+        resume_target=parsed.resume_target,
+        resume_warmup_steps=parsed.resume_warmup_steps,
+        require_resume=parsed.require_resume,
+        attach_running=parsed.attach_running,
         delete_on_exit=not parsed.no_delete_on_exit,
         dry_run=parsed.dry_run,
         extra_train_args=unknown,
@@ -410,11 +526,27 @@ def main() -> int:
     deadline_ts = time.time() + cfg.max_hours * 3600.0
     active_zone: Optional[str] = None
 
+    if not cfg.dry_run and not verify_cloud_checkpoint_ready(cfg):
+        return 1
+
     try:
         while not stop_flag[0] and time.time() < deadline_ts:
             active_zone = hunt_spot_tpu(cfg, stop_flag)
             if not active_zone:
                 break
+
+            if cfg.attach_running and not cfg.dry_run:
+                chk = ssh_tpu(cfg.name, active_zone, "ps -eo pid,cmd | grep '[p]ython3.*train_v5_tpu_jax' || echo 'NONE'", timeout=45)
+                if "NONE" not in (chk.stdout or "") and chk.returncode == 0:
+                    print(f"🔗 Attached to existing training process on {cfg.name} ({active_zone}).")
+                    outcome = monitor_remote_run(cfg, active_zone, deadline_ts, stop_flag)
+                    if outcome == "preempted":
+                        delete_tpu_vm(cfg.name, active_zone, dry_run=cfg.dry_run)
+                        active_zone = None
+                        cfg.attach_running = False
+                        print("🔄 Re-hunting capacity to resume from bioflo.in...")
+                        continue
+                    break
 
             if not sync_and_setup_tpu(cfg, active_zone):
                 if cfg.delete_on_exit:
