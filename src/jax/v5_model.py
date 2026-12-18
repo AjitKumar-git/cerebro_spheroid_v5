@@ -2501,7 +2501,10 @@ def training_rollout(
         return 0.5 * loss_tf + 0.5 * loss_delib
 
     target_dtype = params["sensory.embedding.weight"].dtype
-    use_remat = remat and (targets is not None)
+    _remat_mode = str(remat).lower() if isinstance(remat, str) else ("true" if remat else "false")
+    _is_selective_remat = (_remat_mode == "selective") and (targets is not None)
+    use_remat = bool(remat) and (_remat_mode != "false") and (targets is not None)
+    use_sensory_remat = use_remat and (not _is_selective_remat)
 
     # 0. Optional Pillar 2 sensory_kv Memory Prefix (positions 0 .. L_mem - 1)
     mem_kv, mem_valid_mask, L_mem = _prepare_sensory_memory_prefix_jax(
@@ -2512,7 +2515,7 @@ def training_rollout(
         memory_ids=memory_ids,
         memory_kv=memory_kv,
         memory_valid_mask=memory_valid_mask,
-        use_remat=use_remat,
+        use_remat=use_sensory_remat,
         mesh=mesh,
     )
 
@@ -2535,7 +2538,7 @@ def training_rollout(
         if prompts.ndim == 2 and prompts.dtype in (jnp.int32, jnp.int64):
             txt_emb = w_emb[prompts]
             combined_emb = jnp.concatenate([vis_flux, txt_emb], axis=1)
-            sensory_flux, sensory_kv = encode_sensory(params, combined_emb, config=config, pos_offset=L_mem, use_remat=use_remat, mesh=mesh)
+            sensory_flux, sensory_kv = encode_sensory(params, combined_emb, config=config, pos_offset=L_mem, use_remat=use_sensory_remat, mesh=mesh)
             vis_mask = jnp.ones((B_vis, P_vis), dtype=jnp.float32)
             txt_mask = (prompts != pad_id).astype(jnp.float32)
             combined_mask = jnp.concatenate([vis_mask, txt_mask], axis=1)
@@ -2552,7 +2555,7 @@ def training_rollout(
             resp_pos_offset = L_mem + jnp.where(has_valid_p, last_valid_pos[:, 0].astype(jnp.int32) + 1, 0)
         else:
             combined_emb = jnp.concatenate([vis_flux, prompts], axis=1)
-            sensory_flux, sensory_kv = encode_sensory(params, combined_emb, config=config, pos_offset=L_mem, use_remat=use_remat, mesh=mesh)
+            sensory_flux, sensory_kv = encode_sensory(params, combined_emb, config=config, pos_offset=L_mem, use_remat=use_sensory_remat, mesh=mesh)
             comb_L = combined_emb.shape[1]
             total_prompt_L = L_mem + comb_L
             pos_idx = jnp.arange(comb_L, dtype=jnp.float32)[None, :]
@@ -2569,7 +2572,7 @@ def training_rollout(
         total_prompt_L = L_mem + L
         prompt_valid = (prompts != pad_id)[:, None, None, :]
         sensory_flux, sensory_kv = encode_sensory(
-            params, prompts, config=config, pos_offset=L_mem, attn_mask=prompt_valid, use_remat=use_remat, mesh=mesh
+            params, prompts, config=config, pos_offset=L_mem, attn_mask=prompt_valid, use_remat=use_sensory_remat, mesh=mesh
         )
         mask_2d = (prompts != pad_id).astype(jnp.float32)  # [B, L]
         pos_idx = jnp.arange(L, dtype=jnp.float32)[None, :]  # [1, L]
@@ -2774,7 +2777,7 @@ def training_rollout(
                     pos_offset=resp_pos_offset + 1,
                     is_causal=True,
                     attn_mask=None,
-                    use_remat=use_remat,
+                    use_remat=use_sensory_remat,
                     mesh=mesh,
                     prefix_tokens=eg_prefix_toks,
                 )
@@ -2811,7 +2814,7 @@ def training_rollout(
                     pos_offset=resp_pos_offset + 1,
                     is_causal=True,
                     attn_mask=_tail_mask,
-                    use_remat=use_remat,
+                    use_remat=use_sensory_remat,
                     mesh=mesh,
                     prefix_tokens=eg_prefix_toks,
                 )
@@ -3097,7 +3100,7 @@ def training_rollout(
         return jnp.swapaxes(all_logits, 0, 1)
 
     # Use activation checkpointing (remat) for training to reduce HBM activation memory
-    use_remat = remat and (targets is not None)
+    use_remat = bool(remat) and (_remat_mode != "false") and (targets is not None)
     use_per_tok_eff_cfg = bool(getattr(config, "use_per_token_efference", False)) if config is not None else False
     use_cent_readout_cfg = bool(getattr(config, "use_centralized_readout", True)) if config is not None else False
     use_sync_inward_cfg = bool(getattr(config, "use_sync_inward_cascade", False)) if config is not None else False

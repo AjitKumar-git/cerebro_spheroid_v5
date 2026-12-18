@@ -193,6 +193,25 @@ from autotune import (
 )
 
 
+def _trim_host_ram() -> None:
+    """Release freed Python, PyArrow, and glibc heap pages back to the OS."""
+    try:
+        import ctypes
+        import gc
+        gc.collect()
+        try:
+            import pyarrow as pa
+            pa.default_memory_pool().release_unused()
+        except Exception:
+            pass
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
 def apply_from_scratch_arch_upgrades(cfg_kwargs: Dict[str, Any], args: Any) -> Dict[str, Any]:
     """Activates V5.1 architectural configuration (4 sensory layers, full-mantle readout, bidirectional tracts, inward cascade)."""
     explicit_layers = getattr(args, "num_sensory_layers", None)
@@ -364,7 +383,7 @@ def parse_args(args_list=None):
     parser.add_argument("--preset", type=str, default="auto", choices=["auto", "v5_micro", "v5_small", "v5_compact", "v5_base", "v5_large", "v5_test", "tpu_v5e_1", "tpu_v6e_1", "tpu_v6e"], help="Model preset (default: auto -> auto-detects tpu_v6e_1 / tpu_v5e_1)")
     parser.add_argument("--vocab-size", "--vocab_size", dest="vocab_size", type=int, default=None, help="Optional model vocabulary size override (default: preset vocab_size)")
     parser.add_argument("--dtype", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"], help="Matrix execution precision ('auto' selects bf16 on TPU)")
-    parser.add_argument("--remat", type=str, default="false", choices=["true", "false", "auto"], help="Activation remat scan to minimize HBM footprint (default: false)")
+    parser.add_argument("--remat", type=str, default="false", choices=["true", "false", "selective", "auto"], help="Activation remat scan ('false', 'selective', 'true', 'auto'; default: false)")
     parser.add_argument("--auto_tune", "--auto-tune", dest="auto_tune", action=argparse.BooleanOptionalAction, default=True, help="Micro-benchmark candidate batch sizes at startup to maximize steps/s, tok/s, and HBM/VRAM utilization (default: True)")
     parser.add_argument("--force-tune", "--force_tune", dest="force_tune", action="store_true", default=False, help="Force re-running auto-tuner benchmarks even if cached config exists on bioflo.in")
     parser.add_argument(
@@ -1773,10 +1792,10 @@ def main(args=None):
 
     # 6. Hardware Optimization & Auto-Tuning
     remat_arg = str(args.remat).lower()
-    remat_choice = (remat_arg == "true")
+    remat_choice: Union[bool, str] = "selective" if remat_arg == "selective" else (remat_arg == "true")
     max_bs = getattr(args, "max_batch_size", None)
     worst_case_seq = max(args.seq_len, args.total_window, getattr(args, "target_seq_len", 0) or 0)
-    require_tuned_remat = (remat_arg == "true")
+    require_tuned_remat = remat_arg in ("true", "selective")
 
     tuned_split_by: Optional[str] = None
     autotuner_verified_batch: Optional[int] = None
@@ -1885,6 +1904,8 @@ def main(args=None):
             tuned_split_by = str(best_cfg["split_by"]).lower()
         if remat_arg == "auto":
             remat_choice = bool(best_cfg["remat"])
+        elif remat_arg == "selective":
+            remat_choice = "selective"
         elif not getattr(args, "remat_explicit", False) and bool(best_cfg.get("remat", False)):
             remat_choice = True
             print("   🛡️ [AutoTuner Remat Guard] Applying activation rematerialization (remat=True) verified by AutoTuner to prevent OOM.")
@@ -3022,6 +3043,7 @@ def main(args=None):
         print(f"✓ XLA Compilation complete in {time.time() - t0_compile:.2f}s! Baseline Restored Loss: {best_eval_loss:.4f} (Tracer init: {init_loss_val:.2f})")
     else:
         print(f"✓ XLA Compilation complete in {time.time() - t0_compile:.2f}s! Initial Loss: {init_loss_val:.4f}")
+    _trim_host_ram()
 
     # 9. Clean Multi-Domain Held-Out Validation Split
     eval_batches = []
@@ -3546,6 +3568,22 @@ def main(args=None):
                     q_out, r_out, fb_out, wt_out, tok_counts = _build_spmd_batch()
                     if gen_before != _spmd_shape_gen[0]:
                         continue
+                    # Double-buffered async jax.device_put overlap so host->TPU DMA runs
+                    # concurrently with the active XLA training step.
+                    if spmd_mesh is not None and jax.sharding is not None:
+                        try:
+                            from jax.sharding import NamedSharding as _NS, PartitionSpec as _PS
+                            _sh_2d = _NS(spmd_mesh, _PS("fsdp", None))
+                            _sh_3d = _NS(spmd_mesh, _PS(None, "fsdp", None))
+                            _sh = _sh_3d if q_out.ndim == 3 else _sh_2d
+                            q_out = jax.device_put(q_out, _sh)
+                            r_out = jax.device_put(r_out, _sh)
+                            if fb_out is not None:
+                                fb_out = jax.device_put(fb_out, _sh)
+                            if wt_out is not None:
+                                wt_out = jax.device_put(wt_out, _sh)
+                        except Exception:
+                            pass
                     item = (gen_before, q_out, r_out, fb_out, wt_out, tok_counts)
                     while not _spmd_stop.is_set():
                         if gen_before != _spmd_shape_gen[0]:
@@ -4685,13 +4723,7 @@ def main(args=None):
                 if _step_host_params is None:
                     _step_host_params = _get_host_params()
                 ckpt_mgr.dispatch(_step_host_params, buffers, latest_fname, meta_dict=meta_latest, block_if_busy=False, opt_state=_get_host_opt_state())
-                try:
-                    import gc
-                    gc.collect()
-                    import pyarrow as pa
-                    pa.default_memory_pool().release_unused()
-                except Exception:
-                    pass
+                _trim_host_ram()
 
                 if args.cloud_sync:
                     try:
