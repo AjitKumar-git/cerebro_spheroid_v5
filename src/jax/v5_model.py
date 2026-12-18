@@ -3991,9 +3991,9 @@ def training_rollout(
 
         fsdp_ways_ce = int(mesh.shape.get("fsdp", 1)) if (mesh is not None and hasattr(mesh, "shape")) else 1
         local_b_ce = max(1, B // max(1, fsdp_ways_ce))
-        max_chunk_t = max(1, 4096 // local_b_ce)
+        max_chunk_t = max(1, 1024 // local_b_ce)
         chunk_t = T if T <= max_chunk_t else next(
-            (c for c in (4096, 3072, 2048, 1536, 1024, 768, 512, 384, 256, 192, 128, 96, 64, 48, 32, 16, 8, 4, 2, 1) if c <= max_chunk_t and T % c == 0),
+            (c for c in (1024, 768, 512, 384, 256, 192, 128, 96, 64, 48, 32, 16, 8, 4, 2, 1) if c <= max_chunk_t and T % c == 0),
             1,
         )
         num_chunks = T // chunk_t

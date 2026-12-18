@@ -319,7 +319,7 @@ def parse_args(args_list=None):
     parser.add_argument("--batch-size", "--batch_size", dest="batch_size", type=int, default=128, help="Per-device batch size (default: 128 for TPU v5e-1)")
     parser.add_argument("--max-batch-size", "--max_batch_size", dest="max_batch_size", type=int, default=None, help="Optional cap on auto-tuned per-TPU batch size (e.g., 64)")
     parser.add_argument("--grad-accum", "--grad_accum", dest="grad_accum", type=int, default=1, help="Gradient accumulation micro-steps per optimizer update")
-    parser.add_argument("--multi-tpu", "--multi_tpu", dest="multi_tpu", type=str, default="auto", choices=["auto", "local_sgd", "fsdp", "spmd", "single"], help="Multi-TPU execution mode: 'auto' (local_sgd for small models, FSDP/SPMD for large models), 'local_sgd', 'fsdp' (ZeRO-3 weight+opt sharding), 'spmd' (2D FSDP x Tensor Parallel), or 'single'")
+    parser.add_argument("--multi-tpu", "--multi_tpu", dest="multi_tpu", type=str, default="spmd", choices=["auto", "local_sgd", "fsdp", "spmd", "single"], help="Multi-TPU execution mode: 'spmd' (default: 2D FSDP x Tensor Parallel), 'fsdp' (ZeRO-3 weight+opt sharding), 'local_sgd', 'auto', or 'single'")
     parser.add_argument("--mp-size", "--mp_size", dest="mp_size", type=int, default=0, help="Tensor/model-parallel shard count across 'mp' axis for --multi_tpu spmd (0=auto, 1=pure FSDP, 2/4/8=2D hybrid)")
     parser.add_argument("--local-steps", "--local_steps", dest="local_steps", type=int, default=2, help="Sequential local optimizer steps per TPU before pmean parameter merge (default: 2)")
     parser.add_argument("--seq-len", "--seq_len", "--target_len", dest="seq_len", type=int, default=2048, help="Target response sequence length (default: 2048; supports up to 1,048,576)")
@@ -1775,7 +1775,7 @@ def main(args=None):
     autotuner_verified_seq: int = 0
     autotuner_verified_remat: bool = False
     if args.auto_tune:
-        _pre_multi_mode = getattr(args, "multi_tpu", "auto")
+        _pre_multi_mode = getattr(args, "multi_tpu", "spmd")
         _pre_total_params = sum(int(np.prod(v.shape)) for v in params.values())
         _pre_engram_params = int(np.prod(params["engram.table.weight"].shape)) if "engram.table.weight" in params else 0
         _pre_hw_dev_gb = 16.0
@@ -1940,7 +1940,7 @@ def main(args=None):
 
     # Resolve multi-accelerator parallelism topology (2D FSDP/SPMD vs Local-SGD) BEFORE batch scaling
     # so effective batch size and grad_accum accurately account for FSDP data-parallel shard count.
-    multi_mode = getattr(args, "multi_tpu", "auto")
+    multi_mode = getattr(args, "multi_tpu", "spmd")
     total_param_count_spmd = sum(int(np.prod(v.shape)) for v in params.values())
     engram_param_count_spmd = int(np.prod(params["engram.table.weight"].shape)) if "engram.table.weight" in params else 0
     hw_dev_gb = 16.0
