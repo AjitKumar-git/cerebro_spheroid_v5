@@ -582,7 +582,7 @@ class RectifiedContiguousPretrainStreamer:
                 kw: Dict[str, Any] = {
                     "split": "train",
                     "streaming": True,
-                    "columns": ["text", "messages", "has_tool_calls", "domain"],
+                    "columns": ["text", "messages", "domain"],
                 }
                 if hf_tok:
                     kw["token"] = hf_tok
@@ -617,7 +617,7 @@ class RectifiedContiguousPretrainStreamer:
                                     if content:
                                         parts.append(f"<|im_start|>{role}\n{content}<|im_end|>")
                             text = "\n".join(parts)
-                    if text and len(text) > 150:
+                    if text and len(text) > 150 and "<tool_call>" not in text and "<|tool_call|>" not in text:
                         consecutive_failures = 0
                         yielded_any = True
                         yield text
