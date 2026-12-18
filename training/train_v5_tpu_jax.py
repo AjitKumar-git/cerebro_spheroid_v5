@@ -313,7 +313,8 @@ def parse_args(args_list=None):
     # Target steps & duration
     parser.add_argument("--total-steps", "--total_steps", "--steps", "--max-steps", "--max_steps", dest="total_steps", type=int, default=1_000_000, help="Total training steps")
     parser.add_argument("--max_hours", type=float, default=None, help="Maximum training wall-clock time in hours before graceful shutdown")
-    parser.add_argument("--cloud_save_hours", type=float, default=None, help="Hours between asynchronous cloud checkpoint uploads to bioflo.in")
+    parser.add_argument("--cloud_save_hours", type=float, default=None, help="Hours between asynchronous cloud checkpoint uploads to bioflo.in (overrides --cloud_save_minutes)")
+    parser.add_argument("--cloud_save_minutes", "--cloud-save-minutes", dest="cloud_save_minutes", type=float, default=5.0, help="Minutes between asynchronous cloud checkpoint uploads to bioflo.in (default: 5.0; 0 disables)")
 
     # Batching & Dimensions
     parser.add_argument("--batch-size", "--batch_size", dest="batch_size", type=int, default=128, help="Per-device batch size (default: 128 for TPU v5e-1)")
@@ -1319,13 +1320,22 @@ def main(args=None):
     os.makedirs(args.scratch_dir, exist_ok=True)
     os.environ.setdefault("CEREBRO_AUTOTUNE_CACHE_DIR", args.checkpoint_dir)
 
+    cloud_save_interval_sec: Optional[float] = (
+        float(args.cloud_save_hours) * 3600.0
+        if getattr(args, "cloud_save_hours", None) is not None
+        else (
+            float(args.cloud_save_minutes) * 60.0
+            if getattr(args, "cloud_save_minutes", 5.0) is not None and float(args.cloud_save_minutes) > 0.0
+            else None
+        )
+    )
     ckpt_mgr = AsyncCheckpointManager(
         local_dir=args.scratch_dir,
         target_dir=args.checkpoint_dir,
         cloud_sync=args.cloud_sync,
         cloud_url=args.cloud_url,
         cloud_token=args.cloud_token,
-        min_cloud_upload_interval_sec=120.0,
+        min_cloud_upload_interval_sec=float(cloud_save_interval_sec) if cloud_save_interval_sec is not None else 120.0,
         cloud_weights_only=args.cloud_weights_only,
         save_optimizer_state=args.save_optimizer_state,
     )
@@ -3845,9 +3855,11 @@ def main(args=None):
             crossed_log_step = (prev_step == start_step) or ((step // max(1, args.log_every)) > (prev_step // max(1, args.log_every)))
             crossed_eval_step = bool(eval_batches) and ((step // max(1, args.eval_interval)) > (prev_step // max(1, args.eval_interval)))
             crossed_save_step = ((step // max(1, args.save_interval)) > (prev_step // max(1, args.save_interval))) or (
-                args.cloud_save_hours is not None and (time.time() - last_cloud_save_time) >= (args.cloud_save_hours * 3600.0)
+                cloud_save_interval_sec is not None and (time.time() - last_cloud_save_time) >= cloud_save_interval_sec
             )
-            crossed_sync_step = (step % max(1, getattr(args, "cloud_sync_interval", 100)) == 0)
+            crossed_sync_step = (step % max(1, getattr(args, "cloud_sync_interval", 100)) == 0) or (
+                cloud_save_interval_sec is not None and (time.time() - last_cloud_save_time) >= cloud_save_interval_sec
+            )
             crossed_periodic_step = (step // max(1, args.periodic_every)) > (prev_step // max(1, args.periodic_every))
             need_host_sync = (
                 steps_since_shape_change < 3
@@ -4589,11 +4601,11 @@ def main(args=None):
             else:
                 _step_host_params = None
 
-            # Asynchronous Checkpoint Saving
+            # Asynchronous Checkpoint Saving (5-minute time-based cloud upload by default)
             save_latest = False
             cloud_save_due = False
-            if args.cloud_save_hours is not None:
-                if (time.time() - last_cloud_save_time) >= (args.cloud_save_hours * 3600.0):
+            if cloud_save_interval_sec is not None:
+                if (time.time() - last_cloud_save_time) >= cloud_save_interval_sec and not ckpt_mgr.is_busy():
                     save_latest = True
                     cloud_save_due = True
                     last_cloud_save_time = time.time()
