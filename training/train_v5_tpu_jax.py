@@ -698,17 +698,20 @@ def build_data_stream(
             print(f"     - Active: {phase_str} @ {cur_tok_val/1e9:.3f}B/{tgt_tok_val/1e9:.2f}B tokens ({cur_pct:.1f}%)")
         print(f"   • Input Window (Step-Based) : {total_window} tokens (contiguous unbroken next-token loss)")
         print(f"   • Global Batch              : {batch_size} sequences/step")
+        _is_colab_host = os.path.exists("/content")
+        _shuffle_buf = 128 if _is_colab_host else 1000
         streamer = RectifiedContiguousPretrainStreamer(
             tokenizer=tokenizer,
             batch_size=batch_size,
             block_size=total_window,
             stage=stage_name,
             target_shares={single_deep[0]: 1.0} if single_deep is not None else None,
-            queue_size=max(16, int(prefetch_queue_size)),
+            queue_size=max(8 if _is_colab_host else 16, int(prefetch_queue_size)),
             progress_getter=step_getter,
             total_steps=total_steps,
             tokens_getter=tokens_getter,
             target_tokens=int(target_tokens or 41_400_000_000),
+            shuffle_buffer=_shuffle_buf,
         )
         return streamer, None
 
@@ -2650,10 +2653,11 @@ def main(args=None):
     save_latest = False
     tok_per_sec = 0.0
 
+    _is_colab_env = os.path.exists("/content")
     _streamer_prefetch_depth = (
-        max(64, int(spmd_fsdp_size) * max(1, int(grad_accum)) * 4)
+        max(16 if _is_colab_env else 64, int(spmd_fsdp_size) * max(1, int(grad_accum)) * (2 if _is_colab_env else 4))
         if use_multi_tpu_spmd
-        else max(64, int(eff_num_devices) * max(1, int(eff_local_steps)) * 2)
+        else max(16 if _is_colab_env else 64, int(eff_num_devices) * max(1, int(eff_local_steps)) * (1 if _is_colab_env else 2))
     )
     local_streamer, elastic_batcher = build_data_stream(
         dataset_source=args.dataset_source,
@@ -4681,6 +4685,13 @@ def main(args=None):
                 if _step_host_params is None:
                     _step_host_params = _get_host_params()
                 ckpt_mgr.dispatch(_step_host_params, buffers, latest_fname, meta_dict=meta_latest, block_if_busy=False, opt_state=_get_host_opt_state())
+                try:
+                    import gc
+                    gc.collect()
+                    import pyarrow as pa
+                    pa.default_memory_pool().release_unused()
+                except Exception:
+                    pass
 
                 if args.cloud_sync:
                     try:
