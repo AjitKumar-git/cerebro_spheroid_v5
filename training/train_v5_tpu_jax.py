@@ -1048,19 +1048,9 @@ def resolve_resumed_cumulative_tokens(
                 resolved = remote_cum
                 source = "remote"
         else:
-            if remote_step > 0 and remote_step <= step_val:
-                accept_remote = remote_cum <= int(ckpt_tok * 1.15)
-            elif remote_step > step_val:
-                step_delta = remote_step - step_val
-                max_plausible = ckpt_tok + int(step_delta * per_opt * 4) + int(ckpt_tok * 0.15)
-                accept_remote = remote_cum <= max_plausible
-            else:
-                accept_remote = remote_cum <= int(ckpt_tok * 1.25)
-            if accept_remote:
-                resolved = remote_cum
-                source = "remote"
-            else:
-                source = "checkpoint_guarded"
+            # Checkpoint has its own authentic cumulative_tokens matching the restored weights;
+            # never inflate RealTok with un-checkpointed remote tracker pings from a lost/stuck run.
+            source = "checkpoint_guarded"
 
     if (
         min_expected_tokens_per_step is not None

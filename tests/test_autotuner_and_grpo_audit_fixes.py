@@ -2128,7 +2128,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertEqual(tok_repaired, 126_000 * 16_392)
         self.assertEqual(src_repaired, "repaired_8x_contamination")
 
-        # Slightly newer remote telemetry after crash (e.g. +500 steps) IS accepted cleanly
+        # Ahead-of-checkpoint remote telemetry after crash/stuck upload MUST NOT inflate RealTok past restored weights
         tok_remote, src_remote = resolve_fn(
             ckpt_cum_tokens=kaggle_cum,
             start_step=125_178,
@@ -2138,8 +2138,8 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             ckpt_loss_tokens=2_047_000_000,
             ckpt_prompt_tokens=1_000_000,
         )
-        self.assertEqual(tok_remote, kaggle_cum + 500 * 16_392)
-        self.assertEqual(src_remote, "remote")
+        self.assertEqual(tok_remote, kaggle_cum)
+        self.assertEqual(src_remote, "checkpoint_guarded")
 
         # Legacy checkpoint with missing token counter (0) still falls back safely
         tok_legacy, src_legacy = resolve_fn(
