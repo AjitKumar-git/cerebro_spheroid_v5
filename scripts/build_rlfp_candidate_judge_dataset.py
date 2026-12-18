@@ -244,7 +244,13 @@ def make_hf_judge_fn(
     tokenizer = AutoTokenizer.from_pretrained(judge_model)
     kwargs: Dict[str, Any] = {"device_map": "auto", "torch_dtype": torch.float16}
     if load_in_4bit:
-        kwargs["load_in_4bit"] = True
+        from transformers import BitsAndBytesConfig
+        kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_compute_dtype=torch.float16,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+        )
     model = AutoModelForCausalLM.from_pretrained(judge_model, **kwargs)
     model.eval()
 
