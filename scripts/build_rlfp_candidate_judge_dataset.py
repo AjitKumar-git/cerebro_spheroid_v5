@@ -206,7 +206,11 @@ def generate_v5_candidate_rollouts(
     preset: str = "v5_small",
 ) -> List[List[str]]:
     """Generates K candidate rollouts per prompt using your JAXCerebroEngine model."""
-    from src.jax.inference import JAXCerebroEngine
+    from src.corpus import build_tokenizer
+    from src.jax.eval_runtime import JAXCerebroEngine
+
+    tok_dir = os.path.join(WORKSPACE_ROOT, "data", "tokenizer")
+    tokenizer = build_tokenizer(tok_dir if os.path.exists(tok_dir) else "llama")
 
     print(f"🧠 Loading candidate model `{checkpoint_path}` (preset={preset})...")
     engine = JAXCerebroEngine.from_checkpoint(checkpoint_path, default_preset=preset, dtype="auto")
@@ -216,11 +220,13 @@ def generate_v5_candidate_rollouts(
         chat_prompt = item.get("input") or f"<|im_start|>user\n{item['prompt']}<|im_end|>\n<|im_start|>assistant\n"
         rollouts: List[str] = []
         for _ in range(num_rollouts):
-            out = engine.generate(
+            out = engine.generate_text(
                 chat_prompt,
+                tokenizer=tokenizer,
                 max_new_tokens=max_new_tokens,
                 temperature=temperature,
                 top_p=top_p,
+                raw_prompt=True,
             )
             rollouts.append(str(out))
         all_rollouts.append(rollouts)
