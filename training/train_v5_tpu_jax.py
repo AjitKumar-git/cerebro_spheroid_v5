@@ -197,7 +197,6 @@ def _trim_host_ram() -> None:
     """Release freed Python, PyArrow, and glibc heap pages back to the OS."""
     try:
         import ctypes
-        import gc
         gc.collect()
         try:
             import pyarrow as pa
@@ -1795,7 +1794,9 @@ def main(args=None):
     remat_choice: Union[bool, str] = "selective" if remat_arg == "selective" else (remat_arg == "true")
     max_bs = getattr(args, "max_batch_size", None)
     worst_case_seq = max(args.seq_len, args.total_window, getattr(args, "target_seq_len", 0) or 0)
-    require_tuned_remat = remat_arg in ("true", "selective")
+    # Only force full remat=True inside AutoTuner when user explicitly requested --remat true;
+    # --remat selective keeps backbone un-rematerialized and handles OOM escalation in TrainingOOMHandler.
+    require_tuned_remat = (remat_arg == "true")
 
     tuned_split_by: Optional[str] = None
     autotuner_verified_batch: Optional[int] = None
@@ -3556,8 +3557,11 @@ def main(args=None):
                     break
 
     if use_multi_tpu_spmd:
-        _spmd_queue = _spmd_py_queue.Queue(maxsize=3)
+        # Cap device-resident prefetch queue at 1 (true double-buffer: 1 executing + 1 H2D)
+        # so async device_put never holds 3x extra sharded global batches live in TPU HBM.
+        _spmd_queue = _spmd_py_queue.Queue(maxsize=1 if spmd_mesh is not None else 3)
         _spmd_stop = _spmd_py_threading.Event()
+        _spmd_put_warned = [False]
 
         def _spmd_prefetch_worker():
             # Background host-only NumPy assembler for multi-TPU SPMD/FSDP steps so all 8 TPUs
@@ -3575,15 +3579,25 @@ def main(args=None):
                             from jax.sharding import NamedSharding as _NS, PartitionSpec as _PS
                             _sh_2d = _NS(spmd_mesh, _PS("fsdp", None))
                             _sh_3d = _NS(spmd_mesh, _PS(None, "fsdp", None))
-                            _sh = _sh_3d if q_out.ndim == 3 else _sh_2d
-                            q_out = jax.device_put(q_out, _sh)
-                            r_out = jax.device_put(r_out, _sh)
-                            if fb_out is not None:
-                                fb_out = jax.device_put(fb_out, _sh)
-                            if wt_out is not None:
-                                wt_out = jax.device_put(wt_out, _sh)
-                        except Exception:
-                            pass
+
+                            def _put_sharded(arr):
+                                if arr is None:
+                                    return None
+                                if arr.ndim == 3:
+                                    return jax.device_put(arr, _sh_3d)
+                                if arr.ndim == 2:
+                                    return jax.device_put(arr, _sh_2d)
+                                return arr
+
+                            if gen_before == _spmd_shape_gen[0]:
+                                q_out = _put_sharded(q_out)
+                                r_out = _put_sharded(r_out)
+                                fb_out = _put_sharded(fb_out)
+                                wt_out = _put_sharded(wt_out)
+                        except Exception as _put_exc:
+                            if not _spmd_put_warned[0]:
+                                _spmd_put_warned[0] = True
+                                print(f"⚠️ [SPMD Prefetch] Async device_put fallback to host array: {_put_exc}", flush=True)
                     item = (gen_before, q_out, r_out, fb_out, wt_out, tok_counts)
                     while not _spmd_stop.is_set():
                         if gen_before != _spmd_shape_gen[0]:

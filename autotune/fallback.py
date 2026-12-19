@@ -295,7 +295,7 @@ class TrainingOOMHandler:
         initial_batch_size: int,
         effective_batch_size: Optional[int] = None,
         initial_grad_accum: int = 1,
-        remat: bool = False,
+        remat: Union[bool, str] = False,
         min_batch_size: int = 1,
         next_batch_fn: Optional[Callable[[], Tuple[Any, ...]]] = None,
         verbose: bool = True,
@@ -304,7 +304,9 @@ class TrainingOOMHandler:
         self.batch_size = int(initial_batch_size)
         self.effective_batch_size = int(effective_batch_size) if effective_batch_size else (self.batch_size * initial_grad_accum)
         self.grad_accum = int(initial_grad_accum)
-        self.remat = bool(remat)
+        self.remat: Union[bool, str] = (
+            "selective" if isinstance(remat, str) and remat.strip().lower() == "selective" else bool(remat)
+        )
         self.min_batch_size = int(min_batch_size)
         self.slicer = MicroBatchSlicer(next_batch_fn)
         self.verbose = verbose
@@ -331,13 +333,13 @@ class TrainingOOMHandler:
         exc: BaseException,
         step: Optional[int] = None,
         failed_batch: Optional[Union[Tuple[Any, ...], Sequence[Tuple[Any, ...]]]] = None,
-        current_remat: Optional[bool] = None,
+        current_remat: Optional[Union[bool, str]] = None,
     ) -> Tuple[int, int]:
         """
         Processes an OOM error through a multi-stage defense envelope:
-        1. If remat is currently False and auto_engage_remat is True:
-           Dynamically engages remat=True (reclaiming 50-70% activation memory while keeping batch size).
-        2. If remat is already True:
+        1. If remat is currently False or "selective" and auto_engage_remat is True:
+           Dynamically engages full remat=True (reclaiming activation memory while keeping batch size).
+        2. If remat is already full True:
            Halves micro-batch size and scales gradient accumulation to keep effective batch size invariant.
         3. Stashes failed batch in MicroBatchSlicer so zero tokens are lost.
         4. Cleans allocator slabs and cache memory.
@@ -347,10 +349,13 @@ class TrainingOOMHandler:
 
         old_bs = self.batch_size
         old_ga = self.grad_accum
-        old_remat = current_remat if current_remat is not None else self.remat
+        raw_remat = current_remat if current_remat is not None else self.remat
+        old_remat: Union[bool, str] = (
+            "selective" if isinstance(raw_remat, str) and raw_remat.strip().lower() == "selective" else bool(raw_remat)
+        )
 
-        # Stage 1: Engage remat if it was inactive
-        if (not old_remat) and self.auto_engage_remat:
+        # Stage 1: Escalate remat (False -> True or "selective" -> True) before halving batch size
+        if ((not old_remat) or old_remat == "selective") and self.auto_engage_remat:
             self.remat = True
             new_bs = old_bs
             new_ga = old_ga

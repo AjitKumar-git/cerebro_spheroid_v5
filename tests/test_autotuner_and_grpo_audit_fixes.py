@@ -4416,6 +4416,61 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             self.assertAlmostEqual(grpo_args.snr_teacher_ema_decay, 0.995, places=6)
 
 
+    def test_76_audit_remediations_remat_sandbox_and_streamer(self):
+        '''Verifies selective-remat OOM escalation, bounded SPMD device_put, Py3.11 RLFP notebook, sandbox hardening, DeepSFT tool filtering, and archive exclusions.'''
+        import ast as _ast
+        import json as _json
+        import pathlib as _pathlib
+        from autotune.fallback import TrainingOOMHandler
+        from scripts.build_dee_filtered_grpo_dataset import _run_python_sandbox
+        from scripts.tpu_spot_runner import EXCLUDE_SUBSTRINGS
+
+        repo_root = _pathlib.Path(__file__).resolve().parent.parent
+
+        # 1. TrainingOOMHandler preserves 'selective' and escalates selective -> True before halving batch
+        handler = TrainingOOMHandler(initial_batch_size=8, effective_batch_size=32, initial_grad_accum=4, remat="selective", verbose=False)
+        self.assertEqual(handler.remat, "selective")
+        bs1, ga1 = handler.handle_oom(RuntimeError("RESOURCE_EXHAUSTED: out of memory"), step=10, current_remat="selective")
+        self.assertEqual((bs1, ga1), (8, 4))
+        self.assertIs(handler.remat, True)
+        self.assertEqual(handler.history[-1]["action"], "ENGAGE_REMAT")
+        bs2, ga2 = handler.handle_oom(RuntimeError("RESOURCE_EXHAUSTED: out of memory"), step=11, current_remat=handler.remat)
+        self.assertEqual((bs2, ga2), (4, 8))
+        self.assertEqual(handler.history[-1]["action"], "HALVE_BATCH")
+
+        # 2. train_v5_tpu_jax.py: no local gc shadowing, selective AutoTuner flag, bounded double-buffered queue
+        trainer_py = (repo_root / "training" / "train_v5_tpu_jax.py").read_text(encoding="utf-8")
+        self.assertIn('require_tuned_remat = (remat_arg == "true")', trainer_py)
+        self.assertIn("maxsize=1 if spmd_mesh is not None else 3", trainer_py)
+        self.assertIn("def _put_sharded(arr):", trainer_py)
+
+        # 3. Kaggle RLFP notebook compiles cleanly under Python 3.11 AST (no nested double quotes in f-strings)
+        nb = _json.loads((repo_root / "kaggle" / "CerebroSpheroid_V5_T4x2_RLFP_Candidate_Judge.ipynb").read_text(encoding="utf-8"))
+        cell4_src = "".join(nb["cells"][4]["source"])
+        _ast.parse(cell4_src)
+
+        # 4. Sandbox allows pure math/trace snippets and rejects OS/network/open access
+        ok_good, out_good = _run_python_sandbox("print(14 * 6)")
+        self.assertTrue(ok_good)
+        self.assertEqual(out_good, "84")
+        ok_bad_imp, msg_bad_imp = _run_python_sandbox("import os\nprint(os.listdir('.'))")
+        self.assertFalse(ok_bad_imp)
+        self.assertIn("Blocked import", msg_bad_imp)
+        ok_bad_open, msg_bad_open = _run_python_sandbox("print(open('/etc/passwd').read())")
+        self.assertFalse(ok_bad_open)
+        self.assertIn("Blocked call", msg_bad_open)
+
+        # 5. DeepSFT midtrain streamer removes dead has_tool_calls & blocks structured tool_calls/tool role
+        streamer_py = (repo_root / "src" / "rectified_streamer.py").read_text(encoding="utf-8")
+        self.assertNotIn('row.get("has_tool_calls")', streamer_py)
+        self.assertIn('m.get("tool_calls")', streamer_py)
+        self.assertIn('"<tool_response>" not in text', streamer_py)
+
+        # 6. tpu_spot_runner excludes secret/env files from code archive
+        for secret_pat in (".env", ".pem", ".key", "kaggle.json", ".sync_token"):
+            self.assertIn(secret_pat, EXCLUDE_SUBSTRINGS)
+
+
 if __name__ == "__main__":
     unittest.main()
 

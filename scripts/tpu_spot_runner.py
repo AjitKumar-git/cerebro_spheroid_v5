@@ -43,7 +43,18 @@ DEFAULT_ZONES_BY_ACCEL = {
 
 DEFAULT_REPO_URL = "https://github.com/AjitKumar-git/cerebro_spheroid_v5.git"
 EXCLUDE_TOP_LEVEL = {".git", "checkpoints", "data", "experiments", "tools", "backups", ".venv", "venv", "logs"}
-EXCLUDE_SUBSTRINGS = ("__pycache__", ".pyc", ".egg-info")
+EXCLUDE_SUBSTRINGS = (
+    "__pycache__",
+    ".pyc",
+    ".egg-info",
+    ".env",
+    ".pem",
+    ".key",
+    "id_rsa",
+    "id_ed25519",
+    "kaggle.json",
+    ".sync_token",
+)
 
 
 @dataclass

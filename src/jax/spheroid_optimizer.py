@@ -17,7 +17,7 @@ Architecture Parity with PyTorch / GPU SpheroidOptimizer:
 """
 
 from functools import partial
-from typing import Dict, Tuple, Set, Optional, Callable, Any
+from typing import Dict, Tuple, Set, Optional, Callable, Any, Union
 import math
 import zlib
 
@@ -498,7 +498,7 @@ def _compute_loss_and_grads(
     config: ModelConfigV5,
     pad_id: int,
     repetition_penalty: float,
-    remat: bool,
+    remat: Union[bool, str],
     feedback_tokens: Optional[jnp.ndarray],
     sampling_p: Any,
     pure_tf: bool,
@@ -965,7 +965,7 @@ def build_spheroid_train_engine(
     pad_id: int = 0,
     weight_decay: float = 0.01,
     repetition_penalty: float = 1.25,
-    remat: bool = False,
+    remat: Union[bool, str] = False,
     deliberation_mode: str = "teacher_forcing",
     param_masks: Optional[Dict[str, jnp.ndarray]] = None,
     scmer_lambda: float = 0.05,
@@ -1047,7 +1047,7 @@ def build_train_step_spheroid(
     pad_id: int = 0,
     weight_decay: float = 0.01,
     repetition_penalty: float = 1.25,
-    remat: bool = False,
+    remat: Union[bool, str] = False,
     deliberation_mode: str = "teacher_forcing",
     param_masks: Optional[Dict[str, jnp.ndarray]] = None,
     scmer_lambda: float = 0.05,

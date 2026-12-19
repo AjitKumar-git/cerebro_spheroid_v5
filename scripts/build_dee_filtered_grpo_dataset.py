@@ -34,6 +34,7 @@ Filter an existing JSONL with DEE + deterministic verifier checks (no teacher GP
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import random
@@ -119,31 +120,80 @@ def extract_json_object(raw_text: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+_SANDBOX_BLOCKED_IMPORTS = frozenset({
+    "os", "sys", "subprocess", "socket", "urllib", "http", "ftplib", "smtplib",
+    "requests", "httpx", "aiohttp", "shutil", "pathlib", "glob", "tempfile",
+    "ctypes", "cffi", "importlib", "multiprocessing", "threading", "signal",
+    "resource", "pty", "fcntl", "builtins", "inspect", "pickle", "marshal",
+})
+_SANDBOX_BLOCKED_CALLS = frozenset({
+    "open", "eval", "exec", "compile", "__import__", "input", "breakpoint",
+    "globals", "locals", "vars", "getattr", "setattr", "delattr",
+})
+
+
+def _validate_sandbox_ast(code: str) -> Optional[str]:
+    """Rejects imports/builtins capable of touching filesystem, network, or host processes."""
+    try:
+        tree = ast.parse(code, mode="exec")
+    except SyntaxError as exc:
+        return f"SyntaxError: {exc}"
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top in _SANDBOX_BLOCKED_IMPORTS:
+                    return f"Blocked import: {top}"
+        elif isinstance(node, ast.ImportFrom):
+            top = (node.module or "").split(".", 1)[0]
+            if top in _SANDBOX_BLOCKED_IMPORTS:
+                return f"Blocked import: {top}"
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in _SANDBOX_BLOCKED_CALLS:
+                return f"Blocked call: {node.func.id}"
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("__") and node.attr.endswith("__"):
+            return f"Blocked dunder attribute: {node.attr}"
+    return None
+
+
 def _run_python_sandbox(code: str, timeout_sec: float = 4.0) -> Tuple[bool, str]:
-    """Executes Python code in a minimal isolated subprocess and returns (ok, stdout)."""
+    """Executes safe Python snippets in a resource-limited isolated subprocess and returns (ok, stdout)."""
     if not code or not code.strip():
         return False, ""
-    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tf:
-        tf.write(code)
-        tmp_path = tf.name
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-I", tmp_path],
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            env={"PATH": os.environ.get("PATH", "")},
-        )
-        if proc.returncode != 0:
-            return False, (proc.stderr or "").strip()
-        return True, (proc.stdout or "").strip()
-    except Exception as exc:
-        return False, str(exc)
-    finally:
+    violation = _validate_sandbox_ast(code)
+    if violation is not None:
+        return False, f"Sandbox rejected snippet: {violation}"
+
+    def _apply_limits() -> None:
         try:
-            os.unlink(tmp_path)
-        except OSError:
+            import resource
+            cpu_lim = max(1, int(timeout_sec) + 1)
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_lim, cpu_lim))
+            resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024, 256 * 1024 * 1024))
+            resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+            resource.setrlimit(resource.RLIMIT_NOFILE, (16, 16))
+        except Exception:
             pass
+
+    with tempfile.TemporaryDirectory(prefix="cerebro_sandbox_") as tmp_dir:
+        tmp_path = os.path.join(tmp_dir, "snippet.py")
+        with open(tmp_path, "w", encoding="utf-8") as tf:
+            tf.write(code)
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-S", tmp_path],
+                cwd=tmp_dir,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                env={},
+                preexec_fn=_apply_limits if os.name == "posix" else None,
+            )
+            if proc.returncode != 0:
+                return False, (proc.stderr or "").strip()
+            return True, (proc.stdout or "").strip()
+        except Exception as exc:
+            return False, str(exc)
 
 
 def build_verified_grpo_record(

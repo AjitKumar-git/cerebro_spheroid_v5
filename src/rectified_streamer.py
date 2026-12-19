@@ -603,21 +603,36 @@ class RectifiedContiguousPretrainStreamer:
                         return
                     if not isinstance(row, dict):
                         continue
-                    if row.get("has_tool_calls") or str(row.get("domain", "")).lower() == "agentic":
+                    if str(row.get("domain", "")).lower() == "agentic":
+                        continue
+                    msgs_raw = row.get("messages")
+                    if isinstance(msgs_raw, list) and any(
+                        isinstance(m, dict) and (
+                            m.get("tool_calls")
+                            or m.get("function_call")
+                            or str(m.get("role", "")).strip().lower() == "tool"
+                        )
+                        for m in msgs_raw
+                    ):
                         continue
                     text = str(row.get("text", "")).strip()
                     if not text or "<|im_start|>" not in text:
-                        msgs = row.get("messages")
-                        if isinstance(msgs, list) and msgs:
+                        if isinstance(msgs_raw, list) and msgs_raw:
                             parts = []
-                            for m in msgs:
+                            for m in msgs_raw:
                                 if isinstance(m, dict):
                                     role = str(m.get("role", "user")).strip().lower()
                                     content = str(m.get("content", "")).strip()
                                     if content:
                                         parts.append(f"<|im_start|>{role}\n{content}<|im_end|>")
                             text = "\n".join(parts)
-                    if text and len(text) > 150 and "<tool_call>" not in text and "<|tool_call|>" not in text:
+                    if (
+                        text
+                        and len(text) > 150
+                        and "<tool_call>" not in text
+                        and "<|tool_call|>" not in text
+                        and "<tool_response>" not in text
+                    ):
                         consecutive_failures = 0
                         yielded_any = True
                         yield text
