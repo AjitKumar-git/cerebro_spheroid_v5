@@ -387,7 +387,7 @@ def build_train_command(cfg: RunnerConfig, remaining_hours: float) -> str:
         "--sync_model", cloud_model,
         "--multi-tpu", "spmd",
         "--mp-size", "1",
-        "--remat", "selective",
+        "--remat", ("true" if cfg.midtrain else "selective"),
         "--auto_tune",
         "--batch-size", str(cfg.per_chip_batch_size),
         "--max_batch_size", str(cfg.per_chip_batch_size),

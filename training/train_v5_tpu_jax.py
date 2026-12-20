@@ -983,7 +983,7 @@ def cap_micro_batch_for_seq(
         and seq_i <= int(autotuner_verified_seq)
     ):
         return cur_bs_i
-    max_toks = 32768 if seq_i >= 4096 else 65536
+    max_toks = 16384 if seq_i >= 4096 else 65536
     if cur_bs_i * seq_i <= max_toks:
         return cur_bs_i
     capped = max(1, max_toks // seq_i)
@@ -1794,9 +1794,11 @@ def main(args=None):
     remat_choice: Union[bool, str] = "selective" if remat_arg == "selective" else (remat_arg == "true")
     max_bs = getattr(args, "max_batch_size", None)
     worst_case_seq = max(args.seq_len, args.total_window, getattr(args, "target_seq_len", 0) or 0)
-    # Only force full remat=True inside AutoTuner when user explicitly requested --remat true;
-    # --remat selective keeps backbone un-rematerialized and handles OOM escalation in TrainingOOMHandler.
-    require_tuned_remat = (remat_arg == "true")
+    long_ctx_requires_remat = (worst_case_seq >= 4096)
+    if long_ctx_requires_remat and remat_arg != "true":
+        print(f"   🛡️ [Long-Context Safety Guard] worst_case_seq={worst_case_seq} >= 4096: enforcing full activation rematerialization (remat=True) over --remat={remat_arg}.")
+        remat_choice = True
+    require_tuned_remat = (remat_arg == "true") or long_ctx_requires_remat
 
     tuned_split_by: Optional[str] = None
     autotuner_verified_batch: Optional[int] = None
@@ -1834,7 +1836,7 @@ def main(args=None):
         _pre_opt_mem_mode = getattr(args, "opt_memory_mode", "compact")
         _pre_use_dp = (
             _pre_use_spmd
-            and (_pre_multi_mode == "auto")
+            and (_pre_multi_mode in ("auto", "spmd"))
             and should_auto_use_replicated_dp(
                 _pre_total_params,
                 num_devices,
@@ -1903,7 +1905,9 @@ def main(args=None):
             autotuner_verified_remat = bool(best_cfg.get("remat", False))
         if best_cfg.get("split_by"):
             tuned_split_by = str(best_cfg["split_by"]).lower()
-        if remat_arg == "auto":
+        if long_ctx_requires_remat:
+            remat_choice = True
+        elif remat_arg == "auto":
             remat_choice = bool(best_cfg["remat"])
         elif remat_arg == "selective":
             remat_choice = "selective"
