@@ -816,7 +816,7 @@ def _chunked_mha_jax(
             q_seg = jnp.ones((B, q_fa.shape[2]), dtype=jnp.int32)
             if pad_tail > 0:
                 q_valid = jnp.arange(q_fa.shape[2], dtype=jnp.int32) < (q_off + Q_len)
-                q_seg = jnp.where(q_valid[None, :], jnp.int32(1), jnp.int32(2))
+                q_seg = jnp.where(q_valid[None, :], q_seg, jnp.int32(2))
             kv_seg = jnp.where(m_kv, jnp.int32(1), jnp.int32(0))
         else:
             q_seg = None
