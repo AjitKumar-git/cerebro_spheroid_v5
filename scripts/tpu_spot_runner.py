@@ -385,7 +385,7 @@ def build_train_command(cfg: RunnerConfig, remaining_hours: float) -> str:
         "python3", "-u", "training/train_v5_tpu_jax.py",
         "--preset", cfg.preset,
         "--sync_model", cloud_model,
-        "--multi-tpu", "fsdp",
+        "--multi-tpu", "spmd",
         "--mp-size", "1",
         "--remat", "selective",
         "--auto_tune",
