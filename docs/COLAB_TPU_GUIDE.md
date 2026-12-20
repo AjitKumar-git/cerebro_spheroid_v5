@@ -19,7 +19,8 @@ Open [`CerebroSpheroid_V5_Colab_TPU_JAX.ipynb`](CerebroSpheroid_V5_Colab_TPU_JAX
 | File / Folder | Purpose |
 |---|---|
 | [`CerebroSpheroid_V5_Colab_TPU_JAX.ipynb`](CerebroSpheroid_V5_Colab_TPU_JAX.ipynb) | Master interactive Google Colab notebook for the complete 3-stage lifecycle (Pretrain $\to$ Midtrain $\to$ SFT $\to$ Inference). |
-| [`train_v5_small_colab_tpu.py`](train_v5_small_colab_tpu.py) | Standalone production CLI trainer supporting multi-device TPU `pmap`, continuous 4096-token sequence packing, and token-weighted streaming. |
+| [`../training/train_v5_tpu_jax.py`](../training/train_v5_tpu_jax.py) | **Canonical production CLI trainer** (SPMD/FSDP, long-context `remat=True` guard, AutoTuner, 5-minute `bioflo.in` sync). Use this for all Colab and GCP TPU runs. |
+| [`train_v5_small_colab_tpu.py`](train_v5_small_colab_tpu.py) | **Legacy/standalone** (105.9M `v5_small` / `pmap` / `<act>` era). Retained for historical reference only; do not apply new fixes here. |
 
 ---
 
@@ -46,19 +47,19 @@ python colab/train_v5_small_colab_tpu.py \
     --checkpoint-dir /content/checkpoints/v5_small_scratch
 ```
 
-### Stage 2: Deep STEM Reasoning Mid-training (15.7B Tokens)
+### Stage 2: Deep STEM Reasoning Mid-training (25B Tokens)
 - **Objective:** Deep STEM reasoning, mathematical proofs, algorithmic code, pedagogical textbooks, and 4k associative retrieval memory.
 - **Mix:** 40% FineWeb-Edu ($\ge 3.5$) + 30% FineMath + 15% Cosmopedia v2 + 15% Python Code.
 - **Supervision:** 100% loss-bearing contiguous sequences. **Strictly ZERO SFT contamination** (no conversational wrappers, no chat templates, no prompt masking).
-- **Target Ingestion:** 15.7 Billion tokens (60,000 steps at batch 64, window 4,096).
-- **Cumulative Tokens:** ~31.4 Billion tokens total (Pretraining + Midtraining).
+- **Target Ingestion:** 25 Billion tokens (95,368 steps at batch 64, window 4,096).
+- **Cumulative Tokens:** ~40.7 Billion tokens total (Pretraining + Midtraining).
 ```bash
 python colab/train_v5_small_colab_tpu.py \
     --mode contiguous_pretrain \
     --stage midtrain \
     --total-window 4096 \
     --lr 5e-4 \
-    --total-steps 60000 \
+    --total-steps 95368 \
     --checkpoint-dir /content/checkpoints/v5_small_midtrain
 ```
 

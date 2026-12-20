@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
 """
+DEPRECATED / LEGACY STANDALONE ENTRY POINT — DO NOT ADD NEW FIXES HERE.
+The canonical production TPU/Colab JAX trainer is `training/train_v5_tpu_jax.py`
+(used by `scripts/tpu_spot_runner.py` and the Colab notebooks). This file is
+retained only for historical reference and legacy test compatibility.
+
 CerebroSpheroid V5 Small: Long-Context Cloud TPU Trainer (From Scratch)
 ======================================================================
 
@@ -140,9 +145,9 @@ def parse_args(args_list: Optional[List[str]] = None):
     parser.add_argument("--elastic-window", action=argparse.BooleanOptionalAction, default=True,
                         help="Use complementary sliding window buckets summing to total_window")
 
-    # Training Steps & Batching (10x Ingestion: 60,000 steps = 15.7 Billion tokens)
-    parser.add_argument("--total-steps", "--steps", type=int, default=60_000,
-                        help="Total training steps (default: 60,000 steps = 15.7 Billion tokens)")
+    # Training Steps & Batching (Pretrain: 60,000 steps = 15.7B tokens | Midtrain: 95,368 steps = 25B tokens)
+    parser.add_argument("--total-steps", "--steps", type=int, default=None,
+                        help="Total training steps (default: 95,368 for midtrain [25B tokens], 60,000 otherwise [15.7B tokens])")
     parser.add_argument("--batch-size", "--batch_size", dest="batch_size", type=int, default=8,
                         help="Per-device micro-batch size (default: 8 for TPU v2-8/v3-8/v5e)")
     parser.add_argument("--grad-accum", "--grad_accum", dest="grad_accum", type=int, default=2,
@@ -331,6 +336,12 @@ def compute_cosine_lr(step: int, total_steps: int, warmup_steps: int, lr: float,
 def main(args=None):
     if args is None:
         args = parse_args()
+    if getattr(args, "total_steps", None) is None:
+        args.total_steps = (
+            95_368
+            if str(getattr(args, "stage", "")).lower() in ("midtrain", "midtraining", "deep_reasoning", "reasoning")
+            else 60_000
+        )
 
     print("\n" + "=" * 80)
     print("  🧠 CerebroSpheroid V5 Small: Long-Context TPU Scratch Trainer")
