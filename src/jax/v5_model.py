@@ -3994,7 +3994,7 @@ def training_rollout(
 
         fsdp_ways_ce = int(mesh.shape.get("fsdp", 1)) if (mesh is not None and hasattr(mesh, "shape")) else 1
         local_b_ce = max(1, B // max(1, fsdp_ways_ce))
-        max_chunk_t = max(1, 1024 // local_b_ce)
+        max_chunk_t = max(1, 4096 // local_b_ce)
         chunk_t = T if T <= max_chunk_t else next(
             (c for c in (1024, 768, 512, 384, 256, 192, 128, 96, 64, 48, 32, 16, 8, 4, 2, 1) if c <= max_chunk_t and T % c == 0),
             1,
@@ -4014,7 +4014,7 @@ def training_rollout(
             h_c = constrain_sharding(h_c, ("fsdp", None, None), mesh)
             t_c = constrain_sharding(t_c, ("fsdp", None), mesh)
             w_c = constrain_sharding(w_c, ("fsdp", None), mesh)
-            logits_c = constrain_sharding(jnp.matmul(h_c, w_emb_t, preferred_element_type=jnp.float32), ("fsdp", None, "mp"), mesh)
+            logits_c = constrain_sharding(jnp.matmul(h_c, w_emb_t).astype(jnp.float32), ("fsdp", None, "mp"), mesh)
             safe_t = jnp.maximum(t_c, 0)
             tgt_logits = jnp.take_along_axis(logits_c, safe_t[..., None], axis=-1).squeeze(-1)
             lse = jax.nn.logsumexp(logits_c, axis=-1)
@@ -4130,7 +4130,7 @@ def training_rollout(
                         hc = constrain_sharding(hc, ("fsdp", None, None), mesh)
                         tc = constrain_sharding(tc, ("fsdp", None), mesh)
                         wc = constrain_sharding(wc, ("fsdp", None), mesh)
-                        lg_c = constrain_sharding(jnp.matmul(hc, w_emb_t, preferred_element_type=jnp.float32), ("fsdp", None, "mp"), mesh)
+                        lg_c = constrain_sharding(jnp.matmul(hc, w_emb_t).astype(jnp.float32), ("fsdp", None, "mp"), mesh)
                         st_c = jnp.maximum(tc, 0)
                         tl_c = jnp.take_along_axis(lg_c, st_c[..., None], axis=-1).squeeze(-1)
                         lse_c = jax.nn.logsumexp(lg_c, axis=-1)
