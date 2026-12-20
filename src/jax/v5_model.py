@@ -14,8 +14,10 @@ Native Cloud TPU & GPU implementation:
 from __future__ import annotations
 
 from collections import Counter
+from functools import partial
 import inspect
 import math
+import os
 import re
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -23,6 +25,23 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import jax
 import jax.numpy as jnp
 from jax import lax
+
+try:
+    from jax.experimental.pallas.ops.tpu import flash_attention as _tpu_flash_attention
+except Exception:
+    _tpu_flash_attention = None
+
+try:
+    from jax.sharding import PartitionSpec as _PartitionSpec
+except Exception:
+    _PartitionSpec = None
+
+_SHARD_MAP = getattr(jax, "shard_map", None)
+if _SHARD_MAP is None:
+    try:
+        from jax.experimental.shard_map import shard_map as _SHARD_MAP
+    except Exception:
+        _SHARD_MAP = None
 
 
 try:
@@ -736,6 +755,114 @@ def _chunked_mha_jax(
         and K_len <= max_offset_dpa_len
         and (K_len % 8 == 0 or K_len <= 256)
     )
+    is_tpu_backend = False
+    try:
+        is_tpu_backend = jax.default_backend() == "tpu"
+    except Exception:
+        is_tpu_backend = False
+
+    can_use_tpu_flash = (
+        is_tpu_backend
+        and (_tpu_flash_attention is not None)
+        and (os.environ.get("CEREBRO_DISABLE_TPU_FLASH_ATTN", "0") != "1")
+        and (top_k_res == 0)
+        and (Dh % 128 == 0)
+        and (is_std_causal_or_bi or is_left_pad_causal_dpa)
+        and (
+            attn_mask is None
+            or (attn_mask.ndim == 4 and attn_mask.shape[1] == 1 and attn_mask.shape[2] == 1)
+        )
+    )
+    if can_use_tpu_flash:
+        eff_q_len = (int(query_pos_offset) + Q_len + ((128 - (K_len % 128)) % 128 if K_len >= 128 else 0)) if is_left_pad_causal_dpa else Q_len
+        eff_k_len = (K_len + ((128 - (K_len % 128)) % 128 if K_len >= 128 else 0)) if is_left_pad_causal_dpa else K_len
+        if (eff_q_len % 128 != 0) or (eff_k_len % 128 != 0):
+            can_use_tpu_flash = False
+        elif mesh is not None:
+            if _SHARD_MAP is None or _PartitionSpec is None:
+                can_use_tpu_flash = False
+            else:
+                _fsdp_sz, _mp_sz = get_mesh_axis_sizes(mesh)
+                if (B % max(1, _fsdp_sz) != 0) or (H % max(1, _mp_sz) != 0):
+                    can_use_tpu_flash = False
+
+    if can_use_tpu_flash:
+        sm_scale = 1.0 / math.sqrt(Dh)
+        if is_left_pad_causal_dpa:
+            q_off = int(query_pos_offset)
+            pad_tail = (128 - (K_len % 128)) % 128 if K_len >= 128 else 0
+            q_parts = [jnp.zeros((B, H, q_off, Dh), dtype=q.dtype), q]
+            if pad_tail > 0:
+                q_parts.append(jnp.zeros((B, H, pad_tail, Dh), dtype=q.dtype))
+            q_fa = jnp.concatenate(q_parts, axis=2)
+            k_fa = jnp.concatenate([k, jnp.zeros((B, H, pad_tail, Dh), dtype=k.dtype)], axis=2) if pad_tail > 0 else k
+            v_fa = jnp.concatenate([v, jnp.zeros((B, H, pad_tail, Dh), dtype=v.dtype)], axis=2) if pad_tail > 0 else v
+            causal_fa = True
+        else:
+            pad_tail = 0
+            q_off = 0
+            q_fa, k_fa, v_fa = q, k, v
+            causal_fa = bool(is_causal)
+
+        if attn_mask is not None or pad_tail > 0:
+            if attn_mask is not None:
+                m_kv = attn_mask[:, 0, 0, :].astype(jnp.bool_)
+                if m_kv.shape[0] == 1 and B > 1:
+                    m_kv = jnp.broadcast_to(m_kv, (B, K_len))
+            else:
+                m_kv = jnp.ones((B, K_len), dtype=jnp.bool_)
+            if pad_tail > 0:
+                m_kv = jnp.concatenate([m_kv, jnp.zeros((B, pad_tail), dtype=jnp.bool_)], axis=1)
+            q_seg = jnp.ones((B, q_fa.shape[2]), dtype=jnp.int32)
+            if pad_tail > 0:
+                q_valid = jnp.arange(q_fa.shape[2], dtype=jnp.int32) < (q_off + Q_len)
+                q_seg = jnp.where(q_valid[None, :], jnp.int32(1), jnp.int32(2))
+            kv_seg = jnp.where(m_kv, jnp.int32(1), jnp.int32(0))
+        else:
+            q_seg = None
+            kv_seg = None
+
+        def _call_flash(q_in, k_in, v_in, q_s, kv_s):
+            seg = _tpu_flash_attention.SegmentIds(q=q_s, kv=kv_s) if (q_s is not None and kv_s is not None) else None
+            return _tpu_flash_attention.flash_attention(
+                q_in,
+                k_in,
+                v_in,
+                segment_ids=seg,
+                causal=causal_fa,
+                sm_scale=sm_scale,
+            )
+
+        if mesh is not None:
+            _qkv_spec = _PartitionSpec("fsdp", "mp", None, None)
+            _seg_spec = _PartitionSpec("fsdp", None) if (q_seg is not None) else None
+            if q_seg is not None:
+                _sm_fn = _SHARD_MAP(
+                    _call_flash,
+                    mesh=mesh,
+                    in_specs=(_qkv_spec, _qkv_spec, _qkv_spec, _seg_spec, _seg_spec),
+                    out_specs=_qkv_spec,
+                    check_vma=False,
+                )
+                out_fa = _sm_fn(q_fa, k_fa, v_fa, q_seg, kv_seg)
+            else:
+                _sm_fn = _SHARD_MAP(
+                    lambda qi, ki, vi: _call_flash(qi, ki, vi, None, None),
+                    mesh=mesh,
+                    in_specs=(_qkv_spec, _qkv_spec, _qkv_spec),
+                    out_specs=_qkv_spec,
+                    check_vma=False,
+                )
+                out_fa = _sm_fn(q_fa, k_fa, v_fa)
+        else:
+            out_fa = _call_flash(q_fa, k_fa, v_fa, q_seg, kv_seg)
+
+        if is_left_pad_causal_dpa:
+            out_fa = out_fa[:, :, q_off : q_off + Q_len, :]
+        out_bthd = jnp.swapaxes(out_fa, 1, 2)
+        out_flat = out_bthd.reshape(B, Q_len, H * Dh)
+        return constrain_sharding(out_flat, ("fsdp", None, "mp"), mesh)
+
     if top_k_res == 0 and hasattr(jax.nn, "dot_product_attention") and can_use_dpa_mask and (is_std_causal_or_bi or is_left_pad_causal_dpa or is_offset_causal_dpa):
         q_bthd = jnp.swapaxes(q, 1, 2)
         k_bthd = jnp.swapaxes(k, 1, 2)
