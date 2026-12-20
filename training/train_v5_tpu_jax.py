@@ -1916,8 +1916,7 @@ def main(args=None):
             from autotune.adapters.v5 import clear_v5_adapter_cache
             clear_v5_adapter_cache()
             jax.clear_caches()
-            import gc as _gc
-            _gc.collect()
+            _trim_host_ram()
         except Exception:
             pass
         split_tag = f", split_by={tuned_split_by}" if tuned_split_by else ""
