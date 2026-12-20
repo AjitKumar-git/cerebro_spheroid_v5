@@ -175,19 +175,7 @@ def generate_vram_maximizing_candidates(
         if not base_ladder:
             base_ladder = [2, 4, 8, 16] if seq_len >= 2048 else [16, 32, 64, 128]
 
-    candidates = []
-    for b in base_ladder:
-        # Long context (>= 1024) on <= 24GB accelerator requires activation remat for >=300M models;
-        # micro/nano tiers (~28M active) can safely explore remat=False at higher batches on 12-24GB HBM.
-        skip_non_remat = (not is_micro_tier) and (
-            (total_gb <= 24.0 and seq_len >= 1024 and b >= 64)
-            or (total_gb <= 24.0 and seq_len >= 2048 and b >= 32)
-            or (total_gb <= 24.0 and seq_len >= 4096 and b >= 16)
-        )
-        if not skip_non_remat:
-            candidates.append({"batch_size": b, "remat": False})
-        candidates.append({"batch_size": b, "remat": True})
-
+    candidates = [{"batch_size": b, "remat": True} for b in base_ladder]
     return candidates
 
 

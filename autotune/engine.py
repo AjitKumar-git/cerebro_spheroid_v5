@@ -644,8 +644,7 @@ class AutoTuner:
                     l = m + 1
                 else:
                     r = m - 1
-            if any_remat_pass and obj_name != TuneObjective.TOKENS_PER_SEC.value and unique_batches:
-                eval_batch(unique_batches[0], remat=True)
+        # Optimistic testing: once a remat=True batch passes, skip redundant smaller-batch back-probes.
         return results, best_config
 
     def tune(
@@ -1040,12 +1039,11 @@ class AutoTuner:
         ladder = CandidateLadder(
             candidates,
             enable_plateau_pruning=fast,
-            plateau_tolerance=2,
+            plateau_tolerance=1,
         )
 
-        benchmark_steps = (
-            num_steps if num_steps is not None else (2 if (is_tpu or is_gpu) else 1)
-        )
+        # Optimistic testing: 1 step per probe by default instead of multi-step sweeps.
+        benchmark_steps = num_steps if num_steps is not None else 1
 
         try:
             # Execution mode: Bisection vs Linear

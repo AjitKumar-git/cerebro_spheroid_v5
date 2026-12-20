@@ -65,9 +65,10 @@ class TestVRAMTunerAndSync(unittest.TestCase):
         self.assertIn(512, batch_sizes_32)
         self.assertIn(1024, batch_sizes_32)
         self.assertIn(2048, batch_sizes_32)
-        # Verify remat=False is also evaluated for higher throughput when memory permits
+        # Verify AutoTuner skips remat=False probes and only tests remat=True
         remat_false_32 = [c for c in c_32 if not c["remat"]]
-        self.assertGreaterEqual(len(remat_false_32), 1)
+        self.assertEqual(len(remat_false_32), 0)
+        self.assertTrue(all(c["remat"] for c in c_32))
 
         # 16GB tier (e.g. TPU v5e-1, T4 16GB) - expanded beyond 384
         c_16 = generate_vram_maximizing_candidates("tpu_v5e_1", total_gb=16.0, seq_len=256)
@@ -193,13 +194,10 @@ class TestVRAMTunerAndSync(unittest.TestCase):
         self.assertEqual(winner["batch_size"], 64)
 
     def test_tune_objective_selection_and_remat_ladder(self):
-        """Verifies remat=False comes before remat=True per batch and tune_objective distinguishes speed profiles."""
+        """Verifies candidates only test remat=True and tune_objective distinguishes speed profiles."""
         c_16 = generate_vram_maximizing_candidates("v5_small", total_gb=16.0, seq_len=256)
         self.assertGreaterEqual(len(c_16), 2)
-        for i in range(0, len(c_16), 2):
-            self.assertEqual(c_16[i]["batch_size"], c_16[i + 1]["batch_size"])
-            self.assertFalse(c_16[i]["remat"])
-            self.assertTrue(c_16[i + 1]["remat"])
+        self.assertTrue(all(c["remat"] for c in c_16))
 
         fast_step_cfg = {"batch_size": 64, "remat": False, "tok_per_sec": 65566.0, "steps_per_sec": 4.00}
         balanced_cfg = {"batch_size": 128, "remat": False, "tok_per_sec": 95000.0, "steps_per_sec": 2.30}
@@ -341,7 +339,8 @@ class TestVRAMTunerAndSync(unittest.TestCase):
         candidates = generate_vram_maximizing_candidates("tpu_v5e_1", total_gb=16.0, seq_len=256, max_batch_size=64)
         self.assertTrue(len(candidates) >= 2)
         self.assertTrue(all(c["batch_size"] <= 64 for c in candidates))
-        self.assertIn({"batch_size": 64, "remat": False}, candidates)
+        self.assertTrue(all(c["remat"] for c in candidates))
+        self.assertNotIn({"batch_size": 64, "remat": False}, candidates)
         self.assertIn({"batch_size": 64, "remat": True}, candidates)
 
         mock_hw.return_value = {
@@ -357,7 +356,7 @@ class TestVRAMTunerAndSync(unittest.TestCase):
 
         def _fake_bench(preset, batch_size, remat, seq_len=256, **kwargs):
             seen_batches.append((batch_size, remat))
-            sps = 4.0 if (batch_size == 64 and not remat) else 3.0
+            sps = 4.0 if (batch_size == 64 and remat) else 3.0
             return {
                 "preset": preset,
                 "batch_size": batch_size,
@@ -386,8 +385,9 @@ class TestVRAMTunerAndSync(unittest.TestCase):
         )
         self.assertLessEqual(winner["batch_size"], 64)
         self.assertEqual(winner["batch_size"], 64)
-        self.assertFalse(winner["remat"])
+        self.assertTrue(winner["remat"])
         self.assertTrue(all(b <= 64 for b, _ in seen_batches))
+        self.assertTrue(all(r for _, r in seen_batches))
         cache_sig_used = mock_load_cache.call_args[0][1]
         self.assertTrue(cache_sig_used.endswith("_cap64"), f"Expected _cap64 cache suffix, got {cache_sig_used}")
         save_sig_used = mock_save_cache.call_args[0][1]
