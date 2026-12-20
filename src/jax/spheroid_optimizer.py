@@ -1709,8 +1709,6 @@ def build_spmd_train_step_spheroid(
                         dropout_key=mb_drop_key,
                     )
                     nxt_g = jax.tree_util.tree_map(lambda a, b: a + b, g_acc, mb_grads)
-                    if grad_shard is not None:
-                        nxt_g = jax.lax.with_sharding_constraint(nxt_g, grad_shard)
                     return (nxt_g, l_acc + mb_loss, mb_idx + jnp.int32(1)), None
 
                 if has_fb and has_weights:
@@ -1725,6 +1723,8 @@ def build_spmd_train_step_spheroid(
                 (sum_grads, sum_loss, _), _ = lax.scan(
                     _accum_body, (zero_grads, jnp.array(0.0, dtype=jnp.float32), jnp.int32(0)), scan_xs
                 )
+                if grad_shard is not None:
+                    sum_grads = jax.lax.with_sharding_constraint(sum_grads, grad_shard)
                 inv_n = jnp.asarray(1.0 / float(n_accum), dtype=jnp.float32)
                 grads = jax.tree_util.tree_map(
                     lambda g: (g * inv_n.astype(g.dtype)) if jnp.issubdtype(g.dtype, jnp.inexact) else g,

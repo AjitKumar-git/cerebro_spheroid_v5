@@ -2050,7 +2050,7 @@ def main(args=None):
             tuned_split_by == "dp"
             or (
                 tuned_split_by is None
-                and multi_mode == "auto"
+                and multi_mode in ("auto", "spmd")
                 and should_auto_use_replicated_dp(
                     total_param_count_spmd,
                     num_devices,
