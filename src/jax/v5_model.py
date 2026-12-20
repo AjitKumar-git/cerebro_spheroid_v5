@@ -834,34 +834,52 @@ def _chunked_mha_jax(
             )
 
         if mesh is not None:
-            _qkv_spec = _PartitionSpec("fsdp", "mp", None, None)
-            _seg_spec = _PartitionSpec("fsdp", None) if (q_seg is not None) else None
-            if q_seg is not None:
-                _sm_fn = _SHARD_MAP(
-                    _call_flash,
-                    mesh=mesh,
-                    in_specs=(_qkv_spec, _qkv_spec, _qkv_spec, _seg_spec, _seg_spec),
-                    out_specs=_qkv_spec,
-                    check_vma=False,
-                )
-                out_fa = _sm_fn(q_fa, k_fa, v_fa, q_seg, kv_seg)
+            _fsdp_sz, _mp_sz = get_mesh_axis_sizes(mesh)
+            _mesh_shape = getattr(mesh, "shape", {}) or {}
+            _fsdp_sz = max(1, int(_fsdp_sz), int(_mesh_shape.get("fsdp", 1)))
+            _mp_sz = max(1, int(_mp_sz), int(_mesh_shape.get("mp", 1)))
+            _can_shard_fa = (
+                (_SHARD_MAP is not None)
+                and (_PartitionSpec is not None)
+                and (q_fa.shape[0] >= _fsdp_sz)
+                and (q_fa.shape[0] % _fsdp_sz == 0)
+                and (q_fa.shape[1] >= _mp_sz)
+                and (q_fa.shape[1] % _mp_sz == 0)
+                and (q_seg is None or (q_seg.shape[0] % _fsdp_sz == 0))
+                and (kv_seg is None or (kv_seg.shape[0] % _fsdp_sz == 0))
+            )
+            if not _can_shard_fa:
+                can_use_tpu_flash = False
             else:
-                _sm_fn = _SHARD_MAP(
-                    lambda qi, ki, vi: _call_flash(qi, ki, vi, None, None),
-                    mesh=mesh,
-                    in_specs=(_qkv_spec, _qkv_spec, _qkv_spec),
-                    out_specs=_qkv_spec,
-                    check_vma=False,
-                )
-                out_fa = _sm_fn(q_fa, k_fa, v_fa)
+                _qkv_spec = _PartitionSpec("fsdp", "mp", None, None)
+                _seg_spec = _PartitionSpec("fsdp", None) if (q_seg is not None) else None
+                if q_seg is not None:
+                    _sm_fn = _SHARD_MAP(
+                        _call_flash,
+                        mesh=mesh,
+                        in_specs=(_qkv_spec, _qkv_spec, _qkv_spec, _seg_spec, _seg_spec),
+                        out_specs=_qkv_spec,
+                        check_vma=False,
+                    )
+                    out_fa = _sm_fn(q_fa, k_fa, v_fa, q_seg, kv_seg)
+                else:
+                    _sm_fn = _SHARD_MAP(
+                        lambda qi, ki, vi: _call_flash(qi, ki, vi, None, None),
+                        mesh=mesh,
+                        in_specs=(_qkv_spec, _qkv_spec, _qkv_spec),
+                        out_specs=_qkv_spec,
+                        check_vma=False,
+                    )
+                    out_fa = _sm_fn(q_fa, k_fa, v_fa)
         else:
             out_fa = _call_flash(q_fa, k_fa, v_fa, q_seg, kv_seg)
 
-        if is_left_pad_causal_dpa:
-            out_fa = out_fa[:, :, q_off : q_off + Q_len, :]
-        out_bthd = jnp.swapaxes(out_fa, 1, 2)
-        out_flat = out_bthd.reshape(B, Q_len, H * Dh)
-        return constrain_sharding(out_flat, ("fsdp", None, "mp"), mesh)
+        if can_use_tpu_flash:
+            if is_left_pad_causal_dpa:
+                out_fa = out_fa[:, :, q_off : q_off + Q_len, :]
+            out_bthd = jnp.swapaxes(out_fa, 1, 2)
+            out_flat = out_bthd.reshape(B, Q_len, H * Dh)
+            return constrain_sharding(out_flat, ("fsdp", None, "mp"), mesh)
 
     if top_k_res == 0 and hasattr(jax.nn, "dot_product_attention") and can_use_dpa_mask and (is_std_causal_or_bi or is_left_pad_causal_dpa or is_offset_causal_dpa):
         q_bthd = jnp.swapaxes(q, 1, 2)
