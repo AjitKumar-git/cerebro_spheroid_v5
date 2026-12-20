@@ -2020,7 +2020,7 @@ def main(args=None):
         req_mp = (
             1
             if multi_mode == "fsdp"
-            else (int(args.mp_size) if int(getattr(args, "mp_size", 0)) > 0 else (auto_mp if multi_mode == "auto" else 0))
+            else (int(args.mp_size) if int(getattr(args, "mp_size", 0)) > 0 else (auto_mp if multi_mode == "auto" else 1))
         )
         rendezvous_info = acquire_multidevice_clique_or_fallback(
             devices=devices,
