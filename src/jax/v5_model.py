@@ -22,6 +22,7 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -3529,10 +3530,32 @@ def training_rollout(
                 sf_shell_w_dt = sf_shell_w_so.astype(target_dtype)
                 sp_shell_w_dt = sp_shell_w_so.astype(target_dtype)
                 router_w_so_dt = params["core.shortcut_router.weight"].astype(target_dtype) if use_dyn_mot_so else None
-                tract_ar_so = jnp.arange(t_total_so, dtype=jnp.int32)
 
                 # Stream reversed per-shell weights through lax.scan xs (axis 0 unsharded in FSDP)
                 # so XLA pipelines 1-shell AllGathers behind compute and eliminates dynamic scatter-add grads.
+                # Eliminate the full [K, N_tok, D] work_kn buffer:
+                #   1. Accumulate c0_base, sf_base, sp_base inline across K-1..0 (zero [K, N_tok, D] copy).
+                #   2. Retain RMS-normalized h_k ONLY for source shells 0..k_src_keep-1 (splitting outer
+                #      non-source shells into a zero-output scan so shells k_src_keep..K-1 never allocate
+                #      any stacked buffer or backward cotangent buffer).
+                #   3. For Dynamic MoT, eliminate the [N_tok, K, T] all_scores FP32 buffer completely.
+                _src_is_concrete = isinstance(src_idx_so, (np.ndarray, list, tuple)) or (
+                    isinstance(src_idx_so, jax.Array) and not isinstance(src_idx_so, jax.core.Tracer)
+                )
+                if _src_is_concrete:
+                    _src_np_so = np.asarray(src_idx_so, dtype=np.int32).reshape(-1)
+                    k_src_keep_so = max(1, min(K_so, int(_src_np_so.max()) + 1)) if _src_np_so.size > 0 else 1
+                else:
+                    _src_np_so = None
+                    k_src_keep_so = (
+                        (K_so - 2)
+                        if (bool(getattr(config, "use_outward_only_tracts", False)) and K_so >= 3)
+                        else K_so
+                    )
+                n_inner_src_so = min(K_so - 1, k_src_keep_so)
+                n_outer_nosrc_so = (K_so - 1) - n_inner_src_so
+                _keep_top_src_so = k_src_keep_so >= K_so
+
                 shell_scan_xs_so = (
                     state_rev_so,
                     rad_rev_so,
@@ -3547,7 +3570,29 @@ def training_rollout(
                     intra_v_so[:-1][::-1],
                     intra_d_so[:-1][::-1],
                     gains_so[:-1][::-1],
+                    sf_shell_w_dt[:-1][::-1],
+                    sp_shell_w_dt[:-1][::-1],
                 )
+                outer_scan_xs_so = tuple(x[:n_outer_nosrc_so] for x in shell_scan_xs_so)
+                inner_scan_xs_so = tuple(x[n_outer_nosrc_so:] for x in shell_scan_xs_so)
+
+                if use_dyn_mot_so and (_src_np_so is not None):
+                    _dyn_src_groups_so = []
+                    _dyn_perm_list = []
+                    for _s_id in sorted(set(int(v) for v in _src_np_so)):
+                        if 0 <= _s_id < k_src_keep_so:
+                            _t_ids = np.where(_src_np_so == _s_id)[0].astype(np.int32)
+                            if _t_ids.size > 0:
+                                _dyn_src_groups_so.append((_s_id, _t_ids))
+                                _dyn_perm_list.append(_t_ids)
+                    if _dyn_perm_list:
+                        _dyn_cat_ids = np.concatenate(_dyn_perm_list, axis=0)
+                        _dyn_inv_perm_so = np.argsort(_dyn_cat_ids).astype(np.int32)
+                    else:
+                        _dyn_inv_perm_so = None
+                else:
+                    _dyn_src_groups_so = None
+                    _dyn_inv_perm_so = None
 
                 def _run_shell_outer_block(tf_b, pr_b):
                     tb_so = int(tf_b.shape[1])
@@ -3577,7 +3622,7 @@ def training_rollout(
                     top_fn = jax.checkpoint(_top_shell_step) if use_remat else _top_shell_step
                     s_top_out = top_fn(tf_b, pr_b)  # [N_tok, D]
 
-                    def _shell_outer_step(x_kp1, xs):
+                    def _shell_outer_compute(x_kp1, xs_core):
                         (
                             st_k,
                             rad_k,
@@ -3592,7 +3637,7 @@ def training_rollout(
                             intra_v_k,
                             intra_d_k,
                             gain_k,
-                        ) = xs
+                        ) = xs_core
                         x_kp1 = constrain_sharding(x_kp1, ("fsdp", None), mesh)
                         s_k_bt = st_k[:, None, :] + (0.1 * rad_k) * tf_b
                         if use_delib_probe_cpl and pr_b is not None and use_dual_ground:
@@ -3623,41 +3668,69 @@ def training_rollout(
                                 down_k = jnp.matmul(g_k * val_k, intra_d_k)
                             else:
                                 down_k = jnp.matmul(g_k, intra_d_k)
-                        s_k_out = constrain_sharding(s_k + down_k * gain_k, ("fsdp", None), mesh)
-                        return s_k_out, s_k_out
+                        return constrain_sharding(s_k + down_k * gain_k, ("fsdp", None), mesh)
 
-                    shell_body = jax.checkpoint(_shell_outer_step) if use_remat else _shell_outer_step
-                    _, updated_rev = lax.scan(shell_body, s_top_out, shell_scan_xs_so)
-                    # Keep native [K, N_tok, D] layout directly from lax.scan (zero swapaxes copy!)
-                    work_kn = constrain_sharding(
-                        jnp.concatenate([updated_rev[::-1], s_top_out[None, :, :]], axis=0),
-                        (None, "fsdp", None),
-                        mesh,
+                    def _shell_outer_compute_src(x_kp1, xs_core):
+                        s_k_out = _shell_outer_compute(x_kp1, xs_core)
+                        h_rad_k = constrain_sharding(rms_norm(s_k_out, rad_norm_w_so), ("fsdp", None), mesh)
+                        return s_k_out, h_rad_k
+
+                    shell_nosrc_fn = jax.checkpoint(_shell_outer_compute) if use_remat else _shell_outer_compute
+                    shell_src_fn = jax.checkpoint(_shell_outer_compute_src) if use_remat else _shell_outer_compute_src
+
+                    # Keep sf_acc/sp_acc strictly OUTSIDE the jax.checkpoint boundary so the
+                    # checkpointed shell body only retains x_kp1 (zero extra carry remat HBM).
+                    sf_init_so = sf_shell_w_dt[K_so - 1].astype(jnp.float32) * s_top_out.astype(jnp.float32)
+                    sp_init_so = (
+                        sp_shell_w_dt[K_so - 1].astype(jnp.float32) * s_top_out.astype(jnp.float32)
+                        if use_shell_tap
+                        else jnp.zeros((n_tok_so, surface_dim), dtype=jnp.float32)
                     )
 
-                    def _tracts_and_readout(wk_kn):
-                        wk_kn = constrain_sharding(wk_kn, (None, "fsdp", None), mesh)
-                        c0_base = wk_kn[0].astype(jnp.float32)
-                        sf_base = jnp.einsum(
-                            "k,knd->nd",
-                            sf_shell_w_dt,
-                            wk_kn,
-                            preferred_element_type=jnp.float32,
+                    def _scan_nosrc_step(carry, xs):
+                        x_kp1, sf_acc, sp_acc = carry
+                        s_k_out = shell_nosrc_fn(x_kp1, xs[:-2])
+                        sf_acc = sf_acc + xs[-2].astype(jnp.float32) * s_k_out.astype(jnp.float32)
+                        if use_shell_tap:
+                            sp_acc = sp_acc + xs[-1].astype(jnp.float32) * s_k_out.astype(jnp.float32)
+                        return (s_k_out, sf_acc, sp_acc), None
+
+                    def _scan_src_step(carry, xs):
+                        x_kp1, sf_acc, sp_acc = carry
+                        s_k_out, h_rad_k = shell_src_fn(x_kp1, xs[:-2])
+                        sf_acc = sf_acc + xs[-2].astype(jnp.float32) * s_k_out.astype(jnp.float32)
+                        if use_shell_tap:
+                            sp_acc = sp_acc + xs[-1].astype(jnp.float32) * s_k_out.astype(jnp.float32)
+                        return (s_k_out, sf_acc, sp_acc), h_rad_k
+
+                    carry_so = (s_top_out, sf_init_so, sp_init_so)
+                    if n_outer_nosrc_so > 0:
+                        carry_so, _ = lax.scan(_scan_nosrc_step, carry_so, outer_scan_xs_so)
+                    (c0_out_raw, sf_base_acc, sp_base_acc), h_src_rev = lax.scan(
+                        _scan_src_step, carry_so, inner_scan_xs_so
+                    )
+                    if _keep_top_src_so:
+                        h_top_src = constrain_sharding(rms_norm(s_top_out, rad_norm_w_so), ("fsdp", None), mesh)
+                        h_src_buf = constrain_sharding(
+                            jnp.concatenate([h_src_rev[::-1], h_top_src[None, :, :]], axis=0),
+                            (None, "fsdp", None),
+                            mesh,
                         )
-                        sp_base = (
-                            jnp.einsum(
-                                "k,knd->nd",
-                                sp_shell_w_dt,
-                                wk_kn,
-                                preferred_element_type=jnp.float32,
-                            )
-                            if use_shell_tap
-                            else jnp.zeros_like(c0_base)
-                        )
+                    else:
+                        h_src_buf = constrain_sharding(h_src_rev[::-1], (None, "fsdp", None), mesh)
+
+                    def _tracts_and_readout(h_src_kn, s_top_wk, c0_raw_in, sf_base_in, sp_base_in):
+                        h_src_kn = constrain_sharding(h_src_kn, (None, "fsdp", None), mesh)
+                        c0_base = c0_raw_in.astype(jnp.float32)
+                        sf_base = sf_base_in
+                        sp_base = sp_base_in
 
                         if use_fast_exit_so:
-                            s_top_wk = wk_kn[-1]
-                            h_top_wk = rms_norm(s_top_wk, rad_norm_w_so)
+                            h_top_wk = (
+                                h_src_kn[-1]
+                                if _keep_top_src_so
+                                else rms_norm(s_top_wk, rad_norm_w_so)
+                            )
                             p_easy_b, fast_logit_b = _compute_fast_exit_gate(
                                 h_top_wk, params, config, dropout_key=fast_drop_key_so
                             )
@@ -3670,14 +3743,38 @@ def training_rollout(
                             axon_cond_so = None
 
                         if use_dyn_mot_so:
-                            # BF16 MXU matmul with FP32 accumulation -> exact per-token source-shell axonal router logits [N_tok, T]
-                            # Zero FP32 cast of [K, N_tok, D] and zero 4D transpose of [B, M, tb, D].
-                            h_shells = rms_norm(wk_kn, rad_norm_w_so)  # [K, N_tok, D]
-                            all_scores = (
-                                jnp.einsum("knd,md->nkm", h_shells, router_w_so_dt, preferred_element_type=jnp.float32)
-                                / math.sqrt(float(surface_dim))
-                            )  # [N_tok, K, T]
-                            dyn_logits = all_scores[:, src_idx_so, tract_ar_so]  # [N_tok, T]
+                            # Compute exact per-token source-shell router logits [N_tok, T] with ZERO [N_tok, K, T] buffer.
+                            inv_sqrt_d = 1.0 / math.sqrt(float(surface_dim))
+                            if _dyn_src_groups_so is not None and _dyn_inv_perm_so is not None:
+                                logit_parts = [
+                                    jnp.matmul(
+                                        h_src_kn[_s_id],
+                                        router_w_so_dt[_t_ids].T,
+                                        preferred_element_type=jnp.float32,
+                                    )
+                                    for _s_id, _t_ids in _dyn_src_groups_so
+                                ]
+                                dyn_logits = (
+                                    jnp.concatenate(logit_parts, axis=-1)[:, _dyn_inv_perm_so] * inv_sqrt_d
+                                )
+                            else:
+                                src_mask_kt = (
+                                    jnp.arange(k_src_keep_so, dtype=jnp.int32)[:, None] == src_idx_so[None, :]
+                                ).astype(jnp.float32)
+
+                                def _score_shell_logits(acc_nt, inp_km):
+                                    h_k_in, mask_t = inp_km
+                                    sc_nt = jnp.matmul(
+                                        h_k_in, router_w_so_dt.T, preferred_element_type=jnp.float32
+                                    )
+                                    return acc_nt + sc_nt * mask_t[None, :], None
+
+                                dyn_logits, _ = lax.scan(
+                                    _score_shell_logits,
+                                    jnp.zeros((n_tok_so, t_total_so), dtype=jnp.float32),
+                                    (h_src_kn, src_mask_kt),
+                                )
+                                dyn_logits = dyn_logits * inv_sqrt_d
                             raw_logits_bmt = params["core.shortcut_gate"].astype(jnp.float32)[None, :] + dyn_logits
                             tok_gates_so, tok_mask_so, soft_logits_bmt, m_blk_so = _route_dynamic_mot_simplex(
                                 raw_logits_bmt, config, tf_drop_key, is_low_rank=is_low_rank_so
@@ -3694,7 +3791,7 @@ def training_rollout(
                                 sel_dst_so = dst_idx_so
                                 tr_tok_gates = jnp.swapaxes(tok_gates_so, 0, 1)  # [M, N_tok]
                                 sel_tr_idx = None
-                            h_src = h_shells[sel_src_so]  # [M, N_tok, D]
+                            h_src = h_src_kn[sel_src_so]  # [M, N_tok, D]
                             tr_dyn_scale = s_mix_so * tr_tok_gates.astype(target_dtype)
                             if axon_cond_so is not None:
                                 tr_dyn_scale = tr_dyn_scale * axon_cond_so[None, :]
@@ -3707,7 +3804,7 @@ def training_rollout(
                             ro_deltas = jnp.einsum("rmn,mnd->rnd", eff_ro_mn, flux_raw, preferred_element_type=jnp.float32)
                         else:
                             block_mot_bal = jnp.array(0.0, dtype=jnp.float32)
-                            h_src = rms_norm(wk_kn[tr_src_so], rad_norm_w_so)  # [M, N_tok, D]
+                            h_src = h_src_kn[tr_src_so]  # [M, N_tok, D] (already RMS-normalized)
                             flux_raw = _contract_shortcut_tracts(h_src, params, tr_idx_so, token_major=True)
                             w_ro_stack = jnp.stack([tr_w_c0_so, tr_w_sf_so, tr_w_sp_so] if use_shell_tap else [tr_w_c0_so, tr_w_sf_so], axis=0)
                             eff_ro_m = w_ro_stack * tr_scale_so[None, :].astype(jnp.float32)
@@ -3756,7 +3853,7 @@ def training_rollout(
                         )
 
                     readout_fn = jax.checkpoint(_tracts_and_readout) if use_remat else _tracts_and_readout
-                    return readout_fn(work_kn)
+                    return readout_fn(h_src_buf, s_top_out, c0_out_raw, sf_base_acc, sp_base_acc)
 
                 shell_dim_prod = int(num_shells) * int(surface_dim)
                 if use_remat:
