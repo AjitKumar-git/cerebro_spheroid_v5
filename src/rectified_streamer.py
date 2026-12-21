@@ -266,7 +266,9 @@ class RectifiedContiguousPretrainStreamer:
         self._domain_lock = threading.Lock()
         self._tok_lock = threading.Lock()
         self._stream_gen: int = 0
-        self._domain_block_queue_size: int = max(64, int(queue_size) * 2)
+        # Compact int32 numpy blocks (4 B/tok vs ~36 B/tok for Python list[int]) + tighter Colab cap.
+        _min_dom_q = 16 if os.path.exists("/content") else 32
+        self._domain_block_queue_size: int = max(_min_dom_q, int(queue_size) * 2)
 
         # Launch background packer worker (which manages per-domain producer threads)
         self.worker_thread = threading.Thread(target=self._worker_loop, name="StreamerBatchPacker", daemon=True)
@@ -744,7 +746,7 @@ class RectifiedContiguousPretrainStreamer:
                         raise RuntimeError(f"❌ [Streamer Fatal] Online stream for domain '{domain}' exhausted unexpectedly.")
                     self._tokenize_doc_into_buffer(doc_text, buf, cur_block_size)
 
-                chunk = buf[:cur_block_size]
+                chunk = np.asarray(buf[:cur_block_size], dtype=np.int32)
                 buf = buf[cur_block_size:]
                 item = (cur_gen, chunk)
                 while self.running and not stop_ev.is_set():

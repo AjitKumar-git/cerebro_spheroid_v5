@@ -718,7 +718,7 @@ def build_data_stream(
         print(f"   • Input Window (Step-Based) : {total_window} tokens (contiguous unbroken next-token loss)")
         print(f"   • Global Batch              : {batch_size} sequences/step")
         _is_colab_host = os.path.exists("/content")
-        _shuffle_buf = 128 if _is_colab_host else 1000
+        _shuffle_buf = 32 if _is_colab_host else 512
         streamer = RectifiedContiguousPretrainStreamer(
             tokenizer=tokenizer,
             batch_size=batch_size,
@@ -4489,7 +4489,13 @@ def main(args=None):
                 if eval_batches:
                     first_mb = eval_batches[0][0] if isinstance(eval_batches[0], list) else eval_batches[0]
                     shares_drifted = False
-                    if is_pretrain_source and local_streamer is not None and hasattr(local_streamer, "shares") and local_streamer.shares:
+                    if (
+                        is_pretrain_source
+                        and cur_stage_name != "midtrain"
+                        and local_streamer is not None
+                        and hasattr(local_streamer, "shares")
+                        and local_streamer.shares
+                    ):
                         from src.smart_mixture import map_domain_label_to_tag
                         active_shares = dict(local_streamer.shares)
                         if len(eval_domains) != len(active_shares) or any(

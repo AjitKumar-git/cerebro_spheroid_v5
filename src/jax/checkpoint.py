@@ -613,11 +613,13 @@ def save_jax_cloud_bundle(
 
         z_model = zipfile.ZipInfo(entry_name, date_time=(1980, 1, 1, 0, 0, 0))
         z_model.compress_type = zipfile.ZIP_DEFLATED
+        raw_payload_len = len(payload_bytes)
         zf.writestr(z_model, payload_bytes)
+        del payload_bytes
 
     os.replace(tmp_path, save_path)
     compressed_size = os.path.getsize(save_path)
-    return save_path, len(payload_bytes), compressed_size
+    return save_path, raw_payload_len, compressed_size
 
 
 def load_raw_checkpoint_dict(ckpt_path: str) -> Dict[str, Any]:
@@ -1584,6 +1586,10 @@ class AsyncCheckpointManager:
             save_opt = opt_state_cpu if self.save_optimizer_state else None
 
             save_jax_safetensors(params_cpu, buffers_cpu, local_path, meta=meta_dict, opt_state=save_opt)
+            # Release host optimizer-state copy immediately before staging compressed cloud bundle
+            # to avoid holding opt_state_cpu + payload_bytes + ZIP buffers simultaneously in RSS.
+            save_opt = None
+            opt_state_cpu = None
 
             # Atomically mirror weights, companion opt.safetensors, and sidecar .json to target_dir
             target_path = os.path.join(self.target_dir, eff_filename)
@@ -1652,6 +1658,16 @@ class AsyncCheckpointManager:
         finally:
             try:
                 del params_cpu, buffers_cpu, opt_state_cpu
+            except Exception:
+                pass
+            try:
+                import gc as _gc_ckpt
+                _gc_ckpt.collect()
+            except Exception:
+                pass
+            try:
+                import ctypes as _ctypes_ckpt
+                _ctypes_ckpt.CDLL("libc.so.6").malloc_trim(0)
             except Exception:
                 pass
 
