@@ -747,7 +747,7 @@ class RectifiedContiguousPretrainStreamer:
                     self._tokenize_doc_into_buffer(doc_text, buf, cur_block_size)
 
                 chunk = np.asarray(buf[:cur_block_size], dtype=np.int32)
-                buf = buf[cur_block_size:]
+                del buf[:cur_block_size]
                 item = (cur_gen, chunk)
                 while self.running and not stop_ev.is_set():
                     with self._config_lock:
@@ -911,7 +911,6 @@ class RectifiedContiguousPretrainStreamer:
                     cur_block_size = int(self.block_size)
                     cur_batch_size = int(self.batch_size)
 
-                batch_prompts = []
                 batch_targets = []
                 batch_weights = []
 
@@ -931,7 +930,6 @@ class RectifiedContiguousPretrainStreamer:
                     # Build full-sequence pretraining pair:
                     # Prompt: 1 token (BOS seed)
                     # Target: cur_block_size tokens (100% loss-bearing)
-                    batch_prompts.append([self.bos_token_id])
                     batch_targets.append(chunk)
 
                     # Loss weight construction:
@@ -947,10 +945,10 @@ class RectifiedContiguousPretrainStreamer:
                 if not self.running or len(batch_targets) < cur_batch_size:
                     break
 
-                # Convert to arrays
-                p_arr = np.asarray(batch_prompts, dtype=np.int32)
-                t_arr = np.asarray(batch_targets, dtype=np.int32)
-                w_arr = np.asarray(batch_weights, dtype=np.float32)
+                # Convert to arrays without allocating per-row Python prompt lists
+                p_arr = np.full((cur_batch_size, 1), self.bos_token_id, dtype=np.int32)
+                t_arr = np.stack(batch_targets, axis=0).astype(np.int32, copy=False)
+                w_arr = np.stack(batch_weights, axis=0).astype(np.float32, copy=False)
 
                 # Feed to bounded queue without deadlocking on stop()
                 payload = {"prompt": p_arr, "target": t_arr, "weights": w_arr}

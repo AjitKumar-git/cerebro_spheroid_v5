@@ -4470,6 +4470,112 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         for secret_pat in (".env", ".pem", ".key", "kaggle.json", ".sync_token"):
             self.assertIn(secret_pat, EXCLUDE_SUBSTRINGS)
 
+    def test_77_latest_commit_optimizations_streaming_ckpt_streamer_shell_eval(self):
+        """Verifies streaming safetensors writer, cached libc trim, in-place streamer buffer, shell_outer zero-flip/scalar-carry/FP32-weights, and eval retry/stage detection."""
+        import importlib.util as _iu
+        import io as _io
+        import pathlib as _pathlib
+        import zipfile as _zf
+
+        repo_root = _pathlib.Path(__file__).resolve().parent.parent
+
+        # 1. checkpoint.py streams directly (no full-file encode_safetensors_bytes in save_jax_safetensors/save_jax_cloud_bundle)
+        ckpt_py = (repo_root / "src" / "jax" / "checkpoint.py").read_text(encoding="utf-8")
+        self.assertIn("def _write_safetensors_stream(", ckpt_py)
+        self.assertIn("def _trim_libc_heap(", ckpt_py)
+        self.assertIn('with zf.open(z_model, "w", force_zip64=True) as z_out:', ckpt_py)
+        self.assertNotIn('payload_bytes = encode_safetensors_bytes(', ckpt_py)
+        self.assertNotIn('raw_bytes = encode_safetensors_bytes(', ckpt_py)
+        self.assertNotIn('opt_bytes = encode_safetensors_bytes(', ckpt_py)
+        self.assertNotIn('CDLL("libc.so.6").malloc_trim(0)', ckpt_py)
+
+        # Bit-exact verification of streaming safetensors writer when NumPy is available
+        if _iu.find_spec("numpy") is not None:
+            import numpy as _np
+            from src.jax import checkpoint as _ckpt
+            tensors = {
+                "sensory.embedding.weight": _np.arange(24, dtype=_np.float32).reshape(6, 4) * 0.25,
+                "core.bias": _np.array([1.0, -2.5, 3.0], dtype=_np.float32),
+                "core.empty": _np.zeros((0, 4), dtype=_np.float32),
+                "core.src_indices": _np.array([0, 1, 2, 3], dtype=_np.int64),
+                "core.dst_indices": _np.array([4, 5, 6, 7], dtype=_np.int64),
+            }
+            for force_bf16, compact_int, byte_shuffle in (
+                (False, False, False),
+                (True, True, False),
+                (True, True, True),
+            ):
+                expected = _ckpt.encode_safetensors_bytes(
+                    tensors,
+                    metadata={"step": "42", "model": "v5_micro"},
+                    force_bf16=force_bf16,
+                    compact_int=compact_int,
+                    byte_shuffle_bf16=byte_shuffle,
+                )
+                buf = _io.BytesIO()
+                n_written = _ckpt._write_safetensors_stream(
+                    buf,
+                    tensors,
+                    metadata={"step": "42", "model": "v5_micro"},
+                    force_bf16=force_bf16,
+                    compact_int=compact_int,
+                    byte_shuffle_bf16=byte_shuffle,
+                )
+                self.assertEqual(n_written, len(expected))
+                self.assertEqual(buf.getvalue(), expected)
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                ckpt_path = os.path.join(tmpdir, "model.safetensors")
+                opt_state = {
+                    "step": 42,
+                    "m": {"core.bias": _np.ones((3,), dtype=_np.float32)},
+                }
+                _ckpt.save_jax_safetensors(
+                    {"sensory.embedding.weight": tensors["sensory.embedding.weight"], "core.bias": tensors["core.bias"]},
+                    (tensors["core.src_indices"], tensors["core.dst_indices"]),
+                    ckpt_path,
+                    meta={"step": 42},
+                    opt_state=opt_state,
+                    bare_bf16=False,
+                )
+                self.assertTrue(os.path.exists(ckpt_path))
+                self.assertTrue(os.path.exists(_ckpt._opt_safetensors_path(ckpt_path)))
+                bundle_path = os.path.join(tmpdir, "bundle.safetensors.zip")
+                _, raw_len, comp_len = _ckpt.save_jax_cloud_bundle(
+                    {"sensory.embedding.weight": tensors["sensory.embedding.weight"], "core.bias": tensors["core.bias"]},
+                    (tensors["core.src_indices"], tensors["core.dst_indices"]),
+                    bundle_path,
+                    meta={"step": 42},
+                    byte_shuffle=True,
+                )
+                self.assertGreater(raw_len, 0)
+                self.assertGreater(comp_len, 0)
+                with _zf.ZipFile(bundle_path, "r") as zf_check:
+                    self.assertIsNone(zf_check.testzip())
+
+        # 2. rectified_streamer.py shifts buffer in-place and uses np.full + np.stack
+        streamer_py = (repo_root / "src" / "rectified_streamer.py").read_text(encoding="utf-8")
+        self.assertIn("del buf[:cur_block_size]", streamer_py)
+        self.assertNotIn("buf = buf[cur_block_size:]", streamer_py)
+        self.assertIn("p_arr = np.full((cur_batch_size, 1), self.bos_token_id, dtype=np.int32)", streamer_py)
+        self.assertNotIn("batch_prompts.append(", streamer_py)
+
+        # 3. v5_model.py shell_outer avoids BF16 shell weight round-trip, unused [N_tok, D] sp_init, h_src_rev flip copy, and identity gather
+        model_py = (repo_root / "src" / "jax" / "v5_model.py").read_text(encoding="utf-8")
+        self.assertNotIn("sf_shell_w_dt =", model_py)
+        self.assertNotIn("sp_shell_w_dt =", model_py)
+        self.assertNotIn("h_src_rev[::-1]", model_py)
+        self.assertIn("else jnp.zeros((), dtype=jnp.float32)", model_py)
+        self.assertIn("h_src_kn[(k_src_keep_so - 1) - sel_src_so]", model_py)
+        self.assertIn("h_src_kn[(k_src_keep_so - 1) - tr_src_so]", model_py)
+        self.assertIn("if _dyn_inv_perm_so is not None:", model_py)
+
+        # 4. train_v5_tpu_jax.py handles deep_reasoning/case-insensitive midtrain and retries empty deferred eval fetch
+        trainer_py = (repo_root / "training" / "train_v5_tpu_jax.py").read_text(encoding="utf-8")
+        self.assertIn('_ds_eval_lower in ("deep_reasoning", "reasoning")', trainer_py)
+        self.assertIn('if eval_batches:\n                            eval_split_pending = False', trainer_py)
+        self.assertIn("had_prev_eval = bool(eval_batches)", trainer_py)
+
 
 if __name__ == "__main__":
     unittest.main()

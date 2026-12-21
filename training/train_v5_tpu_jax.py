@@ -3137,9 +3137,12 @@ def main(args=None):
                 num_batches=eval_num_batches,
             )
             if new_batches:
+                had_prev_eval = bool(eval_batches)
                 eval_batches = new_batches
                 eval_domains = new_domains
                 eval_weights = new_weights
+                if had_prev_eval:
+                    _trim_host_ram()
                 print(f"✅ Held-Out Validation [{desc}]: Prepared {len(eval_batches)} domains (Target Length: {target_length}):")
                 for d_name, d_wt in zip(eval_domains, eval_weights):
                     print(f"   ├─ Domain: {d_name} (Weight: {d_wt*100:.0f}%)")
@@ -3150,7 +3153,10 @@ def main(args=None):
 
     if is_pretrain_source:
         if int(getattr(args, "eval_interval", 1000)) <= 10:
-            _init_eval_stage = "midtrain" if _ds_lower in ("midtrain", "midtraining") else "pretrain"
+            _init_eval_stage = (
+                "deep_reasoning" if _ds_lower in ("deep_reasoning", "reasoning")
+                else ("midtrain" if _ds_lower in ("midtrain", "midtraining") else "pretrain")
+            )
             generate_held_out_split(_init_eval_stage, args.total_window)
         else:
             eval_split_pending = True
@@ -4480,11 +4486,18 @@ def main(args=None):
             crossed_eval = (bool(eval_batches) or eval_split_pending) and ((step // max(1, args.eval_interval)) > (prev_step // max(1, args.eval_interval)))
             if crossed_eval:
                 expected_eval_len = args.total_window if is_pretrain_source else args.seq_len
-                cur_stage_name = "midtrain" if getattr(args, "dataset_source", "") in ("midtrain", "midtraining") else "pretrain"
+                _ds_eval_lower = str(getattr(args, "dataset_source", "") or "").lower()
+                cur_stage_name = (
+                    "deep_reasoning" if _ds_eval_lower in ("deep_reasoning", "reasoning")
+                    else ("midtrain" if _ds_eval_lower in ("midtrain", "midtraining") else "pretrain")
+                )
                 if eval_split_pending and not eval_batches:
                     if is_pretrain_source:
                         generate_held_out_split(cur_stage_name, expected_eval_len)
-                    eval_split_pending = False
+                        if eval_batches:
+                            eval_split_pending = False
+                    else:
+                        eval_split_pending = False
 
                 if eval_batches:
                     first_mb = eval_batches[0][0] if isinstance(eval_batches[0], list) else eval_batches[0]
@@ -4506,14 +4519,18 @@ def main(args=None):
                     if first_mb[1].shape[1] != expected_eval_len or shares_drifted:
                         if is_pretrain_source:
                             generate_held_out_split(cur_stage_name, expected_eval_len)
-                        first_mb = eval_batches[0][0] if isinstance(eval_batches[0], list) else eval_batches[0]
-                        if eval_batches and first_mb[1].shape[1] > expected_eval_len:
-                            def _slice_mb(mb, _len=expected_eval_len):
-                                return (mb[0], mb[1][:, :_len], mb[2][:, :_len] if len(mb) > 2 and mb[2] is not None else None)
-                            eval_batches = [
-                                [_slice_mb(mb) for mb in b] if isinstance(b, list) else _slice_mb(b)
-                                for b in eval_batches
-                            ]
+                            _trim_host_ram()
+                        if eval_batches:
+                            first_mb = eval_batches[0][0] if isinstance(eval_batches[0], list) else eval_batches[0]
+                            if first_mb[1].shape[1] > expected_eval_len:
+                                def _slice_mb(mb, _len=expected_eval_len):
+                                    return (mb[0], mb[1][:, :_len], mb[2][:, :_len] if len(mb) > 2 and mb[2] is not None else None)
+                                eval_batches = [
+                                    [_slice_mb(mb) for mb in b] if isinstance(b, list) else _slice_mb(b)
+                                    for b in eval_batches
+                                ]
+                        else:
+                            crossed_eval = False
                 else:
                     crossed_eval = False
             if crossed_eval:

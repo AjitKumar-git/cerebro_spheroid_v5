@@ -122,6 +122,31 @@ def get_current_rss_gb() -> float:
             return 0.0
 
 
+_LIBC_MALLOC_TRIM = None
+_LIBC_MALLOC_TRIM_CHECKED = False
+
+
+def _trim_libc_heap() -> None:
+    """Cached glibc malloc_trim(0) to return freed heap arenas without reloading libc each save."""
+    global _LIBC_MALLOC_TRIM, _LIBC_MALLOC_TRIM_CHECKED
+    if not _LIBC_MALLOC_TRIM_CHECKED:
+        _LIBC_MALLOC_TRIM_CHECKED = True
+        try:
+            import ctypes as _ctypes_ckpt
+            fn = getattr(_ctypes_ckpt.CDLL("libc.so.6"), "malloc_trim", None)
+            if fn is not None:
+                fn.argtypes = [_ctypes_ckpt.c_size_t]
+                fn.restype = _ctypes_ckpt.c_int
+                _LIBC_MALLOC_TRIM = fn
+        except Exception:
+            _LIBC_MALLOC_TRIM = None
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass
+
+
 def _strip_ckpt_ext(path: str) -> str:
     for ext in (".safetensors.zip", ".opt.safetensors", ".safetensors", ".pt"):
         if path.endswith(ext):
@@ -285,6 +310,115 @@ def encode_safetensors_bytes(
         header_bytes += b" " * pad_len
 
     return struct.pack("<Q", len(header_bytes)) + header_bytes + b"".join(chunks)
+
+
+def _safetensors_header_entry(
+    arr: Any,
+    force_bf16: bool = False,
+    compact_int: bool = False,
+) -> Tuple[str, List[int], int, Optional[bytes]]:
+    """Computes (st_dtype, shape, byte_len, optional_precomputed_bytes) without copying float weights."""
+    if not HAS_NUMPY or not hasattr(arr, "dtype") or not hasattr(arr, "shape"):
+        st_dtype, shape, raw = _tensor_to_safetensors_bytes(
+            arr, force_bf16=force_bf16, compact_int=compact_int
+        )
+        return st_dtype, shape, len(raw), raw
+
+    shape = [int(s) for s in arr.shape]
+    n_elems = 1
+    for dim in shape:
+        n_elems *= dim
+
+    dtype_name = str(getattr(arr, "dtype", ""))
+    if dtype_name == "bfloat16":
+        return "BF16", shape, n_elems * 2, None
+
+    try:
+        np_dt = np.dtype(arr.dtype)
+    except Exception:
+        st_dtype, shape, raw = _tensor_to_safetensors_bytes(
+            arr, force_bf16=force_bf16, compact_int=compact_int
+        )
+        return st_dtype, shape, len(raw), raw
+
+    if force_bf16 and np.issubdtype(np_dt, np.floating):
+        return "BF16", shape, n_elems * 2, None
+
+    if compact_int and np.issubdtype(np_dt, np.integer) and n_elems > 0:
+        # Integer index buffers are tiny; materialize once to determine tight I16/I32/I64 dtype.
+        st_dtype, shape, raw = _tensor_to_safetensors_bytes(
+            arr, force_bf16=force_bf16, compact_int=compact_int
+        )
+        return st_dtype, shape, len(raw), raw
+
+    st_dtype = _NP_NAME_TO_SAFETENSORS.get(np_dt.name)
+    if st_dtype is None:
+        return "F32", shape, n_elems * 4, None
+    return st_dtype, shape, n_elems * int(np_dt.itemsize), None
+
+
+def _write_safetensors_stream(
+    writer: Any,
+    tensors: Dict[str, Any],
+    metadata: Optional[Dict[str, str]] = None,
+    force_bf16: bool = False,
+    compact_int: bool = False,
+    byte_shuffle_bf16: bool = False,
+) -> int:
+    """Streams RFC-compliant Safetensors directly to `writer` (file or ZipExtFile) with O(1 tensor) RAM."""
+    header: Dict[str, Any] = {}
+    meta_str: Dict[str, str] = {}
+    if metadata:
+        for mk, mv in metadata.items():
+            meta_str[str(mk)] = mv if isinstance(mv, str) else json.dumps(mv, default=str)
+    if byte_shuffle_bf16:
+        meta_str["cerebro_bf16_shuffle"] = "1"
+    if meta_str:
+        header["__metadata__"] = meta_str
+
+    sorted_names = sorted(tensors.keys())
+    plan: List[Tuple[str, str, int, Optional[bytes]]] = []
+    offset = 0
+    for name in sorted_names:
+        st_dtype, shape, nbytes, pre_raw = _safetensors_header_entry(
+            tensors[name], force_bf16=force_bf16, compact_int=compact_int
+        )
+        end = offset + nbytes
+        header[name] = {
+            "dtype": st_dtype,
+            "shape": shape,
+            "data_offsets": [offset, end],
+        }
+        plan.append((name, st_dtype, nbytes, pre_raw))
+        offset = end
+
+    header_bytes = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    pad_len = (8 - (len(header_bytes) % 8)) % 8
+    if pad_len:
+        header_bytes += b" " * pad_len
+
+    len_prefix = struct.pack("<Q", len(header_bytes))
+    writer.write(len_prefix)
+    writer.write(header_bytes)
+
+    for idx, (name, st_dtype, expected_nbytes, pre_raw) in enumerate(plan):
+        if pre_raw is not None:
+            raw = pre_raw
+            plan[idx] = (name, st_dtype, expected_nbytes, None)
+        else:
+            _, _, raw = _tensor_to_safetensors_bytes(
+                tensors[name], force_bf16=force_bf16, compact_int=compact_int
+            )
+        if byte_shuffle_bf16 and st_dtype == "BF16":
+            raw = _byte_shuffle_bf16(raw)
+        if len(raw) != expected_nbytes:
+            raise RuntimeError(
+                f"Safetensors stream size mismatch for '{name}': expected {expected_nbytes} bytes, got {len(raw)}."
+            )
+        writer.write(raw)
+        del raw
+
+    return 8 + len(header_bytes) + offset
 
 
 def decode_safetensors_bytes(
@@ -468,16 +602,16 @@ def save_jax_safetensors(
     meta_payload.setdefault("timestamp", time.time())
     st_meta = _serialize_meta_dict(meta_payload)
 
-    raw_bytes = encode_safetensors_bytes(
-        tensors,
-        metadata=st_meta,
-        force_bf16=bare_bf16,
-        compact_int=bare_bf16,
-        byte_shuffle_bf16=False,
-    )
     tmp_path = f"{save_path}.tmp.{os.getpid()}.{time.time_ns()}"
     with open(tmp_path, "wb") as f:
-        f.write(raw_bytes)
+        _write_safetensors_stream(
+            f,
+            tensors,
+            metadata=st_meta,
+            force_bf16=bare_bf16,
+            compact_int=bare_bf16,
+            byte_shuffle_bf16=False,
+        )
     os.replace(tmp_path, save_path)
 
     # Companion optimizer state safetensors (local disk resume only; never uploaded to cloud)
@@ -496,10 +630,11 @@ def save_jax_safetensors(
                         opt_tensors[f"{sub_name}.{pk}"] = pv
             if opt_tensors:
                 opt_path = _opt_safetensors_path(save_path)
-                opt_bytes = encode_safetensors_bytes(opt_tensors, metadata=opt_meta, force_bf16=False)
                 tmp_opt = f"{opt_path}.tmp.{os.getpid()}.{time.time_ns()}"
                 with open(tmp_opt, "wb") as f_opt:
-                    f_opt.write(opt_bytes)
+                    _write_safetensors_stream(f_opt, opt_tensors, metadata=opt_meta, force_bf16=False)
+                opt_tensors.clear()
+                del opt_tensors
                 os.replace(tmp_opt, opt_path)
         except Exception as e_opt:
             print(f"⚠️ [save_jax_safetensors] Could not serialize optimizer state: {e_opt}")
@@ -585,13 +720,6 @@ def save_jax_cloud_bundle(
                 bare_meta[mk] = meta[mk]
 
     st_meta = _serialize_meta_dict(bare_meta)
-    payload_bytes = encode_safetensors_bytes(
-        tensors,
-        metadata=st_meta,
-        force_bf16=True,
-        compact_int=True,
-        byte_shuffle_bf16=byte_shuffle,
-    )
     entry_name = "model.safetensors.bshuf" if byte_shuffle else "model.safetensors"
     manifest = {
         "format": "cerebro_v5_safetensors_bundle",
@@ -613,9 +741,15 @@ def save_jax_cloud_bundle(
 
         z_model = zipfile.ZipInfo(entry_name, date_time=(1980, 1, 1, 0, 0, 0))
         z_model.compress_type = zipfile.ZIP_DEFLATED
-        raw_payload_len = len(payload_bytes)
-        zf.writestr(z_model, payload_bytes)
-        del payload_bytes
+        with zf.open(z_model, "w", force_zip64=True) as z_out:
+            raw_payload_len = _write_safetensors_stream(
+                z_out,
+                tensors,
+                metadata=st_meta,
+                force_bf16=True,
+                compact_int=True,
+                byte_shuffle_bf16=byte_shuffle,
+            )
 
     os.replace(tmp_path, save_path)
     compressed_size = os.path.getsize(save_path)
@@ -1665,11 +1799,7 @@ class AsyncCheckpointManager:
                 _gc_ckpt.collect()
             except Exception:
                 pass
-            try:
-                import ctypes as _ctypes_ckpt
-                _ctypes_ckpt.CDLL("libc.so.6").malloc_trim(0)
-            except Exception:
-                pass
+            _trim_libc_heap()
 
     def _prune_scratch(self):
         try:
