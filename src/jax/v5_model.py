@@ -623,7 +623,11 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
             params[f"{pfx}swiglu.fc_down.weight"] = jax.random.normal(extra_keys[k_base + 5], (s_dim, s_dim * 2)) * (1.0 / math.sqrt(s_dim * 2))
 
     # 5. Dynamic Halting Gate for Adaptive Deliberation (System-2 Reasoning)
-    if getattr(config, "use_adaptive_thinking", False) or getattr(config, "use_confidence_thinking", False):
+    if (
+        getattr(config, "use_adaptive_thinking", False)
+        or getattr(config, "use_confidence_thinking", False)
+        or getattr(config, "per_token_delib_adaptive", False)
+    ):
         params["core.halting_gate.weight"] = jnp.zeros((1, s_dim), dtype=jnp.float32)
         params["core.halting_gate.bias"] = jnp.array([-1.5], dtype=jnp.float32)
 
@@ -1820,6 +1824,110 @@ def deliberate_step(
     )
 
 
+def _per_token_delib_cycles_jax(
+    params: Dict[str, jnp.ndarray],
+    state: jnp.ndarray,
+    buffers: Tuple[jnp.ndarray, jnp.ndarray],
+    config: Optional[ModelConfigV5] = None,
+    mesh: Optional[Any] = None,
+    use_remat: bool = False,
+    shortcut_dropout_key: Optional[jax.Array] = None,
+    allow_fast_exit_skip: bool = False,
+    is_training: bool = False,
+) -> jnp.ndarray:
+    """Executes R recurrent deliberate_step passes per token, porting thinking-cycle mechanics
+    (contractive residual damping, optional radial norm clamp, truncated BPTT, per-cycle dropout
+    key folding, and optional adaptive halting early-exit at inference).
+
+    When `per_token_delib_cycles <= 1` (default), dispatches straight to `deliberate_step` with
+    zero overhead and bit-exact legacy parity.
+    """
+    n_cycles = max(1, int(getattr(config, "per_token_delib_cycles", 1))) if config is not None else 1
+    if n_cycles <= 1:
+        return deliberate_step(
+            params,
+            state,
+            buffers,
+            config=config,
+            mesh=mesh,
+            use_remat=use_remat,
+            shortcut_dropout_key=shortcut_dropout_key,
+            allow_fast_exit_skip=allow_fast_exit_skip,
+        )
+
+    st_dtype = state.dtype
+    alpha = min(1.0, max(1e-4, float(getattr(config, "per_token_delib_alpha", 1.0))))
+    norm_clamp = bool(getattr(config, "per_token_delib_norm_clamp", False))
+    target_scale = (
+        jnp.sqrt(jnp.sum(jnp.square(state.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(st_dtype)
+        if norm_clamp
+        else None
+    )
+    raw_bptt = int(getattr(config, "per_token_delib_bptt_cycles", 0))
+    bptt_cutoff = (n_cycles - raw_bptt) if (is_training and 0 < raw_bptt < n_cycles) else 0
+
+    def _step_once(curr_s: jnp.ndarray, step_idx: jnp.ndarray) -> jnp.ndarray:
+        step_drop_key = jax.random.fold_in(shortcut_dropout_key, step_idx) if shortcut_dropout_key is not None else None
+        raw_next = deliberate_step(
+            params,
+            curr_s,
+            buffers,
+            config=config,
+            mesh=mesh,
+            use_remat=False,
+            shortcut_dropout_key=step_drop_key,
+            allow_fast_exit_skip=allow_fast_exit_skip,
+        )
+        updated = (curr_s + jnp.asarray(alpha, dtype=st_dtype) * (raw_next - curr_s)) if alpha < 1.0 else raw_next
+        if norm_clamp and target_scale is not None:
+            norm_up = jnp.sqrt(jnp.sum(jnp.square(updated.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(st_dtype)
+            updated = ((updated / norm_up) * target_scale).astype(st_dtype)
+        return updated.astype(st_dtype)
+
+    has_gate = ("core.halting_gate.weight" in params) and ("core.halting_gate.bias" in params)
+    use_adaptive = bool(getattr(config, "per_token_delib_adaptive", False)) and has_gate
+    if use_adaptive and (not is_training) and allow_fast_exit_skip:
+        threshold = float(getattr(config, "thinking_halt_threshold", 0.75))
+        min_cycles = max(1, min(n_cycles, int(getattr(config, "min_thinking_cycles", 1))))
+        w_gate = params["core.halting_gate.weight"].astype(jnp.float32)
+        b_gate = params["core.halting_gate.bias"].astype(jnp.float32)
+        use_core_halt = bool(getattr(config, "use_core_halting", True))
+        B_st = state.shape[0]
+
+        def _compute_halt_prob(ns: jnp.ndarray) -> jnp.ndarray:
+            core_s = ns[:, 0, :].astype(jnp.float32) if use_core_halt else jnp.mean(ns.astype(jnp.float32), axis=1)
+            logit = jnp.squeeze(jnp.matmul(core_s, w_gate.T), axis=-1) + b_gate[0]
+            return jax.nn.sigmoid(logit)
+
+        def _cond_fn(carry):
+            step_idx, _, _, halted_mask = carry
+            return (step_idx < n_cycles) & (~jnp.all(halted_mask))
+
+        def _body_fn(carry):
+            step_idx, curr_s, latched_s, halted_mask = carry
+            next_s = _step_once(curr_s, step_idx)
+            conf_prob = _compute_halt_prob(next_s)
+            can_halt = (step_idx + 1) >= min_cycles
+            newly_halted = (~halted_mask) & ((can_halt & (conf_prob >= threshold)) | (step_idx == n_cycles - 1))
+            next_latched = jnp.where(newly_halted[:, None, None], next_s, latched_s).astype(st_dtype)
+            return (step_idx + jnp.int32(1), next_s, next_latched, halted_mask | newly_halted)
+
+        init_carry = (jnp.int32(0), state, state, jnp.zeros((B_st,), dtype=jnp.bool_))
+        _, _, final_state, _ = lax.while_loop(_cond_fn, _body_fn, init_carry)
+        return final_state
+
+    def _scan_body(curr_s: jnp.ndarray, step_idx: jnp.ndarray):
+        return _step_once(curr_s, step_idx), None
+
+    cur_state = state
+    if bptt_cutoff > 0:
+        cur_state = lax.stop_gradient(
+            lax.scan(_scan_body, cur_state, jnp.arange(bptt_cutoff, dtype=jnp.int32))[0]
+        )
+    final_state, _ = lax.scan(_scan_body, cur_state, jnp.arange(bptt_cutoff, n_cycles, dtype=jnp.int32))
+    return final_state
+
+
 def deliberate_cycles_jax(
     params: Dict[str, jnp.ndarray],
     state: jnp.ndarray,
@@ -2262,7 +2370,15 @@ def emit_step(
             else:
                 c_mantle = coupled_s[:, -1:, :] + 0.1 * p_normed[:, None, :]
                 coupled_s = jnp.concatenate([coupled_s[:, :-1, :], c_mantle], axis=1)
-        state = deliberate_step(params, coupled_s, buffers, config=config, mesh=mesh, allow_fast_exit_skip=True)
+        state = _per_token_delib_cycles_jax(
+            params,
+            coupled_s,
+            buffers,
+            config=config,
+            mesh=mesh,
+            allow_fast_exit_skip=True,
+            is_training=False,
+        )
     core = state[:, 0, :]
     surface = _extract_surface_readout_jax(
         state, config=config, encephalization_alpha=encephalization_alpha, shell_score=params.get("motor.shell_score")
@@ -3439,6 +3555,7 @@ def training_rollout(
                 use_sync_inward_cfg
                 and ("core.sync_inward_alpha" in params)
                 and (num_shells >= 2)
+                and (int(getattr(config, "per_token_delib_cycles", 1)) <= 1)
             )
 
             if use_shell_outer:
@@ -3957,9 +4074,17 @@ def training_rollout(
                     # pass use_remat=False here to avoid nested double-rematerialization during backprop.
                     if shortcut_dropout_key is not None:
                         tf_drop_key_c = jax.random.fold_in(shortcut_dropout_key, 2)
-                        st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh, use_remat=False, shortcut_dropout_key=tf_drop_key_c)
+                        st_out = _per_token_delib_cycles_jax(
+                            params, coupled, buffers, config=config, mesh=mesh,
+                            use_remat=False, shortcut_dropout_key=tf_drop_key_c,
+                            allow_fast_exit_skip=False, is_training=(targets is not None),
+                        )
                     else:
-                        st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh, use_remat=False)
+                        st_out = _per_token_delib_cycles_jax(
+                            params, coupled, buffers, config=config, mesh=mesh,
+                            use_remat=False, allow_fast_exit_skip=False,
+                            is_training=(targets is not None),
+                        )
                     c0 = transform_spectral_core_jax(st_out[:, 0, :], params, config) if use_cent_readout else st_out[:, 0, :]
                     sf = _extract_surface_readout_jax(
                         st_out, config=config, encephalization_alpha=encephalization_alpha, shell_score=params.get("motor.shell_score")
