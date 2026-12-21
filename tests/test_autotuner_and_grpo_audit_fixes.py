@@ -4591,9 +4591,18 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         kv_py = (repo_root / "src" / "jax" / "kv_generation.py").read_text(encoding="utf-8")
         cfg_py = (repo_root / "src" / "v5_config.py").read_text(encoding="utf-8")
 
-        # 1. deliberate_cycles_jax accepts attn_mask & use_remat and passes both through
-        self.assertIn("attn_mask: Optional[jnp.ndarray] = None,", v5_py)
-        self.assertIn("use_remat: bool = False,", v5_py)
+        # 1. deliberate_cycles_jax signature explicitly accepts attn_mask & use_remat (AST check)
+        import ast
+
+        v5_tree = ast.parse(v5_py)
+        delib_fn = next(
+            (n for n in v5_tree.body if isinstance(n, ast.FunctionDef) and n.name == "deliberate_cycles_jax"),
+            None,
+        )
+        self.assertIsNotNone(delib_fn, "deliberate_cycles_jax not found in src/jax/v5_model.py")
+        delib_args = [a.arg for a in delib_fn.args.args]
+        self.assertIn("attn_mask", delib_args)
+        self.assertIn("use_remat", delib_args)
         self.assertIn("if attn_mask is not None and attn_mask.shape[-1] == L_kv:", v5_py)
         self.assertIn("scores = jnp.where(attn_mask, scores, -1e4)", v5_py)
         self.assertIn("use_remat=use_remat,", v5_py)
@@ -4610,6 +4619,49 @@ class TestEndToEndAuditFixes(unittest.TestCase):
 
         # 4. Unused deliberation_oscillation_halt flag clearly marked (kept for backward compatibility)
         self.assertIn("Deprecated/unused placeholder kept for config backward compatibility", cfg_py)
+
+    def test_79_multi_cycle_shell_outer_fused_delib_and_bf16_router(self):
+        """Verify multi-cycle training speedups: BF16 MXU shortcut router, fused deliberate_step
+        projections, per-cycle checkpointing, and multi-cycle shell_outer with BPTT cutoff."""
+        import pathlib
+
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        v5_py = (repo_root / "src" / "jax" / "v5_model.py").read_text(encoding="utf-8")
+
+        # 1. BF16 MXU shortcut router in _apply_shortcut_tracts (zero FP32 [B, T, D] copy)
+        self.assertIn('router_w_dt = params["core.shortcut_router.weight"].astype(st_dtype)', v5_py)
+        self.assertNotIn('h_src_all.astype(jnp.float32), router_w', v5_py)
+
+        # 2. Fused SwiGLU / connector projections in deliberate_step
+        self.assertIn("_fuse_ds_gv = (_mp_ds <= 1) and use_swiglu", v5_py)
+        self.assertIn("phi_gv_ds = jnp.concatenate([phi_w_gate, phi_w_val], axis=-1)", v5_py)
+        self.assertIn("intra_gv_ds = jnp.concatenate([intra_w_gate, intra_w_val], axis=-1)", v5_py)
+
+        # 3. Per-cycle checkpointing in _per_token_delib_cycles_jax + raised multi-cycle max_local_bt
+        self.assertIn("_step_fn_mc = jax.checkpoint(_step_once) if use_remat else _step_once", v5_py)
+        self.assertIn("couple_fn = jax.checkpoint(_couple_step) if (use_remat and _n_delib_cpl <= 1) else _couple_step", v5_py)
+        self.assertIn("if use_remat and _n_delib_cpl > 1:", v5_py)
+        self.assertIn("max_local_bt = max_local_bt * 4", v5_py)
+
+        # 4. Multi-cycle shell_outer enabled for thinking_cycles > 1 with thinking_bptt_cycles support
+        self.assertNotIn('and (int(getattr(config, "thinking_cycles", 1)) <= 1)', v5_py)
+        self.assertIn("def _mc_cycle(curr_kn, cyc_idx):", v5_py)
+        self.assertIn("bptt_cut_so = (n_delib_so - raw_bptt_so)", v5_py)
+        self.assertIn("mc_state_kn = lax.stop_gradient(mc_state_kn)", v5_py)
+
+    def test_80_prefill_deliberation_uses_all_pretokens(self):
+        """Verify causal prefill & Best-of-N prefill deliberate over all valid pre-tokens
+        instead of truncating to BOS-only (L_mem + 1 / prompt_flux[:, 0:1, :])."""
+        import pathlib
+
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        kv_py = (repo_root / "src" / "jax" / "kv_generation.py").read_text(encoding="utf-8")
+
+        self.assertNotIn("k_buf[:, :, : L_mem + 1, :]", kv_py)
+        self.assertNotIn("valid_buf[:, :, :, : L_mem + 1]", kv_py)
+        self.assertNotIn("prompt_flux[:, 0:1, :]", kv_py)
+        self.assertEqual(kv_py.count("delib_kv = (k_buf[:, :, : L_mem + L, :], v_buf[:, :, : L_mem + L, :])"), 2)
+        self.assertEqual(kv_py.count("delib_valid = valid_buf[:, :, :, : L_mem + L]"), 2)
 
 
 if __name__ == "__main__":

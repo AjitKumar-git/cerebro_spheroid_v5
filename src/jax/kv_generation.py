@@ -206,29 +206,22 @@ def generate_causal_prefill_jax(
     )
     valid_buf = valid_buf.at[:, :, :, L_mem : L_mem + L].set(prompt_valid)
 
-    # 3. Subconscious deliberation (full-prompt recency centroid for SFT vs BOS-only for pretrain)
+    # 3. Subconscious deliberation over all valid pre-tokens (full-prompt recency centroid + all prompt KV)
+    #    For L == 1 (single BOS seed), this reduces identically to BOS-only deliberation.
     radial_profile = _compute_radial_profile_jax(config.num_shells, config=config, dtype=jnp.float32)
-    if full_prompt_deliberation:
-        delib_kv = (k_buf[:, :, : L_mem + L, :], v_buf[:, :, : L_mem + L, :])
-        delib_valid = valid_buf[:, :, :, : L_mem + L]
-        mask_f = prompt_valid_2d.astype(jnp.float32)
-        pos_idx_f = jnp.arange(L, dtype=jnp.float32)[None, :]
-        last_valid_pos = jnp.max(jnp.where(mask_f > 0.0, pos_idx_f, 0.0), axis=1, keepdims=True)
-        recency_w = jnp.exp(0.05 * (pos_idx_f - last_valid_pos)) * mask_f
-        w_sum = jnp.maximum(jnp.sum(recency_w, axis=1, keepdims=True), 1.0)
-        prompt_centroid = (
-            jnp.sum(prompt_flux.astype(jnp.float32) * recency_w[:, :, None], axis=1, keepdims=True) / w_sum[:, :, None]
-        )
-        state = (
-            jnp.broadcast_to(prompt_centroid, (B, config.num_shells, config.surface_dim)) * radial_profile
-        ).astype(dtype)
-    else:
-        delib_kv = (k_buf[:, :, : L_mem + 1, :], v_buf[:, :, : L_mem + 1, :])
-        delib_valid = valid_buf[:, :, :, : L_mem + 1]
-        state = (
-            jnp.broadcast_to(prompt_flux[:, 0:1, :], (B, config.num_shells, config.surface_dim)).astype(jnp.float32)
-            * radial_profile
-        ).astype(dtype)
+    delib_kv = (k_buf[:, :, : L_mem + L, :], v_buf[:, :, : L_mem + L, :])
+    delib_valid = valid_buf[:, :, :, : L_mem + L]
+    mask_f = prompt_valid_2d.astype(jnp.float32)
+    pos_idx_f = jnp.arange(L, dtype=jnp.float32)[None, :]
+    last_valid_pos = jnp.max(jnp.where(mask_f > 0.0, pos_idx_f, 0.0), axis=1, keepdims=True)
+    recency_w = jnp.exp(0.05 * (pos_idx_f - last_valid_pos)) * mask_f
+    w_sum = jnp.maximum(jnp.sum(recency_w, axis=1, keepdims=True), 1.0)
+    prompt_centroid = (
+        jnp.sum(prompt_flux.astype(jnp.float32) * recency_w[:, :, None], axis=1, keepdims=True) / w_sum[:, :, None]
+    )
+    state = (
+        jnp.broadcast_to(prompt_centroid, (B, config.num_shells, config.surface_dim)) * radial_profile
+    ).astype(dtype)
     state, _, _ = deliberate_cycles_jax(
         params,
         state,
@@ -583,28 +576,21 @@ def _prefill_single_prompt_jax(
     v_buf = v_buf.at[:, :, L_mem : L_mem + L, :].set(prompt_v.astype(dtype))
     valid_buf = valid_buf.at[:, :, :, L_mem : L_mem + L].set(prompt_valid)
 
+    # Subconscious deliberation over all valid pre-tokens (reduces identically to BOS-only when L == 1).
     radial_profile = _compute_radial_profile_jax(config.num_shells, config=config, dtype=jnp.float32)
-    if full_prompt_deliberation:
-        delib_kv = (k_buf[:, :, : L_mem + L, :], v_buf[:, :, : L_mem + L, :])
-        delib_valid = valid_buf[:, :, :, : L_mem + L]
-        mask_f = prompt_valid_2d.astype(jnp.float32)
-        pos_idx_f = jnp.arange(L, dtype=jnp.float32)[None, :]
-        last_valid_pos = jnp.max(jnp.where(mask_f > 0.0, pos_idx_f, 0.0), axis=1, keepdims=True)
-        recency_w = jnp.exp(0.05 * (pos_idx_f - last_valid_pos)) * mask_f
-        w_sum = jnp.maximum(jnp.sum(recency_w, axis=1, keepdims=True), 1.0)
-        prompt_centroid = (
-            jnp.sum(prompt_flux.astype(jnp.float32) * recency_w[:, :, None], axis=1, keepdims=True) / w_sum[:, :, None]
-        )
-        state = (
-            jnp.broadcast_to(prompt_centroid, (B, config.num_shells, config.surface_dim)) * radial_profile
-        ).astype(dtype)
-    else:
-        delib_kv = (k_buf[:, :, : L_mem + 1, :], v_buf[:, :, : L_mem + 1, :])
-        delib_valid = valid_buf[:, :, :, : L_mem + 1]
-        state = (
-            jnp.broadcast_to(prompt_flux[:, 0:1, :], (B, config.num_shells, config.surface_dim)).astype(jnp.float32)
-            * radial_profile
-        ).astype(dtype)
+    delib_kv = (k_buf[:, :, : L_mem + L, :], v_buf[:, :, : L_mem + L, :])
+    delib_valid = valid_buf[:, :, :, : L_mem + L]
+    mask_f = prompt_valid_2d.astype(jnp.float32)
+    pos_idx_f = jnp.arange(L, dtype=jnp.float32)[None, :]
+    last_valid_pos = jnp.max(jnp.where(mask_f > 0.0, pos_idx_f, 0.0), axis=1, keepdims=True)
+    recency_w = jnp.exp(0.05 * (pos_idx_f - last_valid_pos)) * mask_f
+    w_sum = jnp.maximum(jnp.sum(recency_w, axis=1, keepdims=True), 1.0)
+    prompt_centroid = (
+        jnp.sum(prompt_flux.astype(jnp.float32) * recency_w[:, :, None], axis=1, keepdims=True) / w_sum[:, :, None]
+    )
+    state = (
+        jnp.broadcast_to(prompt_centroid, (B, config.num_shells, config.surface_dim)) * radial_profile
+    ).astype(dtype)
     state, _, _ = deliberate_cycles_jax(
         params,
         state,
