@@ -19,7 +19,7 @@ from typing import Dict, List
 def _make_cpu_load_examples(rng: random.Random) -> List[Dict[str, str]]:
     items: List[Dict[str, str]] = []
     services = ["python3", "uvicorn", "node", "java", "ffmpeg", "gcc", "dockerd", "postgres"]
-    for _ in range(140):
+    for _ in range(30):
         cores = rng.choice([4, 8, 12, 16])
         load1 = round(rng.uniform(cores * 1.6, cores * 3.5), 2)
         load5 = round(load1 * rng.uniform(0.75, 0.95), 2)
@@ -55,7 +55,7 @@ def _make_cpu_load_examples(rng: random.Random) -> List[Dict[str, str]]:
 def _make_iowait_examples(rng: random.Random) -> List[Dict[str, str]]:
     items: List[Dict[str, str]] = []
     devs = ["nvme0n1", "sda", "vda", "mmcblk0"]
-    for _ in range(110):
+    for _ in range(25):
         wa = rng.randint(35, 88)
         await_ms = round(rng.uniform(45.0, 420.0), 1)
         util = rng.randint(92, 100)
@@ -86,7 +86,7 @@ def _make_iowait_examples(rng: random.Random) -> List[Dict[str, str]]:
 def _make_memory_oom_examples(rng: random.Random) -> List[Dict[str, str]]:
     items: List[Dict[str, str]] = []
     apps = ["python3", "java", "node", "redis-server", "chrome", "gunicorn", "celery"]
-    for _ in range(140):
+    for _ in range(30):
         total_gb = rng.choice([8, 16, 32, 64])
         used_gb = round(total_gb * rng.uniform(0.89, 0.98), 1)
         avail_mb = rng.randint(120, 650)
@@ -117,7 +117,7 @@ def _make_memory_oom_examples(rng: random.Random) -> List[Dict[str, str]]:
 def _make_gpu_vram_examples(rng: random.Random) -> List[Dict[str, str]]:
     items: List[Dict[str, str]] = []
     frameworks = ["JAX", "PyTorch", "vLLM", "TensorRT"]
-    for _ in range(120):
+    for _ in range(25):
         vram_gb = rng.choice([4, 6, 8, 12, 16, 24])
         used_mb = int(vram_gb * 1024 * rng.uniform(0.92, 0.99))
         temp = rng.randint(72, 88)
@@ -151,7 +151,7 @@ def _make_gpu_vram_examples(rng: random.Random) -> List[Dict[str, str]]:
 def _make_disk_inode_examples(rng: random.Random) -> List[Dict[str, str]]:
     items: List[Dict[str, str]] = []
     mounts = ["/", "/var", "/var/log", "/home", "/tmp"]
-    for _ in range(100):
+    for _ in range(25):
         mnt = rng.choice(mounts)
         pct = rng.randint(94, 100)
         ipct = rng.randint(85, 100)
@@ -251,7 +251,7 @@ def _make_app_stability_examples(rng: random.Random) -> List[Dict[str, str]]:
             "3. Clear dust/vents, switch to `balanced` power profile (`powerprofilesctl set balanced`), and check `thermald`."
         ),
     ]
-    for _ in range(45):
+    for _ in range(15):
         for p, t, r in scenarios:
             items.append({"prompt": p, "response": f"<think>\n{t}\n</think>\n{r}"})
     return items
@@ -311,46 +311,51 @@ def _make_greeting_and_identity_examples(rng: random.Random) -> List[Dict[str, s
         ("help", "Paste `top`, `free -h`, `nvidia-smi`, or `iostat` output for a diagnosis, or ask me to check live CPU temp, RAM, disk, or GPU usage."),
     ]
     items: List[Dict[str, str]] = []
-    for _ in range(35):
+    for _ in range(60):
         for q, a in pairs:
             items.append({"prompt": q, "response": a})
     return items
 
 
 def _make_live_tool_examples(rng: random.Random) -> List[Dict[str, str]]:
-    """Live telemetry queries emitting <tool_call> for UnifiedToolDispatcher python execution."""
+    """Live telemetry & safe system management queries emitting <tool_call>sysmon: ...</tool_call>."""
     tool_pairs = [
-        (
-            "what is my cpu temp?",
-            '<tool_call>{"name": "python", "arguments": {"code": "import glob; temps=[open(p).read().strip() for p in sorted(glob.glob(\'/sys/class/thermal/thermal_zone*/temp\'))]; print([round(int(t)/1000,1) for t in temps if t.isdigit()])"}}</tool_call>',
-        ),
-        (
-            "check cpu temperature",
-            '<tool_call>{"name": "python", "arguments": {"code": "import subprocess; print(subprocess.getoutput(\'sensors || cat /sys/class/thermal/thermal_zone*/temp\'))"}}</tool_call>',
-        ),
-        (
-            "how much ram is free right now?",
-            '<tool_call>{"name": "python", "arguments": {"code": "import subprocess; print(subprocess.getoutput(\'free -h\'))"}}</tool_call>',
-        ),
-        (
-            "check my gpu vram usage",
-            '<tool_call>{"name": "python", "arguments": {"code": "import subprocess; print(subprocess.getoutput(\'nvidia-smi --query-gpu=name,memory.used,memory.total,temperature.gpu --format=csv,noheader\'))"}}</tool_call>',
-        ),
-        (
-            "what is my current load average?",
-            '<tool_call>{"name": "python", "arguments": {"code": "import os; print(\'loadavg:\', os.getloadavg(), \'cores:\', os.cpu_count())"}}</tool_call>',
-        ),
-        (
-            "check disk space",
-            '<tool_call>{"name": "python", "arguments": {"code": "import subprocess; print(subprocess.getoutput(\'df -h\'))"}}</tool_call>',
-        ),
-        (
-            "show top memory processes",
-            '<tool_call>{"name": "python", "arguments": {"code": "import subprocess; print(subprocess.getoutput(\'ps aux --sort=-%mem | head -n 6\'))"}}</tool_call>',
-        ),
+        ("what is my cpu temp?", "<tool_call>sysmon: cpu_temp</tool_call>"),
+        ("check cpu temperature", "<tool_call>sysmon: cpu_temp</tool_call>"),
+        ("cpu temp?", "<tool_call>sysmon: cpu_temp</tool_call>"),
+        ("how much ram is free right now?", "<tool_call>sysmon: ram</tool_call>"),
+        ("check memory usage", "<tool_call>sysmon: ram</tool_call>"),
+        ("check my gpu vram usage", "<tool_call>sysmon: gpu</tool_call>"),
+        ("gpu status?", "<tool_call>sysmon: gpu</tool_call>"),
+        ("what is my current load average?", "<tool_call>sysmon: load</tool_call>"),
+        ("check cpu load", "<tool_call>sysmon: load</tool_call>"),
+        ("check disk space", "<tool_call>sysmon: disk</tool_call>"),
+        ("check disk and inodes", "<tool_call>sysmon: disk</tool_call>"),
+        ("show top memory processes", "<tool_call>sysmon: top_mem</tool_call>"),
+        ("what is using all my ram?", "<tool_call>sysmon: top_mem</tool_call>"),
+        ("show top cpu processes", "<tool_call>sysmon: top_cpu</tool_call>"),
+        ("what is hogging cpu right now?", "<tool_call>sysmon: top_cpu</tool_call>"),
+        ("check listening ports", "<tool_call>sysmon: ports</tool_call>"),
+        ("what ports are open?", "<tool_call>sysmon: ports</tool_call>"),
+        ("check io wait and swap", "<tool_call>sysmon: io</tool_call>"),
+        ("check vmstat", "<tool_call>sysmon: io</tool_call>"),
+        ("check oom logs", "<tool_call>sysmon: oom</tool_call>"),
+        ("was anything killed by oom?", "<tool_call>sysmon: oom</tool_call>"),
+        ("check zombie processes", "<tool_call>sysmon: zombies</tool_call>"),
+        ("check failed systemd services", "<tool_call>sysmon: services</tool_call>"),
+        ("any failed services?", "<tool_call>sysmon: services</tool_call>"),
+        ("show recent system errors", "<tool_call>sysmon: logs</tool_call>"),
+        ("run a full system health check", "<tool_call>sysmon: health_check</tool_call>"),
+        ("system health status", "<tool_call>sysmon: health_check</tool_call>"),
+        ("vacuum journal logs", "<tool_call>sysmon: vacuum_logs</tool_call>"),
+        ("clean up old tmp files", "<tool_call>sysmon: cleanup_tmp</tool_call>"),
+        ("sync filesystem buffers", "<tool_call>sysmon: sync_fs</tool_call>"),
+        ("throttle the top cpu process", "<tool_call>sysmon: renice_top</tool_call>"),
+        ("renice top cpu hog", "<tool_call>sysmon: renice_top</tool_call>"),
+        ("lower io priority of top process", "<tool_call>sysmon: ionice_top</tool_call>"),
     ]
     items: List[Dict[str, str]] = []
-    for _ in range(30):
+    for _ in range(60):
         for q, a in tool_pairs:
             items.append({"prompt": q, "response": a})
     return items

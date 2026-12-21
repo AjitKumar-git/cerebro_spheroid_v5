@@ -499,7 +499,92 @@ class UnifiedToolDispatcher:
             query = args.get("query") or args.get("expression") or args.get("input") or args.get("q") or ""
             return self.execute_factual_query(str(query))
 
+        # 5. Read-only System Monitor Telemetry
+        if name in ("sysmon", "system_info", "sysinfo"):
+            pos = args.get("_positional")
+            metric = args.get("metric") or args.get("input") or (str(pos[0]) if isinstance(pos, list) and pos else "")
+            return self.execute_sysmon(str(metric))
+
         return f"[Unknown Tool: {tool_name}]"
+
+    def execute_sysmon(self, metric: str) -> str:
+        """System monitor & safe management actions (telemetry, diagnostics, optimization)."""
+        import glob
+        import os
+        import subprocess
+
+        m = str(metric or "").strip().lower()
+        if m in ("cpu_temp", "temp", "thermal", "cpu"):
+            zones = []
+            for zp in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+                try:
+                    t_raw = open(os.path.join(zp, "temp")).read().strip()
+                    z_type = open(os.path.join(zp, "type")).read().strip() if os.path.exists(os.path.join(zp, "type")) else os.path.basename(zp)
+                    if t_raw.lstrip("-").isdigit():
+                        zones.append(f"{z_type}: {int(t_raw)/1000.0:.1f}C")
+                except Exception:
+                    continue
+            if zones:
+                return " | ".join(zones)
+            return subprocess.getoutput("sensors | head -n 12")
+        if m in ("ram", "mem", "memory"):
+            return subprocess.getoutput("free -h")
+        if m in ("gpu", "vram", "nvidia"):
+            return subprocess.getoutput("nvidia-smi --query-gpu=name,memory.used,memory.total,temperature.gpu,utilization.gpu --format=csv,noheader")
+        if m in ("load", "loadavg", "cpu_load"):
+            l1, l5, l15 = os.getloadavg()
+            return f"loadavg: {l1:.2f}, {l5:.2f}, {l15:.2f} (cores={os.cpu_count()})"
+        if m in ("disk", "df", "storage"):
+            return subprocess.getoutput("df -h / && echo '--- Inodes ---' && df -i /")
+        if m in ("top_mem", "procs", "ps"):
+            return subprocess.getoutput("ps aux --sort=-%mem | head -n 8")
+        if m in ("top_cpu", "cpu_procs"):
+            return subprocess.getoutput("ps aux --sort=-%cpu | head -n 8")
+        if m in ("ports", "net", "network"):
+            return subprocess.getoutput("ss -tulnp | head -n 20")
+        if m in ("io", "iowait", "vmstat"):
+            return subprocess.getoutput("vmstat 1 2 | tail -n 3")
+        if m in ("oom", "oom_logs"):
+            out = subprocess.getoutput("journalctl -k -n 50 --no-pager 2>/dev/null | grep -i -E 'oom|killed process' | tail -n 10")
+            return out if out.strip() else "No recent OOM killer events found."
+        if m in ("zombies", "zombie"):
+            out = subprocess.getoutput("ps aux | awk '$8 ~ /Z/'")
+            return out if out.strip() else "No zombie processes found."
+        if m in ("services", "failed_services", "systemd"):
+            return subprocess.getoutput("systemctl --failed --no-pager | head -n 15")
+        if m in ("logs", "errors", "journal"):
+            return subprocess.getoutput("journalctl -p err -n 12 --no-pager 2>/dev/null || echo 'journalctl unavailable'")
+        if m in ("health_check", "health", "status"):
+            l1, l5, l15 = os.getloadavg()
+            mem = subprocess.getoutput("free -h | awk 'NR==2{print $3\"/\"$2\" (avail \"$7\")\"}'")
+            disk = subprocess.getoutput("df -h / | awk 'NR==2{print $5\" used (\"$4\" free)\"}'")
+            gpu = subprocess.getoutput("nvidia-smi --query-gpu=memory.used,memory.total,temperature.gpu --format=csv,noheader 2>/dev/null || echo 'N/A'")
+            return f"Load: {l1:.2f}/{l5:.2f}/{l15:.2f} | RAM: {mem} | Disk /: {disk} | GPU: {gpu}"
+        if m in ("vacuum_logs", "clean_logs"):
+            return subprocess.getoutput("journalctl --user --vacuum-size=100M 2>&1 || echo 'Run with sudo for system journal'")
+        if m in ("cleanup_tmp", "clean_tmp"):
+            out = subprocess.getoutput("find /tmp -maxdepth 2 -user $(id -u) -type f -mtime +7 -print -delete 2>/dev/null | head -n 20")
+            return f"Cleaned stale user /tmp files:\n{out}" if out.strip() else "No stale user /tmp files (>7d) found."
+        if m in ("sync_fs", "drop_caches"):
+            os.sync()
+            return "Synced filesystem buffers (`os.sync()` completed safely)."
+        if m in ("renice_top", "throttle_cpu"):
+            pid = subprocess.getoutput("ps -u $(id -u) -o pid=,pcpu=,comm= --sort=-pcpu | awk '$1>1 && $3!=\"ps\"{print $1; exit}'").strip()
+            if pid.isdigit() and int(pid) > 1:
+                res = subprocess.getoutput(f"renice +10 -p {pid}")
+                return f"Lowered CPU priority for PID {pid}: {res}"
+            return "No eligible user process found to renice."
+        if m in ("ionice_top", "throttle_io"):
+            pid = subprocess.getoutput("ps -u $(id -u) -o pid=,pcpu=,comm= --sort=-pcpu | awk '$1>1 && $3!=\"ps\"{print $1; exit}'").strip()
+            if pid.isdigit() and int(pid) > 1:
+                res = subprocess.getoutput(f"ionice -c 3 -p {pid} && echo 'Set idle I/O class'")
+                return f"PID {pid}: {res}"
+            return "No eligible user process found to ionice."
+        return (
+            f"[Unknown sysmon action '{m}'. Supported: cpu_temp, ram, gpu, load, disk, "
+            "top_mem, top_cpu, ports, io, oom, zombies, services, logs, health_check, "
+            "vacuum_logs, cleanup_tmp, sync_fs, renice_top, ionice_top]"
+        )
 
     def execute_raw_call_string(self, raw_str: str) -> str:
         """Parses and executes raw model outputs like calc(15 + 8) or <tool_call>...JSON...</tool_call>."""

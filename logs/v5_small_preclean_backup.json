@@ -1,0 +1,2255 @@
+{
+  "history": [
+    {
+      "step": 112,
+      "loss": 7.125848,
+      "eval_loss": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-13T20:27:36+00:00",
+      "source": "colab",
+      "md5": "d1889c7bc165a3ecf9f36dfdfae8d42f",
+      "size_bytes": 456733115
+    },
+    {
+      "step": 250,
+      "loss": 6.513729,
+      "eval_loss": 7.125847816467285,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T04:54:59+00:00",
+      "source": "colab",
+      "md5": "0654eeea4225a0fedc4518e71e044b7a",
+      "size_bytes": 456744094
+    },
+    {
+      "step": 500,
+      "loss": 5.232359,
+      "eval_loss": 7.125847816467285,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T05:10:41+00:00",
+      "source": "colab",
+      "md5": "dbb7336cbd4f17f21235e138370fc1c7",
+      "size_bytes": 456815406
+    },
+    {
+      "step": 750,
+      "loss": 4.940863,
+      "eval_loss": 7.125847816467285,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T06:46:45+00:00",
+      "source": "colab",
+      "md5": "90d3944aa2de22b74247a4307de53406",
+      "size_bytes": 456808986
+    },
+    {
+      "step": 1000,
+      "loss": 4.545949,
+      "eval_loss": 7.125847816467285,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T06:56:13+00:00",
+      "source": "colab",
+      "md5": "a49aeffef117db02a9699ff75d56232f",
+      "size_bytes": 456825446
+    },
+    {
+      "step": 1250,
+      "loss": 4.218822479248047,
+      "eval_loss": 7.125847816467285,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T06:41:06.658708+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 1500,
+      "loss": 3.9528932571411133,
+      "eval_loss": 7.125847816467285,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T06:43:33.764073+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 1750,
+      "loss": 3.9287381172180176,
+      "eval_loss": 7.125847816467285,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T06:46:01.008220+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 2000,
+      "loss": 3.907355,
+      "eval_loss": 7.125847816467285,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T07:00:10+00:00",
+      "source": "colab",
+      "md5": "c69276dc21ba47bdfc7123c6e90c5d52",
+      "size_bytes": 456928302
+    },
+    {
+      "step": 2250,
+      "loss": 3.65993070602417,
+      "eval_loss": 7.125847816467285,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T06:50:55.417607+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 2500,
+      "loss": 3.7291598320007324,
+      "eval_loss": 7.125847816467285,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T06:53:22.638067+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 2750,
+      "loss": 3.416565418243408,
+      "eval_loss": 7.125847816467285,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T06:55:49.887127+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 3000,
+      "loss": 3.3667359352111816,
+      "eval_loss": 7.125847816467285,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T06:58:17.123995+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 3250,
+      "loss": 3.405416,
+      "eval_loss": 7.125847816467285,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T07:13:34+00:00",
+      "source": "colab",
+      "md5": "77880cda8c6235ecd782ed069624a60c",
+      "size_bytes": 456902065
+    },
+    {
+      "step": 3750,
+      "loss": 3.1777992248535156,
+      "eval_loss": 7.125847816467285,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T07:05:38.365115+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 4250,
+      "loss": 3.081498,
+      "eval_loss": 7.125847816467285,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T07:23:44+00:00",
+      "source": "colab",
+      "md5": "dd6da6872309d48b648cd7485c233918",
+      "size_bytes": 456867017
+    },
+    {
+      "step": 4750,
+      "loss": 3.1629066467285156,
+      "eval_loss": 7.125847816467285,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T07:15:26.443961+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 5000,
+      "loss": 3.480309,
+      "eval_loss": 3.4803088754415517,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T07:29:59+00:00",
+      "source": "colab",
+      "md5": "9c16c7587a7be53203e9990feeb09bfb",
+      "size_bytes": 456863746
+    },
+    {
+      "step": 5250,
+      "loss": 3.159414,
+      "eval_loss": 3.4803088754415517,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T07:39:20+00:00",
+      "source": "colab",
+      "md5": "e4e3436a1c5e9552bbab68b6ed3ba3da",
+      "size_bytes": 456865141
+    },
+    {
+      "step": 6250,
+      "loss": 3.110241413116455,
+      "eval_loss": 3.4803088754415517,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T07:30:27.259078+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 6750,
+      "loss": 3.09016752243042,
+      "eval_loss": 3.4803088754415517,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T07:35:21.237594+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 7250,
+      "loss": 3.078168,
+      "eval_loss": 3.4803088754415517,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T07:54:37+00:00",
+      "source": "colab",
+      "md5": "6e9a0f9c50754be4a8a6153020d8dd9e",
+      "size_bytes": 456840037
+    },
+    {
+      "step": 7750,
+      "loss": 3.1537976264953613,
+      "eval_loss": 3.4803088754415517,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T07:45:09.264684+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 8250,
+      "loss": 2.9487037658691406,
+      "eval_loss": 3.4803088754415517,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T07:50:03.205168+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 8500,
+      "loss": 3.003681,
+      "eval_loss": 3.4803088754415517,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T08:06:31+00:00",
+      "source": "colab",
+      "md5": "2802fc20320e1160b25bde69d190e0fe",
+      "size_bytes": 456832343
+    },
+    {
+      "step": 9250,
+      "loss": 2.8285045623779297,
+      "eval_loss": 3.4803088754415517,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T07:59:51.177662+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 9750,
+      "loss": 3.048572,
+      "eval_loss": 3.4803088754415517,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T08:17:55+00:00",
+      "source": "colab",
+      "md5": "d42d78fa1a390db7eecbdd19a937eaf2",
+      "size_bytes": 456827934
+    },
+    {
+      "step": 10000,
+      "loss": 3.266969,
+      "eval_loss": 3.26696899831295,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T08:21:54+00:00",
+      "source": "colab",
+      "md5": "6fec037ea84115aa6885540b8ab2476f",
+      "size_bytes": 456850163
+    },
+    {
+      "step": 10750,
+      "loss": 3.024973154067993,
+      "eval_loss": 3.26696899831295,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T08:14:33.277976+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 11250,
+      "loss": 2.97378,
+      "eval_loss": 3.26696899831295,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T08:32:25+00:00",
+      "source": "colab",
+      "md5": "82284fc0b5c40837c537503d570252b4",
+      "size_bytes": 456857908
+    },
+    {
+      "step": 11750,
+      "loss": 3.078914165496826,
+      "eval_loss": 3.26696899831295,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T08:24:21.281705+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 12250,
+      "loss": 3.043385,
+      "eval_loss": 3.26696899831295,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T08:42:36+00:00",
+      "source": "colab",
+      "md5": "dbd79e9d09c9ae420a264a48af8136a3",
+      "size_bytes": 456868120
+    },
+    {
+      "step": 12750,
+      "loss": 2.913331985473633,
+      "eval_loss": 3.26696899831295,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T08:34:09.390447+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 13250,
+      "loss": 2.829602,
+      "eval_loss": 3.26696899831295,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T08:54:07+00:00",
+      "source": "colab",
+      "md5": "574a00cb954e890fa45ed78e002e1cb7",
+      "size_bytes": 456892822
+    },
+    {
+      "step": 14000,
+      "loss": 2.8373560905456543,
+      "eval_loss": 3.26696899831295,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T08:46:24.152972+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 14250,
+      "loss": 2.9247798919677734,
+      "eval_loss": 3.26696899831295,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T08:48:51.334031+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 14750,
+      "loss": 2.954354,
+      "eval_loss": 3.26696899831295,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T09:08:37+00:00",
+      "source": "colab",
+      "md5": "c2b60d0477f3455a8dfe2b0ba9fc996c",
+      "size_bytes": 456919191
+    },
+    {
+      "step": 15000,
+      "loss": 3.18292,
+      "eval_loss": 3.182920214533806,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T09:10:26+00:00",
+      "source": "colab",
+      "md5": "ca90061cbeb03131fcc731d1f3992a97",
+      "size_bytes": 456932006
+    },
+    {
+      "step": 15750,
+      "loss": 2.743741035461426,
+      "eval_loss": 3.182920214533806,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T09:03:33.358607+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 16250,
+      "loss": 2.683208,
+      "eval_loss": 3.182920214533806,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T09:22:15+00:00",
+      "source": "colab",
+      "md5": "8bb48910dbd9f6cd7b7ab6e597dcee01",
+      "size_bytes": 456962974
+    },
+    {
+      "step": 17000,
+      "loss": 2.8435935974121094,
+      "eval_loss": 3.182920214533806,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T09:15:48.039622+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 17500,
+      "loss": 2.766202,
+      "eval_loss": 3.182920214533806,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T09:33:42+00:00",
+      "source": "colab",
+      "md5": "e371ec363b8f804a1a0c0dd13c5c464a",
+      "size_bytes": 456993212
+    },
+    {
+      "step": 18000,
+      "loss": 2.845707893371582,
+      "eval_loss": 3.182920214533806,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T09:25:36.104143+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 18500,
+      "loss": 3.063253,
+      "eval_loss": 3.182920214533806,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T09:44:26+00:00",
+      "source": "colab",
+      "md5": "578b20597808e8c8141b1a1580f860d2",
+      "size_bytes": 457024388
+    },
+    {
+      "step": 19250,
+      "loss": 2.8177576065063477,
+      "eval_loss": 3.182920214533806,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T09:37:50.741081+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 19750,
+      "loss": 2.867764,
+      "eval_loss": 3.182920214533806,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T09:56:14+00:00",
+      "source": "colab",
+      "md5": "0acbe2e4ed8f269e2766177c14561029",
+      "size_bytes": 457050762
+    },
+    {
+      "step": 20000,
+      "loss": 3.129024,
+      "eval_loss": 3.129024252295494,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T09:59:32+00:00",
+      "source": "colab",
+      "md5": "94161042b16b1ff1808ea6611476bd3f",
+      "size_bytes": 457054862
+    },
+    {
+      "step": 20500,
+      "loss": 2.897869110107422,
+      "eval_loss": 3.129024252295494,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T09:50:06.016436+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 21250,
+      "loss": 2.820699,
+      "eval_loss": 3.129024252295494,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T10:10:21+00:00",
+      "source": "colab",
+      "md5": "2bdd7f180116939aee7f9f804abfb949",
+      "size_bytes": 457076259
+    },
+    {
+      "step": 21750,
+      "loss": 2.7031238079071045,
+      "eval_loss": 3.129024252295494,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T10:02:20.845804+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 22250,
+      "loss": 2.796211,
+      "eval_loss": 3.129024252295494,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T10:20:15+00:00",
+      "source": "colab",
+      "md5": "2fae57d0e043873973a3e60c9954ba8b",
+      "size_bytes": 457092596
+    },
+    {
+      "step": 22750,
+      "loss": 2.9027838706970215,
+      "eval_loss": 3.129024252295494,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T10:12:08.925085+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 23250,
+      "loss": 2.836725,
+      "eval_loss": 3.129024252295494,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T10:30:44+00:00",
+      "source": "colab",
+      "md5": "ac4baa41f40c64f5acb6d9afad3f8801",
+      "size_bytes": 457129645
+    },
+    {
+      "step": 23750,
+      "loss": 2.809807538986206,
+      "eval_loss": 3.129024252295494,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T10:21:56.903982+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 24250,
+      "loss": 2.750805139541626,
+      "eval_loss": 3.129024252295494,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T10:26:50.815228+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 24750,
+      "loss": 2.864462,
+      "eval_loss": 3.129024252295494,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T10:44:40+00:00",
+      "source": "colab",
+      "md5": "2ed15fb0d6d7d8373e4e7466face7a18",
+      "size_bytes": 457149298
+    },
+    {
+      "step": 25000,
+      "loss": 3.088035,
+      "eval_loss": 3.088034948706627,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T10:47:56+00:00",
+      "source": "colab",
+      "md5": "551d5b8b5af5241c3481d72c5ee49a6e",
+      "size_bytes": 457154180
+    },
+    {
+      "step": 25500,
+      "loss": 2.762885570526123,
+      "eval_loss": 3.088034948706627,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T10:39:06.161651+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 26000,
+      "loss": 2.710018,
+      "eval_loss": 3.088034948706627,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T10:57:53+00:00",
+      "source": "colab",
+      "md5": "629915b09fd6fd492a33169a6fbf0c52",
+      "size_bytes": 457169897
+    },
+    {
+      "step": 26750,
+      "loss": 2.784008026123047,
+      "eval_loss": 3.088034948706627,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T10:51:21.201311+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 27250,
+      "loss": 2.776114,
+      "eval_loss": 3.088034948706627,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T11:08:23+00:00",
+      "source": "colab",
+      "md5": "b4cded0f96fb1a1cf29f6847ace2fe00",
+      "size_bytes": 457195356
+    },
+    {
+      "step": 27750,
+      "loss": 2.7917935848236084,
+      "eval_loss": 3.088034948706627,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T11:01:09.228046+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 28250,
+      "loss": 2.9326767921447754,
+      "eval_loss": 3.088034948706627,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T11:06:03.255483+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 28500,
+      "loss": 2.782663,
+      "eval_loss": 3.088034948706627,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T11:22:51+00:00",
+      "source": "colab",
+      "md5": "af6d3e4007ee94e1244c7c6cd3523f1d",
+      "size_bytes": 457230449
+    },
+    {
+      "step": 29250,
+      "loss": 2.7238428592681885,
+      "eval_loss": 3.088034948706627,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T11:15:51.242768+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 29750,
+      "loss": 2.675196,
+      "eval_loss": 3.088034948706627,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T11:33:25+00:00",
+      "source": "colab",
+      "md5": "0ff2fdb7798674bf6e3c62fde856b42f",
+      "size_bytes": 457260410
+    },
+    {
+      "step": 30000,
+      "loss": 3.061505,
+      "eval_loss": 3.0615045100450518,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T11:37:14+00:00",
+      "source": "colab",
+      "md5": "ef2b025b2bbea4ae01783580e850757c",
+      "size_bytes": 457268458
+    },
+    {
+      "step": 30500,
+      "loss": 2.710226058959961,
+      "eval_loss": 3.0615045100450518,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T11:28:06.610652+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 31250,
+      "loss": 2.696759,
+      "eval_loss": 3.0615045100450518,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T11:48:03+00:00",
+      "source": "colab",
+      "md5": "89ed465097ac84c674e065160c3c992c",
+      "size_bytes": 457284040
+    },
+    {
+      "step": 31750,
+      "loss": 2.6806178092956543,
+      "eval_loss": 3.0615045100450518,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T11:40:21.390573+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 32250,
+      "loss": 2.839214,
+      "eval_loss": 3.0615045100450518,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T11:58:24+00:00",
+      "source": "colab",
+      "md5": "43606acc179f56793a4c71265fa19394",
+      "size_bytes": 457317957
+    },
+    {
+      "step": 32750,
+      "loss": 2.6702213287353516,
+      "eval_loss": 3.0615045100450518,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T11:50:09.404488+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 33250,
+      "loss": 2.829188346862793,
+      "eval_loss": 3.0615045100450518,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T11:55:03.389934+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 33500,
+      "loss": 2.709857,
+      "eval_loss": 3.0615045100450518,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T12:13:09+00:00",
+      "source": "colab",
+      "md5": "f52c4fface8185937f102875978207ec",
+      "size_bytes": 457332674
+    },
+    {
+      "step": 34250,
+      "loss": 2.7491722106933594,
+      "eval_loss": 3.0615045100450518,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T12:04:51.717457+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 34750,
+      "loss": 2.7357120513916016,
+      "eval_loss": 3.0615045100450518,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T12:09:45.645762+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 35000,
+      "loss": 3.034796,
+      "eval_loss": 3.0347961217164996,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T12:25:14+00:00",
+      "source": "colab",
+      "md5": "d899182f86d58bf8b06272dad175dacf",
+      "size_bytes": 457353960
+    },
+    {
+      "step": 35500,
+      "loss": 2.753227,
+      "eval_loss": 3.0347961217164996,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T12:32:22+00:00",
+      "source": "colab",
+      "md5": "f550a5930a61a992c06ba6b4445eb87b",
+      "size_bytes": 457377310
+    },
+    {
+      "step": 36250,
+      "loss": 2.7679483890533447,
+      "eval_loss": 3.0347961217164996,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T12:24:27.869619+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 36750,
+      "loss": 2.706697940826416,
+      "eval_loss": 3.0347961217164996,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T12:29:21.859790+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 37250,
+      "loss": 2.830288,
+      "eval_loss": 3.0347961217164996,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T12:46:56+00:00",
+      "source": "colab",
+      "md5": "1fc392eb59710cc5d5df4f53f348c9a9",
+      "size_bytes": 457411865
+    },
+    {
+      "step": 37750,
+      "loss": 2.7024002075195312,
+      "eval_loss": 3.0347961217164996,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T12:39:09.811232+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 38250,
+      "loss": 2.813692,
+      "eval_loss": 3.0347961217164996,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T12:58:25+00:00",
+      "source": "colab",
+      "md5": "ba8bc61ef34f80c3ec997c2c318ffed3",
+      "size_bytes": 457435821
+    },
+    {
+      "step": 39000,
+      "loss": 2.8722543716430664,
+      "eval_loss": 3.0347961217164996,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T12:51:24.628973+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 39250,
+      "loss": 2.746934,
+      "eval_loss": 3.0347961217164996,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T13:10:42+00:00",
+      "source": "colab",
+      "md5": "9d8a7187d2f59f25e435d66033e737e4",
+      "size_bytes": 457427372
+    },
+    {
+      "step": 40000,
+      "loss": 3.01155,
+      "eval_loss": 3.0115502908825875,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T13:15:06+00:00",
+      "source": "colab",
+      "md5": "25fc83cc1e50900b303a77451f30a0f4",
+      "size_bytes": 457461663
+    },
+    {
+      "step": 40250,
+      "loss": 2.7163140773773193,
+      "eval_loss": 3.0115502908825875,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T13:03:40.030667+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 40750,
+      "loss": 2.846546,
+      "eval_loss": 3.0115502908825875,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T13:26:55+00:00",
+      "source": "colab",
+      "md5": "a05205333744f38c3c10374500fcea3c",
+      "size_bytes": 457460099
+    },
+    {
+      "step": 41500,
+      "loss": 2.743950843811035,
+      "eval_loss": 3.0115502908825875,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T13:15:54.886008+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 42000,
+      "loss": 2.734091281890869,
+      "eval_loss": 3.0115502908825875,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T13:20:48.822756+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 42500,
+      "loss": 2.696236,
+      "eval_loss": 3.0115502908825875,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T13:39:43+00:00",
+      "source": "colab",
+      "md5": "5507c370dfe3fe86ce46d64dbcd776bf",
+      "size_bytes": 457484735
+    },
+    {
+      "step": 43000,
+      "loss": 2.6693084239959717,
+      "eval_loss": 3.0115502908825875,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T13:30:36.616957+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 43500,
+      "loss": 2.7383391857147217,
+      "eval_loss": 3.0115502908825875,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T13:35:30.649238+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 44000,
+      "loss": 2.673307,
+      "eval_loss": 3.0115502908825875,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T13:56:44+00:00",
+      "source": "colab",
+      "md5": "7d712ff11f1f258f3ba70009f7069e31",
+      "size_bytes": 457497070
+    },
+    {
+      "step": 44500,
+      "loss": 2.659999370574951,
+      "eval_loss": 3.0115502908825875,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T13:45:18.640062+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 45000,
+      "loss": 2.994158,
+      "eval_loss": 2.9941582560539244,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T14:02:52+00:00",
+      "source": "colab",
+      "md5": "d9847f7626c965df4c72df44d5a2cfa1",
+      "size_bytes": 457520460
+    },
+    {
+      "step": 45250,
+      "loss": 2.776759624481201,
+      "eval_loss": 2.9941582560539244,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T13:52:40.123011+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 45500,
+      "loss": 2.717815,
+      "eval_loss": 2.9941582560539244,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T14:10:47+00:00",
+      "source": "colab",
+      "md5": "5c239f3a6cb6bd1b58748b429644752f",
+      "size_bytes": 457531116
+    },
+    {
+      "step": 46250,
+      "loss": 2.792111396789551,
+      "eval_loss": 2.9941582560539244,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T14:02:28.227634+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 47000,
+      "loss": 2.733245,
+      "eval_loss": 2.9941582560539244,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T14:20:37+00:00",
+      "source": "colab",
+      "md5": "5e8119d77e00b2f0105acb1dbbbe8c30",
+      "size_bytes": 457525683
+    },
+    {
+      "step": 47500,
+      "loss": 2.669635772705078,
+      "eval_loss": 2.9941582560539244,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T14:14:43.087326+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 48000,
+      "loss": 2.753495,
+      "eval_loss": 2.9941582560539244,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T14:30:04+00:00",
+      "source": "colab",
+      "md5": "3027f7eab4d202d5ba2cdf10be866eee",
+      "size_bytes": 457526447
+    },
+    {
+      "step": 48500,
+      "loss": 2.723153829574585,
+      "eval_loss": 2.9941582560539244,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T14:24:31.034833+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 49000,
+      "loss": 2.770305,
+      "eval_loss": 2.9941582560539244,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T14:38:41+00:00",
+      "source": "colab",
+      "md5": "f8fef0cf0db9ce131243fb90ad3f83ea",
+      "size_bytes": 457532793
+    },
+    {
+      "step": 49500,
+      "loss": 2.677734851837158,
+      "eval_loss": 2.9941582560539244,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T14:34:19.106876+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 50000,
+      "loss": 2.968954,
+      "eval_loss": 2.9689535945653915,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T14:47:15+00:00",
+      "source": "colab",
+      "md5": "5362e0f7286507141f665b4c69447a33",
+      "size_bytes": 457531253
+    },
+    {
+      "step": 50250,
+      "loss": 2.766032,
+      "eval_loss": 2.9689535945653915,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T14:53:30+00:00",
+      "source": "colab",
+      "md5": "3541aa261ad7c5d834b4bec07d0d77f5",
+      "size_bytes": 457532958
+    },
+    {
+      "step": 50500,
+      "loss": 2.674603,
+      "eval_loss": 2.9689535945653915,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T20:54:25+00:00",
+      "source": "colab",
+      "md5": "7d984de824c773240d112234c1fc1414",
+      "size_bytes": 457543986
+    },
+    {
+      "step": 50750,
+      "loss": 2.641633,
+      "eval_loss": 2.9689535945653915,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T21:10:41+00:00",
+      "source": "colab",
+      "md5": "be9fc73564008de69cf5451b73c4cf26",
+      "size_bytes": 457553075
+    },
+    {
+      "step": 51000,
+      "loss": 2.68108,
+      "eval_loss": 2.9689535945653915,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T21:27:28+00:00",
+      "source": "colab",
+      "md5": "9a3b4e556d76cee8b8132a83d1184ebb",
+      "size_bytes": 457556923
+    },
+    {
+      "step": 51250,
+      "loss": 2.741308,
+      "eval_loss": 2.9689535945653915,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T21:43:30+00:00",
+      "source": "colab",
+      "md5": "2141a3629275339444d4df899e4a57c0",
+      "size_bytes": 457550727
+    },
+    {
+      "step": 51500,
+      "loss": 2.695524,
+      "eval_loss": 2.9689535945653915,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T21:59:22+00:00",
+      "source": "colab",
+      "md5": "bbe2d7c63fd52ff7319ee28ba76a8ca3",
+      "size_bytes": 457551272
+    },
+    {
+      "step": 51750,
+      "loss": 2.634579,
+      "eval_loss": 2.9689535945653915,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-14T22:15:40+00:00",
+      "source": "colab",
+      "md5": "cd1e572586a2474b32cd81d7967e55b2",
+      "size_bytes": 457552691
+    },
+    {
+      "step": 52000,
+      "loss": 2.664129,
+      "eval_loss": 2.9689535945653915,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T08:30:10+00:00",
+      "source": "colab",
+      "md5": "ea3d4135bb0a63b392aea8fc165c2590",
+      "size_bytes": 457536691
+    },
+    {
+      "step": 52250,
+      "loss": 2.744979,
+      "eval_loss": 2.9689535945653915,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T09:43:21+00:00",
+      "source": "colab",
+      "md5": "e86436b2f3bb9967c9d109e34bc0b57a",
+      "size_bytes": 457530893
+    },
+    {
+      "step": 52500,
+      "loss": 2.659689,
+      "eval_loss": 2.9689535945653915,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:16:57+00:00",
+      "source": "colab",
+      "md5": "b0614283691a669106dc8b8e856f435e",
+      "size_bytes": 457551754
+    },
+    {
+      "step": 52750,
+      "loss": 2.7820253372192383,
+      "eval_loss": 2.9689535945653915,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:09:16.577919+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 53000,
+      "loss": 2.7046804428100586,
+      "eval_loss": 2.9689535945653915,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:11:43.004058+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 53250,
+      "loss": 2.594970703125,
+      "eval_loss": 2.9689535945653915,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:14:09.572734+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 53500,
+      "loss": 2.703712224960327,
+      "eval_loss": 2.9689535945653915,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:16:36.147407+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 53750,
+      "loss": 2.682086,
+      "eval_loss": 2.9689535945653915,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:29:13+00:00",
+      "source": "colab",
+      "md5": "3a8e12b67e4361ff0277f90ea45bfbd4",
+      "size_bytes": 457595302
+    },
+    {
+      "step": 54000,
+      "loss": 2.672262191772461,
+      "eval_loss": 2.9689535945653915,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:21:29.256356+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 54250,
+      "loss": 2.676142930984497,
+      "eval_loss": 2.9689535945653915,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:23:55.765477+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 54500,
+      "loss": 2.7216951847076416,
+      "eval_loss": 2.9689535945653915,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:26:22.291763+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 54750,
+      "loss": 2.621557,
+      "eval_loss": 2.9689535945653915,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:40:02+00:00",
+      "source": "colab",
+      "md5": "501c1dc7cd442e00fce8d46a4f2f4c65",
+      "size_bytes": 457606751
+    },
+    {
+      "step": 55000,
+      "loss": 2.953099,
+      "eval_loss": 2.9530985727906227,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:41:57+00:00",
+      "source": "colab",
+      "md5": "6917b06fbf3b2de6dd400af90f63868e",
+      "size_bytes": 457608196
+    },
+    {
+      "step": 55500,
+      "loss": 2.793471574783325,
+      "eval_loss": 2.9530985727906227,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:36:26.594674+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 56000,
+      "loss": 2.654191,
+      "eval_loss": 2.9530985727906227,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:54:03+00:00",
+      "source": "colab",
+      "md5": "0cc7188526e1fc2e472855574a84dfbb",
+      "size_bytes": 457623594
+    },
+    {
+      "step": 56500,
+      "loss": 2.6498680114746094,
+      "eval_loss": 2.9530985727906227,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:46:12.052412+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 57000,
+      "loss": 2.669793,
+      "eval_loss": 2.9530985727906227,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T12:04:37+00:00",
+      "source": "colab",
+      "md5": "b1134e1e7c22f45b0588f9ae8cee95e7",
+      "size_bytes": 457629368
+    },
+    {
+      "step": 57500,
+      "loss": 2.714326858520508,
+      "eval_loss": 2.9530985727906227,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T11:55:57.452152+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 58250,
+      "loss": 2.67653,
+      "eval_loss": 2.9530985727906227,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T12:17:07+00:00",
+      "source": "colab",
+      "md5": "10cc65fc8a4f302c85befea46cf3fdbd",
+      "size_bytes": 457641557
+    },
+    {
+      "step": 58750,
+      "loss": 2.6556193828582764,
+      "eval_loss": 2.9530985727906227,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T12:08:08.890484+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 59250,
+      "loss": 2.681536,
+      "eval_loss": 2.9530985727906227,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T12:27:16+00:00",
+      "source": "colab",
+      "md5": "7f5ba8dc39a82d1300d364e6a6ba9762",
+      "size_bytes": 457640309
+    },
+    {
+      "step": 60000,
+      "loss": 2.938794,
+      "eval_loss": 2.9387939855456353,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T12:31:29+00:00",
+      "source": "colab",
+      "md5": "8cad4acbcef333f215416153c89dfb86",
+      "size_bytes": 457640898
+    },
+    {
+      "step": 60250,
+      "loss": 2.702759,
+      "eval_loss": 2.9387939855456353,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T12:38:26+00:00",
+      "source": "colab",
+      "md5": "d9dc7f68535e64022d89c50c01460067",
+      "size_bytes": 457637389
+    },
+    {
+      "step": 61000,
+      "loss": 2.668173313140869,
+      "eval_loss": 2.9387939855456353,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T12:30:05.906860+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 61500,
+      "loss": 2.6183524131774902,
+      "eval_loss": 2.9387939855456353,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T12:34:58.637324+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 62000,
+      "loss": 2.619713,
+      "eval_loss": 2.9387939855456353,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T12:53:12+00:00",
+      "source": "colab",
+      "md5": "01b965a700100c45c85b4cab38406dac",
+      "size_bytes": 457649233
+    },
+    {
+      "step": 62500,
+      "loss": 2.642731189727783,
+      "eval_loss": 2.9387939855456353,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T12:44:43.986992+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 63000,
+      "loss": 2.599008560180664,
+      "eval_loss": 2.9387939855456353,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T12:49:36.663578+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 63250,
+      "loss": 2.559029,
+      "eval_loss": 2.9387939855456353,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T13:07:34+00:00",
+      "source": "colab",
+      "md5": "237a8b077c493d3b31c187d0badaa709",
+      "size_bytes": 457687645
+    },
+    {
+      "step": 64000,
+      "loss": 2.6096999645233154,
+      "eval_loss": 2.9387939855456353,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T12:59:22.100227+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 64500,
+      "loss": 2.709942,
+      "eval_loss": 2.9387939855456353,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T13:18:25+00:00",
+      "source": "colab",
+      "md5": "6fdf56fc4588da713e2770eb44b43bf9",
+      "size_bytes": 457683481
+    },
+    {
+      "step": 65000,
+      "loss": 2.921493,
+      "eval_loss": 2.921492682397366,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T13:22:04+00:00",
+      "source": "colab",
+      "md5": "9ba8690d7ec6310fd162193290d21ba6",
+      "size_bytes": 457671615
+    },
+    {
+      "step": 65250,
+      "loss": 2.4971649646759033,
+      "eval_loss": 2.921492682397366,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T13:11:34.529847+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 65750,
+      "loss": 2.510537,
+      "eval_loss": 2.921492682397366,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T13:31:48+00:00",
+      "source": "colab",
+      "md5": "7114a7b85b2c3c84f2238fec518a3f44",
+      "size_bytes": 457679132
+    },
+    {
+      "step": 66500,
+      "loss": 2.5909078121185303,
+      "eval_loss": 2.921492682397366,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T13:23:46.189588+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 67000,
+      "loss": 2.7047908306121826,
+      "eval_loss": 2.921492682397366,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T13:28:38.934968+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 67500,
+      "loss": 2.559821,
+      "eval_loss": 2.921492682397366,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T13:48:17+00:00",
+      "source": "colab",
+      "md5": "2a03767b4b82c491b85992f9d2c16822",
+      "size_bytes": 457698544
+    },
+    {
+      "step": 68000,
+      "loss": 2.620558738708496,
+      "eval_loss": 2.921492682397366,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T13:38:24.362198+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 68500,
+      "loss": 2.545992612838745,
+      "eval_loss": 2.921492682397366,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T13:43:16.930949+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 69000,
+      "loss": 2.507941,
+      "eval_loss": 2.921492682397366,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T14:02:46+00:00",
+      "source": "colab",
+      "md5": "715ad553c20040a08d94833c32967331",
+      "size_bytes": 457717018
+    },
+    {
+      "step": 69500,
+      "loss": 2.510125160217285,
+      "eval_loss": 2.921492682397366,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T13:53:02.279410+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 70000,
+      "loss": 2.906849,
+      "eval_loss": 2.9068489357829095,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T14:10:34+00:00",
+      "source": "colab",
+      "md5": "dfbf63ff3e078e284b13e590ed29c5a7",
+      "size_bytes": 457719751
+    },
+    {
+      "step": 70250,
+      "loss": 2.505152,
+      "eval_loss": 2.9068489357829095,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T14:17:34+00:00",
+      "source": "colab",
+      "md5": "0e0a28d7cf738560cbe797bf0a38780c",
+      "size_bytes": 457721264
+    },
+    {
+      "step": 71000,
+      "loss": 1.098482608795166,
+      "eval_loss": 2.9068489357829095,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T14:07:40.782549+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 71500,
+      "loss": 1.87208890914917,
+      "eval_loss": 2.9068489357829095,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T14:12:33.456611+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 72000,
+      "loss": 1.676072,
+      "eval_loss": 2.9068489357829095,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T14:31:49+00:00",
+      "source": "colab",
+      "md5": "b1a75e68d31638acc636071d51321285",
+      "size_bytes": 457700036
+    },
+    {
+      "step": 72500,
+      "loss": 1.7976428270339966,
+      "eval_loss": 2.9068489357829095,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T14:22:18.902080+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 73000,
+      "loss": 1.7196804285049438,
+      "eval_loss": 2.9068489357829095,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T14:27:11.536858+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 73500,
+      "loss": 1.658434,
+      "eval_loss": 2.9068489357829095,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T14:46:43+00:00",
+      "source": "colab",
+      "md5": "b5a438d50bcb9ecd84773e9ddd8957ff",
+      "size_bytes": 457698332
+    },
+    {
+      "step": 74000,
+      "loss": 2.6712822914123535,
+      "eval_loss": 2.9068489357829095,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T14:36:56.873554+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 74500,
+      "loss": 2.602506160736084,
+      "eval_loss": 2.9068489357829095,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T14:41:49.580771+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 74750,
+      "loss": 2.53449,
+      "eval_loss": 2.9068489357829095,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T15:00:50+00:00",
+      "source": "colab",
+      "md5": "0ecd5855687f1bca1f6c00c6ac5cfbc0",
+      "size_bytes": 457726179
+    },
+    {
+      "step": 75000,
+      "loss": 2.697931,
+      "eval_loss": 2.6979307636618612,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T15:05:09+00:00",
+      "source": "colab",
+      "md5": "f0d8c5b0d7bcd30a8a519fa15a2d6617",
+      "size_bytes": 457716169
+    },
+    {
+      "step": 75750,
+      "loss": 2.5756170749664307,
+      "eval_loss": 2.6979307636618612,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T14:55:07.423651+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 76250,
+      "loss": 2.58588,
+      "eval_loss": 2.6979307636618612,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T15:13:40+00:00",
+      "source": "colab",
+      "md5": "5e6480851e728df34a11b55548130420",
+      "size_bytes": 457711086
+    },
+    {
+      "step": 76750,
+      "loss": 2.557286262512207,
+      "eval_loss": 2.6979307636618612,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T15:04:52.732671+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 77250,
+      "loss": 2.528497,
+      "eval_loss": 2.6979307636618612,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T15:24:26+00:00",
+      "source": "colab",
+      "md5": "766928df10371a2cc34183b1b715ad2f",
+      "size_bytes": 457734526
+    },
+    {
+      "step": 78000,
+      "loss": 2.9450907707214355,
+      "eval_loss": 2.6979307636618612,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T15:17:04.271719+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 78250,
+      "loss": 2.565802,
+      "eval_loss": 2.6979307636618612,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T15:33:54+00:00",
+      "source": "colab",
+      "md5": "c454cc22443adb0a52c0656262da0684",
+      "size_bytes": 457742143
+    },
+    {
+      "step": 79000,
+      "loss": 2.504425048828125,
+      "eval_loss": 2.6979307636618612,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T15:26:49.656768+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 79500,
+      "loss": 2.503465,
+      "eval_loss": 2.6979307636618612,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T15:43:02+00:00",
+      "source": "colab",
+      "md5": "ec83b3a442a379db35b558e9a9c88588",
+      "size_bytes": 457763074
+    },
+    {
+      "step": 80000,
+      "loss": 2.641972,
+      "eval_loss": 2.64197164401412,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T15:46:33+00:00",
+      "source": "colab",
+      "md5": "4a726fe2d2787eb157d82e13a175b58f",
+      "size_bytes": 457762715
+    },
+    {
+      "step": 80250,
+      "loss": 2.475753,
+      "eval_loss": 2.64197164401412,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T15:52:49+00:00",
+      "source": "colab",
+      "md5": "a125cbe063ed393ad8de186901d2aab8",
+      "size_bytes": 457771214
+    },
+    {
+      "step": 81000,
+      "loss": 2.791229248046875,
+      "eval_loss": 2.64197164401412,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T15:46:21.024744+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 81500,
+      "loss": 2.527843,
+      "eval_loss": 2.64197164401412,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T16:01:37+00:00",
+      "source": "colab",
+      "md5": "fb8edd7a36a0054811da7905b73f74d7",
+      "size_bytes": 457759681
+    },
+    {
+      "step": 82000,
+      "loss": 2.519721746444702,
+      "eval_loss": 2.64197164401412,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T15:56:06.749337+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 82500,
+      "loss": 2.427411,
+      "eval_loss": 2.64197164401412,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T16:14:43+00:00",
+      "source": "colab",
+      "md5": "64930930c17afe7f4dd126b6d6fc1dcb",
+      "size_bytes": 457769130
+    },
+    {
+      "step": 83000,
+      "loss": 2.4443483352661133,
+      "eval_loss": 2.64197164401412,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T16:05:52.130520+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 83500,
+      "loss": 2.603236,
+      "eval_loss": 2.64197164401412,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T16:29:50+00:00",
+      "source": "colab",
+      "md5": "dc6537809bb10445282bdb728b15dc3c",
+      "size_bytes": 457783395
+    },
+    {
+      "step": 84250,
+      "loss": 2.4474053382873535,
+      "eval_loss": 2.64197164401412,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T16:18:03.705984+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 84500,
+      "loss": 2.530195951461792,
+      "eval_loss": 2.64197164401412,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T16:20:30.254131+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 85000,
+      "loss": 2.619878,
+      "eval_loss": 2.6198783926665783,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T16:49:34+00:00",
+      "source": "colab",
+      "md5": "67ed47c0e56dd5d950c3a6a9292307ae",
+      "size_bytes": 457801673
+    },
+    {
+      "step": 85500,
+      "loss": 2.496747,
+      "eval_loss": 2.6198783926665783,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T16:52:59+00:00",
+      "source": "colab",
+      "md5": "c41374ab7c2c8b6e27dcb1b3d5f421a3",
+      "size_bytes": 457802173
+    },
+    {
+      "step": 86250,
+      "loss": 2.5522851943969727,
+      "eval_loss": 2.6198783926665783,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T16:37:34.997012+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 86500,
+      "loss": 2.517788887023926,
+      "eval_loss": 2.6198783926665783,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T16:40:01.524351+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 87000,
+      "loss": 2.473670482635498,
+      "eval_loss": 2.6198783926665783,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T16:44:54.276225+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 87750,
+      "loss": 2.5194,
+      "eval_loss": 2.6198783926665783,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T17:02:34+00:00",
+      "source": "colab",
+      "md5": "0df1a03c731b436505755ba65d0f0120",
+      "size_bytes": 457812070
+    },
+    {
+      "step": 88250,
+      "loss": 2.5063769817352295,
+      "eval_loss": 2.6198783926665783,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T16:57:06.240448+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 88500,
+      "loss": 2.487968,
+      "eval_loss": 2.6198783926665783,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T17:15:13+00:00",
+      "source": "colab",
+      "md5": "fa6a578214f970d4141ae1dfc19c4287",
+      "size_bytes": 457822062
+    },
+    {
+      "step": 89500,
+      "loss": 2.526705741882324,
+      "eval_loss": 2.6198783926665783,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T17:09:17.937092+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 90000,
+      "loss": 2.4032540321350098,
+      "eval_loss": 2.6079350776970385,
+      "ema_loss": null,
+      "delta": null,
+      "status": "NEW_CHAMPION",
+      "timestamp": "2026-12-15T17:14:11.222387+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 90250,
+      "loss": 2.406757354736328,
+      "eval_loss": 2.6079350776970385,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T17:16:37.832923+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 91000,
+      "loss": 2.518035888671875,
+      "eval_loss": 2.6079350776970385,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T17:23:56.701498+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 91500,
+      "loss": 2.5024497509002686,
+      "eval_loss": 2.6079350776970385,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T17:28:49.287836+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 92000,
+      "loss": 2.398266553878784,
+      "eval_loss": 2.6079350776970385,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T17:33:41.997591+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 92500,
+      "loss": 2.4649806022644043,
+      "eval_loss": 2.6079350776970385,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T17:38:34.762545+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 93500,
+      "loss": 2.4182138442993164,
+      "eval_loss": 2.6079350776970385,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T17:48:20.017256+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 94250,
+      "loss": 2.4775850772857666,
+      "eval_loss": 2.6079350776970385,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T17:55:38.914220+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 94750,
+      "loss": 2.4097890853881836,
+      "eval_loss": 2.6079350776970385,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T18:00:31.597537+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 95000,
+      "loss": 2.518199920654297,
+      "eval_loss": 2.597231870889664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "NEW_CHAMPION",
+      "timestamp": "2026-12-15T18:02:58.709301+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 95750,
+      "loss": 1.928560495376587,
+      "eval_loss": 2.597231870889664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T18:10:17.310876+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 96250,
+      "loss": 2.4413328170776367,
+      "eval_loss": 2.597231870889664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T18:15:09.971007+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 96750,
+      "loss": 2.4644522666931152,
+      "eval_loss": 2.597231870889664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T18:20:02.650929+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 97250,
+      "loss": 2.427417755126953,
+      "eval_loss": 2.597231870889664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T18:24:55.354769+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 98000,
+      "loss": 2.5826034545898438,
+      "eval_loss": 2.597231870889664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T18:32:14.100516+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 98500,
+      "loss": 2.413548707962036,
+      "eval_loss": 2.597231870889664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T18:37:06.825316+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 99250,
+      "loss": 2.3559322357177734,
+      "eval_loss": 2.597231870889664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T18:44:25.635711+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 99750,
+      "loss": 2.386490821838379,
+      "eval_loss": 2.597231870889664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T18:49:18.393242+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 100000,
+      "loss": 2.3466858863830566,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "NEW_CHAMPION",
+      "timestamp": "2026-12-15T18:51:45.498224+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 100500,
+      "loss": 2.327824115753174,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T18:56:37.997620+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 101250,
+      "loss": 2.3966116905212402,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T19:03:56.803087+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 101500,
+      "loss": 2.402799129486084,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T19:06:23.341674+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 101750,
+      "loss": 2.4337387084960938,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T19:08:49.886701+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 102000,
+      "loss": 2.428847312927246,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T19:11:16.483085+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 102250,
+      "loss": 2.276705741882324,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T19:13:43.008515+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 102500,
+      "loss": 2.3321213722229004,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T19:16:09.570764+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 102750,
+      "loss": 2.436826229095459,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T19:18:36.085511+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 103000,
+      "loss": 2.3643407821655273,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T19:21:02.623867+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 103250,
+      "loss": 2.4861111640930176,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T19:23:29.211073+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 103500,
+      "loss": 2.477844476699829,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T19:25:55.748890+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 103750,
+      "loss": 2.38586688041687,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T19:28:22.266468+00:00",
+      "source": "colab"
+    },
+    {
+      "step": 104750,
+      "loss": 2.5418286323547363,
+      "eval_loss": 2.5867359042167664,
+      "ema_loss": null,
+      "delta": null,
+      "status": "SMOOTH_DESCENT",
+      "timestamp": "2026-12-15T19:38:07.545479+00:00",
+      "source": "colab"
+    }
+  ],
+  "tracker": {}
+}

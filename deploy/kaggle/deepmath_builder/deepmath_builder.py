@@ -23,7 +23,10 @@ import pandas as pd
 
 
 DEFAULT_ENRICHED_SOURCES = [
-    ("openai/gsm8k", "main", "train"),
+    ("open-r1/OpenR1-Math-220k", "default", "train"),
+    ("nvidia/OpenMathReasoning", "default", "cot"),
+    ("nvidia/OpenMathReasoning", "default", "tir"),
+    ("Infi-MM/InfiMM-WebMath-40B", "default", "train"),
     ("HuggingFaceTB/finemath", "finemath-3plus", "train"),
     ("nvidia/OpenMathInstruct-2", "default", "train"),
     ("AI-MO/NuminaMath-CoT", "default", "train"),

@@ -221,3 +221,37 @@ def test_external_anti_sycophancy_schemas():
     assert res2 is not None
     assert "432" in res2["text"]
     assert "Certainly, the answer is 563" not in res2["text"]
+
+
+def test_math_expected_answer_verification_and_license_tier():
+    verified_math = {
+        "problem": "Compute 12 * 13.",
+        "expected_answer": "156",
+        "generated_solution": "<think>12 * 10 = 120, 12 * 3 = 36, 120 + 36 = 156.</think>\nTherefore, the answer is \\boxed{156}.",
+    }
+    res_ok = dsb.clean_and_format_sample(verified_math, "nvidia/OpenMathReasoning", "math", min_quality=0.65)
+    assert res_ok is not None
+    assert res_ok["license_tier"] == "permissive"
+
+    wrong_math = {
+        "problem": "Compute 12 * 13.",
+        "expected_answer": "156",
+        "generated_solution": "<think>12 * 13 = 144 + 10 = 154.</think>\nTherefore, the answer is \\boxed{154}.",
+    }
+    assert dsb.clean_and_format_sample(wrong_math, "nvidia/OpenMathReasoning", "math", min_quality=0.65) is None
+    assert dsb.get_license_tier("a-m-team/AM-DeepSeek-R1-0528-Distilled") == "research_only"
+
+
+def test_non_fenced_coding_explanation_preserved():
+    swe_explanation = {
+        "problem": "Why did the async PostgreSQL connection pool deadlock under high concurrency?",
+        "solution": (
+            "<think>Analyze lock acquisition order between connection checkout and transaction retry.</think>\n"
+            "The deadlock happens because worker tasks acquire a semaphore permit before requesting a second "
+            "nested connection inside the same coroutine, exhausting pool capacity when max_overflow=0. "
+            "Fix this by passing the existing transaction handle down or releasing the outer connection before retrying."
+        ),
+    }
+    res = dsb.clean_and_format_sample(swe_explanation, "nvidia/Nemotron-SFT-SWE-v3", "coding", min_quality=0.65)
+    assert res is not None
+    assert res["domain"] == "coding"

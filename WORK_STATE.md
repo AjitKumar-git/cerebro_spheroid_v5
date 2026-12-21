@@ -1,28 +1,20 @@
 # Agent Work State & Activity Tracker
 
-<<<<<<< HEAD
-> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-10T02:39:00-08:00` | **Session**: `e05ea0d7-b3ad-4a4b-88be-b553bcc9ffe3`
+> **Status**: 🟡 `IN_PROGRESS` | **Last Updated**: `2026-12-21T12:15:19.396572+05:30` | **Session**: `32ebcb70-828f-4222-af16-b9aa934144f5`
 
 ## Current / Active Objective
-**Goal**: Synchronize repository context (`context/*.md`, `context/opencode/v5.txt`, `WORK_STATE.md`) with training-inference parity fixes, rescaled `v5_small` (350M) preset & token budgets, zero-unsafe Rust DEE invariant, persistent cross-batch LSH, and 8-language DeepCode compiler/syntax validation.
-=======
-> **Status**: 🟢 `COMPLETED` | **Last Updated**: `2026-12-10T10:57:34.310885+05:30` | **Session**: `932a6bba-24a1-454f-8905-8c6e6842e678`
+**Goal**: push
 
-## Current / Active Objective
-**Goal**: we are expanding v5 small to 350M model so delete this model from website
->>>>>>> 7b577ae (update)
-
-- **Phase**: `completed`
-- **Current Task**: Idle / Awaiting next request
+- **Phase**: `executing`
+- **Current Task**: Executed update_focus: update_focus
 
 ## Summary of Completed Work
-<<<<<<< HEAD
-1. **Training-vs-Inference Compatibility Audit (`749a072`)**: Dynamic shape-based config derivation in `src/jax/checkpoint.py`, causal KV prefill guards in `src/jax/v5_model.py`, quantization flag preservation in `src/jax/quantize.py`, and `EXPECTED_ZERO_INIT_GATES` classification in `scripts/audit_shell_utilization.py`.
-2. **Preset Rescaling & Token Budgets (`3bbced7`, `fc87e7e`)**: Rescaled `v5_small` to 350M-class MXU-aligned dimensions (`304M active / 338M total`, `d=1024, r=384, L=6, K=16`), `v5_compact` to 1B-class (`1.14B / 1.34B`, `d=2048`), `v5_base` to 4.3B-class (`3.31B / 4.29B`, `d=3072`), and aligned Colab/Kaggle pretraining token budgets (`v5_micro`: 10B, `v5_small`: 25B, `v5_compact`: 10B, `v5_base`: 30B).
-3. **DEE Upgrades & Zero-Unsafe Invariant (`0abeb11`, `d954a52`, `a3ebcfe`)**: Added persistent cross-batch MinHash LSH (`--lsh-state`), domain-aware code/math curriculum routing, benchmark canary decontamination, `#![forbid(unsafe_code)]`, and lightweight compiler/AST syntax validation across all 8 DeepCode languages (`python`, `rust`, `typescript`, `javascript`, `go`, `cpp`, `c`, `java`).
-=======
-Deleted `v5_small` from `bioflo.in` via `POST https://bioflo.in/api/cerebro/sync.php?action=clear&model=v5_small&checkpoints=true`.
->>>>>>> 7b577ae (update)
+Committed and pushed to `origin/main` as `6a6c5d3`:
+- [`src/v5_config.py`](file:///home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/src/v5_config.py)
+- [`src/jax/checkpoint.py`](file:///home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/src/jax/checkpoint.py)
+- [`src/jax/v5_model.py`](file:///home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/src/jax/v5_model.py)
+- [`training/train_v5_tpu_jax.py`](file:///home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/training/train_v5_tpu_jax.py)
+- [`tests/test_thinking_bptt_cycles.py`](file:///home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/tests/test_thinking_bptt_cycles.py)
 
 ## Modified Files
 - [`AGENTS.md`](AGENTS.md)
@@ -378,35 +370,49 @@ Deleted `v5_small` from `bioflo.in` via `POST https://bioflo.in/api/cerebro/sync
 - [`tests/test_frontier_deepsft_builder.py`](tests/test_frontier_deepsft_builder.py)
 - [`scripts/build_system_monitor_sft_dataset.py`](scripts/build_system_monitor_sft_dataset.py)
 - [`scripts/build_system_info_grpo_dataset.py`](scripts/build_system_info_grpo_dataset.py)
-- [`tests/test_dee_and_hf_audit_fixes.py`](tests/test_dee_and_hf_audit_fixes.py)
-- [`deploy/kaggle/tool_dataset/deepcode_builder.py`](deploy/kaggle/tool_dataset/deepcode_builder.py)
-- [`context/opencode/v5.txt`](context/opencode/v5.txt)
+- [`scripts/run_lm_eval.py`](scripts/run_lm_eval.py)
+- [`../../../../.gemini/antigravity/brain/32ebcb70-828f-4222-af16-b9aa934144f5/v5_small_loss_curve.html`](../../../../.gemini/antigravity/brain/32ebcb70-828f-4222-af16-b9aa934144f5/v5_small_loss_curve.html)
+- [`src/jax/transformer_baseline.py`](src/jax/transformer_baseline.py)
+- [`src/jax/sharding.py`](src/jax/sharding.py)
+- [`tests/test_transformer_baseline.py`](tests/test_transformer_baseline.py)
+- [`../transformer_baseline/config.py`](../transformer_baseline/config.py)
+- [`../transformer_baseline/model.py`](../transformer_baseline/model.py)
+- [`../transformer_baseline/train.py`](../transformer_baseline/train.py)
+- [`../transformer_baseline/tests/test_transformer_baseline.py`](../transformer_baseline/tests/test_transformer_baseline.py)
+- [`../transformer_baseline/colab_train.ipynb`](../transformer_baseline/colab_train.ipynb)
+- [`../transformer_baseline/.gitignore`](../transformer_baseline/.gitignore)
+- [`deploy/kaggle/global_dedup/global_dedup.ipynb`](deploy/kaggle/global_dedup/global_dedup.ipynb)
+- [`scripts/tpu_spot_runner.py`](scripts/tpu_spot_runner.py)
+- [`docs/COLAB_TPU_GUIDE.md`](docs/COLAB_TPU_GUIDE.md)
+- [`experiments/llama_300m_transfer/run_experiment.py`](experiments/llama_300m_transfer/run_experiment.py)
+- [`colab/CerebroSpheroid_V5_Colab_TPU_JAX_midtrain_small.ipynb`](colab/CerebroSpheroid_V5_Colab_TPU_JAX_midtrain_small.ipynb)
+- [`tests/test_autotuner_and_grpo_audit_fixes.py`](tests/test_autotuner_and_grpo_audit_fixes.py)
+- [`scripts/build_dee_filtered_grpo_dataset.py`](scripts/build_dee_filtered_grpo_dataset.py)
+- [`tests/test_dee_filtered_grpo_dataset.py`](tests/test_dee_filtered_grpo_dataset.py)
+- [`scripts/build_rlfp_candidate_judge_dataset.py`](scripts/build_rlfp_candidate_judge_dataset.py)
+- [`tests/test_rlfp_candidate_judge_dataset.py`](tests/test_rlfp_candidate_judge_dataset.py)
+- [`kaggle/CerebroSpheroid_V5_T4x2_RLFP_Candidate_Judge.ipynb`](kaggle/CerebroSpheroid_V5_T4x2_RLFP_Candidate_Judge.ipynb)
+- [`deploy/kaggle/deepcode_lang_backfill/kernel-metadata.json`](deploy/kaggle/deepcode_lang_backfill/kernel-metadata.json)
+- [`../../../../.gemini/antigravity/brain/32ebcb70-828f-4222-af16-b9aa934144f5/scratch/run_unconditional_15m.py`](../../../../.gemini/antigravity/brain/32ebcb70-828f-4222-af16-b9aa934144f5/scratch/run_unconditional_15m.py)
+- [`autotune/search.py`](autotune/search.py)
+- [`colab/train_v5_small_colab_tpu.py`](colab/train_v5_small_colab_tpu.py)
+- [`../../../../.gemini/antigravity/brain/63224ada-35cc-4d33-8de5-55803756e673/scratch/prof_breakdown.py`](../../../../.gemini/antigravity/brain/63224ada-35cc-4d33-8de5-55803756e673/scratch/prof_breakdown.py)
+- [`tests/test_tpu_flash_attention_seg_ids.py`](tests/test_tpu_flash_attention_seg_ids.py)
+- [`tests/test_thinking_bptt_cycles.py`](tests/test_thinking_bptt_cycles.py)
 
 ## Recent Actions (Last 10)
 | Time | Tool | Details |
 | :--- | :--- | :--- |
-<<<<<<< HEAD
-| `02:39:00` | `replace_file_content` | Update `context/full_project_audit.md`, `context/v5.md`, `context/pretraining_data_engineering_and_smollm2_curriculum_pipeline.md`, `context/CerebroSpheroid_V5_TPU_and_GPU_Training_Optimization.md`, `context/opencode/v5.txt` |
-| `01:09:36` | `run_command` | Push commit `a3ebcfe` (multi-language DeepCode compiler & syntax validation) to `origin/main` |
-| `01:05:16` | `run_command` | Run 24 unit tests in `tests/test_dee_and_hf_audit_fixes.py` + `test_09_rust_dee_zero_unsafe_and_no_readme_invariant` |
-| `00:58:00` | `replace_file_content` | Add 8-language lightweight compiler & AST syntax checks to `tools/dee/src/code_validator.rs` and `deepcode_builder.py` |
-| `00:46:00` | `run_command` | Push commit `d954a52` (remove `unsafe` block and enforce `#![forbid(unsafe_code)]` across `dee` crate) |
-| `00:38:00` | `run_command` | Push commit `0abeb11` (persistent cross-batch LSH state, code/math curriculum routing, benchmark decontamination) |
-| `00:15:00` | `run_command` | Push commit `fc87e7e` (rescale `v5_small` preset to 350M-class MXU-aligned config) |
-| `00:08:00` | `run_command` | Push commit `3bbced7` (update pretraining token budgets in Colab/Kaggle notebooks and `run_one_click_tpu.py`) |
-| `00:02:00` | `run_command` | Push commit `749a072` (training-inference compatibility audit and shell utilization zero-init gate classification) |
-=======
-| `10:57:30` | `run_command` | Verify v5_small deletion on bioflo.in |
-| `10:57:21` | `run_command` | Delete v5_small from bioflo.in |
-| `10:57:13` | `run_command` | Check v5_small status on bioflo.in |
-| `10:57:04` | `run_command` | Find cloud sync client in src/ or scripts/ |
-| `10:57:04` | `read_file` | read_file |
-| `10:56:57` | `run_command` | Search actions in deploy/bioflo/sync.php |
-| `10:56:53` | `run_command` | Search bioflo sync.php actions |
-| `07:22:59` | `run_command` | Inspect v5_small_scratch/v5_small_latest.pt weights |
-| `07:21:32` | `run_command` | List checkpoints directory |
-| `07:21:25` | `run_command` | Inspect v5_small_latest.pt weights with abs path |
->>>>>>> 7b577ae (update)
+| `12:15:19` | `update_focus` | update_focus |
+| `12:15:12` | `run_command` | Scan git diff for secrets |
+| `12:15:08` | `run_command` | Check JSON sizes and scan for secrets |
+| `12:15:02` | `run_command` | Check diff stats and untracked file sizes |
+| `12:14:57` | `run_command` | Check git status for remaining changes |
+| `12:14:57` | `update_focus` | update_focus |
+| `12:14:41` | `run_command` | Commit and push thinking_bptt_cycles to origin/main |
+| `12:14:37` | `update_focus` | update_focus |
+| `12:14:14` | `run_command` | Inspect git diff for backward compatibility |
+| `12:14:14` | `update_focus` | update_focus |
 
 ---
 *This file is automatically maintained by `auto-work-tracker`. Other agents can parse `.agents/work_state.json` or inspect this file directly to resume or review progress.*

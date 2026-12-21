@@ -1,0 +1,244 @@
+{
+  "metadata": {
+    "checkpoint": "v5_small_bioflo_217250.pt",
+    "step": 217250,
+    "train_loss": 2.405625343322754,
+    "eval_loss": 2.538596361875534,
+    "device": "GPU x1 (NVIDIA GeForce RTX 3050 Laptop GPU)",
+    "timestamp": "2026-12-13T17:19:40Z"
+  },
+  "scores": {
+    "MMLU": 0.0,
+    "ARC": 75.0,
+    "HellaSwag": 50.0,
+    "GSM8K": 0.0,
+    "HumanEval": 100.0,
+    "Composite": 45.0
+  },
+  "details": {
+    "MMLU": [
+      {
+        "domain": "MMLU: Physics / Mechanics",
+        "target": "B",
+        "predicted": "D",
+        "correct": false,
+        "losses": [
+          5.609124660491943,
+          5.7264533042907715,
+          5.131795883178711,
+          4.864285469055176
+        ]
+      },
+      {
+        "domain": "MMLU: Chemistry",
+        "target": "B",
+        "predicted": "A",
+        "correct": false,
+        "losses": [
+          3.8004584312438965,
+          4.280767440795898,
+          4.9996562004089355,
+          4.072408676147461
+        ]
+      },
+      {
+        "domain": "MMLU: Biology / Anatomy",
+        "target": "D",
+        "predicted": "B",
+        "correct": false,
+        "losses": [
+          8.103143692016602,
+          7.899017810821533,
+          8.379314422607422,
+          8.182011604309082
+        ]
+      },
+      {
+        "domain": "MMLU: Computer Science",
+        "target": "B",
+        "predicted": "A",
+        "correct": false,
+        "losses": [
+          4.727258682250977,
+          5.931661128997803,
+          5.307085990905762,
+          5.699660778045654
+        ]
+      },
+      {
+        "domain": "MMLU: Elementary Math",
+        "target": "C",
+        "predicted": "D",
+        "correct": false,
+        "losses": [
+          4.252357006072998,
+          4.771209239959717,
+          4.567327499389648,
+          3.4462621212005615
+        ]
+      },
+      {
+        "domain": "MMLU: World History",
+        "target": "B",
+        "predicted": "A",
+        "correct": false,
+        "losses": [
+          4.064149856567383,
+          4.087368965148926,
+          4.126973628997803,
+          4.194450855255127
+        ]
+      },
+      {
+        "domain": "MMLU: Philosophy / Logic",
+        "target": "B",
+        "predicted": "A",
+        "correct": false,
+        "losses": [
+          7.8210954666137695,
+          7.96415901184082,
+          8.313404083251953,
+          7.884885311126709
+        ]
+      },
+      {
+        "domain": "MMLU: Biochemistry",
+        "target": "C",
+        "predicted": "D",
+        "correct": false,
+        "losses": [
+          8.32331657409668,
+          11.078238487243652,
+          7.7916412353515625,
+          7.561580181121826
+        ]
+      }
+    ],
+    "ARC": [
+      {
+        "domain": "ARC: Science Reasoning",
+        "target": "A",
+        "predicted": "B",
+        "correct": false,
+        "losses": [
+          7.319810390472412,
+          7.136753559112549,
+          7.77285099029541,
+          7.721461772918701
+        ]
+      },
+      {
+        "domain": "ARC: Science Reasoning",
+        "target": "B",
+        "predicted": "B",
+        "correct": true,
+        "losses": [
+          7.613401412963867,
+          7.09149694442749,
+          8.18034553527832,
+          8.332202911376953
+        ]
+      },
+      {
+        "domain": "ARC: Earth Science",
+        "target": "C",
+        "predicted": "C",
+        "correct": true,
+        "losses": [
+          8.579080581665039,
+          8.851349830627441,
+          7.499897003173828,
+          9.067654609680176
+        ]
+      },
+      {
+        "domain": "ARC: Biology",
+        "target": "B",
+        "predicted": "B",
+        "correct": true,
+        "losses": [
+          7.921092510223389,
+          6.68918514251709,
+          8.680744171142578,
+          8.271368980407715
+        ]
+      }
+    ],
+    "HellaSwag": [
+      {
+        "domain": "HellaSwag: Physical Commonsense",
+        "target": "A",
+        "predicted": "A",
+        "correct": true,
+        "losses": [
+          6.444151878356934,
+          7.5713605880737305,
+          7.284017562866211,
+          7.054147720336914
+        ]
+      },
+      {
+        "domain": "HellaSwag: Activity Continuation",
+        "target": "A",
+        "predicted": "C",
+        "correct": false,
+        "losses": [
+          7.7450408935546875,
+          7.1190338134765625,
+          7.025486946105957,
+          7.731212139129639
+        ]
+      }
+    ],
+    "GSM8K": [
+      {
+        "question": "Natalia sold clips to 48 of her friends in Ap...",
+        "target": "72",
+        "extracted": "48",
+        "raw_output": "Natalia sold clips to 48 of her friends in May, but then she...",
+        "correct": false
+      },
+      {
+        "question": "Weng earns $12 an hour babysitting. Yesterday...",
+        "target": "60",
+        "extracted": "10",
+        "raw_output": "The answer is $10.\nAnswer: She earned 5 hours of babysitting...",
+        "correct": false
+      },
+      {
+        "question": "Betty picked 16 apples from the orchard. She ...",
+        "target": "6",
+        "extracted": null,
+        "raw_output": "Betty has left the apple to her brother.\nAnswer: Betty has l...",
+        "correct": false
+      },
+      {
+        "question": "A baker made 40 cupcakes. He sold 25 cupcakes...",
+        "target": "30",
+        "extracted": "1",
+        "raw_output": "2. The number of cups he has now depends on the type and amo...",
+        "correct": false
+      }
+    ],
+    "HumanEval": [
+      {
+        "prompt": "def is_even(n: int) -> bool:",
+        "syntax_valid": true,
+        "has_keywords": true,
+        "output": "return n % 2 == 0 and (n & (1 << i)) != 0\n```..."
+      },
+      {
+        "prompt": "def add(a: int, b: int) -> int:",
+        "syntax_valid": true,
+        "has_keywords": true,
+        "output": "return a + b - add(a, b)\n```..."
+      },
+      {
+        "prompt": "def is_prime(n: int) -> bool:",
+        "syntax_valid": false,
+        "has_keywords": true,
+        "output": "if n <= 1:\n        return False\n    if is_prime(n):\n        ..."
+      }
+    ]
+  }
+}

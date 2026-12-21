@@ -24,17 +24,14 @@ import pandas as pd
 
 
 DEFAULT_ENRICHED_SOURCES = [
+    ("rombodawg/code_bagel", "default", "train"),
     ("codeparrot/codeparrot-clean", "default", "train"),
-    ("nvidia/OpenCodeInstruct", "default", "train"),
     ("ise-uiuc/Magicoder-OSS-Instruct-75K", "default", "train"),
     ("ise-uiuc/Magicoder-Evol-Instruct-110K", "default", "train"),
     ("m-a-p/CodeFeedback-Filtered-Instruction", "default", "train"),
     ("ajibawa-2023/Python-Code-Large", "default", "train"),
     ("nickrosh/Evol-Instruct-Code-80k-v1", "default", "train"),
     ("bigcode/the-stack-dedup", "default", "train"),
-    ("bigcode/the-stack-smol", "sql", "train"),
-    ("bigcode/the-stack-smol", "shell", "train"),
-    ("bigcode/commitpackft", "python", "train"),
 ]
 
 

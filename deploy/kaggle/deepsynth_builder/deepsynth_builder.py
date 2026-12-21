@@ -22,6 +22,11 @@ import pandas as pd
 
 
 DEFAULT_ENRICHED_SOURCES = [
+    ("HuggingFaceTB/cosmopedia", "auto_math_text", "train"),
+    ("HuggingFaceTB/cosmopedia", "web_samples_v1", "train"),
+    ("HuggingFaceTB/cosmopedia", "web_samples_v2", "train"),
+    ("HuggingFaceTB/cosmopedia", "stories", "train"),
+    ("HuggingFaceTB/cosmopedia", "stanford", "train"),
     ("HuggingFaceTB/cosmopedia", "openstax", "train"),
     ("HuggingFaceTB/cosmopedia", "wikihow", "train"),
     ("HuggingFaceTB/cosmopedia", "khanacademy", "train"),

@@ -1,0 +1,60 @@
+{
+  "checkpoint": "v5_small_bioflo_221000.pt",
+  "step": 221000,
+  "loss": 2.519981622695923,
+  "tasks": [
+    "arc_challenge",
+    "arc_easy",
+    "hellaswag",
+    "winogrande",
+    "openbookqa"
+  ],
+  "num_fewshot": 0,
+  "limit": 200,
+  "elapsed_sec": 264.5065495967865,
+  "results": {
+    "arc_challenge": {
+      "name": "arc_challenge",
+      "alias": "arc_challenge",
+      "sample_len": 200,
+      "acc,none": 0.235,
+      "acc_stderr,none": 0.03005647949775547,
+      "acc_norm,none": 0.245,
+      "acc_norm_stderr,none": 0.03048807329211419
+    },
+    "arc_easy": {
+      "name": "arc_easy",
+      "alias": "arc_easy",
+      "sample_len": 200,
+      "acc,none": 0.26,
+      "acc_stderr,none": 0.031093957143700304,
+      "acc_norm,none": 0.29,
+      "acc_norm_stderr,none": 0.03216633903375034
+    },
+    "hellaswag": {
+      "name": "hellaswag",
+      "alias": "hellaswag",
+      "sample_len": 200,
+      "acc,none": 0.27,
+      "acc_stderr,none": 0.03147145152843339,
+      "acc_norm,none": 0.27,
+      "acc_norm_stderr,none": 0.03147145152843339
+    },
+    "winogrande": {
+      "name": "winogrande",
+      "alias": "winogrande",
+      "sample_len": 200,
+      "acc,none": 0.515,
+      "acc_stderr,none": 0.035428106832977174
+    },
+    "openbookqa": {
+      "name": "openbookqa",
+      "alias": "openbookqa",
+      "sample_len": 200,
+      "acc,none": 0.14,
+      "acc_stderr,none": 0.024597258498217655,
+      "acc_norm,none": 0.265,
+      "acc_norm_stderr,none": 0.0312852815908872
+    }
+  }
+}

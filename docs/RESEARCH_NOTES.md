@@ -277,3 +277,19 @@ A breakthrough development in tokenizer-free modeling is **H-Net** (*"Dynamic Ch
 
 
 
+
+---
+
+## 13. Tokenizer Scaling & H-Net Dynamic Chunking Trade-offs (2026-12-14)
+
+### 1. Static BPE Vocab Sizing by Model Tier
+- **`300M–800M` (`v5_small`, `v5_compact`, `v5_base`)**: `49,152` (`SmolLM2` / StarCoder BPE, `768 × 64`) or `65,536` (`64K`) improves code indentation and technical compression over `32,000` LLaMA BPE without bloating embeddings (`49,152 × 1024 = 50.3M`, `~6.3%` of `v5_base`).
+- **`1B+` (`v5_large`, V6)**: `Llama-3` (`128,256`), `Mistral Tekken` (`131,072 = 2^17`), or `Qwen2.5` (`151,643` / `151,936`) amortizes embedding cost (`~1.5%` at `70B`), cuts token count by `15–25%` on English/code (`2–4×` on non-Latin scripts), and accelerates memory-bandwidth-bound autoregressive decoding.
+- **Unified Vocab vs. Separate Lingual Heads**: One unified vocab + `lm_head` avoids brittle language-router errors on code-switched prompts (`"Explain def foo(x): in Hindi"`) and shares numbers/code/punctuation across languages. V5 already achieves cognitive-mode specialization without splitting the vocab via its affine-tied Tri-Head (`motor.affine_think`, `motor.affine_act`, `motor.affine_answer`).
+- **TPU MXU Alignment & Engram Coupling**: Always pad `vocab_size` to a multiple of `64` or `128` after adding special tokens (`<|im_start|>`, `<think>`, `<tool_call>`). Switching tokenizers requires training from scratch (or re-initializing embeddings and Engram tables, since Engram hashes raw token IDs).
+
+### 2. H-Net Dynamic Chunking (DC) Integration Constraints
+1. **Static XLA Shapes**: Variable-length dynamic chunks must be padded/scattered into a fixed max-chunk bucket (`max_chunks`) with masking inside `jax.jit` to prevent TPU recompilation.
+2. **Byte-Level Sequence Multiplier**: `2048` BPE tokens ≈ `8,192` raw bytes, increasing sequence length `~4×–4.5×` in the sensory/motor outer layers and cross-resonance KV cache.
+3. **Engram Hashing Compatibility**: Standard `2–4`-gram hashing on raw `256`-byte IDs only spans 2–4 characters (sub-word noise); with DC, Engram must either hash `6–16`-byte windows or operate on quantized post-DC chunk IDs.
+4. **Router Stability**: Requires a target compression-ratio auxiliary loss + straight-through estimator so the cosine boundary router (`p_t = (1 - cos(q_t, k_{t-1})) / 2`) neither collapses to `1:1` nor over-compresses.

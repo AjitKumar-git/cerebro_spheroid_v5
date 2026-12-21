@@ -243,6 +243,11 @@ class CerebroChatSession:
         if inference_meta:
             parsed["inference_meta"] = inference_meta
 
+        raw_ans_check = (parsed.get("answer") or parsed.get("raw") or "").strip()
+        if not parsed.get("tool_calls") and raw_ans_check.lower().startswith(("sysmon:", "sysinfo:", "system_info:")):
+            parsed["tool_calls"] = [raw_ans_check.splitlines()[0].strip()]
+            parsed["answer"] = ""
+
         if parsed.get("tool_calls"):
             from src.tools.tool_dispatcher import execute_action
             tool_results = []
@@ -253,7 +258,9 @@ class CerebroChatSession:
 
             if tool_results:
                 parsed["tool_results"] = tool_results
-                if not parsed.get("answer") or len(parsed.get("answer", "").strip()) < 3:
+                if str(parsed["tool_calls"][0]).lower().startswith(("sysmon:", "sysinfo:", "system_info:")):
+                    parsed["answer"] = tool_results[0]
+                elif not parsed.get("answer") or len(parsed.get("answer", "").strip()) < 3:
                     afferent_prompt = (
                         f"{user_text}\n"
                         f"<think>\n{parsed.get('thinking', '')}\n</think>\n"

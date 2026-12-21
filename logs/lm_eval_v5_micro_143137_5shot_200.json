@@ -1,0 +1,139 @@
+{
+  "metadata": {
+    "checkpoint": "v5_micro_bioflo_latest.pt",
+    "step": 143137,
+    "loss": 2.9804325103759766,
+    "protocol": "raw",
+    "harness": "eleutherai_lm_eval",
+    "num_fewshot": 5,
+    "limit": 200,
+    "timestamp": "2026-12-13T17:03:45Z",
+    "device": "GPU x1 (NVIDIA GeForce RTX 3050 Laptop GPU)",
+    "elapsed_sec": 119.46504878997803
+  },
+  "summary": {
+    "arc_challenge": {
+      "metric": "acc_norm",
+      "score": 24.5,
+      "acc_norm": 24.5,
+      "stderr": 3.048807329211419,
+      "n": 200,
+      "raw": {
+        "name": "arc_challenge",
+        "alias": "arc_challenge",
+        "sample_len": 200,
+        "acc,none": 0.205,
+        "acc_stderr,none": 0.02861764926136022,
+        "acc_norm,none": 0.245,
+        "acc_norm_stderr,none": 0.03048807329211419
+      }
+    },
+    "arc_easy": {
+      "metric": "acc_norm",
+      "score": 41.0,
+      "acc_norm": 41.0,
+      "stderr": 3.4865138597849223,
+      "n": 200,
+      "raw": {
+        "name": "arc_easy",
+        "alias": "arc_easy",
+        "sample_len": 200,
+        "acc,none": 0.365,
+        "acc_stderr,none": 0.034127679271557736,
+        "acc_norm,none": 0.41,
+        "acc_norm_stderr,none": 0.034865138597849225
+      }
+    },
+    "hellaswag": {
+      "metric": "acc_norm",
+      "score": 36.0,
+      "acc_norm": 36.0,
+      "stderr": 3.402629784040012,
+      "n": 200,
+      "raw": {
+        "name": "hellaswag",
+        "alias": "hellaswag",
+        "sample_len": 200,
+        "acc,none": 0.345,
+        "acc_stderr,none": 0.03369796379336733,
+        "acc_norm,none": 0.36,
+        "acc_norm_stderr,none": 0.03402629784040012
+      }
+    },
+    "winogrande": {
+      "metric": "acc",
+      "score": 55.00000000000001,
+      "acc_norm": 55.00000000000001,
+      "stderr": 3.526639466921483,
+      "n": 200,
+      "raw": {
+        "name": "winogrande",
+        "alias": "winogrande",
+        "sample_len": 200,
+        "acc,none": 0.55,
+        "acc_stderr,none": 0.03526639466921483
+      }
+    },
+    "openbookqa": {
+      "metric": "acc_norm",
+      "score": 28.000000000000004,
+      "acc_norm": 28.000000000000004,
+      "stderr": 3.1828687164775835,
+      "n": 200,
+      "raw": {
+        "name": "openbookqa",
+        "alias": "openbookqa",
+        "sample_len": 200,
+        "acc,none": 0.105,
+        "acc_stderr,none": 0.021730995856253862,
+        "acc_norm,none": 0.28,
+        "acc_norm_stderr,none": 0.03182868716477583
+      }
+    }
+  },
+  "lm_eval_results": {
+    "arc_challenge": {
+      "name": "arc_challenge",
+      "alias": "arc_challenge",
+      "sample_len": 200,
+      "acc,none": 0.205,
+      "acc_stderr,none": 0.02861764926136022,
+      "acc_norm,none": 0.245,
+      "acc_norm_stderr,none": 0.03048807329211419
+    },
+    "arc_easy": {
+      "name": "arc_easy",
+      "alias": "arc_easy",
+      "sample_len": 200,
+      "acc,none": 0.365,
+      "acc_stderr,none": 0.034127679271557736,
+      "acc_norm,none": 0.41,
+      "acc_norm_stderr,none": 0.034865138597849225
+    },
+    "hellaswag": {
+      "name": "hellaswag",
+      "alias": "hellaswag",
+      "sample_len": 200,
+      "acc,none": 0.345,
+      "acc_stderr,none": 0.03369796379336733,
+      "acc_norm,none": 0.36,
+      "acc_norm_stderr,none": 0.03402629784040012
+    },
+    "winogrande": {
+      "name": "winogrande",
+      "alias": "winogrande",
+      "sample_len": 200,
+      "acc,none": 0.55,
+      "acc_stderr,none": 0.03526639466921483
+    },
+    "openbookqa": {
+      "name": "openbookqa",
+      "alias": "openbookqa",
+      "sample_len": 200,
+      "acc,none": 0.105,
+      "acc_stderr,none": 0.021730995856253862,
+      "acc_norm,none": 0.28,
+      "acc_norm_stderr,none": 0.03182868716477583
+    }
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "metadata": {
+    "checkpoint": "v5_small_bioflo_221000.pt",
+    "step": 221000,
+    "loss": 2.519981622695923,
+    "protocol": "raw",
+    "harness": "eleutherai_lm_eval",
+    "num_fewshot": 0,
+    "limit": 10,
+    "timestamp": "2026-12-13T15:32:39Z",
+    "device": "GPU x1 (NVIDIA GeForce RTX 3050 Laptop GPU)",
+    "elapsed_sec": 38.70302724838257
+  },
+  "summary": {
+    "arc_challenge": {
+      "metric": "acc_norm",
+      "score": 10.0,
+      "acc_norm": 10.0,
+      "stderr": 10.0,
+      "n": 10,
+      "raw": {
+        "name": "arc_challenge",
+        "alias": "arc_challenge",
+        "sample_len": 10,
+        "acc,none": 0.0,
+        "acc_stderr,none": 0.0,
+        "acc_norm,none": 0.1,
+        "acc_norm_stderr,none": 0.09999999999999999
+      }
+    }
+  },
+  "lm_eval_results": {
+    "arc_challenge": {
+      "name": "arc_challenge",
+      "alias": "arc_challenge",
+      "sample_len": 10,
+      "acc,none": 0.0,
+      "acc_stderr,none": 0.0,
+      "acc_norm,none": 0.1,
+      "acc_norm_stderr,none": 0.09999999999999999
+    }
+  }
+}

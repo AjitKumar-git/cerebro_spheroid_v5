@@ -50,6 +50,10 @@ def execute_action(action_str: str, dispatcher: Optional[UnifiedToolDispatcher] 
         if lower.startswith(prefix):
             return disp.execute_python(raw[len(prefix):].strip())
 
+    for prefix in ("sysmon:", "sysinfo:", "system_info:"):
+        if lower.startswith(prefix):
+            return disp.execute_sysmon(raw[len(prefix):].strip())
+
     return f"[Tool Error: unsupported or non-executable action '{raw[:80]}']"
 
 

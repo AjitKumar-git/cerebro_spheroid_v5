@@ -355,7 +355,7 @@ class JAXCerebroEngine:
         eff_rollout = (
             bool(use_rollout)
             if use_rollout is not None
-            else (is_sft and (not raw_prompt) and int(getattr(self.config, "surface_dim", 0)) == 384)
+            else (is_sft and (("<|im_start|>" in prompt) or (not raw_prompt)) and int(getattr(self.config, "surface_dim", 0)) == 384)
         )
         if eff_rollout:
             out_ids = self.generate_rollout_ids(

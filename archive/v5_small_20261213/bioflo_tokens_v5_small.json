@@ -1,0 +1,1 @@
+{"success":true,"data":{"model":"v5_small","run_id":"run_v5_small_1797154137","cumulative_tokens":15113424000,"target_tokens":25000000000,"pct_complete":60.4537,"tokens_by_dataset":[],"effective_batch_size":64,"step":221250,"loss":2.492992639541626,"tok_per_sec":32510.810415197255,"source":"colab","updated_at":"2026-12-13T11:15:44+00:00","timestamp":1797160544}}

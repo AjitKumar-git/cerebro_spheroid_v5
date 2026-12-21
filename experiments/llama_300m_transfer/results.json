@@ -1,0 +1,48 @@
+{
+  "base_checkpoint": "/home/ajit/Documents/Startup/Active_Development/cerebro_spheroid_v5/checkpoints/v5_small_25B_final.pt",
+  "llama_source": "keeeeenw/MicroLlama",
+  "transfer_stats": {
+    "transferred_tensors": 41,
+    "kept_from_25b_base": 71
+  },
+  "baseline_25b": {
+    "name": "CerebroSpheroid v5_small (25B Base)",
+    "wikitext2": {
+      "mean_nll": 3.7373106770645097,
+      "perplexity": 41.98492717409902,
+      "tokens": 3310
+    },
+    "arc_easy": {
+      "acc": 48.0,
+      "acc_norm": 54.0,
+      "n": 50
+    },
+    "hellaswag": {
+      "acc": 32.0,
+      "acc_norm": 38.0,
+      "n": 50
+    },
+    "sample_generation": "the French capital, which is located in Paris.\nThe city of Rouen was founded by Louis XIV as a center",
+    "elapsed_s": 96.8
+  },
+  "hybrid_llama_300m": {
+    "name": "Hybrid (MicroLlama-300M + 25B Base)",
+    "wikitext2": {
+      "mean_nll": 18.147942718206217,
+      "perplexity": 76129220.04634587,
+      "tokens": 3310
+    },
+    "arc_easy": {
+      "acc": 20.0,
+      "acc_norm": 28.000000000000004,
+      "n": 50
+    },
+    "hellaswag": {
+      "acc": 30.0,
+      "acc_norm": 32.0,
+      "n": 50
+    },
+    "sample_generation": "aojetako Dub \u0434\u043b\u044f\u00f8 puzz fluIcon Uncle accomplish tossasz utterfried op conduct Lars Retrie \u0434\u043b\u044falter fam ThorIcon",
+    "elapsed_s": 45.05
+  }
+}

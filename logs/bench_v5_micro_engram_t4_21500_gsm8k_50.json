@@ -1,0 +1,323 @@
+{
+  "metadata": {
+    "checkpoint": "v5_micro_engram_t4_bioflo_latest.pt",
+    "step": 21500,
+    "loss": 2.900097370147705,
+    "protocol": "raw",
+    "timestamp": "2026-12-13T11:46:30Z",
+    "device": "GPU x1 (NVIDIA GeForce RTX 3050 Laptop GPU)"
+  },
+  "summary": {
+    "gsm8k": {
+      "acc": 2.0,
+      "acc_norm": 2.0,
+      "stderr": 1.979898987322333,
+      "n": 50,
+      "time_sec": 23.119685649871826
+    }
+  },
+  "details": {
+    "gsm8k": [
+      {
+        "q": "Janet\u2019s ducks lay 16 eggs per day. She eats three for breakf",
+        "target": "18",
+        "pred": "16",
+        "correct": false
+      },
+      {
+        "q": "A robe takes 2 bolts of blue fiber and half that much white ",
+        "target": "3",
+        "pred": "9",
+        "correct": false
+      },
+      {
+        "q": "Josh decides to try flipping a house.  He buys a house for $",
+        "target": "70000",
+        "pred": "10",
+        "correct": false
+      },
+      {
+        "q": "James decides to run 3 sprints 3 times a week.  He runs 60 m",
+        "target": "540",
+        "pred": "3.7",
+        "correct": false
+      },
+      {
+        "q": "Every day, Wendi feeds each of her chickens three cups of mi",
+        "target": "20",
+        "pred": "2",
+        "correct": false
+      },
+      {
+        "q": "Kylar went to the store to buy glasses for his new apartment",
+        "target": "64",
+        "pred": null,
+        "correct": false
+      },
+      {
+        "q": "Toulouse has twice as many sheep as Charleston. Charleston h",
+        "target": "260",
+        "pred": "10",
+        "correct": false
+      },
+      {
+        "q": "Carla is downloading a 200 GB file. Normally she can downloa",
+        "target": "160",
+        "pred": "9",
+        "correct": false
+      },
+      {
+        "q": "John drives for 3 hours at a speed of 60 mph and then turns ",
+        "target": "45",
+        "pred": "7",
+        "correct": false
+      },
+      {
+        "q": "Eliza's rate per hour for the first 40 hours she works each ",
+        "target": "460",
+        "pred": "1",
+        "correct": false
+      },
+      {
+        "q": "A new program had 60 downloads in the first month. The numbe",
+        "target": "366",
+        "pred": "8",
+        "correct": false
+      },
+      {
+        "q": "Toula went to the bakery and bought various types of pastrie",
+        "target": "694",
+        "pred": null,
+        "correct": false
+      },
+      {
+        "q": "Carlos is planting a lemon tree. The tree will cost $90 to p",
+        "target": "13",
+        "pred": null,
+        "correct": false
+      },
+      {
+        "q": "Melanie is a door-to-door saleswoman. She sold a third of he",
+        "target": "18",
+        "pred": "5",
+        "correct": false
+      },
+      {
+        "q": "In a dance class of 20 students, 20% enrolled in contemporar",
+        "target": "60",
+        "pred": null,
+        "correct": false
+      },
+      {
+        "q": "A merchant wants to make a choice of purchase between 2 purc",
+        "target": "125",
+        "pred": "2.5",
+        "correct": false
+      },
+      {
+        "q": "Two trains leave San Rafael at the same time. They begin tra",
+        "target": "230",
+        "pred": "9",
+        "correct": false
+      },
+      {
+        "q": "Jill gets paid $20 per hour to teach and $30 to be a cheerle",
+        "target": "57500",
+        "pred": null,
+        "correct": false
+      },
+      {
+        "q": "Claire makes a 3 egg omelet every morning for breakfast.  Ho",
+        "target": "7",
+        "pred": "3",
+        "correct": false
+      },
+      {
+        "q": "Marissa is hiking a 12-mile trail. She took 1 hour to walk t",
+        "target": "6",
+        "pred": "14",
+        "correct": false
+      },
+      {
+        "q": "I have 10 liters of orange drink that are two-thirds water a",
+        "target": "15",
+        "pred": null,
+        "correct": false
+      },
+      {
+        "q": "Raymond and Samantha are cousins. Raymond was born 6 years b",
+        "target": "14",
+        "pred": "8",
+        "correct": false
+      },
+      {
+        "q": "Billy sells DVDs. He has 8 customers on Tuesday. His first 3",
+        "target": "7",
+        "pred": "7",
+        "correct": true
+      },
+      {
+        "q": "A candle melts by 2 centimeters every hour that it burns. Ho",
+        "target": "8",
+        "pred": "7",
+        "correct": false
+      },
+      {
+        "q": "Kyle bought last year's best-selling book for $19.50. This i",
+        "target": "26",
+        "pred": "5",
+        "correct": false
+      },
+      {
+        "q": "Marie ordered one chicken meal that costs $12, 5 packs of mi",
+        "target": "2",
+        "pred": null,
+        "correct": false
+      },
+      {
+        "q": "Mishka bought 3 pairs of shorts, 3 pairs of pants, and 3 pai",
+        "target": "243",
+        "pred": null,
+        "correct": false
+      },
+      {
+        "q": "Cynthia eats one serving of ice cream every night.  She buys",
+        "target": "16",
+        "pred": "20",
+        "correct": false
+      },
+      {
+        "q": "Henry made two stops during his 60-mile bike trip. He first ",
+        "target": "25",
+        "pred": "10",
+        "correct": false
+      },
+      {
+        "q": "Gloria is shoe shopping when she comes across a pair of boot",
+        "target": "104",
+        "pred": null,
+        "correct": false
+      },
+      {
+        "q": "Darrell and Allen's ages are in the ratio of 7:11. If their ",
+        "target": "109",
+        "pred": "5",
+        "correct": false
+      },
+      {
+        "q": "Gunter is trying to count the jelly beans in a jar. He asks ",
+        "target": "80",
+        "pred": "1",
+        "correct": false
+      },
+      {
+        "q": "John takes care of 10 dogs.  Each dog takes .5 hours a day t",
+        "target": "35",
+        "pred": "-29",
+        "correct": false
+      },
+      {
+        "q": "Gretchen has 110 coins. There are 30 more gold coins than si",
+        "target": "70",
+        "pred": null,
+        "correct": false
+      },
+      {
+        "q": "Siobhan has 2 fewer jewels than Aaron. Aaron has 5 more jewe",
+        "target": "23",
+        "pred": "1",
+        "correct": false
+      },
+      {
+        "q": "Mike plays ping pong for 40 minutes.  In the first 20 minute",
+        "target": "9",
+        "pred": "8",
+        "correct": false
+      },
+      {
+        "q": "Terry eats 2 yogurts a day.  They are currently on sale at 4",
+        "target": "75",
+        "pred": "4",
+        "correct": false
+      },
+      {
+        "q": "John plans to sell all his toys and use the money to buy vid",
+        "target": "2",
+        "pred": "8",
+        "correct": false
+      },
+      {
+        "q": "John runs 60 miles a week. He runs 3 days a week.  He runs 3",
+        "target": "10",
+        "pred": "6.8",
+        "correct": false
+      },
+      {
+        "q": "Dana can run at a rate of speed four times faster than she c",
+        "target": "18",
+        "pred": "10",
+        "correct": false
+      },
+      {
+        "q": "Brandon's iPhone is four times as old as Ben's iPhone. Ben's",
+        "target": "8",
+        "pred": null,
+        "correct": false
+      },
+      {
+        "q": "The great dragon, Perg, sat high atop mount Farbo, breathing",
+        "target": "200",
+        "pred": "2",
+        "correct": false
+      },
+      {
+        "q": "Grandma Jones baked 5 apple pies for the fireman's luncheon.",
+        "target": "26",
+        "pred": "1",
+        "correct": false
+      },
+      {
+        "q": "According to its nutritional info, a bag of chips has 250 ca",
+        "target": "48",
+        "pred": null,
+        "correct": false
+      },
+      {
+        "q": "Charlie wants to sell beeswax candles.  For every pound of b",
+        "target": "20",
+        "pred": "6",
+        "correct": false
+      },
+      {
+        "q": "Meredith is a freelance blogger who writes about health topi",
+        "target": "104",
+        "pred": "1",
+        "correct": false
+      },
+      {
+        "q": "Candice put 80 post-it notes in her purse before she headed ",
+        "target": "163",
+        "pred": "240",
+        "correct": false
+      },
+      {
+        "q": "John buys twice as many red ties as blue ties.  The red ties",
+        "target": "800",
+        "pred": "5",
+        "correct": false
+      },
+      {
+        "q": "Tracy used a piece of wire 4 feet long to support tomato pla",
+        "target": "8",
+        "pred": "9",
+        "correct": false
+      },
+      {
+        "q": "Richard lives in an apartment building with 15 floors. Each ",
+        "target": "30",
+        "pred": "6",
+        "correct": false
+      }
+    ]
+  }
+}

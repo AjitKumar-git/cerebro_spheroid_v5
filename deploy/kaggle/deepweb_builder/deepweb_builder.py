@@ -23,6 +23,10 @@ import pandas as pd
 
 
 DEFAULT_ENRICHED_SOURCES = [
+    ("common-pile/arxiv_papers", "default", "train"),
+    ("common-pile/peS2o", "default", "train"),
+    ("HuggingFaceFW/fineweb", "CC-MAIN-2024-10", "train"),
+    ("allenai/c4", "en", "train"),
     ("MedRAG/pubmed", "default", "train"),
     ("HuggingFaceFW/fineweb-edu", "sample-100BT", "train"),
     ("wikimedia/wikipedia", "20231101.en", "train"),
