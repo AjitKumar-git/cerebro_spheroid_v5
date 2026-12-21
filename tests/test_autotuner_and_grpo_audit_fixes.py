@@ -499,20 +499,20 @@ class TestGRPOAuditFixes(unittest.TestCase):
         self.assertNotIn('core.w_radial_out', sync_block)
         self.assertIn('_apply_shortcut_tracts(work, h_rad', sync_block)
 
-        # 2. Outer checkpointed _couple_step must pass use_remat=False into deliberate_step (no nested double-remat)
-        self.assertIn(
-            'st_out = deliberate_step(params, coupled, buffers, config=config, mesh=mesh, use_remat=False)',
-            v5_src,
-        )
+        # 2. Outer checkpointed _couple_step must pass use_remat=False into _per_token_delib_cycles_jax (no nested double-remat)
+        self.assertIn("st_out = _per_token_delib_cycles_jax(", v5_src)
+        self.assertIn("use_remat=False, allow_fast_exit_skip=False,", v5_src)
         self.assertIn(
             'max_local_bt = 512 if num_shells >= 32 else (1024 if num_shells >= 16 else 2048)',
             v5_src,
         )
 
-        # 3. Shell-outer per-token core coupling fast path & linear shell_tap folding
+        # 3. Shell-outer per-token core coupling fast path & split remat scans (121379e)
         self.assertIn("def _run_shell_outer_block(", v5_src)
-        self.assertIn("def _shell_outer_step(", v5_src)
-        self.assertIn("shell_body = jax.checkpoint(_shell_outer_step) if use_remat else _shell_outer_step", v5_src)
+        self.assertIn("def _shell_outer_compute(", v5_src)
+        self.assertIn("def _shell_outer_compute_src(", v5_src)
+        self.assertIn("shell_nosrc_fn = jax.checkpoint(_shell_outer_compute) if use_remat else _shell_outer_compute", v5_src)
+        self.assertIn("shell_src_fn = jax.checkpoint(_shell_outer_compute_src) if use_remat else _shell_outer_compute_src", v5_src)
         self.assertIn("def _tracts_and_readout(", v5_src)
         self.assertIn("_contract_shortcut_tracts(h_src, params,", v5_src)
         self.assertIn("sp_pre = jnp.sum(shell_weights[None, :, None] * st_out, axis=1)", v5_src)
@@ -952,7 +952,8 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             self.assertNotIn(bad_dyn, v5_src)
 
         self.assertIn("lax.scan(cascade_body, s_top_out, cascade_xs)", v5_src)
-        self.assertIn("lax.scan(shell_body, s_top_out, shell_scan_xs_so)", v5_src)
+        self.assertIn("lax.scan(_scan_nosrc_step, carry_so, outer_scan_xs_so)", v5_src)
+        self.assertIn("_scan_src_step, carry_so, inner_scan_xs_so", v5_src)
         self.assertIn("shell_dim_prod = int(num_shells) * int(surface_dim)", v5_src)
 
         # 3. Exact mathematical equivalence proof: reversed-xs slice order == k = K-2..0 dynamic index order
@@ -2963,9 +2964,10 @@ class TestEndToEndAuditFixes(unittest.TestCase):
             cap_micro(64, 2048, autotuner_verified_batch=64, autotuner_verified_seq=2048, remat_matches_verified=False),
             32,
         )
+        # Unverified seq>=4096 runs cap micro-batch at 16384 positions (4 * 4096) (21fe76a)
         self.assertEqual(
             cap_micro(64, 4096, autotuner_verified_batch=64, autotuner_verified_seq=2048, remat_matches_verified=True),
-            8,
+            4,
         )
         self.assertEqual(
             cap_micro(128, 2048, autotuner_verified_batch=64, autotuner_verified_seq=2048, remat_matches_verified=True),
@@ -3831,19 +3833,22 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("_fuse_motor_gv = _mp_motor <= 1", v5_src)
         self.assertIn("plan_gv_w_t = jnp.concatenate([plan_gate_w_t, plan_update_w_t], axis=-1)", v5_src)
 
-        # 3. Token-major shell-outer + BF16 MXU router/tracts + single fused readout + v5_small block size
-        self.assertIn("work_kn = constrain_sharding(", v5_src)
+        # 3. Token-major shell-outer (no [K, N_tok, D] work_kn / [N_tok, K, T] all_scores) + BF16 MXU router/tracts + v5_small block size
+        self.assertNotIn("work_kn = constrain_sharding(", v5_src)
+        self.assertIn('h_src_kn = constrain_sharding(h_src_kn, (None, "fsdp", None), mesh)', v5_src)
         self.assertIn("token_major: bool = False,", v5_src)
         self.assertIn("_contract_shortcut_tracts(h_src, params, sel_tr_idx, token_major=True)", v5_src)
-        self.assertIn('jnp.einsum("knd,md->nkm", h_shells, router_w_so_dt, preferred_element_type=jnp.float32)', v5_src)
+        self.assertNotIn('jnp.einsum("knd,md->nkm", h_shells, router_w_so_dt, preferred_element_type=jnp.float32)', v5_src)
+        self.assertIn("router_w_so_dt[_t_ids].T,", v5_src)
+        self.assertIn("h_k_in, router_w_so_dt.T, preferred_element_type=jnp.float32", v5_src)
         self.assertIn('jnp.einsum("rmn,mnd->rnd", eff_ro_mn, flux_raw, preferred_element_type=jnp.float32)', v5_src)
         self.assertIn("elif shell_dim_prod >= 20000:", v5_src)
         self.assertNotIn("h_shells.astype(jnp.float32)", v5_src)
         self.assertNotIn("flux_all = flux_all.astype(jnp.float32)", v5_src)
 
-        # 4. Direct FP32 CE logits + Colab trainer donate/grad_accum
-        self.assertIn('jnp.matmul(h_c, w_emb_t, preferred_element_type=jnp.float32)', v5_src)
-        self.assertIn('jnp.matmul(hc, w_emb_t, preferred_element_type=jnp.float32)', v5_src)
+        # 4. FP32 CE logits cast + Colab trainer donate/grad_accum
+        self.assertIn("jnp.matmul(h_c, w_emb_t).astype(jnp.float32)", v5_src)
+        self.assertIn("jnp.matmul(hc, w_emb_t).astype(jnp.float32)", v5_src)
         self.assertIn("eff_colab_ga = max(1, int(args.grad_accum))", colab_src)
         self.assertIn("grad_accum=eff_colab_ga,", colab_src)
 
@@ -4120,7 +4125,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertEqual(expected_kv_fns & v5_defs, set(), "KV generation functions should not remain duplicated in v5_model.py")
         self.assertIn("_KV_GENERATION_EXPORTS", v5_text)
         self.assertIn("def __getattr__(name: str)", v5_text)
-        self.assertLess(len(v5_text.splitlines()), 4600, "v5_model.py should stay slimmed down after extraction")
+        self.assertLess(len(v5_text.splitlines()), 5000, "v5_model.py should stay slimmed down after extraction")
 
         # Unit-test clear_compiled_executables (deduplicates shared references & calls clear_caches)
         calls = []

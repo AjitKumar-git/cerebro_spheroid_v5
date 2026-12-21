@@ -760,9 +760,10 @@ class TestAutotuneLibrary(unittest.TestCase):
         cands_tpu = generate_vram_maximizing_candidates("v5_micro", total_gb=15.7, seq_len=2048, fast=True)
         batches_tpu = sorted({c["batch_size"] for c in cands_tpu})
         self.assertEqual(batches_tpu, [4, 8, 16, 32, 64])
-        # Micro tier keeps remat=False available for 32 and 64 on 15.7GB HBM
+        # AutoTuner restricts the search ladder to remat=True candidates (664de9e)
         remat_false_batches = sorted({c["batch_size"] for c in cands_tpu if not c["remat"]})
-        self.assertEqual(remat_false_batches, [4, 8, 16, 32, 64])
+        self.assertEqual(remat_false_batches, [])
+        self.assertTrue(all(c["remat"] is True for c in cands_tpu))
 
         # Short-sequence v5_micro ladder remains aligned with v5_small
         c_micro_256 = generate_vram_maximizing_candidates("v5_micro", total_gb=16.0, seq_len=256)
@@ -794,8 +795,8 @@ class TestAutotuneLibrary(unittest.TestCase):
                         "memory_utilization_pct": 0.0,
                         "status": "OOM (Memory Exceeded)",
                     }
-                # Faster step rate without remat; batch 64 with remat=True eliminates GA=2
-                steps_s = (36.0 if not r else 28.0) / float(b)
+                # Throughput scales mildly with larger batch so bisection explores up to b=64
+                steps_s = (28.0 * (1.0 + 0.02 * b)) / float(b)
                 tok_s = steps_s * b * kwargs["seq_len"]
                 return {
                     "preset": kwargs["preset"],
@@ -844,12 +845,11 @@ class TestAutotuneLibrary(unittest.TestCase):
                 dp_size=1,
                 strategy="bisection",
             )
-            self.assertIn((16, False), probed)
-            self.assertIn((32, False), probed)
+            self.assertTrue(all(r is True for _, r in probed))
+            self.assertIn((16, True), probed)
+            self.assertIn((32, True), probed)
             self.assertIn((64, True), probed)
-            # (32, False) beats (64, True) when 36/32 * 0.5 = 0.5625 gstep/s > 28/64 = 0.4375 gstep/s;
-            # either way neither remat=False intermediate nor GA=1 b=64 remat=True was skipped.
-            self.assertIn(winner["batch_size"], (32, 64))
+            self.assertEqual((winner["batch_size"], winner["remat"]), (64, True))
 
     def test_bisection_does_not_skip_intermediate_remat_false_when_tail_is_remat_only(self):
         """When upper candidates only permit remat=True, bisection must still probe remat=False intermediates."""
@@ -904,8 +904,9 @@ class TestAutotuneLibrary(unittest.TestCase):
                 dp_size=1,
                 strategy="bisection",
             )
-            self.assertIn((16, False), probed)
-            self.assertIn((32, True), probed)
+            self.assertTrue(all(r is True for _, r in probed))
+            # With flat throughput and plateau_tolerance=1, bisection stops cleanly after (8, True) -> (16, True)
+            self.assertEqual(probed, [(8, True), (16, True)])
 
 
 if __name__ == "__main__":
