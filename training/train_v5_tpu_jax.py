@@ -1790,7 +1790,21 @@ def main(args=None):
         active_stage_idx = 0
         args.total_window = max(min_curriculum_window, min(_MAX_CTX_LEN, args.total_window or 2048))
 
-    is_pretrain_source = args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain") or args.dataset_source.lower() in ("deepweb", "ajitkumar-bio/deepweb")
+    _single_deep_eval_map = {
+        "deepweb": ("edu_academic", "DeepWeb 100% (AjitKumar-Bio/DeepWeb)"),
+        "ajitkumar-bio/deepweb": ("edu_academic", "DeepWeb 100% (AjitKumar-Bio/DeepWeb)"),
+        "deepcode": ("code", "DeepCode 100% (AjitKumar-Bio/DeepCode)"),
+        "ajitkumar-bio/deepcode": ("code", "DeepCode 100% (AjitKumar-Bio/DeepCode)"),
+        "deepmath": ("math", "DeepMath 100% (AjitKumar-Bio/DeepMath)"),
+        "ajitkumar-bio/deepmath": ("math", "DeepMath 100% (AjitKumar-Bio/DeepMath)"),
+        "deepsynth": ("cosmopedia", "DeepSynth 100% (AjitKumar-Bio/DeepSynth)"),
+        "ajitkumar-bio/deepsynth": ("cosmopedia", "DeepSynth 100% (AjitKumar-Bio/DeepSynth)"),
+    }
+    _ds_lower = getattr(args, "dataset_source", "").lower()
+    is_pretrain_source = (
+        args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain", "midtrain", "midtraining", "deep_reasoning")
+        or (_ds_lower in _single_deep_eval_map)
+    )
     if is_pretrain_source:
         args.seq_len = args.total_window
 
@@ -3054,22 +3068,11 @@ def main(args=None):
         print(f"✓ XLA Compilation complete in {time.time() - t0_compile:.2f}s! Initial Loss: {init_loss_val:.4f}")
     _trim_host_ram()
 
-    # 9. Clean Multi-Domain Held-Out Validation Split
+    # 9. Clean Multi-Domain Held-Out Validation Split (deferred lazily for pretrain/midtrain so startup isn't blocked)
     eval_batches = []
     eval_domains = []
     eval_weights = []
-    _single_deep_eval_map = {
-        "deepweb": ("edu_academic", "DeepWeb 100% (AjitKumar-Bio/DeepWeb)"),
-        "ajitkumar-bio/deepweb": ("edu_academic", "DeepWeb 100% (AjitKumar-Bio/DeepWeb)"),
-        "deepcode": ("code", "DeepCode 100% (AjitKumar-Bio/DeepCode)"),
-        "ajitkumar-bio/deepcode": ("code", "DeepCode 100% (AjitKumar-Bio/DeepCode)"),
-        "deepmath": ("math", "DeepMath 100% (AjitKumar-Bio/DeepMath)"),
-        "ajitkumar-bio/deepmath": ("math", "DeepMath 100% (AjitKumar-Bio/DeepMath)"),
-        "deepsynth": ("cosmopedia", "DeepSynth 100% (AjitKumar-Bio/DeepSynth)"),
-        "ajitkumar-bio/deepsynth": ("cosmopedia", "DeepSynth 100% (AjitKumar-Bio/DeepSynth)"),
-    }
-    _ds_lower = getattr(args, "dataset_source", "").lower()
-    is_pretrain_source = args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain", "midtrain", "midtraining") or (_ds_lower in _single_deep_eval_map)
+    eval_split_pending = False
 
     def generate_held_out_split(stage_name: str, target_length: int):
         nonlocal eval_batches, eval_domains, eval_weights
@@ -3146,8 +3149,15 @@ def main(args=None):
             print(f"⚠️ Pretrain validation setup notice ({stage_name}): {e}. Keeping current validation set.")
 
     if is_pretrain_source:
-        _init_eval_stage = "midtrain" if _ds_lower in ("midtrain", "midtraining") else "pretrain"
-        generate_held_out_split(_init_eval_stage, args.total_window)
+        if int(getattr(args, "eval_interval", 1000)) <= 10:
+            _init_eval_stage = "midtrain" if _ds_lower in ("midtrain", "midtraining") else "pretrain"
+            generate_held_out_split(_init_eval_stage, args.total_window)
+        else:
+            eval_split_pending = True
+            print(
+                f"⏭️ [Validation] Deferring held-out split construction until first eval "
+                f"(every {args.eval_interval:,} steps) to eliminate startup stalls."
+            )
     else:
         try:
             from src.elastic_window import build_canonical_eval_split
@@ -3167,7 +3177,7 @@ def main(args=None):
             print(f"⚠️ Canonical validation setup notice: {e}. Falling back to active stream.")
             eval_batches = []
 
-    if not eval_batches:
+    if (not eval_batches) and (not eval_split_pending):
         try:
             if elastic_batcher is not None:
                 for _ in range(4):
@@ -3922,7 +3932,7 @@ def main(args=None):
                     cur_lr = cur_lr * unfreeze_ramp
 
             crossed_log_step = (prev_step == start_step) or ((step // max(1, args.log_every)) > (prev_step // max(1, args.log_every)))
-            crossed_eval_step = bool(eval_batches) and ((step // max(1, args.eval_interval)) > (prev_step // max(1, args.eval_interval)))
+            crossed_eval_step = (bool(eval_batches) or eval_split_pending) and ((step // max(1, args.eval_interval)) > (prev_step // max(1, args.eval_interval)))
             crossed_save_step = ((step // max(1, args.save_interval)) > (prev_step // max(1, args.save_interval))) or (
                 cloud_save_interval_sec is not None and (time.time() - last_cloud_save_time) >= cloud_save_interval_sec
             )
@@ -4325,6 +4335,10 @@ def main(args=None):
                     t_steady_start = now_log
                     steady_start_tokens = cumulative_tokens
                     wall_avg_tok_per_sec = 0.0
+                    # Anchor periodic cloud-upload timer to steady-state start so a slow
+                    # first step doesn't immediately re-upload the checkpoint we just resumed.
+                    if last_latest_dispatch_time == 0.0:
+                        last_cloud_save_time = now_log
                 else:
                     steady_elapsed = now_log - t_steady_start
                     steady_tokens = cumulative_tokens - steady_start_tokens
@@ -4463,10 +4477,14 @@ def main(args=None):
                 window_clipped_count = 0
 
             # Held-Out Validation Evaluation (fixed anchor split across curriculum stages)
-            crossed_eval = bool(eval_batches) and ((step // max(1, args.eval_interval)) > (prev_step // max(1, args.eval_interval)))
+            crossed_eval = (bool(eval_batches) or eval_split_pending) and ((step // max(1, args.eval_interval)) > (prev_step // max(1, args.eval_interval)))
             if crossed_eval:
                 expected_eval_len = args.total_window if is_pretrain_source else args.seq_len
                 cur_stage_name = "midtrain" if getattr(args, "dataset_source", "") in ("midtrain", "midtraining") else "pretrain"
+                if eval_split_pending and not eval_batches:
+                    if is_pretrain_source:
+                        generate_held_out_split(cur_stage_name, expected_eval_len)
+                    eval_split_pending = False
 
                 if eval_batches:
                     first_mb = eval_batches[0][0] if isinstance(eval_batches[0], list) else eval_batches[0]
@@ -4490,6 +4508,9 @@ def main(args=None):
                                 [_slice_mb(mb) for mb in b] if isinstance(b, list) else _slice_mb(b)
                                 for b in eval_batches
                             ]
+                else:
+                    crossed_eval = False
+            if crossed_eval:
                 # Zero-copy slice of replica 0 directly on device 0 (avoids TPU->host->TPU round-trip)
                 eval_p = jax.tree_util.tree_map(lambda x: x[0], rep_params) if use_multi_tpu_local_sgd else params
                 val_losses = []
