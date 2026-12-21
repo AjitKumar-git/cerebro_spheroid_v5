@@ -31,7 +31,7 @@ def _make_cfg(**overrides):
         sensory_position_steps=16,
         max_seq_len=16,
         num_sensory_layers=1,
-        thinking_cycles=2,
+        thinking_cycles=1,
         use_sync_inward_cascade=True,
         use_outward_only_tracts=True,
         use_bidirectional_tracts=False,

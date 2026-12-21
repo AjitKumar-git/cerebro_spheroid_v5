@@ -490,11 +490,6 @@ def parse_args(args_list=None):
     parser.add_argument("--thinking_cycles", "--thinking-cycles", dest="thinking_cycles", type=int, default=4, help="Subconscious deliberation iterations per token (default: 4)")
     parser.add_argument("--max_thinking_cycles", "--max-thinking-cycles", dest="max_thinking_cycles", type=int, default=4, help="Maximum thinking cycles when adaptive thinking is active (default: 4 for fast pretraining; raise to 8-16 for Stage 2 reasoning)")
     parser.add_argument("--thinking_bptt_cycles", "--thinking-bptt-cycles", dest="thinking_bptt_cycles", type=int, default=0, help="Truncated BPTT window over final thinking cycles (0: full BPTT through all cycles; 1: stop-gradient warmup over first C-1 cycles, backprop only final cycle; k: backprop final k cycles)")
-    parser.add_argument("--per_token_delib_cycles", "--per-token-delib-cycles", dest="per_token_delib_cycles", type=int, default=None, help="Recurrent deliberate_step passes per token (1=legacy single pass; >1=true K*R per-token depth)")
-    parser.add_argument("--per_token_delib_alpha", "--per-token-delib-alpha", dest="per_token_delib_alpha", type=float, default=None, help="Per-cycle residual damping scale for per-token recurrent cascade (1.0=full update; <1.0=contractive damping)")
-    parser.add_argument("--per_token_delib_bptt_cycles", "--per-token-delib-bptt-cycles", dest="per_token_delib_bptt_cycles", type=int, default=None, help="Truncated BPTT over per-token recurrent cycles (0=full BPTT; k=backprop final k cycles)")
-    parser.add_argument("--per_token_delib_norm_clamp", "--per-token-delib-norm-clamp", dest="per_token_delib_norm_clamp", action=argparse.BooleanOptionalAction, default=None, help="Preserve per-shell radial norm across per-token recurrent cycles")
-    parser.add_argument("--per_token_delib_adaptive", "--per-token-delib-adaptive", dest="per_token_delib_adaptive", action=argparse.BooleanOptionalAction, default=None, help="Enable adaptive halting early-exit (lax.while_loop) on per-token recurrent cycles at inference")
 
     # Data Source & Tokenizer
     parser.add_argument("--hf-token", "--hf_token", dest="hf_token", type=str, default=None, help="Hugging Face API token for authenticated dataset streaming")
@@ -1229,16 +1224,6 @@ def main(args=None):
         cfg_kwargs["max_thinking_cycles"] = args.max_thinking_cycles
     if getattr(args, "thinking_bptt_cycles", None) is not None:
         cfg_kwargs["thinking_bptt_cycles"] = max(0, int(args.thinking_bptt_cycles))
-    if getattr(args, "per_token_delib_cycles", None) is not None:
-        cfg_kwargs["per_token_delib_cycles"] = max(1, int(args.per_token_delib_cycles))
-    if getattr(args, "per_token_delib_alpha", None) is not None:
-        cfg_kwargs["per_token_delib_alpha"] = float(args.per_token_delib_alpha)
-    if getattr(args, "per_token_delib_bptt_cycles", None) is not None:
-        cfg_kwargs["per_token_delib_bptt_cycles"] = max(0, int(args.per_token_delib_bptt_cycles))
-    if getattr(args, "per_token_delib_norm_clamp", None) is not None:
-        cfg_kwargs["per_token_delib_norm_clamp"] = bool(args.per_token_delib_norm_clamp)
-    if getattr(args, "per_token_delib_adaptive", None) is not None:
-        cfg_kwargs["per_token_delib_adaptive"] = bool(args.per_token_delib_adaptive)
     if getattr(args, "vocab_size", None) is not None:
         cfg_kwargs["vocab_size"] = int(args.vocab_size)
     cfg_kwargs["use_selective_loss"] = bool(getattr(args, "selective_loss", False))
@@ -1329,16 +1314,7 @@ def main(args=None):
     active_compute = sum(p.size for k, p in params.items() if ("embedding" not in k and k != "engram.table.weight"))
     _bptt_c = int(getattr(config, "thinking_bptt_cycles", 0))
     _bptt_str = f" (BPTT last {_bptt_c})" if _bptt_c > 0 else ""
-    _pt_r = int(getattr(config, "per_token_delib_cycles", 1))
-    _pt_str = (
-        f" | Per-Token Cascade: R={_pt_r} (α={getattr(config, 'per_token_delib_alpha', 1.0)}, "
-        f"BPTT={getattr(config, 'per_token_delib_bptt_cycles', 0)}, "
-        f"Clamp={getattr(config, 'per_token_delib_norm_clamp', False)}, "
-        f"Adapt={getattr(config, 'per_token_delib_adaptive', False)})"
-        if _pt_r > 1
-        else ""
-    )
-    print(f"\nModel Config    : {args.preset} | Shells: {config.num_shells} | Surface Dim: {config.surface_dim} | Radial Dim: {config.radial_dim} | Thinking Cycles: {config.thinking_cycles}{_bptt_str}{_pt_str}")
+    print(f"\nModel Config    : {args.preset} | Shells: {config.num_shells} | Surface Dim: {config.surface_dim} | Radial Dim: {config.radial_dim} | Thinking Cycles: {config.thinking_cycles}{_bptt_str}")
     _b_src_np = np.asarray(jax.device_get(buffers[0]))
     _b_dst_np = np.asarray(jax.device_get(buffers[1]))
     _b_inward = int(np.sum(_b_src_np >= _b_dst_np))

@@ -99,12 +99,6 @@ class ModelConfigV5:
     thinking_confidence_target_ce: float = 2.0 # Per-sample CE pivot for calibrated confidence targets
     thinking_target_avg_cycles: float = 2.5    # PonderNet geometric prior mean cycle target (prevents halting collapse)
     thinking_bptt_cycles: int = 0              # Truncated BPTT for thinking cycles (0: full BPTT; 1: DEQ/stop-grad warmup over C-1 cycles; k: backprop final k cycles only)
-    # Per-token recurrent shell cascade (ports thinking-cycle recurrence to every token in training & decode)
-    per_token_delib_cycles: int = 1            # Recurrent deliberate_step passes per token (1=legacy single pass; >1=true K*R per-token depth)
-    per_token_delib_alpha: float = 1.0         # Per-cycle residual update scale (1.0=full replacement; <1.0=contractive damping)
-    per_token_delib_bptt_cycles: int = 0       # Truncated BPTT over per-token cycles (0=full BPTT; k=backprop final k cycles only)
-    per_token_delib_norm_clamp: bool = False   # Preserve per-shell radial norm hierarchy across repeated per-token cycles
-    per_token_delib_adaptive: bool = False     # Reuse core.halting_gate for per-token inference early-exit (lax.while_loop) when R>1
     num_mtp_heads: int = 1                     # Multi-Token Prediction heads
     use_sparse_mot: bool = True                # Mixture-of-Tracts sparse axonal routing
     top_k_tracts: int = 24                     # Active shortcut tracts routed per step

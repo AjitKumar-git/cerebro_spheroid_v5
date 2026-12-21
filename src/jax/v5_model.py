@@ -623,11 +623,7 @@ def init_params_v5(key: jax.random.PRNGKey, config: ModelConfigV5) -> Tuple[Dict
             params[f"{pfx}swiglu.fc_down.weight"] = jax.random.normal(extra_keys[k_base + 5], (s_dim, s_dim * 2)) * (1.0 / math.sqrt(s_dim * 2))
 
     # 5. Dynamic Halting Gate for Adaptive Deliberation (System-2 Reasoning)
-    if (
-        getattr(config, "use_adaptive_thinking", False)
-        or getattr(config, "use_confidence_thinking", False)
-        or getattr(config, "per_token_delib_adaptive", False)
-    ):
+    if getattr(config, "use_adaptive_thinking", False) or getattr(config, "use_confidence_thinking", False):
         params["core.halting_gate.weight"] = jnp.zeros((1, s_dim), dtype=jnp.float32)
         params["core.halting_gate.bias"] = jnp.array([-1.5], dtype=jnp.float32)
 
@@ -1835,14 +1831,14 @@ def _per_token_delib_cycles_jax(
     allow_fast_exit_skip: bool = False,
     is_training: bool = False,
 ) -> jnp.ndarray:
-    """Executes R recurrent deliberate_step passes per token, porting thinking-cycle mechanics
-    (contractive residual damping, optional radial norm clamp, truncated BPTT, per-cycle dropout
-    key folding, and optional adaptive halting early-exit at inference).
+    """Executes `thinking_cycles` recurrent deliberate_step passes per token, sharing the exact
+    thinking-cycle controls (`thinking_bptt_cycles`, `use_contractive_deliberation` /
+    `contractive_delib_decay`, `preserve_shell_norm_clamp`, `use_adaptive_thinking` /
+    `use_confidence_thinking`, `thinking_halt_threshold`, `min_thinking_cycles`).
 
-    When `per_token_delib_cycles <= 1` (default), dispatches straight to `deliberate_step` with
-    zero overhead and bit-exact legacy parity.
+    When `thinking_cycles <= 1`, dispatches straight to `deliberate_step` with zero overhead.
     """
-    n_cycles = max(1, int(getattr(config, "per_token_delib_cycles", 1))) if config is not None else 1
+    n_cycles = max(1, int(getattr(config, "thinking_cycles", 1))) if config is not None else 1
     if n_cycles <= 1:
         return deliberate_step(
             params,
@@ -1856,14 +1852,16 @@ def _per_token_delib_cycles_jax(
         )
 
     st_dtype = state.dtype
-    alpha = min(1.0, max(1e-4, float(getattr(config, "per_token_delib_alpha", 1.0))))
-    norm_clamp = bool(getattr(config, "per_token_delib_norm_clamp", False))
+    use_sync_cascade = bool(getattr(config, "use_sync_inward_cascade", False)) if config is not None else False
+    use_contract = (not use_sync_cascade) and (bool(getattr(config, "use_contractive_deliberation", True)) if config is not None else False)
+    delib_decay = float(getattr(config, "contractive_delib_decay", 0.75)) if config is not None else 0.75
+    norm_clamp = bool(getattr(config, "preserve_shell_norm_clamp", True)) if (config is not None and use_contract) else False
     target_scale = (
         jnp.sqrt(jnp.sum(jnp.square(state.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(st_dtype)
         if norm_clamp
         else None
     )
-    raw_bptt = int(getattr(config, "per_token_delib_bptt_cycles", 0))
+    raw_bptt = int(getattr(config, "thinking_bptt_cycles", 0))
     bptt_cutoff = (n_cycles - raw_bptt) if (is_training and 0 < raw_bptt < n_cycles) else 0
 
     def _step_once(curr_s: jnp.ndarray, step_idx: jnp.ndarray) -> jnp.ndarray:
@@ -1878,14 +1876,21 @@ def _per_token_delib_cycles_jax(
             shortcut_dropout_key=step_drop_key,
             allow_fast_exit_skip=allow_fast_exit_skip,
         )
-        updated = (curr_s + jnp.asarray(alpha, dtype=st_dtype) * (raw_next - curr_s)) if alpha < 1.0 else raw_next
-        if norm_clamp and target_scale is not None:
-            norm_up = jnp.sqrt(jnp.sum(jnp.square(updated.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(st_dtype)
-            updated = ((updated / norm_up) * target_scale).astype(st_dtype)
+        if use_contract:
+            alpha = (delib_decay ** step_idx).astype(st_dtype)
+            updated = curr_s + alpha * (raw_next - curr_s)
+            if norm_clamp and target_scale is not None:
+                norm_up = jnp.sqrt(jnp.sum(jnp.square(updated.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(st_dtype)
+                updated = ((updated / norm_up) * target_scale).astype(st_dtype)
+        else:
+            updated = raw_next
         return updated.astype(st_dtype)
 
     has_gate = ("core.halting_gate.weight" in params) and ("core.halting_gate.bias" in params)
-    use_adaptive = bool(getattr(config, "per_token_delib_adaptive", False)) and has_gate
+    use_adaptive = (
+        bool(getattr(config, "use_adaptive_thinking", False))
+        or bool(getattr(config, "use_confidence_thinking", False))
+    ) and has_gate
     if use_adaptive and (not is_training) and allow_fast_exit_skip:
         threshold = float(getattr(config, "thinking_halt_threshold", 0.75))
         min_cycles = max(1, min(n_cycles, int(getattr(config, "min_thinking_cycles", 1))))
@@ -3555,7 +3560,7 @@ def training_rollout(
                 use_sync_inward_cfg
                 and ("core.sync_inward_alpha" in params)
                 and (num_shells >= 2)
-                and (int(getattr(config, "per_token_delib_cycles", 1)) <= 1)
+                and (int(getattr(config, "thinking_cycles", 1)) <= 1)
             )
 
             if use_shell_outer:
