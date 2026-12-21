@@ -1945,6 +1945,8 @@ def deliberate_cycles_jax(
     keys_pre_rotated: bool = False,
     return_halt_logits: bool = False,
     shortcut_dropout_key: Optional[jax.Array] = None,
+    attn_mask: Optional[jnp.ndarray] = None,
+    use_remat: bool = False,
 ) -> Union[
     Tuple[jnp.ndarray, jnp.ndarray],
     Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray],
