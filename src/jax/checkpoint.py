@@ -565,7 +565,7 @@ def save_jax_cloud_bundle(
         for mk in (
             "model", "sync_model", "preset", "stage", "config", "best_eval_loss", "ema_loss",
             "use_rope", "rope_theta", "max_seq_len", "sensory_position_steps", "max_phase_steps", "num_sensory_layers",
-            "thinking_cycles", "min_thinking_cycles", "max_thinking_cycles",
+            "thinking_cycles", "min_thinking_cycles", "max_thinking_cycles", "thinking_bptt_cycles",
             "thinking_halt_threshold", "thinking_cost_weight",
             "use_confidence_thinking", "thinking_confidence_loss_weight",
             "thinking_confidence_target_ce", "thinking_target_avg_cycles",
@@ -725,7 +725,7 @@ def infer_v5_config_from_checkpoint(
 
     for meta_k in (
         "use_rope", "rope_theta", "max_seq_len", "max_phase_steps", "num_sensory_layers",
-        "thinking_cycles", "min_thinking_cycles", "max_thinking_cycles",
+        "thinking_cycles", "min_thinking_cycles", "max_thinking_cycles", "thinking_bptt_cycles",
         "thinking_halt_threshold", "thinking_cost_weight",
         "use_confidence_thinking", "thinking_confidence_loss_weight",
         "thinking_confidence_target_ce", "thinking_target_avg_cycles",

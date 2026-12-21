@@ -1862,6 +1862,7 @@ def deliberate_cycles_jax(
         use_adapt = False
         cycles = 4
         min_cycles = 1
+        bptt_cutoff = 0
     else:
         has_gate = ("core.halting_gate.weight" in params) and ("core.halting_gate.bias" in params)
         use_conf_think = bool(getattr(config, "use_confidence_thinking", False)) and has_gate
@@ -1873,6 +1874,8 @@ def deliberate_cycles_jax(
             else int(getattr(config, "thinking_cycles", 4)),
         )
         min_cycles = max(1, min(cycles, int(getattr(config, "min_thinking_cycles", 1))))
+        raw_bptt = int(getattr(config, "thinking_bptt_cycles", 0))
+        bptt_cutoff = (cycles - raw_bptt) if (is_training and 0 < raw_bptt < cycles) else 0
 
     def _apply_probe(curr_s, step_idx):
         if sensory_kv is not None and "core.deliberation_probe.weight" in params and getattr(config, "use_deliberation_probe", False):
@@ -1943,10 +1946,19 @@ def deliberate_cycles_jax(
             next_state, step_energy = _single_cycle(curr_state, step_idx)
             return (next_state, cum_energy + step_energy), None
 
+        init_fixed_carry = (state, jnp.array(0.0, dtype=jnp.float32))
+        if bptt_cutoff > 0:
+            init_fixed_carry = lax.stop_gradient(
+                lax.scan(
+                    step_fn,
+                    init_fixed_carry,
+                    jnp.arange(bptt_cutoff, dtype=jnp.int32),
+                )[0]
+            )
         (final_state, total_energy), _ = lax.scan(
             step_fn,
-            (state, jnp.array(0.0, dtype=jnp.float32)),
-            jnp.arange(cycles, dtype=jnp.int32),
+            init_fixed_carry,
+            jnp.arange(bptt_cutoff, cycles, dtype=jnp.int32),
         )
         return _format_return(final_state, jnp.array(0.0, dtype=jnp.float32), total_energy, None)
 
@@ -2017,11 +2029,28 @@ def deliberate_cycles_jax(
             accum_state = (accum_state + step_weight[:, None, None].astype(st_dtype) * next_state).astype(st_dtype)
             return (next_state, accum_state, next_survive_p, cum_energy + step_energy), (halt_logit, step_weight)
 
-        (_, final_state, _, total_energy), (halt_logits_cb, exit_probs_cb) = lax.scan(
-            conf_scan_body,
-            (state, init_accum, init_survive, jnp.array(0.0, dtype=jnp.float32)),
-            jnp.arange(cycles, dtype=jnp.int32),
-        )
+        init_conf_carry = (state, init_accum, init_survive, jnp.array(0.0, dtype=jnp.float32))
+        if bptt_cutoff > 0:
+            init_conf_carry, (w_halt_logits_cb, w_exit_probs_cb) = lax.stop_gradient(
+                lax.scan(
+                    conf_scan_body,
+                    init_conf_carry,
+                    jnp.arange(bptt_cutoff, dtype=jnp.int32),
+                )
+            )
+            (_, final_state, _, total_energy), (t_halt_logits_cb, t_exit_probs_cb) = lax.scan(
+                conf_scan_body,
+                init_conf_carry,
+                jnp.arange(bptt_cutoff, cycles, dtype=jnp.int32),
+            )
+            halt_logits_cb = jnp.concatenate([w_halt_logits_cb, t_halt_logits_cb], axis=0)
+            exit_probs_cb = jnp.concatenate([w_exit_probs_cb, t_exit_probs_cb], axis=0)
+        else:
+            (_, final_state, _, total_energy), (halt_logits_cb, exit_probs_cb) = lax.scan(
+                conf_scan_body,
+                init_conf_carry,
+                jnp.arange(cycles, dtype=jnp.int32),
+            )
         if use_contract:
             norm_final = jnp.sqrt(jnp.sum(jnp.square(final_state.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(st_dtype)
             final_state = ((final_state / norm_final) * target_scale).astype(st_dtype)
@@ -2059,11 +2088,27 @@ def deliberate_cycles_jax(
         cum_ponder = cum_ponder + rem_p
         return (next_state, accum_state, new_cum_p, cum_ponder, cum_energy + step_energy), halt_logit
 
-    (_, final_accum, final_cum_p, cum_ponder, total_energy), halt_logits_cb = lax.scan(
-        scan_body,
-        (state, init_accum, init_cum_p, init_ponder, jnp.array(0.0, dtype=jnp.float32)),
-        jnp.arange(cycles, dtype=jnp.int32),
-    )
+    init_act_carry = (state, init_accum, init_cum_p, init_ponder, jnp.array(0.0, dtype=jnp.float32))
+    if bptt_cutoff > 0:
+        init_act_carry, w_halt_logits_cb = lax.stop_gradient(
+            lax.scan(
+                scan_body,
+                init_act_carry,
+                jnp.arange(bptt_cutoff, dtype=jnp.int32),
+            )
+        )
+        (_, final_accum, final_cum_p, cum_ponder, total_energy), t_halt_logits_cb = lax.scan(
+            scan_body,
+            init_act_carry,
+            jnp.arange(bptt_cutoff, cycles, dtype=jnp.int32),
+        )
+        halt_logits_cb = jnp.concatenate([w_halt_logits_cb, t_halt_logits_cb], axis=0)
+    else:
+        (_, final_accum, final_cum_p, cum_ponder, total_energy), halt_logits_cb = lax.scan(
+            scan_body,
+            init_act_carry,
+            jnp.arange(cycles, dtype=jnp.int32),
+        )
 
     norm_factor = jnp.maximum(final_cum_p[:, None, None], 1e-6)
     final_state = (final_accum / norm_factor).astype(st_dtype)

@@ -489,6 +489,7 @@ def parse_args(args_list=None):
     parser.add_argument("--no_adaptive_thinking", "--no-adaptive-thinking", dest="use_adaptive_thinking", action="store_false", help="Disable adaptive thinking (use fast fixed cycles)")
     parser.add_argument("--thinking_cycles", "--thinking-cycles", dest="thinking_cycles", type=int, default=4, help="Subconscious deliberation iterations per token (default: 4)")
     parser.add_argument("--max_thinking_cycles", "--max-thinking-cycles", dest="max_thinking_cycles", type=int, default=4, help="Maximum thinking cycles when adaptive thinking is active (default: 4 for fast pretraining; raise to 8-16 for Stage 2 reasoning)")
+    parser.add_argument("--thinking_bptt_cycles", "--thinking-bptt-cycles", dest="thinking_bptt_cycles", type=int, default=0, help="Truncated BPTT window over final thinking cycles (0: full BPTT through all cycles; 1: stop-gradient warmup over first C-1 cycles, backprop only final cycle; k: backprop final k cycles)")
 
     # Data Source & Tokenizer
     parser.add_argument("--hf-token", "--hf_token", dest="hf_token", type=str, default=None, help="Hugging Face API token for authenticated dataset streaming")
@@ -1221,6 +1222,8 @@ def main(args=None):
         cfg_kwargs["thinking_cycles"] = args.thinking_cycles
     if getattr(args, "max_thinking_cycles", None) is not None:
         cfg_kwargs["max_thinking_cycles"] = args.max_thinking_cycles
+    if getattr(args, "thinking_bptt_cycles", None) is not None:
+        cfg_kwargs["thinking_bptt_cycles"] = max(0, int(args.thinking_bptt_cycles))
     if getattr(args, "vocab_size", None) is not None:
         cfg_kwargs["vocab_size"] = int(args.vocab_size)
     cfg_kwargs["use_selective_loss"] = bool(getattr(args, "selective_loss", False))
@@ -1309,7 +1312,9 @@ def main(args=None):
     total_params = sum(p.size for p in params.values())
     engram_table_params = int(params["engram.table.weight"].size) if "engram.table.weight" in params else 0
     active_compute = sum(p.size for k, p in params.items() if ("embedding" not in k and k != "engram.table.weight"))
-    print(f"\nModel Config    : {args.preset} | Shells: {config.num_shells} | Surface Dim: {config.surface_dim} | Radial Dim: {config.radial_dim} | Thinking Cycles: {config.thinking_cycles}")
+    _bptt_c = int(getattr(config, "thinking_bptt_cycles", 0))
+    _bptt_str = f" (BPTT last {_bptt_c})" if _bptt_c > 0 else ""
+    print(f"\nModel Config    : {args.preset} | Shells: {config.num_shells} | Surface Dim: {config.surface_dim} | Radial Dim: {config.radial_dim} | Thinking Cycles: {config.thinking_cycles}{_bptt_str}")
     _b_src_np = np.asarray(jax.device_get(buffers[0]))
     _b_dst_np = np.asarray(jax.device_get(buffers[1]))
     _b_inward = int(np.sum(_b_src_np >= _b_dst_np))
