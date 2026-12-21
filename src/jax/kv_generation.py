@@ -210,6 +210,7 @@ def generate_causal_prefill_jax(
     radial_profile = _compute_radial_profile_jax(config.num_shells, config=config, dtype=jnp.float32)
     if full_prompt_deliberation:
         delib_kv = (k_buf[:, :, : L_mem + L, :], v_buf[:, :, : L_mem + L, :])
+        delib_valid = valid_buf[:, :, :, : L_mem + L]
         mask_f = prompt_valid_2d.astype(jnp.float32)
         pos_idx_f = jnp.arange(L, dtype=jnp.float32)[None, :]
         last_valid_pos = jnp.max(jnp.where(mask_f > 0.0, pos_idx_f, 0.0), axis=1, keepdims=True)
@@ -223,6 +224,7 @@ def generate_causal_prefill_jax(
         ).astype(dtype)
     else:
         delib_kv = (k_buf[:, :, : L_mem + 1, :], v_buf[:, :, : L_mem + 1, :])
+        delib_valid = valid_buf[:, :, :, : L_mem + 1]
         state = (
             jnp.broadcast_to(prompt_flux[:, 0:1, :], (B, config.num_shells, config.surface_dim)).astype(jnp.float32)
             * radial_profile
@@ -237,6 +239,7 @@ def generate_causal_prefill_jax(
         return_energy=True,
         mesh=mesh,
         keys_pre_rotated=use_rope_gen,
+        attn_mask=delib_valid,
     )
 
     plan = jnp.zeros((B, config.surface_dim), dtype=dtype)
@@ -583,6 +586,7 @@ def _prefill_single_prompt_jax(
     radial_profile = _compute_radial_profile_jax(config.num_shells, config=config, dtype=jnp.float32)
     if full_prompt_deliberation:
         delib_kv = (k_buf[:, :, : L_mem + L, :], v_buf[:, :, : L_mem + L, :])
+        delib_valid = valid_buf[:, :, :, : L_mem + L]
         mask_f = prompt_valid_2d.astype(jnp.float32)
         pos_idx_f = jnp.arange(L, dtype=jnp.float32)[None, :]
         last_valid_pos = jnp.max(jnp.where(mask_f > 0.0, pos_idx_f, 0.0), axis=1, keepdims=True)
@@ -596,6 +600,7 @@ def _prefill_single_prompt_jax(
         ).astype(dtype)
     else:
         delib_kv = (k_buf[:, :, : L_mem + 1, :], v_buf[:, :, : L_mem + 1, :])
+        delib_valid = valid_buf[:, :, :, : L_mem + 1]
         state = (
             jnp.broadcast_to(prompt_flux[:, 0:1, :], (B, config.num_shells, config.surface_dim)).astype(jnp.float32)
             * radial_profile
@@ -610,6 +615,7 @@ def _prefill_single_prompt_jax(
         return_energy=True,
         mesh=mesh,
         keys_pre_rotated=use_rope_gen,
+        attn_mask=delib_valid,
     )
 
     plan = jnp.zeros((B, config.surface_dim), dtype=dtype)
@@ -2404,7 +2410,13 @@ def generate_tri_stream_jax(
     radial_profile = _compute_radial_profile_jax(num_shells, config=config, dtype=jnp.float32)
     state = (jnp.broadcast_to(prompt_centroid[:, None, :], (B, num_shells, surface_dim)).astype(jnp.float32) * radial_profile).astype(target_dtype)
     state, _ = deliberate_cycles_jax(
-        params, state, buffers, config=config, is_training=False, sensory_kv=(sensory_keys, sensory_values)
+        params,
+        state,
+        buffers,
+        config=config,
+        is_training=False,
+        sensory_kv=(sensory_keys, sensory_values),
+        attn_mask=prompt_valid,
     )
 
     plan = jnp.zeros((B, surface_dim), dtype=target_dtype)

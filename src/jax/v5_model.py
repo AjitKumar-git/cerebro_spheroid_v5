@@ -1991,31 +1991,51 @@ def deliberate_cycles_jax(
         raw_bptt = int(getattr(config, "thinking_bptt_cycles", 0))
         bptt_cutoff = (cycles - raw_bptt) if (is_training and 0 < raw_bptt < cycles) else 0
 
+    # Pre-rotate probe keys once outside the thinking-cycle loop (avoids cycles x redundant RoPE).
+    _probe_active = (
+        sensory_kv is not None
+        and "core.deliberation_probe.weight" in params
+        and getattr(config, "use_deliberation_probe", False)
+    )
+    _probe_keys_r = None
+    _probe_values = None
+    _probe_L_kv = 0
+    if _probe_active:
+        _p_keys, _probe_values = sensory_kv
+        _probe_L_kv = _p_keys.shape[2]
+        if getattr(config, "use_rope", True) and (not keys_pre_rotated) and (_probe_L_kv > 1):
+            _probe_keys_r = apply_rope(_p_keys, jnp.arange(_probe_L_kv, dtype=jnp.int32), theta=config.rope_theta)
+        else:
+            _probe_keys_r = _p_keys
+
     def _apply_probe(curr_s, step_idx):
-        if sensory_kv is not None and "core.deliberation_probe.weight" in params and getattr(config, "use_deliberation_probe", False):
-            keys, values = sensory_kv
-            L_kv = keys.shape[2]
-            num_h = keys.shape[1]
-            h_dim = keys.shape[3]
-            if getattr(config, "use_core_inquiry", True):
-                query_vec = curr_s[:, 0, :]
+        if _probe_active:
+            L_kv = _probe_L_kv
+            # Fast-path L_kv == 1 (unmasked BOS-only pretraining): 1-key softmax is identically [1.0],
+            # so probe_q projection/RoPE/matmul is mathematically vacuous.
+            if L_kv == 1 and attn_mask is None:
+                retrieved = _probe_values[:, :, 0, :].astype(curr_s.dtype).reshape(B, D)
             else:
-                query_vec = jnp.mean(curr_s, axis=1)
-            probe_q = jnp.matmul(query_vec, params["core.deliberation_probe.weight"].T).reshape(B, 1, num_h, h_dim)
-            probe_q = jnp.swapaxes(probe_q, 1, 2)
-            if getattr(config, "use_rope", True):
-                probe_q = apply_rope(probe_q, step_idx, theta=config.rope_theta)
-                keys_r = keys if keys_pre_rotated else apply_rope(keys, jnp.arange(L_kv, dtype=jnp.int32), theta=config.rope_theta)
-            else:
-                keys_r = keys
-            scores = jnp.matmul(probe_q, jnp.swapaxes(keys_r, -1, -2)) / math.sqrt(h_dim)
-            top_k_res = getattr(config, "top_k_resonance", 0) if config is not None else 0
-            if top_k_res > 0 and L_kv > top_k_res:
-                topk_v, _ = lax.top_k(scores, top_k_res)
-                scores = jnp.where(scores >= topk_v[..., -1:], scores, -1e4)
-            attn_p = jax.nn.softmax(scores.astype(jnp.float32), axis=-1).astype(curr_s.dtype)
-            retrieved = jnp.matmul(attn_p, values)
-            retrieved = jnp.swapaxes(retrieved, 1, 2).reshape(B, D)
+                num_h = _probe_keys_r.shape[1]
+                h_dim = _probe_keys_r.shape[3]
+                if getattr(config, "use_core_inquiry", True):
+                    query_vec = curr_s[:, 0, :]
+                else:
+                    query_vec = jnp.mean(curr_s, axis=1)
+                probe_q = jnp.matmul(query_vec, params["core.deliberation_probe.weight"].T).reshape(B, 1, num_h, h_dim)
+                probe_q = jnp.swapaxes(probe_q, 1, 2)
+                if getattr(config, "use_rope", True):
+                    probe_q = apply_rope(probe_q, step_idx, theta=config.rope_theta)
+                scores = jnp.matmul(probe_q, jnp.swapaxes(_probe_keys_r, -1, -2)) / math.sqrt(h_dim)
+                if attn_mask is not None and attn_mask.shape[-1] == L_kv:
+                    scores = jnp.where(attn_mask, scores, -1e4)
+                top_k_res = getattr(config, "top_k_resonance", 0) if config is not None else 0
+                if top_k_res > 0 and L_kv > top_k_res:
+                    topk_v, _ = lax.top_k(scores, top_k_res)
+                    scores = jnp.where(scores >= topk_v[..., -1:], scores, -1e4)
+                attn_p = jax.nn.softmax(scores.astype(jnp.float32), axis=-1).astype(curr_s.dtype)
+                retrieved = jnp.matmul(attn_p, _probe_values)
+                retrieved = jnp.swapaxes(retrieved, 1, 2).reshape(B, D)
             retrieved_normed = rms_norm(retrieved, params["core.deliberation_probe_norm.weight"])
             if getattr(config, "use_dual_evidence_grounding", True) and "core.evidence_core_gate" in params:
                 beta_core = jnp.tanh(params.get("core.evidence_core_gate", jnp.zeros(1, dtype=jnp.float32))).astype(curr_s.dtype)
@@ -2035,7 +2055,13 @@ def deliberate_cycles_jax(
         probed_state = _apply_probe(curr_s, step_idx)
         step_drop_key = jax.random.fold_in(shortcut_dropout_key, step_idx) if shortcut_dropout_key is not None else None
         raw_next = deliberate_step(
-            params, probed_state, buffers, config=config, mesh=mesh, shortcut_dropout_key=step_drop_key
+            params,
+            probed_state,
+            buffers,
+            config=config,
+            mesh=mesh,
+            use_remat=use_remat,
+            shortcut_dropout_key=step_drop_key,
         )
         step_energy = jnp.mean((raw_next.astype(jnp.float32) - probed_state.astype(jnp.float32)) ** 2)
         if use_contract:
@@ -2946,6 +2972,8 @@ def training_rollout(
             keys_pre_rotated=delib_keys_pre_rotated,
             return_halt_logits=True,
             shortcut_dropout_key=delib_drop_key,
+            attn_mask=prompt_valid,
+            use_remat=use_remat,
         )
     else:
         delib_halt_logits = None
@@ -2961,6 +2989,8 @@ def training_rollout(
             mesh=mesh,
             keys_pre_rotated=delib_keys_pre_rotated,
             shortcut_dropout_key=delib_drop_key,
+            attn_mask=prompt_valid,
+            use_remat=use_remat,
         )
 
     # Initial executive plan and refractory trace

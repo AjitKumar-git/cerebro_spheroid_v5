@@ -4581,6 +4581,36 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn('if eval_batches:\n                            eval_split_pending = False', trainer_py)
         self.assertIn("had_prev_eval = bool(eval_batches)", trainer_py)
 
+    def test_78_deliberation_cycles_mask_prerotate_remat_and_bos_fastpath(self):
+        """Verify deliberate_cycles_jax masks padded prompt tokens, pre-rotates keys once,
+        fast-paths unmasked L_kv==1 BOS probes, wires use_remat, and documents unused flag."""
+        import pathlib
+
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        v5_py = (repo_root / "src" / "jax" / "v5_model.py").read_text(encoding="utf-8")
+        kv_py = (repo_root / "src" / "jax" / "kv_generation.py").read_text(encoding="utf-8")
+        cfg_py = (repo_root / "src" / "v5_config.py").read_text(encoding="utf-8")
+
+        # 1. deliberate_cycles_jax accepts attn_mask & use_remat and passes both through
+        self.assertIn("attn_mask: Optional[jnp.ndarray] = None,", v5_py)
+        self.assertIn("use_remat: bool = False,", v5_py)
+        self.assertIn("if attn_mask is not None and attn_mask.shape[-1] == L_kv:", v5_py)
+        self.assertIn("scores = jnp.where(attn_mask, scores, -1e4)", v5_py)
+        self.assertIn("use_remat=use_remat,", v5_py)
+        self.assertEqual(v5_py.count("attn_mask=prompt_valid,\n            use_remat=use_remat,"), 2)
+
+        # 2. Probe keys pre-rotated once outside thinking loop + unmasked L_kv==1 BOS fast-path
+        self.assertIn("_probe_keys_r = apply_rope(_p_keys, jnp.arange(_probe_L_kv, dtype=jnp.int32)", v5_py)
+        self.assertIn("if L_kv == 1 and attn_mask is None:", v5_py)
+        self.assertIn("retrieved = _probe_values[:, :, 0, :].astype(curr_s.dtype).reshape(B, D)", v5_py)
+
+        # 3. kv_generation.py passes delib_valid / prompt_valid into all 3 deliberate_cycles_jax calls
+        self.assertEqual(kv_py.count("attn_mask=delib_valid,"), 2)
+        self.assertIn("attn_mask=prompt_valid,", kv_py)
+
+        # 4. Unused deliberation_oscillation_halt flag clearly marked (kept for backward compatibility)
+        self.assertIn("Deprecated/unused placeholder kept for config backward compatibility", cfg_py)
+
 
 if __name__ == "__main__":
     unittest.main()

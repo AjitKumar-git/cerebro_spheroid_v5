@@ -86,7 +86,7 @@ class ModelConfigV5:
     use_dual_evidence_grounding: bool = True   # Dual evidence grounding (Core S0 + Mantle S15)
     sensory_evidence_core_scale: float = 0.05  # Evidence injection step scale
     use_core_halting: bool = True              # Core Shell 0 halting/readout gating
-    deliberation_oscillation_halt: bool = True # Detect limit cycle / oscillation in deliberation
+    deliberation_oscillation_halt: bool = True # Deprecated/unused placeholder kept for config backward compatibility
     use_laminar_transport: bool = True         # Learned depth-dependent inter-shell laminar transport gates
     # Frontier 2026 Architectural Upgrades
     use_adaptive_thinking: bool = False        # Dynamic halting gate during subconscious deliberation (enable in SFT/reasoning)
