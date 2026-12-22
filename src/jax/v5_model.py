@@ -3165,42 +3165,60 @@ def training_rollout(
                 tf_k = jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype)
                 tf_v = jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype)
         else:
-            # Shifted feedback (e.g. SFT / continuation chunks): slot 0 is silence (-100), so encode safe_feed[:, 1:]
-            # and mask any trailing invalid keys without slot-0 dummy-token contamination.
+            # Shifted feedback: keep safe_feed[:, 1:] fast path when slot 0 is silence (-100) across batch;
+            # otherwise encode all slots including slot 0 with target_valid masking.
             if target_len > 1:
-                _tail_in = (
-                    jnp.concatenate([safe_feed[:, 1:], jnp.zeros((B, _pad_tail), dtype=safe_feed.dtype)], axis=1)
-                    if _pad_tail > 0
-                    else safe_feed[:, 1:]
-                )
-                _tail_mask_base = target_valid[:, :, :, 1:].at[:, :, :, 0].set(True)
-                _tail_mask = (
-                    jnp.concatenate([_tail_mask_base, jnp.zeros((B, 1, 1, _pad_tail), dtype=jnp.bool_)], axis=-1)
-                    if _pad_tail > 0
-                    else _tail_mask_base
-                )
-                tf_flux_tail, (tf_k_tail, tf_v_tail) = encode_sensory(
-                    params,
-                    _tail_in,
-                    config=config,
-                    pos_offset=resp_pos_offset + 1,
-                    is_causal=True,
-                    attn_mask=_tail_mask,
-                    use_remat=use_sensory_remat,
-                    mesh=mesh,
-                    prefix_tokens=eg_prefix_toks,
-                )
-                if _pad_tail > 0:
-                    tf_flux_tail = tf_flux_tail[:, :_tail_len, :]
-                    tf_k_tail = tf_k_tail[:, :, :_tail_len, :]
-                    tf_v_tail = tf_v_tail[:, :, :_tail_len, :]
-                tf_flux = jnp.concatenate([jnp.zeros((B, 1, surface_dim), dtype=tf_flux_tail.dtype), tf_flux_tail], axis=1)
-                tf_k = jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=tf_k_tail.dtype), tf_k_tail], axis=2)
-                tf_v = jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=tf_v_tail.dtype), tf_v_tail], axis=2)
+                def _enc_shifted_sil0(_):
+                    _tail_in = (
+                        jnp.concatenate([safe_feed[:, 1:], jnp.zeros((B, _pad_tail), dtype=safe_feed.dtype)], axis=1)
+                        if _pad_tail > 0 else safe_feed[:, 1:]
+                    )
+                    _tail_mask_base = target_valid[:, :, :, 1:].at[:, :, :, 0].set(True)
+                    _tail_mask = (
+                        jnp.concatenate([_tail_mask_base, jnp.zeros((B, 1, 1, _pad_tail), dtype=jnp.bool_)], axis=-1)
+                        if _pad_tail > 0 else _tail_mask_base
+                    )
+                    _f, (_k, _v) = encode_sensory(
+                        params, _tail_in, config=config, pos_offset=resp_pos_offset + 1,
+                        is_causal=True, attn_mask=_tail_mask, use_remat=use_sensory_remat,
+                        mesh=mesh, prefix_tokens=eg_prefix_toks,
+                    )
+                    if _pad_tail > 0:
+                        _f, _k, _v = _f[:, :_tail_len, :], _k[:, :, :_tail_len, :], _v[:, :, :_tail_len, :]
+                    return (
+                        jnp.concatenate([jnp.zeros((B, 1, surface_dim), dtype=target_dtype), _f.astype(target_dtype)], axis=1),
+                        jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype), _k.astype(target_dtype)], axis=2),
+                        jnp.concatenate([jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype), _v.astype(target_dtype)], axis=2),
+                    )
+
+                def _enc_shifted_full(_):
+                    _f, (_k, _v) = encode_sensory(
+                        params, safe_feed, config=config, pos_offset=resp_pos_offset,
+                        is_causal=True, attn_mask=target_valid, use_remat=use_sensory_remat,
+                        mesh=mesh, prefix_tokens=eg_prefix_toks,
+                    )
+                    return _f.astype(target_dtype), _k.astype(target_dtype), _v.astype(target_dtype)
+
+                tf_flux, tf_k, tf_v = lax.cond(jnp.all(prev_tokens[:, 0] < 0), _enc_shifted_sil0, _enc_shifted_full, None)
             else:
-                tf_flux = jnp.zeros((B, 1, surface_dim), dtype=target_dtype)
-                tf_k = jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype)
-                tf_v = jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype)
+                def _enc_shifted_one(_):
+                    _f, (_k, _v) = encode_sensory(
+                        params, safe_feed, config=config, pos_offset=resp_pos_offset,
+                        is_causal=True, attn_mask=target_valid, use_remat=use_sensory_remat,
+                        mesh=mesh, prefix_tokens=eg_prefix_toks,
+                    )
+                    return _f.astype(target_dtype), _k.astype(target_dtype), _v.astype(target_dtype)
+
+                tf_flux, tf_k, tf_v = lax.cond(
+                    jnp.all(prev_tokens[:, 0] < 0),
+                    lambda _: (
+                        jnp.zeros((B, 1, surface_dim), dtype=target_dtype),
+                        jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype),
+                        jnp.zeros((B, num_heads, 1, head_dim), dtype=target_dtype),
+                    ),
+                    _enc_shifted_one,
+                    None,
+                )
         valid_kv = (prev_tokens >= 0)[:, None, :, None].astype(target_dtype)
         tf_flux = (tf_flux * valid_feed).astype(target_dtype)
         tf_k = (tf_k * valid_kv).astype(target_dtype)

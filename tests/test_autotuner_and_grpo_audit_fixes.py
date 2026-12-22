@@ -4663,6 +4663,26 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertEqual(kv_py.count("delib_kv = (k_buf[:, :, : L_mem + L, :], v_buf[:, :, : L_mem + L, :])"), 2)
         self.assertEqual(kv_py.count("delib_valid = valid_buf[:, :, :, : L_mem + L]"), 2)
 
+    def test_81_preshifted_slot0_and_pipeline_fixes(self):
+        """Verify feedback_is_shifted=True preserves real slot-0 tokens via lax.cond
+        while retaining the safe_feed[:, 1:] fast path, and verify stale pipeline assertions are updated."""
+        import pathlib
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        v5_py = (repo_root / "src" / "jax" / "v5_model.py").read_text(encoding="utf-8")
+        self.assertLess(len(v5_py.splitlines()), 5000)
+        self.assertIn("safe_feed[:, 1:]", v5_py)
+        self.assertIn("def _enc_shifted_sil0(_):", v5_py)
+        self.assertIn("def _enc_shifted_full(_):", v5_py)
+        self.assertIn("def _enc_shifted_one(_):", v5_py)
+        self.assertIn("lax.cond(jnp.all(prev_tokens[:, 0] < 0), _enc_shifted_sil0, _enc_shifted_full, None)", v5_py)
+
+        pipe_py = (repo_root / "tests" / "test_jax_v5_pipeline.py").read_text(encoding="utf-8")
+        self.assertIn("cfg.use_sync_inward_cascade = False", pipe_py)
+        self.assertIn('"Multi-CPU Engine: Local-SGD (2 devices x 2 local steps = +4 steps/round)"', pipe_py)
+        self.assertIn("rad = _compute_radial_profile_jax(cfg.num_shells, config=cfg, dtype=jnp.float32)", pipe_py)
+        self.assertIn("cfg.mot_balance_loss_weight = 0.0", pipe_py)
+        self.assertIn("abs(actual_loss - analytical_loss) < 5e-5", pipe_py)
+
 
 if __name__ == "__main__":
     unittest.main()
