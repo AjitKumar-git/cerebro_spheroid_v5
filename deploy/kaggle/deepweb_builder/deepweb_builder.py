@@ -23,6 +23,7 @@ import pandas as pd
 
 
 DEFAULT_ENRICHED_SOURCES = [
+    ("openbmb/Ultra-FineWeb", "default", "en"),
     ("common-pile/arxiv_papers", "default", "train"),
     ("common-pile/peS2o", "default", "train"),
     ("HuggingFaceFW/fineweb", "CC-MAIN-2024-10", "train"),

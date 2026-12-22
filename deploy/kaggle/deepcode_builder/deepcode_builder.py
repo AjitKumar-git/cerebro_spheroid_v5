@@ -24,6 +24,12 @@ import pandas as pd
 
 
 DEFAULT_ENRICHED_SOURCES = [
+    ("openbmb/UltraData-Stack-v3-L2", "default", "python"),
+    ("openbmb/UltraData-Stack-v3-L2", "default", "rust"),
+    ("openbmb/UltraData-Stack-v3-L2", "default", "cpp"),
+    ("openbmb/UltraData-Stack-v3-L2", "default", "javascript"),
+    ("openbmb/UltraData-Stack-v3-L2", "default", "go"),
+    ("openbmb/UltraData-Stack-v3-L2", "default", "java"),
     ("rombodawg/code_bagel", "default", "train"),
     ("codeparrot/codeparrot-clean", "default", "train"),
     ("ise-uiuc/Magicoder-OSS-Instruct-75K", "default", "train"),

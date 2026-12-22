@@ -293,3 +293,21 @@ A breakthrough development in tokenizer-free modeling is **H-Net** (*"Dynamic Ch
 2. **Byte-Level Sequence Multiplier**: `2048` BPE tokens ≈ `8,192` raw bytes, increasing sequence length `~4×–4.5×` in the sensory/motor outer layers and cross-resonance KV cache.
 3. **Engram Hashing Compatibility**: Standard `2–4`-gram hashing on raw `256`-byte IDs only spans 2–4 characters (sub-word noise); with DC, Engram must either hash `6–16`-byte windows or operate on quantized post-DC chunk IDs.
 4. **Router Stability**: Requires a target compression-ratio auxiliary loss + straight-through estimator so the cosine boundary router (`p_t = (1 - cos(q_t, k_{t-1})) / 2`) neither collapses to `1:1` nor over-compresses.
+
+
+---
+
+## GraphRAG-Style Knowledge Graph Synthesis for Pretraining & SFT (2026-12-22)
+
+Synthesizing a GraphRAG-style knowledge graph from `AjitKumar-Bio/DeepWeb`, `DeepSynth`, and `DeepMath` fits **CerebroSpheroid V5's `sensory_kv` (`memory_text -> memory_ids`)** and `FACTUAL_DB` architecture natively:
+
+1. **Two-Tier Graph Extraction**:
+   - Run lightweight NER / noun-phrase + dependency/co-occurrence extraction (spaCy / GLiNER / Rust extractor) over `stage3_advanced` and `stage4_research` shards to build `(entity_a, relation, entity_b, doc_id)` edges and entity summaries.
+   - Cluster densely connected entities (Leiden/Louvain) and sample **2-hop and 3-hop cross-document paths** (`A -> r1 -> B -> r2 -> C`).
+
+2. **Training Set Formats**:
+   - **Procedural GraphRAG SFT (`DeepSFT` / `--procedural_parquet`)**: Place the retrieved 2-hop subgraph + entity summaries into `memory_text` (injected into `sensory_kv` via `memory_ids` in `training/train_v5_sft.py`), and train the assistant to synthesize multi-hop `<think>...</think>` reasoning over that subgraph and produce the grounded answer (or emit `<tool_call>` to `FACTUAL_DB` when a hop is missing).
+   - **Multi-Hop Prose Synthesis (`DeepSynth`)**: Convert 2–3 hop cross-document subgraphs into compositional textbook/explanation paragraphs stitching facts across documents to teach multi-hop recall during pretraining/mid-training.
+
+3. **Guardrail**:
+   - Never train on raw `(A, rel, B)` triples alone (causes rigid key-value memorization and hurts fluency); always pair graph context with natural-language multi-hop synthesis or `<think>` + answer pairs.

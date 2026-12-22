@@ -75,6 +75,11 @@ FRONTIER_SFT_SOURCES: list[tuple[str, str, str, str, float, int]] = [
     ("AI-MO/NuminaMath-CoT", "default", "train", "math", 0.9, 50_000),
 
     # --- Agentic Tool Use, Terminal & Deep Research Trajectories ---
+    ("openbmb/UltraData-SFT-Agent-2609", "Code-Agent", "train", "agentic", 1.5, 60_000),
+    ("openbmb/UltraData-SFT-Agent-2609", "Tool-Use", "train", "agentic", 1.5, 60_000),
+    ("openbmb/UltraData-SFT-Agent-2609", "Search-Agent", "train", "agentic", 1.3, 40_000),
+    ("openbmb/UltraData-SFT-Agent-2609", "General-Agent", "train", "agentic", 1.3, 40_000),
+    ("openbmb/UltraInteract_sft", "default", "train", "reasoning", 1.3, 60_000),
     ("nvidia/Nemotron-SFT-Agentic-v4", "default", "tool_calling", "agentic", 1.5, 80_000),
     ("nvidia/Nemotron-SFT-Agentic-v4", "default", "knowledge_agent", "agentic", 1.2, 40_000),
     ("open-thoughts/OpenThoughts-Agent-SFT-100K", "default", "train", "agentic", 1.4, 80_000),
