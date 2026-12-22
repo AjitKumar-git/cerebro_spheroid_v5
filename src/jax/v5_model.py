@@ -32,6 +32,43 @@ try:
 except Exception:
     _tpu_flash_attention = None
 
+_TPU_FLASH_ATTN_SUPPORTED: Optional[bool] = None
+
+
+def _is_tpu_flash_attention_supported() -> bool:
+    """Return True if Pallas TPU FlashAttention can lower on the active TPU runtime.
+
+    On some TPU hosts (e.g., Kaggle TPU VMs with newer JAX and an older libtpu),
+    importing ``jax.experimental.pallas.ops.tpu.flash_attention`` succeeds, but
+    MLIR lowering raises ``RuntimeError: Pallas TPU requires a libtpu version ...``.
+    Probe lowering once and cache the result so we cleanly fall back to XLA DPA.
+    """
+    global _TPU_FLASH_ATTN_SUPPORTED
+    if _tpu_flash_attention is None:
+        return False
+    if os.environ.get("CEREBRO_DISABLE_TPU_FLASH_ATTN", "0") == "1":
+        return False
+    # Allow unit tests to inject a lightweight fake/mock flash_attention namespace.
+    if not inspect.ismodule(_tpu_flash_attention):
+        return True
+    if _TPU_FLASH_ATTN_SUPPORTED is not None:
+        return _TPU_FLASH_ATTN_SUPPORTED
+    try:
+        with jax.ensure_compile_time_eval():
+            sd = jax.ShapeDtypeStruct((1, 1, 128, 128), jnp.bfloat16)
+            jax.jit(
+                lambda q, k, v: _tpu_flash_attention.flash_attention(q, k, v, causal=True)
+            ).lower(sd, sd, sd)
+        _TPU_FLASH_ATTN_SUPPORTED = True
+    except Exception as exc:
+        _TPU_FLASH_ATTN_SUPPORTED = False
+        msg = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+        print(
+            f"   ⚠️ [TPU FlashAttention] Pallas TPU lowering unavailable ({msg}); "
+            "falling back to XLA dot_product_attention."
+        )
+    return _TPU_FLASH_ATTN_SUPPORTED
+
 try:
     from jax.sharding import PartitionSpec as _PartitionSpec
 except Exception:
@@ -773,6 +810,7 @@ def _chunked_mha_jax(
             attn_mask is None
             or (attn_mask.ndim == 4 and attn_mask.shape[1] == 1 and attn_mask.shape[2] == 1)
         )
+        and _is_tpu_flash_attention_supported()
     )
     if can_use_tpu_flash:
         eff_q_len = (int(query_pos_offset) + Q_len + ((128 - (K_len % 128)) % 128 if K_len >= 128 else 0)) if is_left_pad_causal_dpa else Q_len
