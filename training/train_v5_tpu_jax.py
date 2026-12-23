@@ -494,7 +494,7 @@ def parse_args(args_list=None):
     # Data Source & Tokenizer
     parser.add_argument("--hf-token", "--hf_token", dest="hf_token", type=str, default=None, help="Hugging Face API token for authenticated dataset streaming")
     parser.add_argument("--dataset_source", "--dataset-source", dest="dataset_source", type=str, default="pretrain",
-                        help="Data stream: 'pretrain' (SmolLM2 4-stage mixture: FineWeb, Stack-Edu, FineMath, Cosmopedia), 'rectified', 'clean_pretrain', 'local', or a Hugging Face dataset repo")
+                        help="Data stream: 'pretrain' (SmolLM2 4-stage mixture), 'midtrain', 'midtrain_phase2' (multi-token prompt continuation), 'rectified', 'clean_pretrain', 'local', or a Hugging Face dataset repo")
     parser.add_argument("--data-dir", "--data_dir", dest="data_dir", type=str, default=None, help="Optional local data directory override for '--dataset_source local'")
     parser.add_argument("--dataset-config", type=str, default=None, help="Optional Hugging Face dataset config (FineWeb defaults to sample-10BT)")
     parser.add_argument("--dataset-revision", type=str, default=None, help="Optional immutable Hugging Face commit/revision override")
@@ -611,6 +611,11 @@ def parse_args(args_list=None):
         or arg.startswith(("--sensory-position-steps=", "--sensory_position_steps="))
         for arg in raw_args
     )
+    parsed.target_tokens_explicit = any(
+        arg in ("--target-tokens", "--target_tokens")
+        or arg.startswith(("--target-tokens=", "--target_tokens="))
+        for arg in raw_args
+    )
     return _normalize_context_horizon_args(parsed)
 
 
@@ -689,8 +694,10 @@ def build_data_stream(
         "deepsynth": ("cosmopedia", "AjitKumar-Bio/DeepSynth"),
         "ajitkumar-bio/deepsynth": ("cosmopedia", "AjitKumar-Bio/DeepSynth"),
     }
-    single_deep = _single_deep_map.get(dataset_source.lower())
-    if single_deep is not None or dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain", "midtrain", "midtraining", "deep_reasoning"):
+    _ds_norm = dataset_source.lower()
+    _mid_p2_aliases = ("midtrain_phase2", "midtrain_p2", "midtraining_phase2", "midtraining_p2")
+    single_deep = _single_deep_map.get(_ds_norm)
+    if single_deep is not None or _ds_norm in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain", "midtrain", "midtraining", "deep_reasoning") + _mid_p2_aliases:
         if not HAS_DATASETS:
             raise RuntimeError(
                 f"❌ [DataStreamer Fatal] 'datasets' library is required for online pretraining dataset '{dataset_source}', "
@@ -698,11 +705,17 @@ def build_data_stream(
                 f"   Cleanly stopping training without falling back to mock data."
             )
         from src.rectified_streamer import RectifiedContiguousPretrainStreamer
-        is_mid = dataset_source in ("midtrain", "midtraining", "deep_reasoning")
-        stage_name = "midtrain" if is_mid else "pretrain"
-        print(f"\n📦 Initializing 100% Loss-Bearing Rectified Contiguous Streamer [{dataset_source.upper()}]...")
+        is_mid_p2 = _ds_norm in _mid_p2_aliases
+        is_mid = _ds_norm in ("midtrain", "midtraining", "deep_reasoning")
+        stage_name = "midtrain_phase2" if is_mid_p2 else ("midtrain" if is_mid else "pretrain")
+        eff_prompt_len = max(2, min(int(prompt_len), int(total_window) - 128)) if is_mid_p2 else 1
+        eff_block_size = (int(total_window) - eff_prompt_len) if is_mid_p2 else int(total_window)
+        print(f"\n📦 Initializing {'Multi-Token Prompt Rectified Streamer' if is_mid_p2 else '100% Loss-Bearing Rectified Contiguous Streamer'} [{dataset_source.upper()}]...")
         if single_deep is not None:
             print(f"   • Data Mixture (Static)     : 100% {single_deep[1]} [Contiguous Pretraining]")
+        elif is_mid_p2:
+            print("   • Data Mixture (Midtrain P2): 15%->10% DeepWeb | 25% DeepMath | 20% DeepSynth | 15% DeepCode | 25%->30% DeepSFT (ChatML+<think>)")
+            print(f"   • Multi-Token Prompt Split  : {eff_prompt_len} prompt (50% full / 50% left-padded 1..256) -> {eff_block_size} target ({total_window} total)")
         elif is_mid:
             print("   • Data Mixture (Midtrain)   : 20%->10% DeepWeb | 30% DeepMath | 25% DeepSynth | 15% DeepCode | 10%->20% DeepSFT (ChatML+<think>)")
         else:
@@ -715,22 +728,25 @@ def build_data_stream(
             print(f"   • Data Mixture (Token-Based): 4-phase Deep schedule ({tgt_tok_val/1e9:.2f}B token budget)")
             print(f"     - Phases: {phases_summary}")
             print(f"     - Active: {phase_str} @ {cur_tok_val/1e9:.3f}B/{tgt_tok_val/1e9:.2f}B tokens ({cur_pct:.1f}%)")
-        print(f"   • Input Window (Step-Based) : {total_window} tokens (contiguous unbroken next-token loss)")
+        if not is_mid_p2:
+            print(f"   • Input Window (Step-Based) : {total_window} tokens (contiguous unbroken next-token loss)")
         print(f"   • Global Batch              : {batch_size} sequences/step")
         _is_colab_host = os.path.exists("/content")
         _shuffle_buf = 32 if _is_colab_host else 512
         streamer = RectifiedContiguousPretrainStreamer(
             tokenizer=tokenizer,
             batch_size=batch_size,
-            block_size=total_window,
+            block_size=eff_block_size,
             stage=stage_name,
             target_shares={single_deep[0]: 1.0} if single_deep is not None else None,
             queue_size=max(8 if _is_colab_host else 16, int(prefetch_queue_size)),
             progress_getter=step_getter,
             total_steps=total_steps,
             tokens_getter=tokens_getter,
-            target_tokens=int(target_tokens or 41_400_000_000),
+            target_tokens=int(target_tokens or (4_000_000_000 if is_mid_p2 else 41_400_000_000)),
             shuffle_buffer=_shuffle_buf,
+            prompt_len=eff_prompt_len,
+            pad_token_id=(getattr(tokenizer, "pad_token_id", 0) or 0),
         )
         return streamer, None
 
@@ -1718,9 +1734,12 @@ def main(args=None):
                 else:
                     print(f"⚠️ Restored & adapted {restored}/{len(params)} parameter arrays into JAX engine ({len(params) - restored} missing).")
                 
-                # Campaign Reset: Keep weights, reset schedule & step counter ONLY when seeding from external foundation model
+                # Campaign Reset: Keep weights, reset schedule & step counter when seeding from external foundation
+                # model or from an earlier stage checkpoint whose sync_model differs from this campaign's sync_model.
+                _ckpt_sync_model = str(ckpt.get("sync_model", "") or "").strip() if isinstance(ckpt, dict) else ""
+                _is_cross_stage_seed = bool(_ckpt_sync_model and sync_model_name and (_ckpt_sync_model != sync_model_name))
                 if getattr(args, "reset_step_counter", False):
-                    if existing_preset_step > 0:
+                    if existing_preset_step > 0 and not _is_cross_stage_seed:
                         args.reset_step_counter = False
                         print(
                             f"ℹ️ [Resumption Safeguard] Preserving Step {start_step:,} and cumulative token budget "
@@ -1801,11 +1820,20 @@ def main(args=None):
         "ajitkumar-bio/deepsynth": ("cosmopedia", "DeepSynth 100% (AjitKumar-Bio/DeepSynth)"),
     }
     _ds_lower = getattr(args, "dataset_source", "").lower()
+    _mid_p2_aliases = ("midtrain_phase2", "midtrain_p2", "midtraining_phase2", "midtraining_p2")
+    is_midtrain_p2 = _ds_lower in _mid_p2_aliases
     is_pretrain_source = (
-        args.dataset_source in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain", "midtrain", "midtraining", "deep_reasoning")
+        _ds_lower in ("pretrain", "rectified", "rectified_pretrain", "clean_pretrain", "midtrain", "midtraining", "deep_reasoning") + _mid_p2_aliases
         or (_ds_lower in _single_deep_eval_map)
     )
-    if is_pretrain_source:
+    if is_midtrain_p2:
+        if not getattr(args, "prompt_len_explicit", False):
+            args.prompt_len = min(512, max(64, int(args.total_window) // 8))
+        args.prompt_len = max(2, min(int(args.prompt_len), int(args.total_window) - 128))
+        args.seq_len = int(args.total_window) - int(args.prompt_len)
+        if not getattr(args, "target_tokens_explicit", False):
+            args.target_tokens = 4_000_000_000
+    elif is_pretrain_source:
         args.seq_len = args.total_window
 
     # 6. Hardware Optimization & Auto-Tuning
@@ -1904,7 +1932,7 @@ def main(args=None):
             cloud_token=args.cloud_token,
             verbose=True,
             tune_objective=getattr(args, "tune_objective", "balanced"),
-            prompt_len=(1 if is_pretrain_source else args.prompt_len),
+            prompt_len=(args.prompt_len if is_midtrain_p2 else (1 if is_pretrain_source else args.prompt_len)),
             max_batch_size=max_bs,
             worst_case_seq_len=worst_case_seq,
             model_config=config,
@@ -2135,7 +2163,7 @@ def main(args=None):
     # In pretraining (RectifiedContiguousPretrainStreamer), prompts are 1 token (BOS seed)
     # and targets are 100% loss-bearing chunks of seq_len tokens.
     # In SFT / elastic mode, prompts are prompt_len and targets are seq_len.
-    if is_pretrain_source:
+    if is_pretrain_source and not is_midtrain_p2:
         real_prompt_slots = 1
         real_target_slots = args.seq_len
     else:
@@ -2741,8 +2769,8 @@ def main(args=None):
     # 10. XLA Ahead-Of-Time Compilation (non-mutating warmup matching real feedback signature)
     print(f"\n⚡ Compiling XLA computation graph on {backend}...")
     t0_compile = time.time()
-    dummy_prompt_len = 1 if is_pretrain_source else args.prompt_len
-    dummy_target_len = args.total_window if is_pretrain_source else args.seq_len
+    dummy_prompt_len = args.prompt_len if is_midtrain_p2 else (1 if is_pretrain_source else args.prompt_len)
+    dummy_target_len = args.seq_len if is_midtrain_p2 else (args.total_window if is_pretrain_source else args.seq_len)
     dummy_fb_fill = pad_id if is_pretrain_source else -100
     if use_multi_tpu_spmd:
         while True:
@@ -3080,8 +3108,9 @@ def main(args=None):
             return
         try:
             from src.elastic_window import build_pretrain_eval_split
-            eval_prompt_len = 1
+            eval_prompt_len = int(args.prompt_len) if is_midtrain_p2 else 1
             single_deep_eval = _single_deep_eval_map.get(getattr(args, "dataset_source", "").lower())
+            is_mid_p2_eval = stage_name in _mid_p2_aliases or _ds_lower in _mid_p2_aliases
             is_mid = stage_name in ("midtrain", "midtraining") or getattr(args, "dataset_source", "") in ("midtrain", "midtraining")
             is_reasoning = stage_name in ("deep_reasoning", "reasoning", "stage2", "stage_2")
             if single_deep_eval is not None:
@@ -3090,6 +3119,9 @@ def main(args=None):
             elif is_reasoning:
                 weights_req = {"math": 0.35, "cosmopedia": 0.35, "code": 0.20, "edu_academic": 0.10}
                 desc = "Stage 2: Deep Reasoning (DeepMath 35%, DeepSynth 35%, DeepCode 20%, DeepWeb 10%)"
+            elif is_mid_p2_eval:
+                weights_req = {"edu_academic": 0.20, "math": 0.35, "cosmopedia": 0.25, "code": 0.20}
+                desc = f"Mid-Training Phase 2 Multi-Token Prompts (prompt_len={eval_prompt_len})"
             elif is_mid:
                 weights_req = {"edu_academic": 0.40, "math": 0.30, "cosmopedia": 0.15, "code": 0.15}
                 desc = "Mid-Training (DeepWeb 40%, DeepMath 30%, DeepSynth 15%, DeepCode 15%)"
@@ -3155,9 +3187,9 @@ def main(args=None):
         if int(getattr(args, "eval_interval", 1000)) <= 10:
             _init_eval_stage = (
                 "deep_reasoning" if _ds_lower in ("deep_reasoning", "reasoning")
-                else ("midtrain" if _ds_lower in ("midtrain", "midtraining") else "pretrain")
+                else ("midtrain_phase2" if is_midtrain_p2 else ("midtrain" if _ds_lower in ("midtrain", "midtraining") else "pretrain"))
             )
-            generate_held_out_split(_init_eval_stage, args.total_window)
+            generate_held_out_split(_init_eval_stage, args.seq_len if is_midtrain_p2 else args.total_window)
         else:
             eval_split_pending = True
             print(
@@ -3818,7 +3850,9 @@ def main(args=None):
                     active_stage_idx = cur_stage_idx
                     active_window = context_stages[active_stage_idx]
                     args.total_window = active_window
-                    if is_pretrain_source:
+                    if is_midtrain_p2:
+                        args.seq_len = max(128, active_window - int(args.prompt_len))
+                    elif is_pretrain_source:
                         args.seq_len = active_window
                     new_buckets = get_default_elastic_buckets(active_window)
                     print(
@@ -3846,14 +3880,17 @@ def main(args=None):
                                 break
                     _flush_spmd_prefetch()
                     if local_streamer is not None and hasattr(local_streamer, "update_block_size"):
-                        local_streamer.update_block_size(active_window)
+                        local_streamer.update_block_size(args.seq_len if is_midtrain_p2 else active_window)
                     b_target = elastic_batcher
                     if b_target is not None:
                         if hasattr(b_target, "update_buckets"):
                             b_target.update_buckets(new_buckets, new_total_window=active_window)
                         elif hasattr(b_target, "batcher") and hasattr(b_target.batcher, "update_buckets"):
                             b_target.batcher.update_buckets(new_buckets, new_total_window=active_window)
-                    generate_held_out_split("pretrain", active_window)
+                    generate_held_out_split(
+                        "midtrain_phase2" if is_midtrain_p2 else "pretrain",
+                        args.seq_len if is_midtrain_p2 else active_window,
+                    )
                     steps_since_shape_change = 0
 
             # Dynamic Sequence Length Transition Check (if seq_transition_steps > 0)
@@ -3873,15 +3910,15 @@ def main(args=None):
                                 break
                     _flush_spmd_prefetch()
                     if is_pretrain_source:
-                        args.total_window = cur_target_len
+                        args.total_window = (cur_target_len + int(args.prompt_len)) if is_midtrain_p2 else cur_target_len
                         if local_streamer is not None and hasattr(local_streamer, "update_block_size"):
                             local_streamer.update_block_size(cur_target_len)
                     print(f"\n🔄 [Sequence Transition] Step {step:,}: Progressing target sequence length {old_len} -> {args.seq_len} (Final Target: {target_seq_len})")
                     if elastic_batcher is not None and hasattr(elastic_batcher, "update_target_len"):
                         elastic_batcher.update_target_len(args.seq_len)
                     generate_held_out_split(
-                        "pretrain",
-                        args.total_window if is_pretrain_source else args.seq_len,
+                        "midtrain_phase2" if is_midtrain_p2 else "pretrain",
+                        args.seq_len if is_midtrain_p2 else (args.total_window if is_pretrain_source else args.seq_len),
                     )
 
             cur_lr = get_learning_rate(
@@ -4485,11 +4522,11 @@ def main(args=None):
             # Held-Out Validation Evaluation (fixed anchor split across curriculum stages)
             crossed_eval = (bool(eval_batches) or eval_split_pending) and ((step // max(1, args.eval_interval)) > (prev_step // max(1, args.eval_interval)))
             if crossed_eval:
-                expected_eval_len = args.total_window if is_pretrain_source else args.seq_len
+                expected_eval_len = args.seq_len if is_midtrain_p2 else (args.total_window if is_pretrain_source else args.seq_len)
                 _ds_eval_lower = str(getattr(args, "dataset_source", "") or "").lower()
                 cur_stage_name = (
                     "deep_reasoning" if _ds_eval_lower in ("deep_reasoning", "reasoning")
-                    else ("midtrain" if _ds_eval_lower in ("midtrain", "midtraining") else "pretrain")
+                    else ("midtrain_phase2" if is_midtrain_p2 else ("midtrain" if _ds_eval_lower in ("midtrain", "midtraining") else "pretrain"))
                 )
                 if eval_split_pending and not eval_batches:
                     if is_pretrain_source:
@@ -4504,7 +4541,7 @@ def main(args=None):
                     shares_drifted = False
                     if (
                         is_pretrain_source
-                        and cur_stage_name != "midtrain"
+                        and cur_stage_name not in ("midtrain", "midtrain_phase2")
                         and local_streamer is not None
                         and hasattr(local_streamer, "shares")
                         and local_streamer.shares
@@ -5014,6 +5051,8 @@ def run_training(**kwargs):
             args.prompt_len_explicit = True
         elif attr == "total_window":
             args.total_window_explicit = True
+        elif attr == "target_tokens":
+            args.target_tokens_explicit = True
         elif attr == "max_phase_steps":
             args.max_phase_steps_explicit = True
         elif attr == "sensory_position_steps":

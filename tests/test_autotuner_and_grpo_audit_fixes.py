@@ -4683,6 +4683,32 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn("cfg.mot_balance_loss_weight = 0.0", pipe_py)
         self.assertIn("abs(actual_loss - analytical_loss) < 5e-5", pipe_py)
 
+    def test_82_midtrain_phase2_multitoken_prompts(self):
+        """Verify midtrain_phase2 wires multi-token left-padded prompts, ChatML+<think>-boosted
+        mixture, honest prompt/target slot accounting, and cross-stage reset_step_counter."""
+        import pathlib
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        rs_py = (repo_root / "src" / "rectified_streamer.py").read_text(encoding="utf-8")
+        self.assertIn("self.prompt_len = max(1, int(prompt_len))", rs_py)
+        self.assertIn('if _stage_low in ("midtrain_phase2", "midtrain_p2", "midtraining_phase2", "midtraining_p2"):', rs_py)
+        self.assertIn('"deepsft": 0.30 if in_cooldown else 0.25', rs_py)
+        self.assertIn("cur_block_size = (cur_prompt_len + cur_target_len) if cur_prompt_len > 1 else cur_target_len", rs_py)
+        self.assertIn("short_prompt_lens = tuple(c for c in (1, 4, 16, 32, 64, 128, 256) if c < cur_prompt_len)", rs_py)
+        self.assertIn("p_arr[seq_i, cur_prompt_len - real_p :] = chunk[cur_prompt_len - real_p : cur_prompt_len]", rs_py)
+        self.assertIn('"deepsft": "DeepSFT"', rs_py)
+
+        tr_py = (repo_root / "training" / "train_v5_tpu_jax.py").read_text(encoding="utf-8")
+        self.assertIn('is_midtrain_p2 = _ds_lower in _mid_p2_aliases', tr_py)
+        self.assertIn("args.prompt_len = min(512, max(64, int(args.total_window) // 8))", tr_py)
+        self.assertIn("args.target_tokens = 4_000_000_000", tr_py)
+        self.assertIn("parsed.target_tokens_explicit = any(", tr_py)
+        self.assertIn('pad_token_id=(getattr(tokenizer, "pad_token_id", 0) or 0)', tr_py)
+        self.assertIn("if is_pretrain_source and not is_midtrain_p2:", tr_py)
+        self.assertIn("dummy_prompt_len = args.prompt_len if is_midtrain_p2 else", tr_py)
+        self.assertIn("eval_prompt_len = int(args.prompt_len) if is_midtrain_p2 else 1", tr_py)
+        self.assertIn("_is_cross_stage_seed = bool(_ckpt_sync_model and sync_model_name", tr_py)
+        self.assertIn("if existing_preset_step > 0 and not _is_cross_stage_seed:", tr_py)
+
 
 if __name__ == "__main__":
     unittest.main()

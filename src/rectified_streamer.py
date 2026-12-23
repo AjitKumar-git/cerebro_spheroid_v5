@@ -213,10 +213,14 @@ class RectifiedContiguousPretrainStreamer:
         shuffle_buffer: int = 1000,
         config_name: Optional[str] = None,
         exclude_eval_holdout: bool = True,
+        prompt_len: int = 1,
+        pad_token_id: int = 0,
     ):
         self.tokenizer = tokenizer
         self.batch_size = batch_size
         self.block_size = block_size
+        self.prompt_len = max(1, int(prompt_len))
+        self.pad_token_id = int(pad_token_id)
         self._config_lock = threading.Lock()
         self.vocab_size = int(vocab_size)
         self.bos_token_id = bos_token_id
@@ -244,6 +248,7 @@ class RectifiedContiguousPretrainStreamer:
         self.target_tokens = max(1, int(target_tokens))
         self.shuffle_seed = int(shuffle_seed) if shuffle_seed is not None else ((int(time.time() * 1000) ^ os.getpid()) & 0x7FFFFFFF)
         self.shuffle_buffer = max(0, int(shuffle_buffer))
+        self._prompt_rng = random.Random(self.shuffle_seed ^ 0x5A5A)
         self.dynamic_curriculum = target_shares is None
         self.running = True
         self.fatal_error: Optional[Exception] = None
@@ -356,7 +361,25 @@ class RectifiedContiguousPretrainStreamer:
 
     def _smollm2_shares(self) -> Dict[str, float]:
         """Return the SmolLM2 developmental mixture scaled proportionally to self.target_tokens."""
-        if getattr(self, "stage", "pretrain") in ("deep_reasoning", "reasoning", "midtrain", "midtraining"):
+        _stage_low = getattr(self, "stage", "pretrain")
+        if _stage_low in ("midtrain_phase2", "midtrain_p2", "midtraining_phase2", "midtraining_p2"):
+            cur_tokens = 0.0
+            if getattr(self, "tokens_getter", None) is not None:
+                try:
+                    cur_tokens = max(0.0, float(self.tokens_getter()))
+                except Exception:
+                    cur_tokens = 0.0
+            tgt = max(1.0, float(getattr(self, "target_tokens", 4_000_000_000) or 4_000_000_000))
+            in_cooldown = (cur_tokens / tgt) >= 0.75
+            return {
+                "edu_academic": 0.10 if in_cooldown else 0.15,
+                "math": 0.25,
+                "cosmopedia": 0.20,
+                "code": 0.15,
+                "deepsft": 0.30 if in_cooldown else 0.25,
+            }
+
+        if _stage_low in ("deep_reasoning", "reasoning", "midtrain", "midtraining"):
             cur_tokens = 0.0
             if getattr(self, "tokens_getter", None) is not None:
                 try:
@@ -734,7 +757,9 @@ class RectifiedContiguousPretrainStreamer:
             stream_it = opener()
             while self.running and not stop_ev.is_set():
                 with self._config_lock:
-                    cur_block_size = int(self.block_size)
+                    cur_prompt_len = int(getattr(self, "prompt_len", 1))
+                    cur_target_len = int(self.block_size)
+                    cur_block_size = (cur_prompt_len + cur_target_len) if cur_prompt_len > 1 else cur_target_len
                     cur_gen = int(self._stream_gen)
 
                 while len(buf) < cur_block_size:
@@ -908,33 +933,55 @@ class RectifiedContiguousPretrainStreamer:
                         self._ensure_domain_producer(d, active_phase_cfg, stream_openers)
 
                 with self._config_lock:
+                    cur_prompt_len = int(getattr(self, "prompt_len", 1))
                     cur_block_size = int(self.block_size)
                     cur_batch_size = int(self.batch_size)
+                    cur_total_len = (cur_prompt_len + cur_block_size) if cur_prompt_len > 1 else cur_block_size
 
                 batch_targets = []
                 batch_weights = []
+                short_prompt_lens = tuple(c for c in (1, 4, 16, 32, 64, 128, 256) if c < cur_prompt_len)
+                prompt_rng = getattr(self, "_prompt_rng", None)
+                if prompt_rng is None:
+                    prompt_rng = random.Random(0)
+                    self._prompt_rng = prompt_rng
+                pad_tok_id = int(getattr(self, "pad_token_id", 0))
+                p_arr = (
+                    np.full((cur_batch_size, cur_prompt_len), pad_tok_id, dtype=np.int32)
+                    if cur_prompt_len > 1
+                    else None
+                )
 
-                for _ in range(cur_batch_size):
+                for seq_i in range(cur_batch_size):
                     if not self.running:
                         break
                     ranked_domains = self.quota_mgr.get_domains_by_deficit()
                     try:
                         chosen_domain, chunk = self._pop_ready_block(
-                            ranked_domains, active_phase_cfg, stream_openers, cur_block_size
+                            ranked_domains, active_phase_cfg, stream_openers, cur_total_len
                         )
                     except StopIteration:
                         break
 
                     self.quota_mgr.record_tokens(chosen_domain, len(chunk))
 
-                    # Build full-sequence pretraining pair:
-                    # Prompt: 1 token (BOS seed)
-                    # Target: cur_block_size tokens (100% loss-bearing)
-                    batch_targets.append(chunk)
+                    if cur_prompt_len > 1:
+                        # Contiguous zero-RoPE-gap multi-token prompt split:
+                        # 50% full cur_prompt_len tokens; 50% left-padded real suffix across short_prompt_lens.
+                        if (seq_i % 2 == 0) or not short_prompt_lens:
+                            p_arr[seq_i] = chunk[:cur_prompt_len]
+                        else:
+                            real_p = prompt_rng.choice(short_prompt_lens)
+                            p_arr[seq_i, cur_prompt_len - real_p :] = chunk[cur_prompt_len - real_p : cur_prompt_len]
+                        t_row = chunk[cur_prompt_len:]
+                    else:
+                        t_row = chunk
+
+                    batch_targets.append(t_row)
 
                     # Loss weight construction:
                     domain_w = float(self.domain_loss_weights.get(chosen_domain, 1.0))
-                    seq_weights = np.full(len(chunk), domain_w, dtype=np.float32)
+                    seq_weights = np.full(len(t_row), domain_w, dtype=np.float32)
 
                     if self.reasoning_weight > 1.0:
                         if chosen_domain in ("math", "code", "edu_academic"):
@@ -946,7 +993,8 @@ class RectifiedContiguousPretrainStreamer:
                     break
 
                 # Convert to arrays without allocating per-row Python prompt lists
-                p_arr = np.full((cur_batch_size, 1), self.bos_token_id, dtype=np.int32)
+                if cur_prompt_len <= 1:
+                    p_arr = np.full((cur_batch_size, 1), self.bos_token_id, dtype=np.int32)
                 t_arr = np.stack(batch_targets, axis=0).astype(np.int32, copy=False)
                 w_arr = np.stack(batch_weights, axis=0).astype(np.float32, copy=False)
 
@@ -990,9 +1038,14 @@ class RectifiedContiguousPretrainStreamer:
 
             # If a curriculum transition occurred while a batch was in-flight, discard stale-dimension batch
             with self._config_lock:
+                exp_prompt = int(getattr(self, "prompt_len", 1))
                 exp_block = self.block_size
                 exp_batch = self.batch_size
-            if batch["target"].shape[1] == exp_block and batch["target"].shape[0] == exp_batch:
+            if (
+                batch["target"].shape[1] == exp_block
+                and batch["target"].shape[0] == exp_batch
+                and batch["prompt"].shape[1] == exp_prompt
+            ):
                 return batch
 
         if self.fatal_error is not None:
@@ -1019,10 +1072,17 @@ class RectifiedContiguousPretrainStreamer:
         self._stop_all_domain_producers()
         self._drain_queue_nowait(self.batch_queue)
 
-    def update_block_size(self, new_block_size: int, new_batch_size: Optional[int] = None):
-        """Dynamically updates block size and batch size for curriculum transitions."""
+    def update_block_size(
+        self,
+        new_block_size: int,
+        new_batch_size: Optional[int] = None,
+        new_prompt_len: Optional[int] = None,
+    ):
+        """Dynamically updates block size, prompt length, and batch size for curriculum transitions."""
         with self._config_lock:
             self.block_size = int(new_block_size)
+            if new_prompt_len is not None:
+                self.prompt_len = max(1, int(new_prompt_len))
             if new_batch_size is not None:
                 self.batch_size = int(new_batch_size)
             self._stream_gen += 1
@@ -1044,6 +1104,7 @@ class RectifiedContiguousPretrainStreamer:
             "code": "DeepCode",
             "math": "DeepMath",
             "cosmopedia": "DeepSynth",
+            "deepsft": "DeepSFT",
             "retrieval": "Retr",
         }
         for k in self.shares.keys():
