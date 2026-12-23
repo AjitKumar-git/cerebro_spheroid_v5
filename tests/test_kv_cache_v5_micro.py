@@ -201,3 +201,66 @@ def test_prepacked_memory_kv_and_causal_prefill_jax():
         temperature=0.0,
     )
     assert out_ids.tolist() == out_kv.tolist()
+
+    # 5. Exact parity across build_fast_generate_fn, generate_causal_prefill_jax, and Best-of-N
+    #    for both L=1 (BOS-only) and L>1 (multi-token prompt) in pretrain mode, plus L=1 full_prompt_deliberation=True
+    from src.jax.kv_generation import generate_best_of_n_speculative_jax
+
+    fast_gen_nopad = build_fast_generate_fn(
+        config=cfg,
+        buffers=jax_buffers,
+        max_new_tokens=5,
+        prompt_buckets=(16,),
+        repetition_penalty=1.0,
+        full_prompt_deliberation=False,
+    )
+    fast_gen_full = build_fast_generate_fn(
+        config=cfg,
+        buffers=jax_buffers,
+        max_new_tokens=5,
+        prompt_buckets=(16,),
+        repetition_penalty=1.0,
+        full_prompt_deliberation=True,
+    )
+    for arr_np in (bos_np, prompt_np):
+        arr_j = jnp.asarray(arr_np, dtype=jnp.int32)
+        tok_fast = fast_gen_nopad(jax_params, arr_j, temperature=0.0)[0].tolist()
+        tok_cp = generate_causal_prefill_jax(
+            params=jax_params,
+            prompt_ids=arr_j,
+            max_new_tokens=5,
+            buffers=jax_buffers,
+            config=cfg,
+            temperature=0.0,
+            repetition_penalty=1.0,
+            full_prompt_deliberation=False,
+        )
+        tok_bon = generate_best_of_n_speculative_jax(
+            params=jax_params,
+            prompt_ids=arr_j,
+            max_new_tokens=5,
+            buffers=jax_buffers,
+            config=cfg,
+            n_samples=1,
+            temperature=0.0,
+            repetition_penalty=1.0,
+            use_speculative=False,
+            eos_id=-1,
+            full_prompt_deliberation=False,
+        )["winner_ids"]
+        assert tok_fast == tok_cp == tok_bon, f"Mismatch for L={arr_np.shape[1]}: fast={tok_fast}, cp={tok_cp}, bon={tok_bon}"
+        if arr_np.shape[1] == 1:
+            tok_fast_full = fast_gen_full(jax_params, arr_j, temperature=0.0)[0].tolist()
+            tok_cp_full = generate_causal_prefill_jax(
+                params=jax_params,
+                prompt_ids=arr_j,
+                max_new_tokens=5,
+                buffers=jax_buffers,
+                config=cfg,
+                temperature=0.0,
+                repetition_penalty=1.0,
+                full_prompt_deliberation=True,
+            )
+            assert tok_fast_full == tok_cp_full == tok_fast, (
+                f"L=1 full_prompt_deliberation mismatch: fast_full={tok_fast_full}, cp_full={tok_cp_full}, fast={tok_fast}"
+            )

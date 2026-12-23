@@ -140,7 +140,7 @@ def generate_causal_prefill_jax(
         raw_total_len = L_mem + L + 1 + max_new_tokens
     else:
         raw_sens_len = L + max_new_tokens
-        raw_total_len = L_mem + L + max_new_tokens
+        raw_total_len = L_mem + L + 1 + max_new_tokens
     sens_total_len = _select_static_bucket(raw_sens_len, kv_buckets)
     total_len = _select_static_bucket(raw_total_len, kv_buckets)
 
@@ -148,34 +148,7 @@ def generate_causal_prefill_jax(
     sens_v_buf = jnp.zeros((num_sens_layers, B, num_heads, sens_total_len, head_dim), dtype=dtype)
     sens_valid_buf = jnp.zeros((B, 1, 1, sens_total_len), dtype=bool)
 
-    # 1. Parallel sensory prefill for the ENTIRE prompt [B, L]
-    if full_prompt_deliberation:
-        prompt_flux, (prompt_k, prompt_v) = encode_sensory(
-            params,
-            prompt_ids,
-            config=config,
-            pos_offset=L_mem,
-            attn_mask=prompt_valid,
-            is_causal=False,
-            mesh=mesh,
-            return_layer_kv=False,
-        )
-    else:
-        prompt_flux, (prompt_k, prompt_v), (sens_k_pre, sens_v_pre) = encode_sensory(
-            params,
-            prompt_ids,
-            config=config,
-            pos_offset=L_mem,
-            attn_mask=prompt_valid,
-            is_causal=True,
-            mesh=mesh,
-            return_layer_kv=True,
-        )
-        sens_k_buf = sens_k_buf.at[:, :, :, :L, :].set(sens_k_pre.astype(dtype))
-        sens_v_buf = sens_v_buf.at[:, :, :, :L, :].set(sens_v_pre.astype(dtype))
-        sens_valid_buf = sens_valid_buf.at[:, :, :, :L].set(prompt_valid)
-
-    # 2. Populate pre-allocated static Arcuate motor KV buffers with pre-rotated keys
+    # 1. Parallel sensory prefill + pre-allocated static Arcuate motor KV buffers with pre-rotated keys
     k_buf = jnp.zeros((B, num_heads, total_len, head_dim), dtype=dtype)
     v_buf = jnp.zeros((B, num_heads, total_len, head_dim), dtype=dtype)
     valid_buf = jnp.zeros((B, 1, 1, total_len), dtype=bool)
@@ -189,36 +162,107 @@ def generate_causal_prefill_jax(
         v_buf = v_buf.at[:, :, :L_mem, :].set(mem_kv[1].astype(dtype))
         valid_buf = valid_buf.at[:, :, :, :L_mem].set(mem_valid_mask)
 
-    prompt_k_rot = (
-        apply_rope(prompt_k, jnp.arange(L, dtype=jnp.int32) + L_mem, theta=rope_theta_gen)
-        if use_rope_gen
-        else prompt_k
-    )
-    k_buf = constrain_sharding(
-        k_buf.at[:, :, L_mem : L_mem + L, :].set(prompt_k_rot.astype(dtype)),
-        ("fsdp", "mp", None, None),
-        mesh,
-    )
-    v_buf = constrain_sharding(
-        v_buf.at[:, :, L_mem : L_mem + L, :].set(prompt_v.astype(dtype)),
-        ("fsdp", "mp", None, None),
-        mesh,
-    )
-    valid_buf = valid_buf.at[:, :, :, L_mem : L_mem + L].set(prompt_valid)
+    tail_flux = None
+    if full_prompt_deliberation:
+        prompt_flux, (prompt_k, prompt_v) = encode_sensory(
+            params,
+            prompt_ids,
+            config=config,
+            pos_offset=L_mem,
+            attn_mask=prompt_valid,
+            is_causal=False,
+            mesh=mesh,
+            return_layer_kv=False,
+        )
+        prompt_k_rot = (
+            apply_rope(prompt_k, jnp.arange(L, dtype=jnp.int32) + L_mem, theta=rope_theta_gen)
+            if use_rope_gen
+            else prompt_k
+        )
+        k_buf = constrain_sharding(
+            k_buf.at[:, :, L_mem : L_mem + L, :].set(prompt_k_rot.astype(dtype)),
+            ("fsdp", "mp", None, None),
+            mesh,
+        )
+        v_buf = constrain_sharding(
+            v_buf.at[:, :, L_mem : L_mem + L, :].set(prompt_v.astype(dtype)),
+            ("fsdp", "mp", None, None),
+            mesh,
+        )
+        valid_buf = valid_buf.at[:, :, :, L_mem : L_mem + L].set(prompt_valid)
+    else:
+        # Pretrain mode (1:1 parity with training_rollout(prompts=BOS, prefill_tokens=prompt[1:])):
+        # - BOS sits at L_mem with return_layer_kv=False (never enters sensory self-attention or sens_k_buf).
+        # - Slot L_mem + 1 is the masked step-0 silence slot.
+        # - Prompt tail prompt_ids[:, 1:] is encoded causally at pos_offset=L_mem+2 into k_buf[L_mem+2:L_mem+L+1]
+        #   and sens_k_buf[1:L] (slot 0 of sens_k_buf remains masked, matching update_slot=step_idx+1).
+        bos_ids = prompt_ids[:, :1]
+        bos_valid = prompt_valid[:, :, :, :1]
+        bos_flux, (bos_k, bos_v) = encode_sensory(
+            params,
+            bos_ids,
+            config=config,
+            pos_offset=L_mem,
+            attn_mask=bos_valid,
+            is_causal=False,
+            mesh=mesh,
+            return_layer_kv=False,
+        )
+        bos_k_rot = (
+            apply_rope(bos_k, jnp.arange(1, dtype=jnp.int32) + L_mem, theta=rope_theta_gen)
+            if use_rope_gen
+            else bos_k
+        )
+        k_buf = k_buf.at[:, :, L_mem : L_mem + 1, :].set(bos_k_rot.astype(dtype))
+        v_buf = v_buf.at[:, :, L_mem : L_mem + 1, :].set(bos_v.astype(dtype))
+        valid_buf = valid_buf.at[:, :, :, L_mem : L_mem + 1].set(bos_valid)
+        if L > 1:
+            tail_ids = prompt_ids[:, 1:]
+            tail_valid = prompt_valid[:, :, :, 1:]
+            tail_flux, (tail_k, tail_v), (sens_k_pre, sens_v_pre) = encode_sensory(
+                params,
+                tail_ids,
+                config=config,
+                pos_offset=L_mem + 2,
+                attn_mask=tail_valid,
+                is_causal=True,
+                mesh=mesh,
+                return_layer_kv=True,
+                prefix_tokens=bos_ids,
+            )
+            sens_k_buf = sens_k_buf.at[:, :, :, 1:L, :].set(sens_k_pre.astype(dtype))
+            sens_v_buf = sens_v_buf.at[:, :, :, 1:L, :].set(sens_v_pre.astype(dtype))
+            sens_valid_buf = sens_valid_buf.at[:, :, :, 1:L].set(tail_valid)
+            tail_k_rot = (
+                apply_rope(tail_k, jnp.arange(L - 1, dtype=jnp.int32) + L_mem + 2, theta=rope_theta_gen)
+                if use_rope_gen
+                else tail_k
+            )
+            k_buf = k_buf.at[:, :, L_mem + 2 : L_mem + L + 1, :].set(tail_k_rot.astype(dtype))
+            v_buf = v_buf.at[:, :, L_mem + 2 : L_mem + L + 1, :].set(tail_v.astype(dtype))
+            valid_buf = valid_buf.at[:, :, :, L_mem + 2 : L_mem + L + 1].set(tail_valid)
+        k_buf = constrain_sharding(k_buf, ("fsdp", "mp", None, None), mesh)
+        v_buf = constrain_sharding(v_buf, ("fsdp", "mp", None, None), mesh)
 
-    # 3. Subconscious deliberation over all valid pre-tokens (full-prompt recency centroid + all prompt KV)
-    #    For L == 1 (single BOS seed), this reduces identically to BOS-only deliberation.
+    # 3. Subconscious deliberation:
+    #    - full_prompt_deliberation=True: recency-weighted centroid & KV over all L prompt tokens.
+    #    - full_prompt_deliberation=False: BOS-only seed & KV (matching BOS-only pretraining 1:1).
     radial_profile = _compute_radial_profile_jax(config.num_shells, config=config, dtype=jnp.float32)
-    delib_kv = (k_buf[:, :, : L_mem + L, :], v_buf[:, :, : L_mem + L, :])
-    delib_valid = valid_buf[:, :, :, : L_mem + L]
-    mask_f = prompt_valid_2d.astype(jnp.float32)
-    pos_idx_f = jnp.arange(L, dtype=jnp.float32)[None, :]
-    last_valid_pos = jnp.max(jnp.where(mask_f > 0.0, pos_idx_f, 0.0), axis=1, keepdims=True)
-    recency_w = jnp.exp(0.05 * (pos_idx_f - last_valid_pos)) * mask_f
-    w_sum = jnp.maximum(jnp.sum(recency_w, axis=1, keepdims=True), 1.0)
-    prompt_centroid = (
-        jnp.sum(prompt_flux.astype(jnp.float32) * recency_w[:, :, None], axis=1, keepdims=True) / w_sum[:, :, None]
-    )
+    if full_prompt_deliberation:
+        delib_kv = (k_buf[:, :, : L_mem + L, :], v_buf[:, :, : L_mem + L, :])
+        delib_valid = valid_buf[:, :, :, : L_mem + L]
+        mask_f = prompt_valid_2d.astype(jnp.float32)
+        pos_idx_f = jnp.arange(L, dtype=jnp.float32)[None, :]
+        last_valid_pos = jnp.max(jnp.where(mask_f > 0.0, pos_idx_f, 0.0), axis=1, keepdims=True)
+        recency_w = jnp.exp(0.05 * (pos_idx_f - last_valid_pos)) * mask_f
+        w_sum = jnp.maximum(jnp.sum(recency_w, axis=1, keepdims=True), 1.0)
+        prompt_centroid = (
+            jnp.sum(prompt_flux.astype(jnp.float32) * recency_w[:, :, None], axis=1, keepdims=True) / w_sum[:, :, None]
+        )
+    else:
+        delib_kv = (k_buf[:, :, : L_mem + 1, :], v_buf[:, :, : L_mem + 1, :])
+        delib_valid = valid_buf[:, :, :, : L_mem + 1]
+        prompt_centroid = bos_flux.astype(jnp.float32)
     state = (
         jnp.broadcast_to(prompt_centroid, (B, config.num_shells, config.surface_dim)) * radial_profile
     ).astype(dtype)
@@ -278,13 +322,17 @@ def generate_causal_prefill_jax(
     pos_all = jnp.arange(total_len, dtype=jnp.int32)
     sens_pos_all = jnp.arange(sens_total_len, dtype=jnp.int32)
 
-    # 4. Motor-state prefill warmup over pre-populated prompt KV & prompt_flux (pretrain mode only)
+    # 4. Motor-state prefill warmup over pre-populated prompt KV & tail_flux (pretrain mode only)
     if (not full_prompt_deliberation) and L > 1:
         def _prefill_motor_step(carry, t):
             st, pl, m_th, m_ac = carry
-            feed = jnp.where(t == 0, jnp.zeros((B, config.surface_dim), dtype=dtype), prompt_flux[:, t, :].astype(dtype))
-            mask = valid_buf & (pos_all[None, None, None, :] <= (L_mem + t))
-            q_pos = L_mem + jnp.maximum(t, 1)
+            feed = jnp.where(
+                t == 0,
+                jnp.zeros((B, config.surface_dim), dtype=dtype),
+                tail_flux[:, jnp.maximum(t - 1, 0), :].astype(dtype),
+            )
+            mask = valid_buf & (pos_all[None, None, None, :] <= (L_mem + 1 + t))
+            q_pos = L_mem + 1 + t
             _, n_st, _, n_pl = emit_step(
                 params,
                 st,
@@ -313,7 +361,7 @@ def generate_causal_prefill_jax(
             (state, plan, mode_th, mode_ac),
             jnp.arange(L - 1, dtype=jnp.int32),
         )
-        init_decode_thought = prompt_flux[:, L - 1, :].astype(dtype)
+        init_decode_thought = tail_flux[:, L - 2, :].astype(dtype)
     else:
         init_decode_thought = jnp.zeros((B, config.surface_dim), dtype=dtype)
 
@@ -336,11 +384,11 @@ def generate_causal_prefill_jax(
         else:
             t = (L - 1) + step_idx
             feed = jnp.where(t == 0, jnp.zeros_like(th), th)
-            mask = valb & (pos_all[None, None, None, :] <= (L_mem + t))
-            q_pos = L_mem + jnp.maximum(t, 1)
-            kv_slot = jnp.minimum(L_mem + L + step_idx, total_len - 1)
+            mask = valb & (pos_all[None, None, None, :] <= (L_mem + 1 + t))
+            q_pos = L_mem + 1 + t
+            kv_slot = jnp.minimum(L_mem + L + 1 + step_idx, total_len - 1)
             s_slot = jnp.minimum(L + step_idx, sens_total_len - 1)
-            sens_pos = L_mem + L + step_idx
+            sens_pos = L_mem + L + 1 + step_idx
         logits, n_st, n_tr, n_pl = emit_step(
             params,
             st,
@@ -520,39 +568,13 @@ def _prefill_single_prompt_jax(
         raw_total_len = L_mem + L + 1 + max_new_tokens + 8
     else:
         raw_sens_len = L + max_new_tokens + 8
-        raw_total_len = L_mem + L + max_new_tokens + 8
+        raw_total_len = L_mem + L + 1 + max_new_tokens + 8
     sens_total_len = _select_static_bucket(raw_sens_len, kv_buckets)
     total_len = _select_static_bucket(raw_total_len, kv_buckets)
 
     sens_k_buf = jnp.zeros((num_sens_layers, B, num_heads, sens_total_len, head_dim), dtype=dtype)
     sens_v_buf = jnp.zeros((num_sens_layers, B, num_heads, sens_total_len, head_dim), dtype=dtype)
     sens_valid_buf = jnp.zeros((B, 1, 1, sens_total_len), dtype=bool)
-
-    if full_prompt_deliberation:
-        prompt_flux, (prompt_k, prompt_v) = encode_sensory(
-            params,
-            p_ids,
-            config=config,
-            pos_offset=L_mem,
-            attn_mask=prompt_valid,
-            is_causal=False,
-            mesh=mesh,
-            return_layer_kv=False,
-        )
-    else:
-        prompt_flux, (prompt_k, prompt_v), (sens_k_pre, sens_v_pre) = encode_sensory(
-            params,
-            p_ids,
-            config=config,
-            pos_offset=L_mem,
-            attn_mask=prompt_valid,
-            is_causal=True,
-            mesh=mesh,
-            return_layer_kv=True,
-        )
-        sens_k_buf = sens_k_buf.at[:, :, :, :L, :].set(sens_k_pre.astype(dtype))
-        sens_v_buf = sens_v_buf.at[:, :, :, :L, :].set(sens_v_pre.astype(dtype))
-        sens_valid_buf = sens_valid_buf.at[:, :, :, :L].set(prompt_valid)
 
     k_buf = jnp.zeros((B, num_heads, total_len, head_dim), dtype=dtype)
     v_buf = jnp.zeros((B, num_heads, total_len, head_dim), dtype=dtype)
@@ -567,27 +589,90 @@ def _prefill_single_prompt_jax(
         v_buf = v_buf.at[:, :, :L_mem, :].set(mem_kv[1].astype(dtype))
         valid_buf = valid_buf.at[:, :, :, :L_mem].set(mem_valid_mask)
 
-    prompt_k_rot = (
-        apply_rope(prompt_k, jnp.arange(L, dtype=jnp.int32) + L_mem, theta=rope_theta_gen)
-        if use_rope_gen
-        else prompt_k
-    )
-    k_buf = k_buf.at[:, :, L_mem : L_mem + L, :].set(prompt_k_rot.astype(dtype))
-    v_buf = v_buf.at[:, :, L_mem : L_mem + L, :].set(prompt_v.astype(dtype))
-    valid_buf = valid_buf.at[:, :, :, L_mem : L_mem + L].set(prompt_valid)
+    tail_flux = None
+    if full_prompt_deliberation:
+        prompt_flux, (prompt_k, prompt_v) = encode_sensory(
+            params,
+            p_ids,
+            config=config,
+            pos_offset=L_mem,
+            attn_mask=prompt_valid,
+            is_causal=False,
+            mesh=mesh,
+            return_layer_kv=False,
+        )
+        prompt_k_rot = (
+            apply_rope(prompt_k, jnp.arange(L, dtype=jnp.int32) + L_mem, theta=rope_theta_gen)
+            if use_rope_gen
+            else prompt_k
+        )
+        k_buf = k_buf.at[:, :, L_mem : L_mem + L, :].set(prompt_k_rot.astype(dtype))
+        v_buf = v_buf.at[:, :, L_mem : L_mem + L, :].set(prompt_v.astype(dtype))
+        valid_buf = valid_buf.at[:, :, :, L_mem : L_mem + L].set(prompt_valid)
+    else:
+        bos_ids = p_ids[:, :1]
+        bos_valid = prompt_valid[:, :, :, :1]
+        bos_flux, (bos_k, bos_v) = encode_sensory(
+            params,
+            bos_ids,
+            config=config,
+            pos_offset=L_mem,
+            attn_mask=bos_valid,
+            is_causal=False,
+            mesh=mesh,
+            return_layer_kv=False,
+        )
+        bos_k_rot = (
+            apply_rope(bos_k, jnp.arange(1, dtype=jnp.int32) + L_mem, theta=rope_theta_gen)
+            if use_rope_gen
+            else bos_k
+        )
+        k_buf = k_buf.at[:, :, L_mem : L_mem + 1, :].set(bos_k_rot.astype(dtype))
+        v_buf = v_buf.at[:, :, L_mem : L_mem + 1, :].set(bos_v.astype(dtype))
+        valid_buf = valid_buf.at[:, :, :, L_mem : L_mem + 1].set(bos_valid)
+        if L > 1:
+            tail_ids = p_ids[:, 1:]
+            tail_valid = prompt_valid[:, :, :, 1:]
+            tail_flux, (tail_k, tail_v), (sens_k_pre, sens_v_pre) = encode_sensory(
+                params,
+                tail_ids,
+                config=config,
+                pos_offset=L_mem + 2,
+                attn_mask=tail_valid,
+                is_causal=True,
+                mesh=mesh,
+                return_layer_kv=True,
+                prefix_tokens=bos_ids,
+            )
+            sens_k_buf = sens_k_buf.at[:, :, :, 1:L, :].set(sens_k_pre.astype(dtype))
+            sens_v_buf = sens_v_buf.at[:, :, :, 1:L, :].set(sens_v_pre.astype(dtype))
+            sens_valid_buf = sens_valid_buf.at[:, :, :, 1:L].set(tail_valid)
+            tail_k_rot = (
+                apply_rope(tail_k, jnp.arange(L - 1, dtype=jnp.int32) + L_mem + 2, theta=rope_theta_gen)
+                if use_rope_gen
+                else tail_k
+            )
+            k_buf = k_buf.at[:, :, L_mem + 2 : L_mem + L + 1, :].set(tail_k_rot.astype(dtype))
+            v_buf = v_buf.at[:, :, L_mem + 2 : L_mem + L + 1, :].set(tail_v.astype(dtype))
+            valid_buf = valid_buf.at[:, :, :, L_mem + 2 : L_mem + L + 1].set(tail_valid)
 
-    # Subconscious deliberation over all valid pre-tokens (reduces identically to BOS-only when L == 1).
+    # Subconscious deliberation: full prompt when full_prompt_deliberation=True, BOS-only when False.
     radial_profile = _compute_radial_profile_jax(config.num_shells, config=config, dtype=jnp.float32)
-    delib_kv = (k_buf[:, :, : L_mem + L, :], v_buf[:, :, : L_mem + L, :])
-    delib_valid = valid_buf[:, :, :, : L_mem + L]
-    mask_f = prompt_valid_2d.astype(jnp.float32)
-    pos_idx_f = jnp.arange(L, dtype=jnp.float32)[None, :]
-    last_valid_pos = jnp.max(jnp.where(mask_f > 0.0, pos_idx_f, 0.0), axis=1, keepdims=True)
-    recency_w = jnp.exp(0.05 * (pos_idx_f - last_valid_pos)) * mask_f
-    w_sum = jnp.maximum(jnp.sum(recency_w, axis=1, keepdims=True), 1.0)
-    prompt_centroid = (
-        jnp.sum(prompt_flux.astype(jnp.float32) * recency_w[:, :, None], axis=1, keepdims=True) / w_sum[:, :, None]
-    )
+    if full_prompt_deliberation:
+        delib_kv = (k_buf[:, :, : L_mem + L, :], v_buf[:, :, : L_mem + L, :])
+        delib_valid = valid_buf[:, :, :, : L_mem + L]
+        mask_f = prompt_valid_2d.astype(jnp.float32)
+        pos_idx_f = jnp.arange(L, dtype=jnp.float32)[None, :]
+        last_valid_pos = jnp.max(jnp.where(mask_f > 0.0, pos_idx_f, 0.0), axis=1, keepdims=True)
+        recency_w = jnp.exp(0.05 * (pos_idx_f - last_valid_pos)) * mask_f
+        w_sum = jnp.maximum(jnp.sum(recency_w, axis=1, keepdims=True), 1.0)
+        prompt_centroid = (
+            jnp.sum(prompt_flux.astype(jnp.float32) * recency_w[:, :, None], axis=1, keepdims=True) / w_sum[:, :, None]
+        )
+    else:
+        delib_kv = (k_buf[:, :, : L_mem + 1, :], v_buf[:, :, : L_mem + 1, :])
+        delib_valid = valid_buf[:, :, :, : L_mem + 1]
+        prompt_centroid = bos_flux.astype(jnp.float32)
     state = (
         jnp.broadcast_to(prompt_centroid, (B, config.num_shells, config.surface_dim)) * radial_profile
     ).astype(dtype)
@@ -648,9 +733,13 @@ def _prefill_single_prompt_jax(
     if (not full_prompt_deliberation) and L > 1:
         def _prefill_motor_step(carry, t):
             st, pl, m_th, m_ac = carry
-            feed = jnp.where(t == 0, jnp.zeros((B, config.surface_dim), dtype=dtype), prompt_flux[:, t, :].astype(dtype))
-            mask = valid_buf & (pos_all[None, None, None, :] <= (L_mem + t))
-            q_pos = L_mem + jnp.maximum(t, 1)
+            feed = jnp.where(
+                t == 0,
+                jnp.zeros((B, config.surface_dim), dtype=dtype),
+                tail_flux[:, jnp.maximum(t - 1, 0), :].astype(dtype),
+            )
+            mask = valid_buf & (pos_all[None, None, None, :] <= (L_mem + 1 + t))
+            q_pos = L_mem + 1 + t
             _, n_st, _, n_pl = emit_step(
                 params,
                 st,
@@ -679,7 +768,7 @@ def _prefill_single_prompt_jax(
             (state, plan, mode_th, mode_ac),
             jnp.arange(L - 1, dtype=jnp.int32),
         )
-        init_thought = prompt_flux[:, L - 1, :].astype(dtype)
+        init_thought = tail_flux[:, L - 2, :].astype(dtype)
     else:
         init_thought = jnp.zeros((B, config.surface_dim), dtype=dtype)
 
@@ -1011,8 +1100,8 @@ def generate_best_of_n_speculative_jax(
             q_pos_v = Lm_v + L_v + t_v
         else:
             t_v = (L_v - 1) + pos_vec
-            mask_lim = Lm_v + t_v
-            q_pos_v = Lm_v + jnp.maximum(t_v, 1)
+            mask_lim = Lm_v + 1 + t_v
+            q_pos_v = Lm_v + 1 + t_v
         return t_v, mask_lim, q_pos_v
 
     def _advance_kv_one_token(
@@ -1024,9 +1113,9 @@ def generate_best_of_n_speculative_jax(
             s_slot = jnp.minimum(stream_pos, s_tot_len - 1)
             sens_pos = Lm_val + L_val + 1 + stream_pos
         else:
-            kv_slot = jnp.minimum(Lm_val + L_val + stream_pos, tot_len - 1)
+            kv_slot = jnp.minimum(Lm_val + L_val + 1 + stream_pos, tot_len - 1)
             s_slot = jnp.minimum(L_val + stream_pos, s_tot_len - 1)
-            sens_pos = Lm_val + L_val + stream_pos
+            sens_pos = Lm_val + L_val + 1 + stream_pos
         n_valb = valb.at[b_idx, 0, 0, kv_slot].set(True)
         n_svalb = svalb.at[b_idx, 0, 0, s_slot].set(True)
         s_pos = jnp.arange(s_tot_len, dtype=jnp.int32)
@@ -1203,7 +1292,7 @@ def generate_best_of_n_speculative_jax(
             kv_end = (Lm_v + L_v + pos_vec)[:, None, None, None]
             s_end = (pos_vec - 1)[:, None, None, None]
         else:
-            kv_end = (Lm_v + L_v + pos_vec - 1)[:, None, None, None]
+            kv_end = (Lm_v + L_v + pos_vec)[:, None, None, None]
             s_end = (L_v + pos_vec - 1)[:, None, None, None]
         n_valb = valb & (pa <= kv_end)
         n_svalb = svalb & (spa <= s_end)
@@ -1944,7 +2033,9 @@ def build_fast_generate_fn(
 
         per_row_pf = False
         if full_prompt_deliberation:
-            p_bucket = _select_static_bucket(L, prompt_buckets)
+            # Keep L == 1 unpadded so single-BOS prompts stay at position 0 with run_self_attn=False
+            # (exact 1:1 parity with training_rollout and generate_causal_prefill_jax).
+            p_bucket = 1 if L == 1 else _select_static_bucket(L, prompt_buckets)
             bos_ids = ids
             if p_bucket > L:
                 # Left-pad so the last real prompt token always sits at p_bucket - 1,

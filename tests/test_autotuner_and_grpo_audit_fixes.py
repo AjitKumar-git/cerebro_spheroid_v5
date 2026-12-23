@@ -4651,17 +4651,20 @@ class TestEndToEndAuditFixes(unittest.TestCase):
 
     def test_80_prefill_deliberation_uses_all_pretokens(self):
         """Verify causal prefill & Best-of-N prefill deliberate over all valid pre-tokens
-        instead of truncating to BOS-only (L_mem + 1 / prompt_flux[:, 0:1, :])."""
+        in full_prompt_deliberation=True mode and match BOS-only training_rollout (with
+        step-0 silence slot at L_mem+1 and causal prompt tail at L_mem+2..L_mem+L) in
+        full_prompt_deliberation=False mode."""
         import pathlib
 
         repo_root = pathlib.Path(__file__).resolve().parent.parent
         kv_py = (repo_root / "src" / "jax" / "kv_generation.py").read_text(encoding="utf-8")
 
-        self.assertNotIn("k_buf[:, :, : L_mem + 1, :]", kv_py)
-        self.assertNotIn("valid_buf[:, :, :, : L_mem + 1]", kv_py)
-        self.assertNotIn("prompt_flux[:, 0:1, :]", kv_py)
         self.assertEqual(kv_py.count("delib_kv = (k_buf[:, :, : L_mem + L, :], v_buf[:, :, : L_mem + L, :])"), 2)
         self.assertEqual(kv_py.count("delib_valid = valid_buf[:, :, :, : L_mem + L]"), 2)
+        self.assertEqual(kv_py.count("delib_kv = (k_buf[:, :, : L_mem + 1, :], v_buf[:, :, : L_mem + 1, :])"), 2)
+        self.assertEqual(kv_py.count("delib_valid = valid_buf[:, :, :, : L_mem + 1]"), 2)
+        self.assertEqual(kv_py.count("pos_offset=L_mem + 2,"), 2)
+        self.assertIn("p_bucket = 1 if L == 1 else _select_static_bucket(L, prompt_buckets)", kv_py)
 
     def test_81_preshifted_slot0_and_pipeline_fixes(self):
         """Verify feedback_is_shifted=True preserves real slot-0 tokens via lax.cond
