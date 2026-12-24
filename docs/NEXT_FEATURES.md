@@ -118,3 +118,43 @@ Planned improvements tracked for future development cycles and scaling phases.
   1. **Unified Shard Format**: Store JPEG images, 16 kHz mono FLAC/Opus audio (or pre-extracted `fp16` SigLIP/Whisper pooled embeddings), and prompt/target JSON in sequential **WebDataset `.tar` or Parquet shards** with deterministic perceptual/audio deduplication.
   2. **2-Phase Multimodal Freeze Warmup**: Reuse the existing `--freeze_backbone` / phase-1 warmup pattern (already implemented for Engram) to warm up `image_stem.*`, `audio_stem.*`, and `perceptual.*` before full-model joint SFT.
   3. **Fixed Modality Padding Buckets**: Pad visual tokens (`196 / 256 / 576`) and audio tokens (`128 / 256 / 384`) to static bucket shapes so JAX/XLA caches a single compiled SPMD graph on both 2× T4 and TPU v5e-8.
+
+---
+
+## 6. Elastic Latent Recurrence: Loop-Budget Conditioning & `loop_draft` (Cerebro V6)
+
+- **Why (Empirical Motivation from `v5_small` + NVIDIA Dory 2.0 Validation)**:
+  - On `v5_small_midtrain` (trained at `thinking_cycles=2`), real-text evaluation showed huge gains at the trained depth (`c=1`: PPL `41.70` → `c=2`: PPL **`13.43`**), but severe collapse at untrained depths (`c=3`: PPL `322.36`, `c=4`: PPL **`8,112.30`**) because the concentric shells have no signal indicating *which* cycle they are executing or the total loop budget `C`.
+  - NVIDIA Nemotron Labs' **Dory 2.0 (`Dory2.0-4B`, Dec 2026)** independently validated the exact same 3-block looped thesis (*input block → shared recurrent core looped 1–4× with 2 loops as sweet spot → output block*, paired with fixed-size recurrent state) and solved multi-depth stability with explicit loop conditioning and `loop_draft` self-speculative decoding.
+
+- **Planned Upgrades (Cerebro V6)**:
+  1. **Loop-Budget Conditioning (`(cycle_idx, total_cycles)`)**:
+     - Inject a compact conditioning embedding `e_loop(i, C)` (e.g., 256D) encoding current cycle index `i` and requested total budget `C`, projected via low-rank per-shell adapters into each shell's SwiGLU / inward-cascade residual.
+     - Lets every shell distinguish *intermediate refinement pass* vs. *final exit pass*, enabling **one single checkpoint** to run smoothly across `C ∈ {1, 2, 3, 4}` without OOD logit blowup.
+  2. **Randomized Loop-Budget Training**:
+     - Sample `C ~ {1, 2, 3, 4}` per batch/sequence during pretraining and midtraining (with higher weight on `C=2` as the default efficiency sweet spot) so all budgets remain well-calibrated.
+     - Always persist `thinking_cycles`, `max_thinking_cycles`, and `thinking_bptt_cycles` in checkpoint metadata so `infer_v5_config_from_checkpoint` never falls back to a mismatched preset default.
+  3. **Self-Speculative Decoding (`loop_draft`)**:
+     - Use the same weights to draft tokens fast at `C=1` and verify/refine with `C=2..4` in parallel, unlocking free inference speedup with zero extra draft-model VRAM.
+  4. **Recurrent Consolidation Prefix-LM (RCP-LM) Native Mode**:
+     - Train with one unified context/deliberation contract from step 0 (avoiding the `22.59 → 7.49` transition shock seen when shifting `v5_small` from `prompt_len=1` to `prompt_len=512`), pairing periodic bidirectional consolidation of `[prompt + generated]` with the fixed-size `[K, D]` core state and rolling compaction for long conversations.
+
+---
+
+## 7. Dual-Pathway Selective Book-Attention (`DP-SBA`, Cerebro V6)
+
+- **Design Goal**: Replace brute-force quadratic attention (`1.34 GFLOPs/tok` at `64K`) **without** sliding-window blind spots or blurry linear-attention RNN compression. Mirrors human reading: **skim filler into a gist, then open the exact book page to verify details on demand**.
+- **Empirical Grounding**: Counterfactual needle-swap testing on `v5_small_midtrain` (Step 15,000) showed `0.0000` shift from irrelevant filler vs. `6.2421` nats shift from a relevant needle at the exact same early distance (`~2.3M×` selectivity, exact Top-1 recall out to `555` tokens back), with `thinking_cycles=2` strengthening long-range margins.
+
+- **Architecture (Reusing Existing V5 Building Blocks)**:
+  1. **Salience-Gated Ingestion (Filler Filtering)**:
+     - Lightweight learned salience gate `s_t = sigmoid(w_s^T RMSNorm(h_t) + gamma * H_t)` combining hidden representation and predictive surprise/entropy `H_t`.
+     - Low-salience filler stays only in the tiny local scratchpad and decays immediately; high-salience tokens/spans (entities, digits, definitions, code signatures, `<think>` conclusions; e.g., top `10–15%`) write **raw, unmodified `(K, V)`** into a paged **KV Book** (`page_size = 32`).
+     - Each page stores one compact **Table-of-Contents (TOC)** summary key `k_page` (`[D]`) via attention/mean pooling, compressing `64K` tokens into `~200–300` indexed pages.
+  2. **Pathway 1 — Fast Gist & Core Stream (Default, Always-On, `O(L)`)**:
+     - Runs the fixed-size `[K, D]` concentric spheroid core + a tiny local window (`128–256` recent tokens) for fluency and local syntax.
+  3. **Pathway 2 — On-Demand "Open the Book" Verification (Exact Cross-Attention)**:
+     - Triggered inside `thinking_cycles` (Cycle 0 = fast gist draft; Cycle 1+ / `halting_gate` uncertainty = verify against the book).
+     - `core.deliberation_probe` queries only the compact TOC vectors (`~256` keys), opens the **top-`m` pages** (e.g., `m = 4` × `32` = `128` raw tokens), and runs **exact full cross-attention** directly over those unmodified `K/V` vectors to confirm facts verbatim.
+- **Target Compute @ `64K` Context**: `~0.01–0.02 GFLOPs/tok` attention overhead (vs. `1.34 GFLOPs/tok` full quadratic attention), while retaining verbatim exact recall of distant facts.
+- **Existing Codebase Hooks**: `pack_sensory_memory_kv_jax` / `memory_kv` (paged KV Book), `core.deliberation_probe` (TOC lookup query), and `core.halting_gate` + `thinking_cycles` (open-book trigger).

@@ -37,6 +37,7 @@ DEFAULT_ZONES_BY_ACCEL = {
     "v6e-8": ["us-east1-d", "us-east5-a", "europe-west4-a", "us-south1-a", "us-central1-b", "asia-east1-c"],
     "v6e-4": ["us-east1-d", "us-east5-a", "us-south1-a", "europe-west4-a", "us-central1-b", "asia-east1-c"],
     "v6e-1": ["us-central1-a", "us-east1-d", "us-east5-a", "europe-west4-a", "us-south1-a"],
+    "v5litepod-8": ["us-south1-a", "us-east5-a", "europe-west4-b", "asia-east1-c", "us-central1-a"],
     "v5litepod-4": ["us-south1-a", "us-east5-a", "europe-west4-b", "asia-east1-c", "us-central1-a"],
     "v5litepod-1": ["us-south1-a", "us-east5-a", "europe-west4-b", "us-central1-a"],
 }
