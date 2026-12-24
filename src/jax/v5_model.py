@@ -3860,6 +3860,14 @@ def training_rollout(
                             else:
                                 init_bt = jnp.concatenate([init_bt[:, :, :-1, :], init_bt[:, :, -1:, :] + 0.1 * pr_b[:, :, None, :]], axis=2)
                         init_kn = constrain_sharding(jnp.swapaxes(init_bt.reshape(n_tok_so, K_so, surface_dim), 0, 1), (None, "fsdp", None), mesh)
+                        _use_loop_delta_so = bool(getattr(config, "use_adaptive_loop_delta", False))
+                        _loop_decay_so = float(getattr(config, "contractive_delib_decay", 0.75))
+                        _loop_norm_clamp_so = bool(getattr(config, "preserve_shell_norm_clamp", True)) and _use_loop_delta_so
+                        _init_scale_kn = (
+                            jnp.sqrt(jnp.sum(jnp.square(init_kn.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(target_dtype)
+                            if _loop_norm_clamp_so
+                            else None
+                        )
                         _mc_sh_fn = jax.checkpoint(lambda x, xs: _eval_shell_k(x, *xs)) if use_remat else (lambda x, xs: _eval_shell_k(x, *xs))
                         _mc_top_fn = jax.checkpoint(_eval_top) if use_remat else _eval_top
                         _mc_w_xs = shell_scan_xs_so[3:-2]
@@ -3879,7 +3887,14 @@ def training_rollout(
                                 wk_out = ((1.0 - pe_c[:, None, None].astype(target_dtype)) * wk_tr + pe_c[:, None, None].astype(target_dtype) * fv_c[:, None, :]).astype(target_dtype)
                             else:
                                 wk_out = _apply_shortcut_tracts(wk_nk, h_rad_nk, params, src_idx_so, dst_idx_so, s_mix_so, target_dtype, config, shortcut_dropout_key=drop_c)
-                            return constrain_sharding(jnp.swapaxes(wk_out, 0, 1), (None, "fsdp", None), mesh), None
+                            next_kn = jnp.swapaxes(wk_out, 0, 1)
+                            if _use_loop_delta_so:
+                                alpha_c = (_loop_decay_so ** cyc_idx).astype(target_dtype)
+                                next_kn = curr_kn + alpha_c * (next_kn - curr_kn)
+                                if _init_scale_kn is not None:
+                                    n_up = jnp.sqrt(jnp.sum(jnp.square(next_kn.astype(jnp.float32)), axis=-1, keepdims=True) + 1e-8).astype(target_dtype)
+                                    next_kn = ((next_kn / n_up) * _init_scale_kn).astype(target_dtype)
+                            return constrain_sharding(next_kn, (None, "fsdp", None), mesh), None
 
                         mc_state_kn = init_kn
                         if bptt_cut_so > 0:

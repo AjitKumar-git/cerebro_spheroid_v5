@@ -79,6 +79,7 @@ class ModelConfigV5:
     use_centralized_readout: bool = False      # Full-mantle readout in V5.1 (False)
     use_contractive_deliberation: bool = True  # Contractive state estimation
     contractive_delib_decay: float = 0.75      # Exponential decay rate for deliberation step size
+    use_adaptive_loop_delta: bool = False      # Opt-in Dory-2.0-style contractive delta update in shell_outer _mc_cycle
     deliberation_early_halt_thresh: float = 0.025  # Early halt threshold on Shell 0 innovation
     use_spectral_core_readout: bool = True     # Orthonormal DCT multi-band spectral decomposition on Shell 0
     spectral_band_splits: Optional[Tuple[int, int, int]] = None  # Optional Low/Mid/High band splits
