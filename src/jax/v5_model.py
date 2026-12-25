@@ -54,7 +54,31 @@ def _is_tpu_flash_attention_supported() -> bool:
     if _TPU_FLASH_ATTN_SUPPORTED is not None:
         return _TPU_FLASH_ATTN_SUPPORTED
     try:
-        with jax.ensure_compile_time_eval():
+        # First check Pallas's own libtpu age gate directly (works cleanly even inside jax.jit
+        # without triggering Pallas `program_id` compile-time eval errors).
+        _checked = False
+        try:
+            from jax._src.pallas.mosaic import lowering as _mosaic_lowering
+            from jax._src import libtpu_version as _libtpu_ver  # noqa: F401
+        except Exception:
+            _mosaic_lowering = None
+
+        if _mosaic_lowering is not None and hasattr(_mosaic_lowering, "is_cloud_tpu_older_than"):
+            try:
+                _backend = jax.extend.backend.get_backend()
+                if _mosaic_lowering.is_cloud_tpu_older_than(2026, 4, 1, _backend):
+                    raise RuntimeError(
+                        "Pallas TPU requires a newer libtpu version than the active TPU runtime."
+                    )
+                _checked = True
+            except RuntimeError:
+                raise
+            except Exception:
+                _checked = False
+
+        if not _checked:
+            # Plain lowering probe WITHOUT jax.ensure_compile_time_eval()
+            # (ensure_compile_time_eval breaks Pallas `program_id` on ALL TPU JAX versions!).
             sd = jax.ShapeDtypeStruct((1, 1, 128, 128), jnp.bfloat16)
             jax.jit(
                 lambda q, k, v: _tpu_flash_attention.flash_attention(q, k, v, causal=True)
