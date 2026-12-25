@@ -1698,7 +1698,13 @@ class ElasticBucketBatcher:
                 feedback_np[:, 1:] = targets_np[:, :-1]
             if c_list is not None:
                 for i, c in enumerate(c_list):
-                    if c is not None:
+                    if c is None:
+                        continue
+                    if isinstance(c, (list, tuple, np.ndarray)):
+                        c_arr = np.asarray(c, dtype=np.int32)
+                        n = min(len(c_arr), feedback_np.shape[1])
+                        feedback_np[i, :n] = c_arr[:n]
+                    else:
                         feedback_np[i, 0] = c
         memory_np = np.asarray(m_list, dtype=np.int32) if (self.memory_len > 0 and m_list is not None) else None
 
@@ -1871,6 +1877,35 @@ class ElasticBucketBatcher:
                 # Route to best complementary bucket
                 b_idx = select_best_bucket(q_len, r_len, self.buckets)
                 name, bp, bt = self.buckets[b_idx]
+
+                # Causal half-filled SFT mode (bp == 1): keep prompt_len=1 ([BOS]) native to Phase 1,
+                # feed full [q_ids + r_ids] through the continuation stream via unmasked feedback,
+                # and mask q_ids prefix positions with target_pad_id (-100) so loss trains only assistant tokens.
+                if bp == 1 and q_ids:
+                    bos_id = self.tokenizer.bos_token_id if (hasattr(self.tokenizer, "bos_token_id") and self.tokenizer.bos_token_id is not None) else 1
+                    q_padded = [int(bos_id)]
+                    if len(q_ids) >= bt:
+                        # Guarantee room for at least a short assistant suffix + eos
+                        keep_q = max(1, bt // 2)
+                        q_eff = q_ids[:keep_q]
+                    else:
+                        q_eff = q_ids
+                    avail_r = bt - len(q_eff)
+                    if len(r_ids) > avail_r:
+                        r_eff = r_ids[: max(1, avail_r - 1)] + [eos_id] if avail_r >= 1 else []
+                    else:
+                        r_eff = r_ids
+                    full_seq = q_eff + r_eff
+                    masked_t = [self.target_pad_id] * len(q_eff) + r_eff
+                    if len(masked_t) < bt:
+                        masked_t = masked_t + [self.target_pad_id] * (bt - len(masked_t))
+                    fb_seq = [self.target_pad_id] + full_seq[:-1]
+                    if len(fb_seq) < bt:
+                        fb_seq = fb_seq + [self.target_pad_id] * (bt - len(fb_seq))
+                    chunks = [(q_padded, masked_t[:bt], fb_seq[:bt])]
+                    for chunk_prompt, r_padded, context_token in chunks:
+                        self.queues[b_idx].append((chunk_prompt, r_padded, context_token, ds, mem_padded))
+                    continue
 
                 # Pad / truncate to the exact bucket dimensions (preserve stimulus prefix + question suffix for prompts)
                 if len(q_ids) > bp:

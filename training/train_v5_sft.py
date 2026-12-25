@@ -148,6 +148,8 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--sampling_p", "--sampling-p", dest="sampling_p", type=float, default=1.0, help="Sampling probability for deliberation (1.0 for teacher forcing, 0.5 for scheduled deliberation)")
     parser.add_argument("--deliberation_mode", dest="deliberation_mode", type=str, default="teacher_forcing", choices=["teacher_forcing", "scheduled", "pitfall_recovery", "internal"], help="Deliberation mode")
     parser.add_argument("--confidence_thinking", "--confidence-thinking", dest="confidence_thinking", action=argparse.BooleanOptionalAction, default=False, help="Enable calibrated confidence-gated adaptive thinking cycles for SFT & dynamic early-exit inference (default: False)")
+    parser.add_argument("--thinking_cycles", "--thinking-cycles", dest="thinking_cycles", type=int, default=None, help="Explicit fixed thinking_cycles override (e.g. 2 to match v5_small Phase 1 checkpoint)")
+    parser.add_argument("--num_sensory_layers", "--num-sensory-layers", dest="num_sensory_layers", type=int, default=None, help="Override num_sensory_layers (auto-inferred from pretrained checkpoint if omitted)")
     parser.add_argument("--min_thinking_cycles", "--min-thinking-cycles", dest="min_thinking_cycles", type=int, default=1, help="Minimum deliberation cycles before confidence early-exit can trigger (default: 1)")
     parser.add_argument("--max_thinking_cycles", "--max-thinking-cycles", dest="max_thinking_cycles", type=int, default=6, help="Maximum deliberation cycles for confidence-gated SFT thinking (default: 6; raise to 8 for deep reasoning)")
     parser.add_argument("--thinking_halt_threshold", "--thinking-halt-threshold", dest="thinking_halt_threshold", type=float, default=0.80, help="Confidence threshold for dynamic early exit during inference (default: 0.80)")
@@ -435,6 +437,20 @@ def main(args=None):
 
     # 1. Model Configuration & Memory Buffers
     config_dict = PRESETS_V5.get(base_preset, PRESETS_V5["v5_small"]).copy()
+    if getattr(args, "num_sensory_layers", None) is not None:
+        config_dict["num_sensory_layers"] = max(1, int(args.num_sensory_layers))
+    elif getattr(args, "pretrained_checkpoint", None) and os.path.exists(args.pretrained_checkpoint):
+        try:
+            _peek_ckpt = load_raw_checkpoint_dict(args.pretrained_checkpoint)
+            if isinstance(_peek_ckpt, dict) and _peek_ckpt.get("num_sensory_layers") is not None:
+                _inferred_sl = max(1, int(_peek_ckpt["num_sensory_layers"]))
+                if _inferred_sl != int(config_dict.get("num_sensory_layers", 1)):
+                    print(f"🔎 Auto-matched num_sensory_layers={_inferred_sl} from checkpoint metadata (preset was {config_dict.get('num_sensory_layers')}).")
+                    config_dict["num_sensory_layers"] = _inferred_sl
+        except Exception:
+            pass
+    if getattr(args, "thinking_cycles", None) is not None:
+        config_dict["thinking_cycles"] = max(1, int(args.thinking_cycles))
     config_dict["num_mtp_heads"] = max(1, int(args.num_mtp_heads))
     config_dict["mtp_loss_weight"] = float(args.mtp_loss_weight)
     if getattr(args, "confidence_thinking", False):

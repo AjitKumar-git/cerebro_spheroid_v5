@@ -158,3 +158,21 @@ Planned improvements tracked for future development cycles and scaling phases.
      - `core.deliberation_probe` queries only the compact TOC vectors (`~256` keys), opens the **top-`m` pages** (e.g., `m = 4` × `32` = `128` raw tokens), and runs **exact full cross-attention** directly over those unmodified `K/V` vectors to confirm facts verbatim.
 - **Target Compute @ `64K` Context**: `~0.01–0.02 GFLOPs/tok` attention overhead (vs. `1.34 GFLOPs/tok` full quadratic attention), while retaining verbatim exact recall of distant facts.
 - **Existing Codebase Hooks**: `pack_sensory_memory_kv_jax` / `memory_kv` (paged KV Book), `core.deliberation_probe` (TOC lookup query), and `core.halting_gate` + `thinking_cycles` (open-book trigger).
+
+---
+
+## 8. Multi-Spheroid Corpus-Callosum Interconnects (Cerebro V7)
+
+- **Goal**: Connect two or more specialized `v5_micro` / `v5_small` spheroids (e.g., *Language + Math/Code*, or *Text + Vision/Audio JEPA*) like brain hemispheres—enabling modular training on small hardware and continual learning without overwriting existing weights.
+- **3 Integration Tiers**:
+  1. **Gated Latent Bridge *(~1–5M params, lowest risk)***:
+     - Project Hemisphere A's concentric shell state `[B, K, D]` (or cached `sensory_kv`) through a small linear / cross-attention adapter into Hemisphere B's `perceptual_inputs` or shell residual.
+     - Gate initialized at `-4.0` (`sigmoid(-4.0) ≈ 0.018`) so both pretrained hemispheres preserve their baseline behavior at Step 0.
+  2. **Weight-Space Merging *(Zero training)***:
+     - SLERP / Task Arithmetic / TIES-merge strictly for checkpoints branched from the **same parent initialization** (do not merge independently seeded models).
+  3. **Bidirectional Dual-Hemisphere *(Native V7 architecture)***:
+     - Two-way sparse axonal bridge tracts linking Hemisphere A and B shells directly, paired with a lightweight token/task router.
+- **Tradeoff vs. Monolithic Scaling**:
+  - *Wins*: Modular training, low VRAM footprint, plug-and-play modalities, continual learning without catastrophic forgetting.
+  - *Limits*: Narrower cross-model bandwidth than one jointly trained larger spheroid of equal total FLOPs.
+

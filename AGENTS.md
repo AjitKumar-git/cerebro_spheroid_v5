@@ -33,11 +33,6 @@ This document establishes the mandatory operational rules, architectural invaria
      `https://bioflo.in/api/cerebro/sync.php?action=get_config&model=v5_small&device=backup_hf_token` via `fetch_hf_token_from_website()`.
    - Never rely on static hardcoded tokens or brittle manual secret entry. Dynamic fetching ensures seamless authentication and instant token rotation across all cloud compute nodes (TPU, GPU, Colab, local).
 
-7. **NO LOCKED SHELLS (100% UNLOCKED CONCENTRIC LAYERS)**:
-   - **STRICT PROHIBITION**: Never freeze, lock, or mask any shell (from Shell 0 to Shell $K-1$) in CerebroSpheroid architectures (`v5_compact`, `v5_small`, `v5_base`).
-   - All concentric shells must remain fully active, trainable, and participate in backpropagation across all training iterations.
-   - Initial gains, SwiGLU weights, intra-norms, radial gains, and inter-shell shortcut tracts must never be frozen or restricted by unfreeze schedules or mask schedules. Every single shell must adapt and receive non-zero gradients to guarantee full computational depth.
-
 ---
 
 ## 2. Pretraining Curriculum Invariants (SmolLM2 Parity)
