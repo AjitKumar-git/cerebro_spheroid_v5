@@ -966,10 +966,14 @@ class RectifiedContiguousPretrainStreamer:
                     self.quota_mgr.record_tokens(chosen_domain, len(chunk))
 
                     if cur_prompt_len > 1:
-                        # Contiguous zero-RoPE-gap multi-token prompt split:
-                        # 50% full cur_prompt_len tokens; 50% left-padded real suffix across short_prompt_lens.
+                        # Contiguous zero-RoPE-gap multi-token prompt split with BOS anchor replay:
+                        # - 50% full cur_prompt_len tokens (multi-token prompt conditioning)
+                        # - 25% exact left-padded [PAD..., BOS] anchor (preserves Phase 1 prompt_len=1 recurrent head)
+                        # - 25% left-padded real suffix across short_prompt_lens (length generalization)
                         if (seq_i % 2 == 0) or not short_prompt_lens:
                             p_arr[seq_i] = chunk[:cur_prompt_len]
+                        elif prompt_rng.random() < 0.5:
+                            p_arr[seq_i, cur_prompt_len - 1] = self.bos_token_id
                         else:
                             real_p = prompt_rng.choice(short_prompt_lens)
                             p_arr[seq_i, cur_prompt_len - real_p :] = chunk[cur_prompt_len - real_p : cur_prompt_len]

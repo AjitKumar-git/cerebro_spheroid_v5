@@ -4697,6 +4697,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         self.assertIn('"deepsft": 0.30 if in_cooldown else 0.25', rs_py)
         self.assertIn("cur_block_size = (cur_prompt_len + cur_target_len) if cur_prompt_len > 1 else cur_target_len", rs_py)
         self.assertIn("short_prompt_lens = tuple(c for c in (1, 4, 16, 32, 64, 128, 256) if c < cur_prompt_len)", rs_py)
+        self.assertIn("p_arr[seq_i, cur_prompt_len - 1] = self.bos_token_id", rs_py)
         self.assertIn("p_arr[seq_i, cur_prompt_len - real_p :] = chunk[cur_prompt_len - real_p : cur_prompt_len]", rs_py)
         self.assertIn('"deepsft": "DeepSFT"', rs_py)
 
