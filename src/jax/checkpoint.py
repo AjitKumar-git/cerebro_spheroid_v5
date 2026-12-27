@@ -923,6 +923,12 @@ def infer_v5_config_from_checkpoint(
             base_kwargs["shortcut_rank"] = 0
         if "core.shortcut_router.weight" in state:
             base_kwargs["use_dynamic_mot"] = True
+        elif "use_dynamic_mot" not in ckpt:
+            _saved_cfg_dm = ckpt.get("config") if isinstance(ckpt.get("config"), dict) else {}
+            if "use_dynamic_mot" in _saved_cfg_dm:
+                base_kwargs["use_dynamic_mot"] = bool(_saved_cfg_dm["use_dynamic_mot"])
+            else:
+                base_kwargs["use_dynamic_mot"] = False
         if "core.shortcut_fast_gate.weight" in state:
             base_kwargs["use_shortcut_fast_exit"] = True
         if "use_outward_only_tracts" not in ckpt:

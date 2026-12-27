@@ -118,6 +118,19 @@ class JAXCerebroEngine:
                 return True
         return False
 
+    def _uses_full_prompt_deliberation(self) -> bool:
+        """Returns True only for SFT/instruct checkpoints trained with multi-token prompt slots."""
+        if not self._is_sft_checkpoint():
+            return False
+        meta = self.meta or {}
+        if "prompt_len" in meta and meta["prompt_len"] is not None:
+            try:
+                if int(meta["prompt_len"]) <= 1:
+                    return False
+            except (TypeError, ValueError):
+                pass
+        return True
+
     @classmethod
     def from_preset(
         cls,
@@ -207,7 +220,7 @@ class JAXCerebroEngine:
         eff_full_delib = (
             bool(full_prompt_deliberation)
             if full_prompt_deliberation is not None
-            else self._is_sft_checkpoint()
+            else self._uses_full_prompt_deliberation()
         )
         key = (int(pad_id), round(float(repetition_penalty), 4), eff_cycles, eff_full_delib)
         if not isinstance(self._fast_gen_fn, dict):
@@ -375,7 +388,7 @@ class JAXCerebroEngine:
                 repetition_penalty=repetition_penalty,
                 pad_id=pad_id,
                 thinking_cycles=thinking_cycles,
-                full_prompt_deliberation=is_sft and (not raw_prompt),
+                full_prompt_deliberation=self._uses_full_prompt_deliberation() and (not raw_prompt),
             )[0].tolist()
 
         # Stop at EOS token
@@ -500,7 +513,7 @@ class JAXCerebroEngine:
             early_exit=bool(early_exit),
             consensus_k=consensus_k,
             answer_extractor_fn=answer_extractor_fn,
-            full_prompt_deliberation=is_sft and (not raw_prompt),
+            full_prompt_deliberation=self._uses_full_prompt_deliberation() and (not raw_prompt),
         )
         res["n_samples"] = max(1, int(n_samples))
         if return_parsed:
@@ -607,7 +620,7 @@ class JAXCerebroEngine:
             return -1e9, -1e9
         p_ids = list(prompt_ids) or [1]
 
-        use_full_prompt = self._is_sft_checkpoint() if full_prompt_deliberation is None else bool(full_prompt_deliberation)
+        use_full_prompt = self._uses_full_prompt_deliberation() if full_prompt_deliberation is None else bool(full_prompt_deliberation)
         horizon_limit = (
             max(int(self.config.max_seq_len), int(self.config.max_phase_steps))
             if bool(getattr(self.config, "use_rope", True))

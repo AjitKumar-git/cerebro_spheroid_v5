@@ -1089,7 +1089,7 @@ class TestEndToEndAuditFixes(unittest.TestCase):
         with open(os.path.join(repo_root, "src", "jax", "eval_runtime.py"), "r", encoding="utf-8") as f:
             er_src = f.read()
         self.assertIn("full_prompt_deliberation=eff_full_delib", er_src)
-        self.assertIn("full_prompt_deliberation=is_sft and (not raw_prompt)", er_src)
+        self.assertIn("full_prompt_deliberation=self._uses_full_prompt_deliberation() and (not raw_prompt)", er_src)
         self.assertIn('for stop_str in ("<|im_end|>", "</s>"):', er_src)
 
         with open(os.path.join(repo_root, "src", "knowledge_inference_harness.py"), "r", encoding="utf-8") as f:

@@ -1183,7 +1183,7 @@ class AutoTuner:
         if best_config is None:
             fb_dtype, _ = resolve_jax_compute_dtype(dtype)
             conservative_acc_bs = (
-                (min_batch or 4)
+                (min_batch or 1)
                 if (target_ladder_seq >= 2048 or num_shells_cfg >= 32)
                 else (8 if target_ladder_seq >= 1024 else 16)
             )
