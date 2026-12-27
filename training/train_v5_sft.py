@@ -177,6 +177,7 @@ def parse_sft_args(args_list: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--opt_memory_mode", "--opt-memory-mode", dest="opt_memory_mode", type=str, default="compact", choices=["compact", "exact", "fp32"], help="Optimizer memory mode: compact (BF16 m + stochastic rounding, default), exact (BF16 m + uint16 low-bit residual), or fp32")
     parser.add_argument("--num_mtp_heads", "--num-mtp-heads", dest="num_mtp_heads", type=int, default=1, help="Multi-Token Prediction (MTP) heads for native speculative decoding (default: 1 = off; set 2..4 during SFT)")
     parser.add_argument("--mtp_loss_weight", "--mtp-loss-weight", dest="mtp_loss_weight", type=float, default=0.3, help="Auxiliary loss weight for MTP speculative heads when --num_mtp_heads > 1 (default: 0.3)")
+    parser.add_argument("--mp_size", "--mp-size", dest="mp_size", type=int, default=0, help="Tensor/model-parallel shard count across devices (0=auto: split across multi-GPU, 1=single-device)")
     parser.add_argument("--chatml_prompts", "--chatml-prompts", dest="chatml_prompts", action=argparse.BooleanOptionalAction, default=True, help="Format SFT prompts and live probes in canonical ChatML (default: True)")
     parser.add_argument("--elastic_window", "--elastic-window", dest="elastic_window", action=argparse.BooleanOptionalAction, default=False, help="Enable multi-bucket elastic prompt/target shapes for L > 1 midtrain-to-SFT transition (default: False)")
     parser.add_argument("--rest_em_jsonl", "--rest-em-jsonl", dest="rest_em_jsonl", type=str, default=None, help="Optional SNR-teacher ReST-EM filtered JSONL file to mix into SFT")
@@ -324,7 +325,13 @@ def main(args=None):
     remat_choice = True if str(args.remat).lower() == "true" else False
     max_bs = getattr(args, "max_batch_size", None) or 128
 
-    if getattr(args, "auto_tune", True):
+    _will_use_mp = num_devices > 1 and (int(getattr(args, "mp_size", 0) or 0) > 1 or (int(getattr(args, "mp_size", 0) or 0) == 0 and not is_tpu))
+    if _will_use_mp and not getattr(args, "force_tune", False):
+        if not getattr(args, "batch_size_explicit", False) or args.batch_size is None:
+            args.batch_size = 2 if args.seq_len <= 2048 else 1
+        remat_choice = True if str(args.remat).lower() in ("true", "auto") else False
+        print(f"🧩 [SFT Model-Parallel] Skipping single-device autotuner; starting with batch_size={args.batch_size}, remat={remat_choice} across {num_devices} devices.")
+    elif getattr(args, "auto_tune", True):
         best_cfg = run_auto_tuner(
             preset=args.preset,
             seq_len=args.seq_len,
@@ -700,6 +707,32 @@ def main(args=None):
 
     # Initialize fresh Spheroid optimizer state
     opt_state = init_spheroid_opt_state(params, memory_mode=getattr(args, "opt_memory_mode", "compact"))
+
+    # Multi-device tensor/model-parallel sharding (splits model 50/50 on 2xT4)
+    spmd_mesh = None
+    spmd_fsdp_size, spmd_mp_size = 1, 1
+    req_mp = int(getattr(args, "mp_size", 0) or 0)
+    if num_devices > 1 and (req_mp > 1 or (req_mp == 0 and not is_tpu)):
+        from src.jax.sharding import (
+            create_v5_mesh,
+            get_mesh_axis_sizes,
+            resolve_valid_mp_size,
+            shard_buffers,
+            shard_opt_state,
+            shard_params,
+        )
+        target_mp = num_devices if req_mp == 0 else req_mp
+        eff_mp = resolve_valid_mp_size(num_devices, requested_mp_size=target_mp, config=config)
+        if eff_mp > 1:
+            spmd_mesh = create_v5_mesh(devices=devices[:eff_mp], mp_size=eff_mp, config=config)
+            spmd_fsdp_size, spmd_mp_size = get_mesh_axis_sizes(spmd_mesh)
+            params = shard_params(params, spmd_mesh)
+            buffers = shard_buffers(buffers, spmd_mesh)
+            opt_state = shard_opt_state(opt_state, spmd_mesh)
+            print(
+                f"🧩 [SFT Model-Parallel] Split model across {eff_mp} devices "
+                f"(fsdp={spmd_fsdp_size}, mp={spmd_mp_size}) — {dev_kind}"
+            )
 
     # 6. SFT Multi-Corpus Data Ingestion & Prefetching
     host_ram_gb = 64.0
@@ -1174,6 +1207,7 @@ def main(args=None):
         print(f"\n⚠️ Encountered SFT exception: {e}")
         import traceback
         traceback.print_exc()
+        raise
     finally:
         print(f"\n💾 Flushing final SFT checkpoint state for Step {step:,}...")
         final_fname = f"{sft_model_name}_latest.safetensors"
