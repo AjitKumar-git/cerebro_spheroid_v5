@@ -452,7 +452,6 @@ def main(args=None):
     if getattr(args, "thinking_cycles", None) is not None:
         config_dict["thinking_cycles"] = max(1, int(args.thinking_cycles))
     config_dict["num_mtp_heads"] = max(1, int(args.num_mtp_heads))
-    config_dict["mtp_loss_weight"] = float(args.mtp_loss_weight)
     if getattr(args, "confidence_thinking", False):
         min_c = max(1, int(getattr(args, "min_thinking_cycles", 1)))
         max_c = max(min_c, int(getattr(args, "max_thinking_cycles", 6)))
