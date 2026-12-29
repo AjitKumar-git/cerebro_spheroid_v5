@@ -475,6 +475,10 @@ def _open_hf_stream(
         kwargs: Dict[str, Any] = {"split": split, "streaming": True}
         if effective_revision is not None:
             kwargs["revision"] = effective_revision
+        if repo == "AjitKumar-Bio/DeepSFT":
+            # Avoid CastError when coding shards carry extra metadata columns (e.g. license_tier)
+            kwargs["columns"] = ["messages", "text", "tools", "source", "domain"]
+            kwargs["on_bad_files"] = "skip"
 
         token = _get_hf_token()
         if token:
@@ -485,9 +489,11 @@ def _open_hf_stream(
             return _finalize_stream(ds)
 
         except TypeError:
-            # Backward compatibility for older datasets library versions lacking token or revision kwargs
+            # Backward compatibility for older datasets library versions lacking token/revision/columns/on_bad_files
             kwargs.pop("revision", None)
             kwargs.pop("token", None)
+            kwargs.pop("columns", None)
+            kwargs.pop("on_bad_files", None)
             try:
                 ds = load_dataset(repo, effective_config, **kwargs) if effective_config else load_dataset(repo, **kwargs)
                 return _finalize_stream(ds)

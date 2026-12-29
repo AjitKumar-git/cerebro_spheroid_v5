@@ -325,12 +325,21 @@ def main(args=None):
     remat_choice = True if str(args.remat).lower() == "true" else False
     max_bs = getattr(args, "max_batch_size", None) or 128
 
-    _will_use_mp = num_devices > 1 and (int(getattr(args, "mp_size", 0) or 0) > 1 or (int(getattr(args, "mp_size", 0) or 0) == 0 and not is_tpu))
+    req_mp_cfg = int(getattr(args, "mp_size", 0) or 0)
+    _will_use_mp = num_devices > 1 and (req_mp_cfg > 1 or req_mp_cfg == 0)
     if _will_use_mp and not getattr(args, "force_tune", False):
+        _auto_mp = min(num_devices, 2) if (is_tpu or num_devices >= 2) else 1
+        _target_mp = num_devices if (req_mp_cfg == 0 and not is_tpu) else (_auto_mp if req_mp_cfg == 0 else req_mp_cfg)
+        _eff_fsdp = max(1, num_devices // max(1, _target_mp))
         if not getattr(args, "batch_size_explicit", False) or args.batch_size is None:
-            args.batch_size = 2 if args.seq_len <= 2048 else 1
+            args.batch_size = _eff_fsdp if is_tpu else (2 if args.seq_len <= 2048 else 1)
+        elif args.batch_size % _eff_fsdp != 0:
+            args.batch_size = max(_eff_fsdp, (int(args.batch_size) // _eff_fsdp) * _eff_fsdp)
         remat_choice = True if str(args.remat).lower() in ("true", "auto") else False
-        print(f"🧩 [SFT Model-Parallel] Skipping single-device autotuner; starting with batch_size={args.batch_size}, remat={remat_choice} across {num_devices} devices.")
+        print(
+            f"🧩 [SFT SPMD] Skipping single-device autotuner; starting with batch_size={args.batch_size}, "
+            f"remat={remat_choice} across {num_devices} devices (fsdp={_eff_fsdp}, mp={_target_mp})."
+        )
     elif getattr(args, "auto_tune", True):
         best_cfg = run_auto_tuner(
             preset=args.preset,
@@ -708,11 +717,11 @@ def main(args=None):
     # Initialize fresh Spheroid optimizer state
     opt_state = init_spheroid_opt_state(params, memory_mode=getattr(args, "opt_memory_mode", "compact"))
 
-    # Multi-device tensor/model-parallel sharding (splits model 50/50 on 2xT4)
+    # Multi-device 2D FSDP x MP sharding (8x TPU v5e-8 -> fsdp=4, mp=2; 2x T4 GPU -> fsdp=1, mp=2)
     spmd_mesh = None
     spmd_fsdp_size, spmd_mp_size = 1, 1
     req_mp = int(getattr(args, "mp_size", 0) or 0)
-    if num_devices > 1 and (req_mp > 1 or (req_mp == 0 and not is_tpu)):
+    if num_devices > 1 and (req_mp > 1 or req_mp == 0):
         from src.jax.sharding import (
             create_v5_mesh,
             get_mesh_axis_sizes,
@@ -721,16 +730,17 @@ def main(args=None):
             shard_opt_state,
             shard_params,
         )
-        target_mp = num_devices if req_mp == 0 else req_mp
+        target_mp = (min(num_devices, 2) if is_tpu else num_devices) if req_mp == 0 else req_mp
         eff_mp = resolve_valid_mp_size(num_devices, requested_mp_size=target_mp, config=config)
         if eff_mp > 1:
-            spmd_mesh = create_v5_mesh(devices=devices[:eff_mp], mp_size=eff_mp, config=config)
+            use_devs = devices if is_tpu else devices[:eff_mp]
+            spmd_mesh = create_v5_mesh(devices=use_devs, mp_size=eff_mp, config=config)
             spmd_fsdp_size, spmd_mp_size = get_mesh_axis_sizes(spmd_mesh)
             params = shard_params(params, spmd_mesh)
             buffers = shard_buffers(buffers, spmd_mesh)
             opt_state = shard_opt_state(opt_state, spmd_mesh)
             print(
-                f"🧩 [SFT Model-Parallel] Split model across {eff_mp} devices "
+                f"🧩 [SFT SPMD] Sharded model across {len(use_devs)} devices "
                 f"(fsdp={spmd_fsdp_size}, mp={spmd_mp_size}) — {dev_kind}"
             )
 

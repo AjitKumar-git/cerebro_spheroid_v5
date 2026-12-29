@@ -699,7 +699,7 @@ def save_jax_cloud_bundle(
     if meta:
         for mk in (
             "model", "sync_model", "preset", "stage", "config", "best_eval_loss", "ema_loss",
-            "use_rope", "rope_theta", "max_seq_len", "sensory_position_steps", "max_phase_steps", "num_sensory_layers",
+            "use_rope", "rope_theta", "max_seq_len", "sensory_position_steps", "max_phase_steps", "num_sensory_layers", "prompt_len",
             "thinking_cycles", "min_thinking_cycles", "max_thinking_cycles", "thinking_bptt_cycles",
             "thinking_halt_threshold", "thinking_cost_weight",
             "use_confidence_thinking", "thinking_confidence_loss_weight",
