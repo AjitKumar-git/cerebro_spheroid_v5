@@ -566,15 +566,15 @@ def main(args=None):
     if args.resume_sft and not sft_resume_path and args.cloud_sync:
         print(f"\n📥 SFT checkpoint not found locally. Checking remote manifest for [{sft_model_name}] on bioflo.in...")
         try:
-            manifest = check_remote_manifest(url=args.cloud_url, token=args.cloud_token)
-            models_dict = manifest.get("models", {})
+            manifest = check_remote_manifest(model=sft_model_name, url=args.cloud_url, token=args.cloud_token)
+            models_dict = manifest.get("models", {}) or {}
+            flat_manifest = manifest.get("manifest", {}) or {}
             target_remote_sft = None
-            if sft_model_name in models_dict:
-                target_remote_sft = sft_model_name
-            elif f"{base_preset}_sft" in models_dict:
-                target_remote_sft = f"{base_preset}_sft"
-            elif "v5_small_sft" in models_dict:
-                target_remote_sft = "v5_small_sft"
+            for cand_name in (sft_model_name, f"{base_preset}_sft", "v5_small_sft"):
+                flat_entry = flat_manifest.get(f"{cand_name}_latest") or {}
+                if cand_name in models_dict or int(flat_entry.get("size_bytes", 0) or 0) > 0:
+                    target_remote_sft = cand_name
+                    break
 
             if target_remote_sft:
                 dest_file = os.path.join(args.checkpoint_dir, f"{sft_model_name}_latest.pt")
@@ -591,12 +591,23 @@ def main(args=None):
         except Exception as e:
             print(f"⚠️ Remote SFT pull notice: {e}")
 
+    if args.resume_sft and not sft_resume_path:
+        raise RuntimeError(
+            f"--resume_sft was requested for [{sft_model_name}], but no local or remote SFT checkpoint could be loaded. "
+            "Refusing to silently fall back to base pretraining weights."
+        )
+
     if args.resume_sft and sft_resume_path:
         print(f"\n🔄 [SFT Resume] Resuming in-progress SFT from: {sft_resume_path}")
         ckpt = load_raw_checkpoint_dict(sft_resume_path)
         start_step = int(ckpt.get("step", 0))
         start_cumulative_tokens = int(ckpt.get("cumulative_tokens", 0))
         best_eval_loss = float(ckpt.get("eval_loss", float("inf")))
+        _resumed_sl = ckpt.get("num_sensory_layers")
+        if _resumed_sl is not None and int(_resumed_sl) != int(getattr(config, "num_sensory_layers", 1)):
+            print(f"🔎 Auto-matched num_sensory_layers={int(_resumed_sl)} from resumed SFT checkpoint (was {config.num_sensory_layers}).")
+            config = _dc.replace(config, num_sensory_layers=max(1, int(_resumed_sl)))
+            params, buffers = init_params_v5(init_rng, config=config)
         restored, buffers = adapt_and_load_checkpoint_weights(ckpt, params, target_dtype, config, buffers=buffers, apply_net2net=False)
         print(f"✓ Resumed SFT Step {start_step:,} (Eval Loss: {best_eval_loss:.4f}, Restored: {restored}/{len(params)} arrays)")
         loaded_source = sft_resume_path
